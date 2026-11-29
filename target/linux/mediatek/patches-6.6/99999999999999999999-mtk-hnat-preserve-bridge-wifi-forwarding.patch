@@ -1,0 +1,100 @@
+Subject: [PATCH] net: mediatek: preserve the bridge domain for Wi-Fi egress
+
+WHNAT moves its local-out hook to bridge postrouting, which also sees
+forwarded traffic. CPU-to-Wi-Fi reinjection labels the packet with a
+private VLAN and receives it back on ppd_dev, a port chosen on br-lan.
+A native controller WLAN can instead be bridged to the uplink. Both
+DHCP replies forwarded from Ethernet and locally generated management
+replies must reach the Wi-Fi port selected on that bridge.
+
+Only use CPU reinjection for local output to a registered WHNAT device
+when the PPE return port can forward on the same VLAN-unaware bridge.
+Keep hardware-classified frames, including the second LAN GMAC, on their
+normal path. Read the return port STP state under RCU in the packet
+path, where the RTNL lock is not held.
+
+--- a/drivers/net/ethernet/mediatek/mtk_hnat/hnat_nf_hook.c
++++ b/drivers/net/ethernet/mediatek/mtk_hnat/hnat_nf_hook.c
+@@ -4932,18 +4932,48 @@
+ 	return NF_DROP;
+ }
+ 
++static bool hnat_wifi_cpu_path(const struct sk_buff *skb,
++			       struct net_device *out)
++{
++	struct net_device *br, *port, *return_port = READ_ONCE(ppd_dev);
++	struct list_head *iter;
++
++	/* The PPE returns CPU packets on a single port using its private
++	 * VLAN 1234. Received frames already have an ingress and must keep
++	 * their Linux forwarding decision.
++	 */
++	if (skb->skb_iif || !return_port || return_port == out || !IS_WHNAT(out))
++		return false;
++
++	br = netdev_master_upper_dev_get_rcu(out);
++	if (!br || !netif_is_bridge_master(br) || br_vlan_enabled(br))
++		return false;
++
++	/* Look up the return port among live bridge members under RCU. */
++	iter = &br->adj_list.lower;
++	while ((port = netdev_next_lower_dev_rcu(br, &iter))) {
++		if (port == return_port)
++			return br_port_get_stp_state(port) == BR_STATE_FORWARDING;
++	}
++	return false;
++}
++
+ static unsigned int
+ mtk_hnat_br_nf_local_out(void *priv, struct sk_buff *skb,
+ 			 const struct nf_hook_state *state)
+ {
+ 	if (!skb)
+ 		goto drop;
+-	
+-	if ((!strncmp(state->out->name, "ra",2)) && !is_from_extge(skb) && !( FROM_GE_PPD(skb) || FROM_GE_LAN(skb) ||
+-		   FROM_GE_WAN(skb) || FROM_WED(skb) || FROM_EXT(skb) ||FROM_GE_VIRTUAL(skb))){
+-                if (!do_hnat_cpu_to_ge(skb))
+-                        return NF_STOLEN; 
+-        }
++
++	if (!strncmp(state->out->name, "ra", 2) && !is_from_extge(skb) &&
++	    !(is_magic_tag_valid(skb) &&
++	      (FROM_GE_PPD(skb) || FROM_GE_LAN_GRP(skb) || FROM_GE_WAN(skb) ||
++	       FROM_WED(skb) || FROM_EXT(skb) || FROM_GE_VIRTUAL(skb)))) {
++		if (!hnat_wifi_cpu_path(skb, state->out))
++			return NF_ACCEPT;
++		if (!do_hnat_cpu_to_ge(skb))
++			return NF_STOLEN;
++	}
+ 
+ 	if (!is_magic_tag_valid(skb))
+ 		return NF_ACCEPT;
+--- a/net/bridge/br_stp.c
++++ b/net/bridge/br_stp.c
+@@ -72,15 +72,16 @@
+ 
+ u8 br_port_get_stp_state(const struct net_device *dev)
+ {
+-	struct net_bridge_port *p;
+-
+-	ASSERT_RTNL();
+-
+-	p = br_port_get_rtnl(dev);
+-	if (!p)
+-		return BR_STATE_DISABLED;
+-
+-	return p->state;
++	const struct net_bridge_port *p;
++	u8 state = BR_STATE_DISABLED;
++
++	rcu_read_lock();
++	p = br_port_get_check_rcu(dev);
++	if (p)
++		state = READ_ONCE(p->state);
++	rcu_read_unlock();
++
++	return state;
+ }
+ EXPORT_SYMBOL_GPL(br_port_get_stp_state);
+ 
