@@ -100,18 +100,27 @@ def bridge_port(bridge, next_hop, logical, vlan):
     return members.pop() if len(members) == 1 else None
 
 
-def wired_uplink(snapshot):
-    logical = snapshot.get("management_device")
-    if not interface(logical):
-        return {}
+def controller_route(url):
     try:
-        host = str(ipaddress.ip_address(urlsplit(snapshot.get("url") or "").hostname))
+        host = str(ipaddress.ip_address(urlsplit(url or "").hostname))
     except ValueError:
         return {}
     routes = net_json("ip", "-j", "route", "get", host)
-    if len(routes) != 1 or routes[0].get("dev") != logical:
+    if len(routes) != 1:
         return {}
-    next_hop = routes[0].get("gateway") or host
+    route = routes[0]
+    if not interface(route.get("dev")) or route.get("type", "unicast") != "unicast" or route.get("via"):
+        return {}
+    return route
+
+
+def wired_uplink(snapshot, route=None):
+    route = controller_route(snapshot.get("url")) if route is None else route
+    if not route:
+        return {}
+    # The configured E7 identity can be on LAN while the controller is reached on WAN.
+    logical = route["dev"]
+    next_hop = route.get("gateway") or urlsplit(snapshot["url"]).hostname
     name, vlan = logical, None
     # Resolve VLANs and bridges, preserving DSA user ports rather than following
     # their CPU-facing lower link. Unsupported tunnels and bonds remain unknown.

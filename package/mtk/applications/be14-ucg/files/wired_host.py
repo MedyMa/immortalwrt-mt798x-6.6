@@ -14,7 +14,7 @@ import sys
 import tempfile
 import time
 
-from wired import NET, read, unicast, wired_uplink
+from wired import NET, controller_route, read, unicast, wired_uplink
 
 IFACE = "r4-wired"
 STATUS = Path("/var/run/be14-ucg-wired.json")
@@ -38,11 +38,16 @@ def status():
 
 
 def parent_port(network, url):
-    row = subprocess.check_output(["ubus", "call", "network.interface." + network, "status"], timeout=4)
-    device = json.loads(row).get("l3_device")
-    link = wired_uplink({"management_device": device, "url": url})
-    if not link.get("up"):
+    route = controller_route(url)
+    if not route or not wired_uplink({"url": url}, route).get("up"):
         return None
+    device = route["dev"]
+    # An on-link UCG identifies its own Ethernet segment. For a remote
+    # controller, create a DHCP client only on the configured management network.
+    if route.get("gateway"):
+        row = subprocess.check_output(["ubus", "call", "network.interface." + network, "status"], timeout=4)
+        if json.loads(row).get("l3_device") != device:
+            return None
     mac = read(NET / device / "address").lower()
     if unicast(mac):
         return device, mac
