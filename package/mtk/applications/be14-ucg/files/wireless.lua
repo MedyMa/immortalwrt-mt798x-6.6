@@ -15,6 +15,31 @@ local function call(obj, method, data)
     return bus:call(obj, method, data or {}) or {}
 end
 
+local function network_status(name)
+    assert(type(name) == "string" and name:match("^[%w_]+$"), "invalid network")
+    local iface = call("network.interface." .. name, "status")
+    local dev = iface.l3_device or iface.device
+    if dev and dev:match("^[%w_.-]+$") then return iface, dev end
+    return iface, nil
+end
+
+local function device_mac(dev)
+    local value = dev and fs.readfile("/sys/class/net/" .. dev .. "/address")
+    return value and value:match("%S+")
+end
+
+-- Existing installations used the management network for their dedicated APs.
+local provision_net = config.provision_network
+if not provision_net or provision_net == "" then provision_net = config.management_network end
+local previous = req.applied_binding
+local previous_networks = {}
+if previous and req.applied_url == config.inform_url and previous[1] == config.wlan_id
+        and previous[2] == true and type(previous[4]) == "table" then
+    for _, row in ipairs(previous[4]) do
+        previous_networks[row[3]] = {band=row[1], device=row[2], network=previous[3]}
+    end
+end
+
 local function selected()
     local selected = {}
     local names = config.section or {}
@@ -155,7 +180,10 @@ local function secondary_slots(name, code, dev, radio, live)
                 (c.mldgroup == nil or c.mldgroup == "0") and not defs.disabled(c.mlo) then
             local owned = c.be14_ucg_managed == "1"
             local running = live[section]
-            managed[section] = owned and network == config.management_network and first and index > first
+            local prior = previous_networks[section]
+            local known_network = network == provision_net or
+                (prior and prior.band == code and prior.device == name and network == prior.network)
+            managed[section] = owned and known_network and first and index > first
                 and (not running or running.ifname ~= dev.main_ifname)
             if (managed[section] and running) or
                     (spare and index > last and defs.disabled(c.disabled)) then
@@ -302,15 +330,13 @@ local function snapshot()
     end
     assert(radios.ng and radios.na and radios["6e"], "BE14 tri-band L1 profile required")
     assert(automatic or not next(owned), "bound test AP missing")
-    local net = assert(req.op == "overview" and req.network or config.management_network)
-    assert(net:match("^[%w_]+$"), "invalid management network")
-    local iface = call("network.interface." .. net, "status")
-    local dev = iface.l3_device or iface.device
-    if not (dev and dev:match("^[%w_.-]+$")) then
-        assert(req.op == "overview", "management interface unavailable")
-        dev = nil
-    end
-    local addr = (iface["ipv4-address"] or {})[1]
+    local mgmt_net = req.op == "overview" and req.network or config.management_network
+    local mgmt, mgmt_dev = network_status(mgmt_net)
+    assert(mgmt_dev or req.op == "overview", "management interface unavailable")
+    local addr = (mgmt["ipv4-address"] or {})[1]
+    local net = req.op == "overview" and req.provision_network or provision_net
+    local iface, dev = mgmt, mgmt_dev
+    if net ~= mgmt_net then iface, dev = network_status(net) end
     local upstream_error, conflicts
     if not dev then
         upstream_error = "upstream_device"
@@ -326,15 +352,15 @@ local function snapshot()
             gateways[#gateways+1] = route.nexthop
         end
     end
-    local mac = dev and fs.readfile("/sys/class/net/" .. dev .. "/address")
     for _, binding in pairs(bindings) do
         binding.bridge_attached = dev ~= nil and binding.master == dev
     end
-    return {radios=radios, aps=aps, bindings=bindings, mac=mac and mac:match("%S+"),
-        management_device=dev, ip=addr and addr.address, url=config.inform_url, wlan_id=config.wlan_id or "",
+    return {radios=radios, aps=aps, bindings=bindings, mac=device_mac(mgmt_dev),
+        management_device=mgmt_dev, ip=addr and addr.address, url=config.inform_url, wlan_id=config.wlan_id or "",
         firmware_version=config.firmware_version, candidates=candidates, sshd_port=tonumber(config.sshd_port or 22),
         automatic=automatic, slots=slots, other_ssids=other_ssids, missing_selection=next(owned) ~= nil,
-        management_network=net, upstream_bridge=upstream_error == nil, upstream_error=upstream_error,
+        management_network=mgmt_net, provision_network=net, provision_device=dev, provision_mac=device_mac(dev),
+        upstream_bridge=upstream_error == nil, upstream_error=upstream_error,
         upstream_conflicts=upstream_error == "upstream_dhcp" and conflicts or nil,
         upstream_gateways=gateways, wired_host_enabled=config.wired_host == "1"}
 end
@@ -342,7 +368,8 @@ end
 if req.op == "snapshot" or req.op == "overview" then
     print(json.encode(snapshot()))
 elseif req.op == "settings" then
-    print(json.encode({url=config.inform_url}))
+    local _, dev = network_status(config.management_network)
+    print(json.encode({url=config.inform_url, mac=device_mac(dev)}))
 elseif req.op == "replace" then
     -- Compare all fields we own and validate all bindings before staging one UCI commit.
     local normal = uci.cursor()
@@ -351,7 +378,7 @@ elseif req.op == "replace" then
     assert(state.wlan_id == req.wlan_id, "WLAN binding changed")
     assert(automatic == (req.automatic == true), "WLAN management mode changed")
     if automatic then
-        assert(not state.missing_selection and state.management_network == req.network, "upstream binding changed")
+        assert(not state.missing_selection and state.provision_network == req.network, "upstream binding changed")
     end
     local allowed = {}
     for _, k in ipairs(fields) do allowed[k] = true end
@@ -363,7 +390,8 @@ elseif req.op == "replace" then
             if req.rollback or change.after.disabled == "1" then
                 assert(current.managed_secondary, "AP ownership changed")
             else
-                assert(state.upstream_bridge and current.eligible and not state.other_ssids[change.after.ssid],
+                assert(state.upstream_bridge and current.eligible and change.after.network == state.provision_network
+                    and not state.other_ssids[change.after.ssid],
                     "secondary AP unavailable or duplicate SSID")
             end
             if change.create then assert(current.missing and current.section == "be14_ucg_auto_" .. code) end

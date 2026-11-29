@@ -18,9 +18,9 @@ from urllib.parse import urlsplit
 from cryptography.exceptions import InvalidTag
 from inform import FACTORY_KEY, HEADER, LIMIT, packet, unpack
 from telemetry import wireless_report
-from wired import controller_bridge, uplink_report
+from wired import NET, controller_bridge, read, unicast, uplink_report
 from wired_host import host_mac, status as wired_host_status
-from wlan import automatic_choices, flat, plan, report_wlans, sys_vaps, valid_wlan_id
+from wlan import automatic_choices, flat, plan, provision_network, report_wlans, sys_vaps, valid_wlan_id
 
 STATE = Path("/etc/be14-ucg/state.json")
 LOCK = "/var/run/be14-ucg.lock"
@@ -28,6 +28,7 @@ BRIDGE = "/usr/lib/be14-ucg/wireless.lua"
 MODEL = "E7"
 DEFAULT_VERSION = "8.8.14.20179"
 LAST_INFORM = Path("/var/run/be14-ucg.last-inform")
+LAST_FAILURE = Path("/var/run/be14-ucg.last-failure")
 
 
 def firmware_version(value):
@@ -52,12 +53,19 @@ def run(argv, **kwargs):
 
 
 def local(op, **data):
+    if op in ("overview", "snapshot", "replace"):
+        try:
+            state = json.loads(STATE.read_text())
+            if isinstance(state, dict) and state.get("applied_binding"):
+                data.update(applied_binding=state["applied_binding"], applied_url=state["url"])
+        except (FileNotFoundError, ValueError, KeyError):
+            pass
     with tempfile.TemporaryDirectory(prefix="be14-uci-") as private:
         snap = json.loads(run([BRIDGE, private], input=json.dumps(dict(op=op, **data)).encode()))
-    if snap.get("upstream_bridge") and snap.get("wired_host_enabled") and snap.get("mac"):
+    if snap.get("upstream_bridge") and snap.get("wired_host_enabled") and snap.get("provision_mac"):
         lease = wired_host_status()
-        if (lease.get("state") == "leased" and lease.get("parent") == snap["management_device"]
-                and lease.get("mac") == host_mac(snap["mac"]) and lease.get("ip")):
+        if (lease.get("state") == "leased" and lease.get("parent") == snap["provision_device"]
+                and lease.get("mac") == host_mac(snap["provision_mac"]) and lease.get("ip")):
             snap["leased_gateway"] = lease.get("gateway")
     return snap
 
@@ -101,15 +109,70 @@ def state_for(url):
     if not STATE.exists():
         return dict(url=url, key=FACTORY_KEY, gcm=False, cfgversion="0")
     state = json.loads(STATE.read_text())
-    if state["url"] != url or not re.fullmatch(r"[0-9a-f]{32}", state["key"]):
+    if (not isinstance(state, dict) or state.get("url") != url or not isinstance(state.get("key"), str)
+            or not re.fullmatch(r"[0-9a-f]{32}", state["key"])):
         raise ValueError("saved adoption belongs to another controller or is invalid")
     return state
+
+
+def contact_record(path, url):
+    try:
+        target, mac, value, stamp = json.loads(path.read_text())
+        if target == url and unicast(mac) and type(stamp) is int and 0 < stamp <= time.time():
+            return mac, value, stamp
+    except (OSError, TypeError, ValueError):
+        pass
+
+
+def record_contact(path, url, mac, value):
+    with contextlib.suppress(OSError):
+        with tempfile.NamedTemporaryFile(dir=path.parent, delete=False, mode="w") as marker:
+            json.dump([url, mac, value, int(time.time())], marker)
+        os.replace(marker.name, path)
+
+
+def inform_receipt(url):
+    record = contact_record(LAST_INFORM, url)
+    if record:
+        mac, version, stamp = record
+        try:
+            return dict(mac=mac, last_version=firmware_version(version), last_inform=stamp)
+        except ValueError:
+            pass
+    return {}
+
+
+def inform_mac(snapshot, state, receipt):
+    current = (snapshot.get("mac") or "").lower()
+    identity = None
+    if state.get("key") not in (None, FACTORY_KEY):
+        identity = state.get("adopted_mac") or receipt.get("mac")
+    if identity and identity != current:
+        if unicast(identity) and any(read(path).lower() == identity for path in NET.glob("*/address")):
+            return identity
+        if state.get("adopted_mac"):
+            raise ValueError("adopted E7 MAC is no longer assigned locally")
+    if not unicast(current):
+        raise ValueError("invalid management MAC")
+    return current
 
 
 def new_key(key):
     if not isinstance(key, str) or not re.fullmatch(r"[0-9a-fA-F]{32}", key) or key.lower() == FACTORY_KEY:
         raise ValueError("invalid adoption key")
     return key.lower()
+
+
+def set_pairing(state, key, mac):
+    if state["key"] != key:
+        # A new pairing at the same URL and MAC still needs its own successful reply.
+        LAST_INFORM.unlink(missing_ok=True)
+        LAST_FAILURE.unlink(missing_ok=True)
+    state.update(key=key, adopted_mac=mac)
+
+
+class InformRejected(OSError):
+    pass
 
 
 def post(url, data):
@@ -122,7 +185,7 @@ def post(url, data):
         if response.status == 404:
             return None
         if response.status != 200:
-            raise OSError("inform rejected")
+            raise InformRejected(response.status)
         return response.read(LIMIT + HEADER.size + 1)
     finally:
         client.close()
@@ -132,13 +195,12 @@ def binding_signature(snapshot):
     if not snapshot.get("bindings"):
         return []
     selected = sorted([band, b["device"], b["section"]] for band, b in snapshot["bindings"].items())
-    return [snapshot["wlan_id"], bool(snapshot.get("automatic")), snapshot.get("management_network"), selected]
+    network = provision_network(snapshot) if snapshot.get("automatic") else snapshot.get("management_network")
+    return [snapshot["wlan_id"], bool(snapshot.get("automatic")), network, selected]
 
 
 def report(snapshot, state):
-    mac = snapshot["mac"].lower()
-    if not re.fullmatch(r"(?:[0-9a-f]{2}:){5}[0-9a-f]{2}", mac):
-        raise ValueError("invalid management MAC")
+    mac = inform_mac(snapshot, state, {})
     ipaddress.IPv4Address(snapshot["ip"])
     adopted = state["key"] != FACTORY_KEY
     # The E7 inform shortname and board ID resolve to UAPA697 in the UniFi catalog.
@@ -213,7 +275,7 @@ def finish_pending(state, read=None, reload=None, wait=time.sleep):
     def still_bound(snap):
         expected, current = pending["expected"], snap["bindings"]
         if (snap["wlan_id"] == pending["wlan_id"] and bool(snap.get("automatic")) == bool(pending.get("automatic"))
-                and (not pending.get("automatic") or snap.get("management_network") == pending.get("network"))
+                and (not pending.get("automatic") or provision_network(snap) == pending.get("network"))
                 and set(current) == set(expected) and
                 all(current[band].get(field) == target[field] for band, target in expected.items()
                     for field in ("section", "device"))):
@@ -298,7 +360,8 @@ def handle(msg, state, snap, authenticated=False):
     if setting and (state["key"] == FACTORY_KEY or (adopt and authenticated)):
         if adopt and msg.get("uri") and msg["uri"] != state["url"]:
             raise ValueError("adoption URL differs from the configured controller")
-        state.update(key=new_key(setting), gcm=state["gcm"] or mgmt.get("use_aes_gcm") in ("true", "1"))
+        set_pairing(state, new_key(setting), snap["mac"].lower())
+        state["gcm"] = state["gcm"] or mgmt.get("use_aes_gcm") in ("true", "1")
         if not snap["wlan_id"] and not snap["bindings"] and mgmt.get("cfgversion"):
             state["cfgversion"] = state["mgmt_version"] = revision(mgmt["cfgversion"])
         save(state)
@@ -349,7 +412,7 @@ def handle(msg, state, snap, authenticated=False):
         confirm_revision(state, version, snap, expected)
         return 5
     state["pending"] = dict(changes=changes, expected=expected, version=version, wlan_id=wlan_id,
-                            automatic=bool(snap.get("automatic")), network=snap.get("management_network"))
+                            automatic=bool(snap.get("automatic")), network=provision_network(snap))
     save(state)
     finish_pending(state)
     return 1
@@ -368,12 +431,39 @@ def tick():
                     print("Pending WLAN revision could not be confirmed", file=sys.stderr, flush=True)
         snap = local("snapshot")
         state = state_for(snap["url"])
+    if state["key"] != FACTORY_KEY and not state.get("adopted_mac"):
+        # Upgrade using the last acknowledged sender even if the UCG is currently down.
+        receipt = inform_receipt(state["url"])
+        if receipt and inform_mac(snap, state, receipt) == receipt["mac"]:
+            with locked():
+                if state_for(snap["url"]) != state:
+                    return 1
+                state["adopted_mac"] = receipt["mac"]
+                save(state)
     payload = report(snap, state)
     mac = bytes.fromhex(payload["mac"].replace(":", ""))
-    reply = post(state["url"], packet(payload, mac, state["key"], state["gcm"]))
+    body = packet(payload, mac, state["key"], state["gcm"])
+
+    def failed(reason):
+        if state["key"] != FACTORY_KEY:
+            record_contact(LAST_FAILURE, state["url"], payload["mac"], reason)
+
+    try:
+        reply = post(state["url"], body)
+    except InformRejected as exc:
+        failed(exc.args[0])
+        raise
+    except (OSError, http.client.HTTPException):
+        failed("transport")
+        raise
     if reply is None:
+        failed(404)
         return 5 if state["key"] == FACTORY_KEY else 15
-    msg = unpack(reply, mac, state["key"], state["gcm"])
+    try:
+        msg = unpack(reply, mac, state["key"], state["gcm"])
+    except (ValueError, InvalidTag, zlib.error):
+        failed("reply")
+        raise
     with locked():
         # The controller can take several seconds to reply. Only apply it to
         # the adoption and AP selection that produced this inform.
@@ -381,19 +471,21 @@ def tick():
             return 1
         if msg.get("_type") != "noop":
             fresh = local("snapshot", stations=False)
-            fields = ("url", "mac", "management_network", "firmware_version", "wlan_id", "automatic", "missing_selection")
+            fields = ("url", "mac", "management_network", "provision_network", "provision_device",
+                      "firmware_version", "wlan_id", "automatic", "missing_selection")
             if (any(snap.get(k) != fresh.get(k) for k in fields)
                     or binding_signature(snap) != binding_signature(fresh)):
                 return 1
             snap = fresh
+        snap["mac"] = payload["mac"]
         if state["key"] != FACTORY_KEY:
+            if not state.get("adopted_mac"):
+                state["adopted_mac"] = payload["mac"]
+                save(state)
             # tmpfs only. A saved adoption can outlive a reachable controller.
-            try:
-                with tempfile.NamedTemporaryFile(dir=LAST_INFORM.parent, delete=False, mode="w") as marker:
-                    json.dump([state["url"], payload["mac"], payload["version"], int(time.time())], marker)
-                os.replace(marker.name, LAST_INFORM)
-            except OSError:
-                pass
+            record_contact(LAST_INFORM, state["url"], payload["mac"], payload["version"])
+            with contextlib.suppress(OSError):
+                LAST_FAILURE.unlink(missing_ok=True)
         # An authenticated GCM reply can itself negotiate the switch from CBC.
         if int.from_bytes(reply[14:16], "big") & 8 and state["key"] != FACTORY_KEY and not state["gcm"]:
             state["gcm"] = True
@@ -410,14 +502,16 @@ def main():
         if len(sys.argv) != 4 or sys.argv[1] != "set-adopt":
             return 1
         with locked():
-            state = state_for(local("settings")["url"])
+            config = local("settings")
+            state = state_for(config["url"])
             if sys.argv[2] != state["url"]:
                 return 1
             key = new_key(sys.argv[3])
             if state["key"] not in (FACTORY_KEY, key):
                 return 1
-            state["key"] = key
-            save(state)
+            if state["key"] == FACTORY_KEY:
+                set_pairing(state, key, inform_mac(config, state, {}))
+                save(state)
         return 0
     while True:
         try:

@@ -7,6 +7,10 @@ TRUE = (True, 1, "1", "enabled", "true")
 FALSE = (False, 0, "0", "disabled", "false")
 
 
+def provision_network(snapshot):
+    return snapshot.get("provision_network", snapshot.get("management_network"))
+
+
 def flag(value):
     if value in TRUE:
         return "1"
@@ -193,7 +197,7 @@ def plan(rows, snapshot, wlan_id, allow_withdraw=False):
         if automatic:
             after.pop("disabled", None)
             after["be14_ucg_managed"] = "1"
-            after["network"] = snapshot["management_network"]
+            after["network"] = provision_network(snapshot)
         if mode is not None:
             after["encryption"] = mode
             if mode == "owe":

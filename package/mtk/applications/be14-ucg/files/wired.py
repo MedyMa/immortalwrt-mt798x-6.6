@@ -31,7 +31,7 @@ def interface(name):
 
 
 def controller_bridge_error(snapshot):
-    dev = snapshot.get("management_device")
+    dev = snapshot.get("provision_device") if "provision_network" in snapshot else snapshot.get("management_device")
     if not interface(dev):
         return "upstream_device"
     if not snapshot.get("upstream_bridge"):
