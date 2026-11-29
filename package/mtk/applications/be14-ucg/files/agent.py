@@ -168,7 +168,11 @@ def set_pairing(state, key, mac):
         # A new pairing at the same URL and MAC still needs its own successful reply.
         LAST_INFORM.unlink(missing_ok=True)
         LAST_FAILURE.unlink(missing_ok=True)
-    state.update(key=key, adopted_mac=mac)
+    state["key"] = key
+    if unicast(mac):
+        state["adopted_mac"] = mac
+    else:
+        state.pop("adopted_mac", None)
 
 
 class InformRejected(OSError):
@@ -510,7 +514,9 @@ def main():
             if state["key"] not in (FACTORY_KEY, key):
                 return 1
             if state["key"] == FACTORY_KEY:
-                set_pairing(state, key, inform_mac(config, state, {}))
+                # SSH adoption can arrive while netifd is bringing the management bridge up.
+                # The first successful per-device inform then supplies the MAC.
+                set_pairing(state, key, (config.get("mac") or "").lower())
                 save(state)
         return 0
     while True:

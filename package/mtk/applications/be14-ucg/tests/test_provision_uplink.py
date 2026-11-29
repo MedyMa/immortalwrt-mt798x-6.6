@@ -13,6 +13,19 @@ from wlan import plan
 
 
 class ProvisionUplink(unittest.TestCase):
+    def test_ssh_adoption_while_management_bridge_starts(self):
+        url, key = "http://192.0.2.1:8080/inform", "56" * 16
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            with patch.multiple(agent, STATE=root / "state", LOCK=str(root / "lock"),
+                                LAST_INFORM=root / "receipt", LAST_FAILURE=root / "failure",
+                                local=lambda op: {"url": url}), patch.object(agent.os, "umask"), \
+                    patch.object(sys, "argv", ["agent", "set-adopt", url, key]):
+                self.assertEqual(agent.main(), 0)
+                state = agent.state_for(url)
+                self.assertEqual(state["key"], key)
+                self.assertNotIn("adopted_mac", state)
+
     def test_legacy_pairing_survives_interface_change_and_controller_outage(self):
         lan = "02:00:00:00:00:01"
         wan = "02:00:00:00:00:02"
