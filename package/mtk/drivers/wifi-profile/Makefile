@@ -9,7 +9,7 @@ include $(TOPDIR)/rules.mk
 include $(INCLUDE_DIR)/version.mk
 
 PKG_NAME:=wifi-profile
-PKG_RELEASE:=2
+PKG_RELEASE:=3
 PKG_LICENSE:=GPL-2.0
 
 PKG_KCONFIG:= \
@@ -149,6 +149,9 @@ ifneq ($(CONFIG_MTK_WIFI7_PROFILING_SUPPORT),y)
 		$(INSTALL_DATA) ./files/mt7990/* $(1)/etc/wireless/mediatek/; \
 		if [ "$$(CONFIG_MTK_WIFI7_SKU_TYPE)" = "BE19000" ] ; then \
 			sed -i "s/MT7990_EEPROM_iFEM233.bin/MT7990_EEPROM.bin/" $(1)/etc/wireless/mediatek/l1profile.dat; \
+		elif [ "$$(CONFIG_MTK_WIFI7_SKU_TYPE)" = "BE14000" ] ; then \
+			sed -i -e 's/^HT_TxStream=.*/HT_TxStream=2/' -e 's/^HT_RxStream=.*/HT_RxStream=2/' $(1)/etc/wireless/mediatek/mt7990.b0.dat; \
+			sed -i -e 's/^HT_TxStream=.*/HT_TxStream=3/' -e 's/^HT_RxStream=.*/HT_RxStream=3/' $(1)/etc/wireless/mediatek/mt7990.b1.dat $(1)/etc/wireless/mediatek/mt7990.b2.dat; \
 		elif [ "$$(CONFIG_MTK_WIFI7_SKU_TYPE)" = "BE13000_255" ] ; then \
 			sed -i "s/MT7990_EEPROM_iFEM233.bin/MT7990_EEPROM_255_eFEM.bin/" $(1)/etc/wireless/mediatek/l1profile.dat; \
 			$(CP) ./files/mt7990/mt7990.b1.5g.dat $(1)/etc/wireless/mediatek/mt7990.b1.dat; \

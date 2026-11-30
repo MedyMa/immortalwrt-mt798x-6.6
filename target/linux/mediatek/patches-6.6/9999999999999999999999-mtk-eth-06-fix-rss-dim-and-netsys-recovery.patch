@@ -1,0 +1,164 @@
+mediatek: synchronize RSS DIM and refine NETSYS recovery for MT7988
+
+Port the RX sampling, FE reset and GDM monitor fixes to this driver's
+polling and workqueue paths. Balance the guest Wi-Fi debugfs lookup
+reference independently of the references owned by WHNAT registration.
+
+Upstream: https://github.com/mediatek/mtk-openwrt-feeds/commit/189b5592e261
+Upstream: https://github.com/mediatek/mtk-openwrt-feeds/commit/13164c723d98
+Upstream: https://github.com/mediatek/mtk-openwrt-feeds/commit/659cd4be658c
+Upstream: https://github.com/benboguan/immortalwrt-mt799x/commit/0703434f81dc
+
+--- a/drivers/net/ethernet/mediatek/mtk_eth_soc.c
++++ b/drivers/net/ethernet/mediatek/mtk_eth_soc.c
+@@ -3074,11 +3074,14 @@
+ 		mtk_update_rx_cpu_idx(eth, ring);
+ 	}
+ 
++	/* All RSS rings share the same DIM state and sample counters. */
++	spin_lock(&eth->dim_lock);
+ 	eth->rx_packets += done;
+ 	eth->rx_bytes += bytes;
+-	dim_update_sample(eth->rx_events, eth->rx_packets, eth->rx_bytes,
+-			  &dim_sample);
++	dim_update_sample(atomic_read(&eth->rx_events), eth->rx_packets,
++			  eth->rx_bytes, &dim_sample);
+ 	net_dim(&eth->rx_dim, dim_sample);
++	spin_unlock(&eth->dim_lock);
+ 
+ 	if (xdp_flush)
+ 		xdp_do_flush();
+@@ -4398,9 +4401,9 @@
+ {
+ 	u32 val = mtk_r32(eth, MTK_FE_INT_STATUS);
+ 
+-	return (val & MTK_FE_INT_FQ_EMPTY) || (val & MTK_FE_INT_RFIFO_UF) ||
+-	       (val & MTK_FE_INT_RFIFO_OV) || (val & MTK_FE_INT_TSO_FAIL) ||
+-	       (val & MTK_FE_INT_TSO_ALIGN) || (val & MTK_FE_INT_TSO_ILLEGAL);
++	return val & (MTK_FE_INT_RFIFO_UF | MTK_FE_INT_RFIFO_OV |
++		      MTK_FE_INT_TSO_FAIL | MTK_FE_INT_TSO_ALIGN |
++		      MTK_FE_INT_TSO_ILLEGAL);
+ }
+ 
+ static void mtk_tx_timeout(struct net_device *dev, unsigned int txqueue)
+@@ -4427,13 +4430,12 @@
+ 	struct mtk_eth *eth = rx_napi->eth;
+ 	struct mtk_rx_ring *ring = rx_napi->rx_ring;
+ 
+-	eth->rx_events++;
+ 	if (unlikely(!(mtk_r32(eth, eth->soc->reg_map->pdma.irq_status) &
+ 		       mtk_r32(eth, eth->soc->reg_map->pdma.irq_mask) &
+ 		       MTK_RX_DONE_INT(ring->ring_no))))
+ 		return IRQ_NONE;
+ 
+-
++	atomic_inc(&eth->rx_events);
+ 	if (likely(napi_schedule_prep(&rx_napi->napi))) {
+ 		mtk_rx_irq_disable(eth, MTK_RX_DONE_INT(ring->ring_no));
+ 		__napi_schedule(&rx_napi->napi);
+@@ -4935,9 +4937,9 @@
+ 	struct dim_cq_moder cur_profile;
+ 	u32 val, cur;
+ 
++	spin_lock_bh(&eth->dim_lock);
+ 	cur_profile = net_dim_get_rx_moderation(eth->rx_dim.mode,
+ 						dim->profile_ix);
+-	spin_lock_bh(&eth->dim_lock);
+ 
+ 	val = MTK_PDMA_DELAY_RX_EN;
+ 
+@@ -4961,9 +4963,8 @@
+ 		mtk_w32(eth, val, reg_map->pdma.rx_delay_irq);
+ 	}
+ 
++	dim->state = DIM_START_MEASURE;
+ 	spin_unlock_bh(&eth->dim_lock);
+-
+-	dim->state = DIM_START_MEASURE;
+ }
+ 
+ static void mtk_dim_tx(struct work_struct *work)
+@@ -5239,9 +5240,10 @@
+ 	bool iq_hang, oq_hang, adma_hang = true;
+ 	bool wtx_busy, cdm_busy, oq_free;
+ 	u32 adidx, wdidx, val;
+-	u32 cdma_rxfsm, gdm_txfsm, gdm_rxfsm;
++	u32 cdma_rxfsm, gdm_txfsm, gdm_txpar, gdm_rxfsm;
+ 	u32 txgp_cnt, rxgp_cnt, rxfc_cnt;
+ 	bool qfsm_hang, qfwd_hang, qpse_fc;
++	bool tx_idle;
+ 	bool ret = false;
+ 	int i;
+ 
+@@ -5314,6 +5316,8 @@
+ 		hw_stats = eth->mac[i]->hw_stats;
+ 
+ 		txgp_cnt = hw_stats->tx_packets;
++		/* GMAC and GDM must compare with the same previous sample. */
++		tx_idle = txgp_cnt == eth->reset.gdm_txgp_cnt[i];
+ 		rxgp_cnt = hw_stats->rx_packets;
+ 		rxfc_cnt = hw_stats->rx_flow_control_packets;
+ 
+@@ -5325,7 +5329,7 @@
+ 
+ 		/* GMAC Tx */
+ 		gmac_tx = FIELD_GET(GENMASK(31, 24), mtk_r32(eth, MTK_MAC_FSM(i))) != 1;
+-		if (oq_hang && gmac_tx && (txgp_cnt == eth->reset.gdm_txgp_cnt[i])) {
++		if (oq_hang && gmac_tx && tx_idle) {
+ 			if (++eth->reset.mac_tx_hang_count[i] > 2) {
+ 				dev_warn(eth->dev, "detect GMAC%d Tx hang!\n", i + 1);
+ 				eth->reset.event = MTK_FE_STOP_TRAFFIC;
+@@ -5355,10 +5359,13 @@
+ 
+ skip_gmac:
+ 		/* GDM Tx */
+-		gdm_txfsm = FIELD_GET(GENMASK(28, 16), mtk_r32(eth, MTK_FE_GDM_FSM(i)));
+-		if (oq_hang && (txgp_cnt == eth->reset.gdm_txgp_cnt[i]) &&
++		val = mtk_r32(eth, MTK_FE_GDM_FSM(i));
++		gdm_txfsm = FIELD_GET(GENMASK(19, 16), val);
++		gdm_txpar = FIELD_GET(GENMASK(23, 20), val);
++		if (oq_hang && tx_idle &&
+ 		    (rxfc_cnt == eth->reset.gdm_rxfc_cnt[i]) &&
+-		    ((gdm_txfsm == eth->reset.gdm_txfsm[i]) && (gdm_txfsm == 0x1033))) {
++		    gdm_txfsm == 3 && gdm_txfsm == eth->reset.gdm_txfsm[i] &&
++		    gdm_txpar && gdm_txpar == eth->reset.gdm_txpar[i]) {
+ 			if (++eth->reset.gdm_tx_hang_count[i] > 2) {
+ 				dev_warn(eth->dev, "detect GDM%d Tx hang!\n", i + 1);
+ 				eth->reset.event = MTK_FE_STOP_TRAFFIC;
+@@ -5372,6 +5379,7 @@
+ 		}
+ 		eth->reset.gdm_tx_hang_count[i] = 0;
+ 		eth->reset.gdm_txfsm[i] = gdm_txfsm;
++		eth->reset.gdm_txpar[i] = gdm_txpar;
+ 		eth->reset.gdm_txgp_cnt[i] = txgp_cnt;
+ 		eth->reset.gdm_rxfc_cnt[i] = rxfc_cnt;
+ 
+--- a/drivers/net/ethernet/mediatek/mtk_eth_soc.h
++++ b/drivers/net/ethernet/mediatek/mtk_eth_soc.h
+@@ -1663,7 +1663,7 @@
+ 	spinlock_t			dim_lock;
+ 
+ 	u32				rx_buf_len;
+-	u32				rx_events;
++	atomic_t			rx_events;
+ 	u32				rx_packets;
+ 	u32				rx_bytes;
+ 	struct dim			rx_dim;
+@@ -1706,6 +1706,7 @@
+ 		u32 gdm_rxgp_cnt[3];
+ 		u32 gdm_rxfc_cnt[3];
+ 		u32 gdm_txfsm[3];
++		u32 gdm_txpar[3];
+ 		u32 gdm_rxfsm[3];
+ 		u32 cdma_rxfsm;
+ 		u8 wdma_hang_count[3];
+--- a/drivers/net/ethernet/mediatek/mtk_hnat/hnat_debugfs.c
++++ b/drivers/net/ethernet/mediatek/mtk_hnat/hnat_debugfs.c
+@@ -942,6 +942,7 @@
+ 		} else {
+ 			mtk_ppe_dev_unregister_hook(dev);
+ 		}
++		dev_put(dev);
+ 	}
+ 	return;
+ }

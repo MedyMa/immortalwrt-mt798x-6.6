@@ -1502,7 +1502,7 @@ BOOLEAN PeerAssocReqCmmSanity
 #endif /* DOT11_VHT_AC */
 
 		case IE_SUPP_CHANNELS:
-			if (eid_ptr->Len > MAX_LEN_OF_SUPPORTED_CHL || (eid_ptr->Len % 2)) {
+			if (eid_ptr->Len % 2) {
 				MTWF_DBG(pAd, DBG_CAT_MLME, CATMLME_ASSOC, DBG_LVL_INFO,
 					"wrong IE_SUPP_CHANNELS, eid->Len = %d\n",
 					 eid_ptr->Len);

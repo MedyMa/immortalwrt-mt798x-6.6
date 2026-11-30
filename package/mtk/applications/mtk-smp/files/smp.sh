@@ -671,22 +671,13 @@ get_wifi_if_name()
 		wifi3_mesh="meshe"
 
 	else
-		#wifi_if1s=`l1dat idx2if 1`
-		#wifi_if2s=`l1dat idx2if 2`
-		#wifi_if3s=`l1dat idx2if 3`
-		board=$(board_name)
-		case $board in
-		*7988*)
-			wifi_if1s=`l1dat zone2if dev00`
-			wifi_if2s=`l1dat zone2if dev01`
-			wifi_if3s=`l1dat zone2if dev02`
-			;;
-		*)
-			wifi_if1s=`l1dat zone2if dev1`
-			wifi_if2s=`l1dat zone2if dev2`
-			wifi_if3s=`l1dat zone2if dev3`
-			;;
-		esac
+		# The installed L1 profile defines the zone names for each radio.
+		wifi_if1s=$(l1dat zone2if dev1)
+		[ -n "$wifi_if1s" ] || wifi_if1s=$(l1dat zone2if dev00)
+		wifi_if2s=$(l1dat zone2if dev2)
+		[ -n "$wifi_if2s" ] || wifi_if2s=$(l1dat zone2if dev01)
+		wifi_if3s=$(l1dat zone2if dev3)
+		[ -n "$wifi_if3s" ] || wifi_if3s=$(l1dat zone2if dev02)
 	
 		wifi1=`echo $wifi_if1s | awk '{print $1}'`
 		wifi1_prefix=`echo $wifi_if1s | awk '{print $2}'`
