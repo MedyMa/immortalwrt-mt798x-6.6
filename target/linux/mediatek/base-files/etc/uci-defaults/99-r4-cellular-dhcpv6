@@ -1,0 +1,34 @@
+#!/bin/sh
+
+. /lib/functions.sh
+
+case "$(board_name)" in
+	bananapi,bpi-r4|bananapi,bpi-r4-2g5|bananapi,bpi-r4-lite|bananapi,bpi-r4-poe|bananapi,bpi-r4-pro) ;;
+	*) exit 0 ;;
+esac
+
+[ "$(uci -q get network.wwan_5g)" = interface ] &&
+	[ "$(uci -q get network.wwan_5g.proto)" = dhcp ] &&
+	[ "$(uci -q get network.wwan6_5g)" = interface ] &&
+	[ "$(uci -q get network.wwan6_5g.proto)" = dhcpv6 ] || exit 0
+
+# At first boot the modem may still be enumerating. Use its configured port.
+port="$(uci -q get network.wwan_5g.device || uci -q get network.wwan_5g.ifname)"
+case "$port" in
+	wwan0|wwan0_1|wwan0.1|rmnet_mhi0.1) ;;
+	*) exit 0 ;;
+esac
+
+device="$(uci -q get network.wwan6_5g.device)"
+ifname="$(uci -q get network.wwan6_5g.ifname)"
+case "$device" in
+	@wwan_5g) ;;
+	''|"$port") [ "$ifname" = @wwan_5g ] || exit 0 ;;
+	*) exit 0 ;;
+esac
+
+uci set "network.wwan6_5g.device=$port" || exit 1
+if [ "$ifname" = @wwan_5g ]; then
+	uci set "network.wwan6_5g.ifname=$port" || exit 1
+fi
+uci commit network
