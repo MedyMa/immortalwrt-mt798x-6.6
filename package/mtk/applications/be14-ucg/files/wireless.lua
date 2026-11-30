@@ -3,6 +3,7 @@
 local json, uci, ubus = require("cjson"), require("uci"), require("ubus")
 local l1, defs = require("l1dat_parser"), require("mtwifi_defs")
 local fs = require("nixio.fs")
+local discover_models = dofile("/usr/lib/be14-ucg/client_models.lua")
 local fields = {"ssid", "encryption", "key", "ieee80211w", "hidden", "isolate"}
 local bus = assert(ubus.connect())
 local req = json.decode(io.read("*a"))
@@ -61,9 +62,6 @@ local function dbm(value)
     if value < 0 and value >= -127 then return value end
 end
 
-local txt_fields = {["_airplay._tcp"]="model", ["_raop._tcp"]="am", ["_companion-link._tcp"]="rpmd",
-    ["_device-info._tcp"]="model", ["_googlecast._tcp"]="md"}
-
 local function label(value)
     if type(value) == "string" and #value <= 96 and value:find("%S") and not value:find("[%c<>]") then
         return value
@@ -73,42 +71,6 @@ end
 local function identities()
     local hosts = {}
     for mac, host in pairs(call("luci-rpc", "getHostHints")) do hosts[mac:lower()] = host end
-    local owners, models = {}, {}
-    for mac, host in pairs(hosts) do
-        for _, field in ipairs({"ipaddrs", "ip6addrs"}) do
-            for _, addr in ipairs(host[field] or {}) do
-                if owners[addr] == nil then owners[addr] = mac
-                elseif owners[addr] ~= mac then owners[addr] = false end
-            end
-        end
-    end
-    -- Match cached service advertisements by address. A service or host name alone
-    -- is not a device model, and shared addresses must not identify a station.
-    local services = call("umdns", "browse", {array=true, address=true})
-    for service, field in pairs(txt_fields) do
-        for _, record in pairs(services[service] or {}) do
-            local owner
-            for _, family in ipairs({"ipv4", "ipv6"}) do
-                for _, addr in ipairs(record[family] or {}) do
-                    local mac = owners[addr]
-                    if mac ~= nil then
-                        if owner == nil then owner = mac
-                        elseif owner ~= mac then owner = false end
-                    end
-                end
-            end
-            if owner then
-                for _, text in ipairs(record.txt or {}) do
-                    local k, v = text:match("^([^=]+)=(.+)$")
-                    if k and k:lower() == field and label(v) then
-                        if models[owner] == nil then models[owner] = v
-                        elseif models[owner] ~= v then models[owner] = false end
-                    end
-                end
-            end
-        end
-    end
-    for mac, host in pairs(hosts) do host.model = models[mac] or nil end
     return hosts
 end
 
@@ -124,7 +86,7 @@ local function station_table(stations, hosts, ap)
             local row = {mac=mac, vap_name=ap.name, radio=ap.radio, channel=ap.channel,
                 uptime=sta.connected_time, signal=dbm(sta.signal), noise=dbm(sta.noise),
                 ip=(host.ipaddrs or {})[1], hostname=label(host.name),
-                device_name=override or host.model, model_source=override and "manual" or host.model and "mdns"}
+                device_name=override, model_source=override and "manual"}
             if #(host.ip6addrs or {}) > 0 then row.ipv6 = host.ip6addrs end
             if row.signal and row.noise then row.rssi = row.signal - row.noise end
             for _, dir in ipairs({"rx", "tx"}) do
@@ -330,6 +292,10 @@ local function snapshot()
     end
     assert(radios.ng and radios.na and radios["6e"], "BE14 tri-band L1 profile required")
     assert(automatic or not next(owned), "bound test AP missing")
+    if hosts then
+        local ok, err = pcall(discover_models, aps, hosts, call, label)
+        if not ok then io.stderr:write("DNS-SD client discovery: ", tostring(err), "\n") end
+    end
     local mgmt_net = req.op == "overview" and req.network or config.management_network
     local mgmt, mgmt_dev = network_status(mgmt_net)
     assert(mgmt_dev or req.op == "overview", "management interface unavailable")
