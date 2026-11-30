@@ -10,7 +10,7 @@ local req = json.decode(io.read("*a"))
 local cursor = uci.cursor(nil, arg[1])
 local config = assert(cursor:get_all("be14_ucg", "main"))
 local automatic = config.auto_provision == "1"
-assert(config.enabled == "1" or req.op == "overview", "agent disabled")
+assert(config.enabled == "1" or req.op == "overview" or req.op == "stage_direct", "agent disabled")
 
 local function call(obj, method, data)
     return bus:call(obj, method, data or {}) or {}
@@ -138,7 +138,7 @@ local function secondary_slots(name, code, dev, radio, live)
         local section = c[".name"]
         local network = c.network
         if type(network) == "table" and #network == 1 then network = network[1] end
-        if not c[".anonymous"] and (network == nil or type(network) == "string") and
+        if not c[".anonymous"] and not c.be14_direct and (network == nil or type(network) == "string") and
                 (c.mldgroup == nil or c.mldgroup == "0") and not defs.disabled(c.mlo) then
             local owned = c.be14_ucg_managed == "1"
             local running = live[section]
@@ -157,7 +157,7 @@ local function secondary_slots(name, code, dev, radio, live)
     if spare and not cursor:get("wireless", new) then
         options[new] = {section=new, band=code, create=true}
     end
-    return options, new, managed
+    return options, new, managed, spare
 end
 
 -- netifd can put several logical interfaces (often wan and wan6) on one bridge.
@@ -197,7 +197,7 @@ local function snapshot()
     local profile = assert(l1.load_l1_profile(l1.L1_DAT_PATH))
     local status = call("network.wireless", "status")
     local radios, aps, bindings, candidates = {}, {}, {}, {}
-    local slots, other_ssids = {}, {}
+    local slots, other_ssids, direct_radios = {}, {}, {}
     local hosts
     local owned = selected()
     for name, dev in pairs(profile.devname_ridx) do
@@ -220,7 +220,9 @@ local function snapshot()
             end
             local options, new, managed = {}, nil, {}
             if automatic or req.op == "overview" then
-                options, new, managed = secondary_slots(name, code, dev, radio, live)
+                local spare
+                options, new, managed, spare = secondary_slots(name, code, dev, radio, live)
+                if req.direct and spare then direct_radios[code] = name end
                 for _, option in pairs(options) do slots[#slots+1] = option end
             end
             cursor:foreach("wireless", "wifi-iface", function(c)
@@ -268,12 +270,12 @@ local function snapshot()
                     owned[section] = nil
                 end
                 -- Provisioning needs the live BSS and bridge, not station discovery.
-                if req.stations == false then return end
+                if req.stations == false and not req.direct then return end
                 if observed and info.bssid then
                     local ap = {section=section, name=iface, radio=code, radio_name=row.name,
                         essid=observed, bssid=info.bssid:lower(), channel=info.channel,
                         tx_power=info.txpower or row.tx_power, up=true}
-                    local stations = call("iwinfo", "assoclist", {device=iface}).results
+                    local stations = req.stations ~= false and call("iwinfo", "assoclist", {device=iface}).results
                     if type(stations) == "table" then
                         if #stations > 0 and not hosts then hosts = identities() end
                         ap.sta_table = station_table(stations, hosts or {}, ap)
@@ -324,7 +326,8 @@ local function snapshot()
     return {radios=radios, aps=aps, bindings=bindings, mac=device_mac(mgmt_dev),
         management_device=mgmt_dev, ip=addr and addr.address, url=config.inform_url, wlan_id=config.wlan_id or "",
         firmware_version=config.firmware_version, candidates=candidates, sshd_port=tonumber(config.sshd_port or 22),
-        automatic=automatic, slots=slots, other_ssids=other_ssids, missing_selection=next(owned) ~= nil,
+        automatic=automatic, slots=slots, direct_radios=req.direct and direct_radios or nil,
+        other_ssids=other_ssids, missing_selection=next(owned) ~= nil,
         management_network=mgmt_net, provision_network=net, provision_device=dev, provision_mac=device_mac(dev),
         upstream_bridge=upstream_error == nil, upstream_error=upstream_error,
         upstream_conflicts=upstream_error == "upstream_dhcp" and conflicts or nil,
@@ -333,6 +336,16 @@ end
 
 if req.op == "snapshot" or req.op == "overview" then
     print(json.encode(snapshot()))
+elseif req.op == "stage_direct" then
+    -- Keep the new passphrase on stdin and on the local bus, out of process arguments.
+    for _, ap in ipairs(req.aps) do
+        assert(not cursor:get("wireless", ap.section), "direct AP section already exists")
+        local added = assert(bus:call("uci", "add", {ubus_rpc_session=req.session, config="wireless",
+            type="wifi-iface", name=ap.section, values={mode="ap", device=ap.device, network=req.network,
+                ssid=req.ssid, encryption="sae", ieee80211w="2", key=req.key, mldgroup="0", be14_direct=req.id}}))
+        assert(added.section == ap.section, "could not stage direct AP")
+    end
+    print("{}")
 elseif req.op == "settings" then
     local _, dev = network_status(config.management_network)
     print(json.encode({url=config.inform_url, mac=device_mac(dev)}))
