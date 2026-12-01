@@ -16,6 +16,7 @@ from agent import local, locked, run
 from wired import NET, controller_bridge_error, controller_route, interface, net_json, read
 
 JOB = Path("/var/run/be14-direct-wifi.json")
+WIRELESS_CONFIG = Path("/etc/config/wireless")
 BANDS = ("ng", "na", "6e")
 
 
@@ -87,7 +88,11 @@ def profiles(rows):
 
 
 def revision(rows):
-    return hashlib.sha256(json.dumps(sorted(rows, key=lambda a: a["section"]), sort_keys=True).encode()).hexdigest()
+    # rpcd replaces the config file on commit. Include its generation so edits to
+    # unreported options (including the PSK) invalidate an open removal dialog.
+    stat = WIRELESS_CONFIG.stat()
+    snapshot = (stat.st_ino, stat.st_ctime_ns, stat.st_mtime_ns, sorted(rows, key=lambda a: a["section"]))
+    return hashlib.sha256(json.dumps(snapshot, sort_keys=True).encode()).hexdigest()
 
 
 def topology():
@@ -172,7 +177,10 @@ def plan(change, rows):
     if (not isinstance(bands, list) or not 1 <= len(bands) <= 3 or
             any(b not in BANDS or b not in path["bands"] for b in bands) or len(set(bands)) != len(bands)):
         raise DirectError("slot")
-    return [dict(section=f"be14_direct_{change['request']}_{b}", device=path["bands"][b], band=b) for b in bands], path
+    aps = [dict(section=f"be14_direct_{change['request']}_{b}", device=path["bands"][b], band=b) for b in bands]
+    if any(ap["section"] in rows for ap in aps):
+        raise DirectError("conflict")
+    return aps, path
 
 
 def observed(aps, path, ssid):
@@ -211,6 +219,8 @@ def apply(change):
         else:
             local("stage_direct", session=session["ubus_rpc_session"], aps=aps, network=path["network"],
                   ssid=change["ssid"], key=change["key"], id=change["request"])
+        if path is None and revision(aps) != change["revision"]:
+            raise DirectError("conflict")
         ubus("uci", "apply", dict(session, rollback=True, timeout=75))
         applied = True
         current_rows = config_rows()

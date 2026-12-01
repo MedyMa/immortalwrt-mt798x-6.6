@@ -26,6 +26,8 @@ class DirectWifiTests(unittest.TestCase):
                     wifi.plan(dict(self.change, **fields), {})
             with self.assertRaisesRegex(wifi.DirectError, "duplicate"):
                 wifi.plan(self.change, {"primary": dict(mode="ap", ssid="Separate", disabled="1")})
+            with self.assertRaisesRegex(wifi.DirectError, "conflict"):
+                wifi.plan(self.change, {aps[0]["section"]: dict(mode="ap", ssid="Renamed")})
             self.path["aps"] = [dict(ssid="Separate")]
             with self.assertRaisesRegex(wifi.DirectError, "duplicate"):
                 wifi.plan(self.change, {})
@@ -35,11 +37,23 @@ class DirectWifiTests(unittest.TestCase):
         owned = {".type": "wifi-iface", "mode": "ap", "be14_direct": self.token,
                  "ssid": "Separate", "network": "wan", "device": "radio2"}
         cfg = {section: owned, "primary": owned.copy(), f"be14_direct_{self.token}_na": {**owned, "be14_direct": "0"}}
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        config = Path(directory.name) / "wireless"
+        config.write_text("option key 'before'\n")
+        self.enterContext(patch.object(wifi, "WIRELESS_CONFIG", config))
         group = wifi.profiles(cfg)[self.token]
         self.assertEqual([row["section"] for row in group], [section])
         remove = dict(action="remove", id=self.token, revision=wifi.revision(group))
         with patch.object(wifi, "topology", side_effect=AssertionError("uplink may be offline")):
             self.assertEqual(wifi.plan(remove, cfg), (group, None))
+        # An external commit that only changes the key is absent from the summary.
+        staging = config.with_suffix(".tmp")
+        staging.write_text("option key 'after'\n")
+        staging.replace(config)
+        with self.assertRaisesRegex(wifi.DirectError, "conflict"):
+            wifi.plan(remove, cfg)
+        remove["revision"] = wifi.revision(group)
         cfg[section]["ssid"] = "Recently changed"
         with self.assertRaisesRegex(wifi.DirectError, "conflict"):
             wifi.plan(remove, cfg)
