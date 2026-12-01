@@ -76,8 +76,8 @@ set_ipv4v6_interface()
 
 	#设置IPV4网络接口
 	set_ipv4_interface "${ipv4_interface_name}" "${network_interface}"
-	#设置IPV6网络接口（别名）
-	set_ipv6_interface "${ipv6_interface_name}" "@${ipv4_interface_name}"
+	# IPv6 can come up before the IPv4 DHCP lease on the same modem port.
+	set_ipv6_interface "${ipv6_interface_name}" "${network_interface}"
 }
 
 #设置网络接口
@@ -85,6 +85,7 @@ set_ipv4v6_interface()
 set_interface()
 {
 	local network_interface="$1"
+	[ -n "$network_interface" ] || return 0
 
 	local pdp_type
 	[ "$ipv6" = "1" ] && {
