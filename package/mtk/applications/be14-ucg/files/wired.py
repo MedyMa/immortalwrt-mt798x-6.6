@@ -6,6 +6,8 @@ import re
 import subprocess
 from urllib.parse import urlsplit
 
+from telemetry import interface_counters
+
 NET = Path("/sys/class/net")
 
 
@@ -168,4 +170,10 @@ def uplink_report(snapshot):
     # Send an operating Ethernet interface only when its rate is measured.
     if not link.get("up") or not link.get("speed"):
         return {}
-    return {"uplink": link["name"], "if_table": [dict(link, num_port=1)]}
+    name = link["name"]
+    row = dict(link, num_port=1)
+    counters = interface_counters({name}).get(name, {})
+    for field in ("rx_packets", "rx_bytes", "tx_packets", "tx_bytes"):
+        if field in counters:
+            row[field] = counters[field]
+    return {"uplink": name, "if_table": [row]}

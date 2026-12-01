@@ -85,7 +85,7 @@ def radio_mode(row):
 
 def interface_counters(ifnames):
     # /proc/net/dev and sysfs expose the same kernel net_device counters.
-    # Read each active BSS once and retain full 64-bit integer precision.
+    # Keep byte and packet totals as 64-bit counters for both BSS and Ethernet ports.
     counters = {}
     try:
         lines = Path("/proc/net/dev").read_text().splitlines()
