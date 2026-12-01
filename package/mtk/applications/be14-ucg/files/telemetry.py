@@ -7,6 +7,8 @@ import re
 import socket
 import struct
 
+from radio_stats import add_radio_measurements
+
 # The BE14 WEXT stack supports SAE and OWE on its AP interfaces. Network
 # checks these per-radio flags before assigning WPA3 WLANs to a device.
 RADIO_CAPS2_SAE = 1 << 0
@@ -102,23 +104,25 @@ def interface_counters(ifnames):
         counters[name] = {f"{direction}_{field}": int(values[offset + i])
                           for direction, offset in (("rx", 0), ("tx", 8))
                           for i, field in enumerate(("bytes", "packets", "errors", "dropped"))}
+        counters[name].update(rx_multicast=int(values[7]), tx_collisions=int(values[13]))
     for name in ifnames - counters.keys():
         if not re.fullmatch(r"[a-zA-Z0-9_-][a-zA-Z0-9_.-]{0,14}", name):
             continue
         stats = Path("/sys/class/net") / name / "statistics"
-        for direction in ("rx", "tx"):
-            for field in ("bytes", "packets", "errors", "dropped"):
-                key = f"{direction}_{field}"
-                try:
-                    value = (stats / key).read_text().strip()
-                except OSError:
-                    continue
-                if value.isdecimal():
-                    counters.setdefault(name, {})[key] = int(value)
+        fields = {f"{direction}_{field}": f"{direction}_{field}" for direction in ("rx", "tx")
+                  for field in ("bytes", "packets", "errors", "dropped")}
+        fields.update(rx_multicast="multicast", tx_collisions="collisions")
+        for key, filename in fields.items():
+            try:
+                value = (stats / filename).read_text().strip()
+            except OSError:
+                continue
+            if value.isdecimal():
+                counters.setdefault(name, {})[key] = int(value)
     return counters
 
 
-def wireless_report(snapshot, learned):
+def wireless_report(snapshot, learned, surveys=None):
     aps = sorted(snapshot["aps"], key=lambda ap: ap["name"])
     counters = interface_counters({ap["name"] for ap in aps})
     names = Counter((ap["radio"], ap["essid"]) for ap in aps)
@@ -188,7 +192,7 @@ def wireless_report(snapshot, learned):
                         station["hostname"] = f"{host} ({model})"
                 entry["sta_table"].append(station)
             entry["num_sta"] = len(entry["sta_table"])
-        entry.update(counters.get(ap["name"], {}))
+        entry.update((k, v) for k, v in counters.get(ap["name"], {}).items() if k != "tx_collisions")
         vaps.append(entry)
     report = dict(radio_table=radios, radio_table_stats=stats, vap_table=vaps)
     # Network consumes identification separately from the VAP's association row.
@@ -204,4 +208,6 @@ def wireless_report(snapshot, learned):
             for mac, model in sorted(models.items())], "version": {"custom": "be14-1"}}
     if not incomplete:
         report["num_sta"] = len(set().union(*clients.values()))
+    if surveys is not None:
+        add_radio_measurements(report, snapshot, surveys)
     return report

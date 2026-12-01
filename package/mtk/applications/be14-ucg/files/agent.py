@@ -17,8 +17,10 @@ from urllib.parse import urlsplit
 
 from cryptography.exceptions import InvalidTag
 from inform import FACTORY_KEY, HEADER, LIMIT, packet, unpack
+from radio_stats import RadioSurveys
+from system_stats import SystemStats
 from telemetry import wireless_report
-from wired import NET, controller_bridge, read, unicast, uplink_report
+from wired import NET, controller_bridge, management_addresses, read, unicast, uplink_report
 from wired_host import host_mac, status as wired_host_status
 from wlan import automatic_choices, flat, plan, provision_network, report_wlans, sys_vaps, valid_wlan_id
 
@@ -29,6 +31,9 @@ MODEL = "E7"
 DEFAULT_VERSION = "8.8.14.20179"
 LAST_INFORM = Path("/var/run/be14-ucg.last-inform")
 LAST_FAILURE = Path("/var/run/be14-ucg.last-failure")
+
+SYSTEM_STATS = SystemStats()
+RADIO_SURVEYS = RadioSurveys()
 
 
 def firmware_version(value):
@@ -216,7 +221,9 @@ def report(snapshot, state):
                sshd_port=snapshot["sshd_port"], cfgversion=state["cfgversion"],
                uptime=int(float(Path("/proc/uptime").read_text().split()[0])), time=int(time.time()))
     if adopted:
-        msg.update(wireless_report(snapshot, state.get("report_wlans", {})))
+        msg.update(SYSTEM_STATS.report(msg["uptime"]))
+        msg.update(management_addresses(snapshot))
+        msg.update(wireless_report(snapshot, state.get("report_wlans", {}), RADIO_SURVEYS))
         msg.update(uplink_report(snapshot))
         # An adopted U7 record may have acknowledged a WLAN configuration
         # that omitted 6 GHz. Request a fresh one with the E7 capabilities.

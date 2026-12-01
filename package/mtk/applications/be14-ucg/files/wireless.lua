@@ -211,6 +211,7 @@ local function snapshot()
             radios[code] = row
             local main = radio.up and call("iwinfo", "info", {device=dev.main_ifname}) or {}
             row.channel, row.tx_power = main.channel, main.txpower
+            row.frequency, row.country = main.frequency, main.country
             row.live_htmode = main.htmode
             local live = {}
             for _, v in ipairs(radio.interfaces or {}) do
@@ -239,6 +240,8 @@ local function snapshot()
                 local observed = iface and info.ssid and info.ssid ~= "" and info.ssid or nil
                 row.channel = row.channel or info.channel
                 row.tx_power = row.tx_power or info.txpower
+                row.frequency = row.frequency or info.frequency
+                row.country = row.country or info.country
                 row.live_htmode = row.live_htmode or info.htmode
                 if c.ssid and not defs.disabled(c.disabled) and not (automatic and owned[section]) then
                     other_ssids[c.ssid] = true

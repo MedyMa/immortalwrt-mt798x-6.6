@@ -1,0 +1,242 @@
+"""Current-channel measurements and station counters on the BE14."""
+
+from array import array
+from collections import Counter
+from contextlib import ExitStack
+import fcntl
+import re
+import socket
+import struct
+import subprocess
+
+
+def command_output(*command):
+    try:
+        return subprocess.run(command, check=True, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                              timeout=1, encoding="utf-8", errors="replace").stdout
+    except (OSError, subprocess.SubprocessError):
+        return ""
+
+
+# ISO 3166-1 numeric codes for the regulatory domains supported by iwinfo_mtk.
+COUNTRY_CODES = {
+    "AE": 784, "AL": 8, "AM": 51, "AR": 32, "AT": 40, "AU": 36, "AZ": 31, "BE": 56,
+    "BG": 100, "BH": 48, "BN": 96, "BO": 68, "BR": 76, "BY": 112, "BZ": 84, "CA": 124,
+    "CH": 756, "CL": 152, "CN": 156, "CO": 170, "CR": 188, "CY": 196, "CZ": 203, "DE": 276,
+    "DK": 208, "DO": 214, "DZ": 12, "EC": 218, "EE": 233, "EG": 818, "ES": 724, "FI": 246,
+    "FR": 250, "GB": 826, "GE": 268, "GR": 300, "GT": 320, "HK": 344, "HN": 340, "HR": 191,
+    "HU": 348, "ID": 360, "IE": 372, "IL": 376, "IN": 356, "IR": 364, "IS": 352, "IT": 380,
+    "JO": 400, "JP": 392, "KP": 408, "KR": 410, "KW": 414, "KZ": 398, "LB": 422, "LI": 438,
+    "LT": 440, "LU": 442, "LV": 428, "MA": 504, "MC": 492, "MK": 807, "MO": 446, "MX": 484,
+    "MY": 458, "NL": 528, "NO": 578, "NZ": 554, "OM": 512, "PA": 591, "PE": 604, "PH": 608,
+    "PK": 586, "PL": 616, "PR": 630, "PT": 620, "QA": 634, "RO": 642, "RU": 643, "SA": 682,
+    "SE": 752, "SG": 702, "SI": 705, "SK": 703, "SV": 222, "SY": 760, "TH": 764, "TN": 788,
+    "TR": 792, "TT": 780, "TW": 158, "UA": 804, "US": 840, "UY": 858, "UZ": 860, "VE": 862,
+    "VN": 704, "YE": 887, "ZA": 710, "ZW": 716,
+}
+
+
+def channel_sample(ifname, frequency):
+    text = command_output("iw", "dev", ifname, "survey", "dump")
+    current = None
+    for line in text.splitlines():
+        name, _, value = line.strip().partition(":")
+        value = value.strip()
+        if name == "frequency":
+            if current is not None:
+                break
+            if value.split() == [str(frequency), "MHz", "[in", "use]"]:
+                current = {}
+        elif current is not None:
+            if name == "noise" and re.fullmatch(r"-\d+ dBm", value):
+                noise = int(value.split()[0])
+                if -127 <= noise < 0:
+                    current["noise"] = noise
+            elif name in ("channel active time", "channel busy time", "channel transmit time", "channel BSS receive time"):
+                if re.fullmatch(r"\d+ ms", value):
+                    current[name] = int(value.split()[0])
+    return current or {}
+
+
+class RadioSurveys:
+    def __init__(self):
+        self.previous = {}
+
+    def sample(self, band, row):
+        ifname, freq = row.get("ifname"), row.get("frequency")
+        prev = self.previous.pop(band, None)
+        if not row.get("up") or not ifname or not freq:
+            return {}
+        data = channel_sample(ifname, freq)
+        result = {"noise": data["noise"]} if "noise" in data else {}
+        active = "channel active time"
+        if active not in data:
+            return result
+        key = (ifname, freq)
+        self.previous[band] = (key, data)
+        if not prev or prev[0] != key:
+            return result
+        old = prev[1]
+        duration = data[active] - old[active]
+        fields = {"cu_total": "channel busy time", "cu_self_tx": "channel transmit time",
+                  "cu_self_rx": "channel BSS receive time"}
+        if duration <= 0:
+            return result
+        for key, counter in fields.items():
+            if counter in data and counter in old:
+                delta = data[counter] - old[counter]
+                if 0 <= delta <= duration:
+                    result[key] = 100 * delta // duration
+        if result.get("cu_self_rx", 0) + result.get("cu_self_tx", 0) > result.get("cu_total", 100):
+            result.pop("cu_self_rx", None)
+            result.pop("cu_self_tx", None)
+        return result
+
+
+# Native layout of the two BE14 drivers' struct wifi_station and embedded
+# wifi_sta_txrx_stats (four unsigned longs and six unsigned ints).
+_STA_HEADER = struct.Struct("@6s6sHBIhhBII0L")
+_STA_COUNTS = struct.Struct("@4L6I")
+_STA_TRAILER = struct.Struct("@6IBB0L")  # wifi_sta_rates, repeater, valid
+_STA_SIZE = _STA_HEADER.size + _STA_COUNTS.size + _STA_TRAILER.size
+
+
+# wifi_radio_stats includes the TR-181 noise measurement after its packet counters.
+_RADIO_COUNTS = struct.Struct("@8L4I9L7I6Li0L")
+# wifi_bss_stats carries additional reserved/unsupported diagnostics after the MIB.
+_BSS_COUNTS = struct.Struct("@4L8I2L2I4LI8L8I0L")
+_IWREQ = struct.Struct("@16sPHH")
+
+
+def wext_data(sock, ifname, oid, initial=b""):
+    if not isinstance(ifname, str) or not re.fullmatch(r"[a-zA-Z0-9_.-]{1,15}", ifname):
+        return b""
+    # Leave room for newer driver layouts. Only consume the returned length.
+    data = array("B", bytes(1024))
+    data[:len(initial)] = array("B", initial)
+    request = bytearray(_IWREQ.pack(ifname.encode(), data.buffer_info()[0], len(data), oid).ljust(32, b"\0"))
+    try:
+        fcntl.ioctl(sock, 0x8BE1, request)  # RT_PRIV_IOCTL query
+    except OSError:
+        return b""
+    length = _IWREQ.unpack_from(request)[2]
+    return data[:length].tobytes() if 0 < length < len(data) else b""
+
+
+def station_counters(sock, ifname, mac):
+    raw_mac = bytes.fromhex(mac.replace(":", ""))
+    data = wext_data(sock, ifname, 0x1981, raw_mac)  # OID_802_11_STA
+    if len(data) != _STA_SIZE or data[:6] != raw_mac:
+        return {}
+    end = _STA_HEADER.size + _STA_COUNTS.size
+    if _STA_TRAILER.unpack_from(data, end)[-1] != 1:
+        return {}
+    counts = _STA_COUNTS.unpack_from(data, _STA_HEADER.size)
+    return {"tx_retries": counts[8], "tx_errors": counts[4]}
+
+
+_TRAFFIC = ("tx_bytes", "rx_bytes", "tx_packets", "rx_packets")
+_PACKET_TYPES = ("tx_unicast", "rx_unicast", "tx_multicast", "rx_multicast", "tx_broadcast", "rx_broadcast")
+
+
+def radio_counters(sock, ifname):
+    data = wext_data(sock, ifname, 0x190D)  # OID_802_11_RADIO_STATS
+    if len(data) != _RADIO_COUNTS.size:
+        return {}
+    counts = _RADIO_COUNTS.unpack(data)
+    stats = dict(zip(_TRAFFIC + ("tx_errors", "rx_errors", "tx_dropped", "rx_dropped"), counts[:8]))
+    # The driver derives unicast by subtraction. Omit it if a counter wrapped.
+    for i, name in enumerate(_PACKET_TYPES):
+        if i >= 2 or counts[28 + i] <= counts[2 + i]:
+            stats[name] = counts[28 + i]
+    if -127 <= counts[-1] < 0:
+        stats["noise"] = counts[-1]
+    return stats
+
+
+def bss_counters(sock, ifname):
+    data = wext_data(sock, ifname, 0x1931)  # OID_802_11_WIFI_SSID_STATS
+    if len(data) != _BSS_COUNTS.size:
+        return {}
+    counts = _BSS_COUNTS.unpack(data)
+    result = dict(zip(_TRAFFIC, counts[:4]))
+    result.update(tx_errors=counts[4], rx_errors=counts[11], tx_dropped=counts[14], rx_dropped=counts[15])
+    result.update(zip(_PACKET_TYPES, counts[12:14] + counts[16:20]))
+    return result
+
+
+def station_idle_times(ifname):
+    result = {}
+    mac = None
+    for line in command_output("iw", "dev", ifname, "station", "dump").splitlines():
+        if line.startswith("Station "):
+            fields = line.split()
+            mac = fields[1].lower() if len(fields) == 4 and fields[2:] == ["(on", ifname + ")"] else None
+        elif mac:
+            idle = re.fullmatch(r"\s*inactive time:\s*(\d+) ms", line)
+            if idle:
+                result[mac] = int(idle[1]) // 1000
+    return result
+
+
+def map_utilization(sock, ap):
+    # MAP's read-only AP metric has a fixed BSSID/CU prefix followed by
+    # optional per-revision fields. The CU is encoded on a scale of 255.
+    data = wext_data(sock, ap["name"], 0x099B)
+    if len(data) >= 19 and data[:6].hex(":") == ap["bssid"]:
+        return round(100 * data[6] / 255)
+
+
+def add_radio_measurements(report, snapshot, surveys):
+    rows = snapshot["radios"]
+    countries = {row.get("country") for row in rows.values() if row.get("up")}
+    if len(countries) == 1:
+        country = COUNTRY_CODES.get(countries.pop())
+        if country:
+            report["country_code"] = country
+    with ExitStack() as stack:
+        try:
+            sock = stack.enter_context(socket.socket(socket.AF_INET, socket.SOCK_DGRAM))
+        except OSError:
+            sock = None
+        for radio, current in zip(report["radio_table"], report["radio_table_stats"]):
+            band = radio["radio"]
+            row = rows[band]
+            sample = surveys.sample(band, row)
+            if sock is not None and row.get("up") and row.get("ifname"):
+                hw = radio_counters(sock, row["ifname"])
+                if "noise" in hw:
+                    sample.setdefault("noise", hw["noise"])
+                current.update(hw)
+            vaps = [v for v in report["vap_table"] if v["radio"] == band and v.get("channel") == row.get("channel")]
+            airtime = ("cu_total", "cu_self_rx", "cu_self_tx")
+            # Network defaults omitted directions in this group to zero.
+            if all(k in sample for k in airtime):
+                radio["athstats"] = {k: sample[k] for k in airtime}
+            if sock is not None and row.get("up") and vaps and not any(k in sample for k in airtime):
+                cu = map_utilization(sock, vaps[0])
+                if cu is not None:
+                    sample["cu_total"] = cu
+            current.update(sample)
+            for vap in vaps:
+                vap.update(sample)
+                if row.get("frequency"):
+                    vap["freq"] = row["frequency"]
+        # The WEXT station lookup is keyed by MAC within an adapter. During a
+        # roam two BSSes can list the client in the same snapshot.
+        sightings = Counter((v["radio"], s["mac"]) for v in report["vap_table"] for s in v.get("sta_table", []))
+        for vap in report["vap_table"]:
+            if sock is not None:
+                for key, value in bss_counters(sock, vap["name"]).items():
+                    # Keep the net_device traffic series continuous across upgrades.
+                    if key in _PACKET_TYPES or key not in vap:
+                        vap[key] = value
+            stations = vap.get("sta_table") or []
+            idle = station_idle_times(vap["name"]) if stations else {}
+            for sta in stations:
+                if sta["mac"] in idle:
+                    sta["idletime"] = idle[sta["mac"]]
+                if sock is not None and sightings[vap["radio"], sta["mac"]] == 1:
+                    sta.update(station_counters(sock, vap["name"], sta["mac"]))
+                if sta.get("tx_nss"):
+                    sta["nss"] = sta["tx_nss"]

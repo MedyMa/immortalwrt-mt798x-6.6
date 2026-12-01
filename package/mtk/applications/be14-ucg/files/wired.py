@@ -6,6 +6,7 @@ import re
 import subprocess
 from urllib.parse import urlsplit
 
+from radio_stats import command_output
 from telemetry import interface_counters
 
 NET = Path("/sys/class/net")
@@ -164,6 +165,74 @@ def wired_uplink(snapshot, route=None):
     return {}
 
 
+def management_addresses(snapshot):
+    dev = snapshot.get("management_device")
+    if not interface(dev):
+        return {}
+    result, ipv6 = {}, []
+    for link in net_json("ip", "-j", "address", "show", "dev", dev):
+        if link.get("ifname") != dev:
+            continue
+        for addr in link.get("addr_info", []):
+            if addr.get("scope") != "global" or any(addr.get(k) for k in ("tentative", "dadfailed", "deprecated")):
+                continue
+            try:
+                ip = ipaddress.ip_interface(f"{addr['local']}/{addr['prefixlen']}")
+            except (KeyError, ValueError):
+                continue
+            if ip.version == 6 and not (ip.ip.is_multicast or ip.ip.is_link_local or ip.ip.is_unspecified):
+                ipv6.append(str(ip.ip))
+            elif ip.version == 4 and str(ip.ip) == snapshot.get("ip"):
+                result["netmask"] = str(ip.netmask)
+    if ipv6:
+        result["ipv6"] = ipv6
+    return result
+
+
+def ethernet_packet_types(ifname):
+    # NETSYS v3 and DSA expose port MIB packet counters through ethtool.
+    stats = command_output("ethtool", "-S", ifname)
+    return {key: int(value) for key, value in re.findall(
+        r"^\s*((?:rx|tx)_(?:unicast|multicast|broadcast))_packets:\s*(\d+)[ \t]*$", stats, re.MULTILINE)}
+
+
+def lldp_neighbors(ifname):
+    output = command_output("lldpcli", "-f", "json0", "show", "neighbors", "ports", ifname, "details")
+    try:
+        doc = json.loads(output)
+    except (ValueError, RecursionError):
+        return None
+
+    def first(obj, key):
+        rows = obj.get(key) if isinstance(obj, dict) else None
+        return rows[0] if isinstance(rows, list) and rows and isinstance(rows[0], dict) else {}
+
+    def label(obj, key):
+        value = first(obj, key).get("value")
+        return value if isinstance(value, str) and value.isprintable() and 0 < len(value) <= 255 else None
+
+    if not isinstance(doc, dict) or not isinstance(doc.get("lldp"), list):
+        return None
+    interfaces = first(doc, "lldp").get("interface", [])
+    if not isinstance(interfaces, list):
+        return None
+    neighbors = []
+    for port in interfaces:
+        if not isinstance(port, dict) or port.get("name") != ifname or port.get("via") != "LLDP":
+            continue
+        chassis, remote = first(port, "chassis"), first(port, "port")
+        mac = (label(chassis, "id") or "").lower()
+        port_id = label(remote, "id")
+        if first(chassis, "id").get("type") != "mac" or not unicast(mac) or not port_id:
+            continue
+        neighbor = dict(local_port_name=ifname, local_port_idx=1, is_wired=True, chassis_id=mac, port_id=port_id)
+        for key, value in (("chassis_descr", label(chassis, "descr")), ("port_descr", label(remote, "descr"))):
+            if value:
+                neighbor[key] = value
+        neighbors.append(neighbor)
+    return neighbors
+
+
 def uplink_report(snapshot):
     link = wired_uplink(snapshot)
     # Network substitutes the E7 catalog's maximum rate if speed is missing.
@@ -172,8 +241,10 @@ def uplink_report(snapshot):
         return {}
     name = link["name"]
     row = dict(link, num_port=1)
-    counters = interface_counters({name}).get(name, {})
-    for field in ("rx_packets", "rx_bytes", "tx_packets", "tx_bytes"):
-        if field in counters:
-            row[field] = counters[field]
-    return {"uplink": name, "if_table": [row]}
+    row.update(interface_counters({name}).get(name, {}))
+    row.update(ethernet_packet_types(name))
+    report = {"uplink": name, "if_table": [row]}
+    neighbors = lldp_neighbors(name)
+    if neighbors is not None:
+        report["lldp_table"] = neighbors
+    return report

@@ -8,6 +8,11 @@ import wired
 
 
 class WiredReport(unittest.TestCase):
+    def setUp(self):
+        cmd = patch.object(wired, "command_output", return_value="")
+        cmd.start()
+        self.addCleanup(cmd.stop)
+
     def test_parent_device_counters_follow_the_selected_port(self):
         link = dict(name="eth2", up=True, speed=10000, full_duplex=True)
         totals = dict(rx_packets=0, rx_bytes=0, tx_packets=17000001, tx_bytes=12345678901)
