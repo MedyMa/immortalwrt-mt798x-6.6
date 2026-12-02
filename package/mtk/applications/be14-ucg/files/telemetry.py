@@ -13,6 +13,7 @@ from radio_stats import add_radio_measurements
 # checks these per-radio flags before assigning WPA3 WLANs to a device.
 RADIO_CAPS2_SAE = 1 << 0
 RADIO_CAPS2_OWE = 1 << 3
+RADIO_CAPS2_MLO = 1 << 10
 
 
 def wext_radio(ifname, band):
@@ -141,6 +142,8 @@ def wireless_report(snapshot, learned, surveys=None):
         mode, configured_width, widths[band] = radio_mode(row)
         radio = {k: row[k] for k in ("name", "radio", "channel", "tx_power", "up") if k in row}
         radio["radio_caps2"] = RADIO_CAPS2_SAE | RADIO_CAPS2_OWE
+        if mode == "EHT":
+            radio["radio_caps2"] |= RADIO_CAPS2_MLO
         if configured_width:
             radio["ht"] = str(configured_width)
         if mode:

@@ -1,8 +1,9 @@
-"""Translate the locally bound UniFi WLAN to independent BE14 test BSSes."""
+"""Translate the locally bound UniFi WLAN to BE14 AP interfaces."""
 import re
 
 BANDS = {"wifi0": "ng", "wifi1": "na", "wifi2": "6e"}
 FIELDS = ("ssid", "encryption", "key", "ieee80211w", "hidden", "isolate")
+AUTO_FIELDS = FIELDS + ("disabled", "be14_ucg_managed", "network", "mldgroup", "be14_ucg_mlo")
 TRUE = (True, 1, "1", "enabled", "true")
 FALSE = (False, 0, "0", "disabled", "false")
 
@@ -106,6 +107,8 @@ def automatic_choices(msg, mapping):
 def sys_vaps(text, wlan_id, automatic=False):
     values = flat(text)
     auths = groups(values, "aaa")
+    masters = {m.get("devname") for m in groups(values, "mlo").values()
+               if m.get("mode") == "master" and m.get("status", "enabled") in TRUE}
     filtered = {a.get("devname") for a in groups(values, "macacl").values()
                 if a.get("devname") and a.get("status") not in FALSE and a.get("acl.status") not in FALSE
                 and values.get("macacl.status") not in FALSE}
@@ -146,16 +149,60 @@ def sys_vaps(text, wlan_id, automatic=False):
         else:
             rows.append(dict(row, restricted=True))
             continue
+        if automatic and vif.get("mld") and values.get("mlo.status") in TRUE:
+            if vif["mld"] not in masters:
+                raise ValueError("unknown controller MLD")
+            row["mld"] = vif["mld"]
         rows.append(dict(row, security=security, x_passphrase=auth.get("wpa.psk"),
                          hide_ssid=vif.get("hide_ssid"), isolate=vif.get("l2_isolation"),
                          pmf=auth.get("pmf.mode")))
     return rows
 
 
+def mld_name(row):
+    # system_cfg names the master on each link. Structured VAPs can use its numeric index.
+    if "mlo_enabled" in row and flag(row["mlo_enabled"]) == "0":
+        return None
+    if "mld" in row:
+        if not isinstance(row["mld"], str) or not re.fullmatch(r"mld[0-9]{1,3}", row["mld"]):
+            raise ValueError("invalid controller MLD")
+        return row["mld"]
+    if "mlo_enabled" in row:
+        index = str(row.get("mld_index", ""))
+        if index and not re.fullmatch(r"[0-9]{1,3}", index):
+            raise ValueError("invalid controller MLD index")
+        return "mld" + index
+    return None
+
+
+def group_links(requested, expected, snapshot, wlan_id):
+    """Only links of this controller WLAN may share the vendor driver's one multi-link group."""
+    if not requested:
+        return
+    members = [b for b in requested if snapshot["bindings"][b].get("mlo_capable")]
+    settings = [expected[b]["settings"] for b in members]
+    if snapshot.get("mlo_busy"):
+        status = "busy"
+    elif len(members) < 2:
+        status = "links"
+    elif (len({requested[b] for b in members}) != 1 or
+          any(s["encryption"] not in ("sae", "owe") or s["ieee80211w"] != "2" for s in settings) or
+          len({tuple(s.get(k) for k in FIELDS) for s in settings}) != 1):
+        status = "policy"
+    else:
+        status = "configured"
+        for s in settings:
+            s.update(mldgroup="1", be14_ucg_mlo=wlan_id)
+    for b in requested:
+        expected[b]["mlo_status"] = status
+
+
 def plan(rows, snapshot, wlan_id, allow_withdraw=False):
     if not isinstance(rows, list):
         raise ValueError("invalid VAP table")
-    changes, expected, restricted = {}, {}, set()
+    changes, expected, restricted, requested = {}, {}, set(), {}
+    automatic = snapshot.get("automatic", False)
+    fields = AUTO_FIELDS if automatic else FIELDS
     for row in rows:
         if not isinstance(row, dict):
             raise ValueError("invalid VAP entry")
@@ -187,17 +234,21 @@ def plan(rows, snapshot, wlan_id, allow_withdraw=False):
                 restricted.add(code)
                 continue
             raise ValueError("unsupported WLAN network policy")
-        automatic = snapshot.get("automatic", False)
         if automatic and (not binding.get("eligible") or ssid in snapshot.get("other_ssids", {})
                           or row.get("security") is None):
             raise ValueError("automatic WLAN requires an available secondary AP, distinct SSID and explicit security")
-        fields = FIELDS + (("disabled", "be14_ucg_managed", "network") if automatic else ())
-        before = {k: binding[k] for k in fields if binding.get(k) is not None}
-        after = dict(before, ssid=ssid)
+        after = {k: binding[k] for k in fields if binding.get(k) is not None}
+        after["ssid"] = ssid
         if automatic:
             after.pop("disabled", None)
             after["be14_ucg_managed"] = "1"
             after["network"] = provision_network(snapshot)
+            previous_group = after.pop("be14_ucg_mlo", None)
+            if binding.get("missing") or previous_group:
+                after["mldgroup"] = "0"
+            name = mld_name(row)
+            if name:
+                requested[code] = name
         if mode is not None:
             after["encryption"] = mode
             if mode == "owe":
@@ -218,10 +269,7 @@ def plan(rows, snapshot, wlan_id, allow_withdraw=False):
             elif automatic:
                 after[local] = "0"
         expected[code] = dict(section=binding["section"], device=binding["device"], settings=after)
-        if before != after:
-            changes[code] = dict(section=binding["section"], device=binding["device"], before=before, after=after)
-            if binding.get("missing"):
-                changes[code]["create"] = True
+    group_links(requested, expected, snapshot, wlan_id)
     if allow_withdraw:
         for code in snapshot["bindings"].keys() - expected.keys():
             b = snapshot["bindings"][code]
@@ -230,9 +278,23 @@ def plan(rows, snapshot, wlan_id, allow_withdraw=False):
             expected[code] = dict(section=b["section"], device=b["device"], inactive=True)
             if code in restricted:
                 expected[code]["restricted"] = True
-            if b.get("be14_ucg_managed") == "1" and b.get("disabled") != "1":
-                before = {k: b[k] for k in FIELDS + ("disabled", "be14_ucg_managed", "network") if k in b}
-                changes[code] = dict(section=b["section"], device=b["device"], before=before, after=dict(before, disabled="1"))
     if set(expected) != set(snapshot["bindings"]):
         raise ValueError("controller has not provisioned every bound band")
+    for code, target in expected.items():
+        binding = snapshot["bindings"][code]
+        before = {k: binding[k] for k in fields if binding.get(k) is not None}
+        if target.get("inactive"):
+            if binding.get("be14_ucg_managed") != "1":
+                continue
+            after = dict(before, disabled="1")
+            if after.pop("be14_ucg_mlo", None):
+                after["mldgroup"] = "0"
+        else:
+            after = target["settings"]
+            if before.get("be14_ucg_mlo") and after.get("mldgroup") == "0":
+                target["verify_ungrouped"] = True
+        if before != after:
+            changes[code] = dict(section=binding["section"], device=binding["device"], before=before, after=after)
+            if binding.get("missing"):
+                changes[code]["create"] = True
     return changes, expected

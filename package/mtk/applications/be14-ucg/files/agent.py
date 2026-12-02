@@ -58,7 +58,7 @@ def run(argv, **kwargs):
 
 
 def local(op, **data):
-    if op in ("overview", "snapshot", "replace"):
+    if op in ("overview", "snapshot", "replace", "release_stale_mlo"):
         try:
             state = json.loads(STATE.read_text())
             if isinstance(state, dict) and state.get("applied_binding"):
@@ -205,7 +205,11 @@ def binding_signature(snapshot):
         return []
     selected = sorted([band, b["device"], b["section"]] for band, b in snapshot["bindings"].items())
     network = provision_network(snapshot) if snapshot.get("automatic") else snapshot.get("management_network")
-    return [snapshot["wlan_id"], bool(snapshot.get("automatic")), network, selected]
+    signature = [snapshot["wlan_id"], bool(snapshot.get("automatic")), network, selected]
+    if snapshot.get("automatic") and "mlo_busy" in snapshot:
+        # Re-request the WLAN after an upgrade, radio mode change or release of the one hardware group.
+        signature.append([snapshot["mlo_busy"], sorted(b for b, v in snapshot["bindings"].items() if v.get("mlo_capable"))])
+    return signature
 
 
 def report(snapshot, state):
@@ -220,6 +224,8 @@ def report(snapshot, state):
                fw_caps=3, support_wifi6e="6e" in snapshot["radios"],
                sshd_port=snapshot["sshd_port"], cfgversion=state["cfgversion"],
                uptime=int(float(Path("/proc/uptime").read_text().split()[0])), time=int(time.time()))
+    if sum(str(r.get("applied_htmode", "")).startswith("EHT") for r in snapshot["radios"].values()) >= 2:
+        msg["wifi_caps2"] = 1  # AP MLO capability
     if adopted:
         msg.update(SYSTEM_STATS.report(msg["uptime"]))
         msg.update(management_addresses(snapshot))
@@ -255,14 +261,18 @@ def active(bindings, expected):
         if live.get("section") != target["section"] or live.get("device") != target["device"]:
             return False
         if target.get("inactive"):
-            if live.get("observed") or not (live.get("missing") or live.get("disabled") == "1"):
+            if live.get("observed") or live.get("be14_ucg_mlo") or not (live.get("missing") or live.get("disabled") == "1"):
                 return False
             continue
         settings = target["settings"]
+        applied = live.get("applied", {})
         if (live.get("observed") != settings["ssid"] or
                 (settings.get("be14_ucg_managed") == "1" and not live.get("bridge_attached")) or
-                any(live.get(k) != v or (k not in ("be14_ucg_managed", "network") and live.get("applied", {}).get(k) != v)
-                    for k, v in settings.items())):
+                (settings.get("be14_ucg_mlo") and live.get("profile_group") != "1") or
+                (target.get("verify_ungrouped") and live.get("profile_group") != "0") or
+                any(live.get(k) != v for k, v in settings.items()) or
+                any(applied.get(k, "0" if k == "mldgroup" else None) != v for k, v in settings.items()
+                    if k not in ("be14_ucg_managed", "be14_ucg_mlo", "network"))):
             return False
     return True
 
@@ -270,7 +280,13 @@ def active(bindings, expected):
 def confirm_revision(state, version, snapshot, expected):
     confirmed = dict(cfgversion=version, applied_binding=binding_signature(snapshot),
                      inactive_bands=sorted(b for b, target in expected.items() if target.get("inactive")),
-                     restricted_bands=sorted(b for b, target in expected.items() if target.get("restricted")))
+                     restricted_bands=sorted(b for b, target in expected.items() if target.get("restricted")),
+                     mlo_status=next((t["mlo_status"] for t in expected.values() if "mlo_status" in t), None),
+                     mlo_bands=sorted(b for b, t in expected.items() if t.get("settings", {}).get("be14_ucg_mlo")))
+    if "pending" in state and snapshot.get("automatic") and not state["pending"].get("group_fields"):
+        # An older transaction never received the controller's MLO membership.
+        # Ask for the current WLAN again after finishing that transaction.
+        confirmed["applied_binding"] = confirmed["applied_binding"][:4]
     if "pending" in state or any(state.get(key) != value for key, value in confirmed.items()):
         state.update(confirmed)
         state.pop("pending", None)
@@ -282,6 +298,8 @@ def finish_pending(state, read=None, reload=None, wait=time.sleep):
     reload = reload or reload_wifi
     pending = state["pending"]
     changes = pending["changes"]
+    mlo_reload = any(ch["before"].get("be14_ucg_mlo") or ch["after"].get("be14_ucg_mlo")
+                     for ch in changes.values())
 
     def still_bound(snap):
         expected, current = pending["expected"], snap["bindings"]
@@ -302,7 +320,7 @@ def finish_pending(state, read=None, reload=None, wait=time.sleep):
                 and all(binding.get(k) == change[which].get(k) for k in change["before"].keys() | change["after"].keys()))
     def replace(updates, rollback=False):
         read("replace", stations=False, wlan_id=pending["wlan_id"], changes=updates, automatic=bool(pending.get("automatic")),
-             network=pending.get("network"), rollback=rollback)
+             network=pending.get("network"), group_fields=pending.get("group_fields", False), rollback=rollback)
     snap = read("snapshot", stations=False)
     if not still_bound(snap):
         return
@@ -316,6 +334,15 @@ def finish_pending(state, read=None, reload=None, wait=time.sleep):
             if not still_bound(fresh):
                 return
             current = fresh["bindings"]
+            previous_links = [band for band, t in pending["expected"].items() if not t.get("inactive")
+                              and changes.get(band, {}).get("before", t["settings"]).get("be14_ucg_mlo")]
+            if (len(previous_links) < 2 or fresh.get("mlo_busy") or fresh.get("stale_mlo")
+                    or any(not current[b].get("mlo_capable") for b in previous_links)):
+                for band in previous_links:
+                    if band in reversible:
+                        before = dict(reversible[band]["before"], mldgroup="0")
+                        before.pop("be14_ucg_mlo")
+                        reversible[band] = dict(reversible[band], before=before)
             if all(matches(current.get(c, {}), ch, "after") for c, ch in reversible.items()):
                 reverse = {c: dict(section=ch["section"], device=ch["device"], before=ch["after"],
                                    after=ch["before"], remove=bool(ch.get("create"))) for c, ch in reversible.items()}
@@ -334,26 +361,41 @@ def finish_pending(state, read=None, reload=None, wait=time.sleep):
 
     # Resume safely on either side of UCI's atomic file replacement.
     if changes and all(matches(bindings[c], ch, "before") for c, ch in changes.items()):
+        links = [b for b, target in pending["expected"].items() if target.get("settings", {}).get("be14_ucg_mlo")]
+        if links and (snap.get("mlo_busy") or snap.get("stale_mlo") or not all(bindings[b].get("mlo_capable") for b in links)):
+            # A local MLO or radio edit won the race before this transaction wrote any UCI changes.
+            del state["pending"]
+            state.pop("applied_binding", None)
+            save(state)
+            return
         if pending.get("automatic") and (snap.get("missing_selection") or not controller_bridge(snap)):
             raise ValueError("controller uplink unavailable")
         replace(changes)
     elif not all(matches(bindings[c], ch, "after") for c, ch in changes.items()):
         raise ValueError("concurrent local WLAN edit, pending revision withheld")
     try:
-        if changes:
+        if changes and "mlo_reload_at" not in pending:
             reload()
-        for attempt in range(21):
+            if mlo_reload:
+                pending["mlo_reload_at"] = int(time.time())
+                save(state)
+        attempts = 1 if mlo_reload else 21
+        for attempt in range(attempts):
             fresh = read("snapshot", stations=False)
             if not still_bound(fresh):
                 return
             if active(fresh["bindings"], pending["expected"]):
                 confirm_revision(state, pending["version"], fresh, pending["expected"])
                 return
-            if attempt < 20:
+            if attempt + 1 < attempts:
                 wait(1)
     except (OSError, ValueError, subprocess.SubprocessError):
         if "pending" not in state:
             raise
+    # A multi-radio restart can include a DFS channel check. Keep sending informs
+    # while the radios settle, and request the reload only once per transaction.
+    if "mlo_reload_at" in pending and 0 <= time.time() - pending["mlo_reload_at"] < 180:
+        return
     pending["rollback"] = True
     save(state)
     rollback()
@@ -423,7 +465,8 @@ def handle(msg, state, snap, authenticated=False):
         confirm_revision(state, version, snap, expected)
         return 5
     state["pending"] = dict(changes=changes, expected=expected, version=version, wlan_id=wlan_id,
-                            automatic=bool(snap.get("automatic")), network=provision_network(snap))
+                            automatic=bool(snap.get("automatic")), group_fields=bool(snap.get("automatic")),
+                            network=provision_network(snap))
     save(state)
     finish_pending(state)
     return 1
@@ -432,6 +475,12 @@ def handle(msg, state, snap, authenticated=False):
 def tick():
     snap = local("snapshot")
     state = state_for(snap["url"])
+    if snap.get("automatic") and snap.get("wlan_id") and snap.get("stale_mlo") and "pending" not in state:
+        with locked():
+            if "pending" not in state_for(snap["url"]):
+                local("release_stale_mlo", stations=False)
+                reload_wifi()
+        return 1
     if "pending" in state:
         with locked():
             state = state_for(snap["url"])

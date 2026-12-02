@@ -55,6 +55,26 @@ end
 local codes = { ["2g"] = "ng", ["5g"] = "na", ["6g"] = "6e" }
 local radio_names = { ng = "wifi0", na = "wifi1", ["6e"] = "wifi2" }
 
+local function controller_mlo(c)
+    return c.be14_ucg_managed == "1" and type(c.be14_ucg_mlo) == "string" and c.be14_ucg_mlo ~= ""
+        and c.mldgroup == "1" and not defs.disabled(c.mlo)
+end
+
+local function group_reserved()
+    local path = "/etc/mtwifi-cfg/mlo-groups.json"
+    if not fs.stat(path) then return false end
+    local ok, state = pcall(json.decode, fs.readfile(path) or "")
+    return not ok or type(state) ~= "table" or type(state.groups) ~= "table" or next(state.groups) ~= nil
+end
+
+local function profile_group(dev, iface)
+    local slot = iface and tonumber(iface:match("^" .. dev.ext_ifname .. "(%d+)$"))
+    if not slot then return end
+    local profile = fs.readfile(dev.profile_path)
+    local tokens = profile and ("\n" .. profile):match("\nMldGroup=([^\r\n]+)")
+    return l1.token_get(tokens, slot + 1)
+end
+
 local function dbm(value)
     if type(value) ~= "number" then return end
     -- rpcd serializes dBm in a 32-bit ubus integer.
@@ -139,7 +159,7 @@ local function secondary_slots(name, code, dev, radio, live)
         local network = c.network
         if type(network) == "table" and #network == 1 then network = network[1] end
         if not c[".anonymous"] and not c.be14_direct and (network == nil or type(network) == "string") and
-                (c.mldgroup == nil or c.mldgroup == "0") and not defs.disabled(c.mlo) then
+                (c.mldgroup == nil or c.mldgroup == "0" or controller_mlo(c)) and not defs.disabled(c.mlo) then
             local owned = c.be14_ucg_managed == "1"
             local running = live[section]
             local prior = previous_networks[section]
@@ -200,6 +220,8 @@ local function snapshot()
     local slots, other_ssids, direct_radios = {}, {}, {}
     local hosts
     local owned = selected()
+    local stale_mlo = {}
+    local mlo_busy = automatic and group_reserved() or false
     for name, dev in pairs(profile.devname_ridx) do
         local band = l1.device_band(dev)
         local code = codes[band]
@@ -208,6 +230,7 @@ local function snapshot()
             local radio = status[name] or {}
             local row = { name = radio_names[code], radio = code, up = radio.up == true,
                 ifname = dev.main_ifname, applied_htmode = (radio.config or {}).htmode }
+            local eht = (row.applied_htmode or ""):match("^EHT") ~= nil
             radios[code] = row
             local main = radio.up and call("iwinfo", "info", {device=dev.main_ifname}) or {}
             row.channel, row.tx_power = main.channel, main.txpower
@@ -229,6 +252,14 @@ local function snapshot()
             cursor:foreach("wireless", "wifi-iface", function(c)
                 if c.device ~= name or c.mode ~= "ap" then return end
                 local section = c[".name"]
+                local legacy_group = (c.mldgroup == nil or c.mldgroup == "") and defs.disabled(c.mlo)
+                if automatic and (c.mldgroup == "1" or legacy_group) then
+                    if not (controller_mlo(c) and managed[section]) then
+                        mlo_busy = true
+                    elseif not owned[section] then
+                        stale_mlo[section] = c.be14_ucg_mlo
+                    end
+                end
                 if req.op == "overview" and live[section] and live[section].ifname ~= dev.main_ifname
                     and section:match("^be14_ucg_[%w_]+$") and c.mldgroup == "0"
                     and not defs.disabled(c.mlo) and not defs.disabled(c.disabled) then
@@ -267,6 +298,15 @@ local function snapshot()
                         bindings[code].disabled = c.disabled
                         bindings[code].be14_ucg_managed = c.be14_ucg_managed
                         bindings[code].network = c.network
+                        bindings[code].mldgroup = c.mldgroup
+                        bindings[code].be14_ucg_mlo = c.be14_ucg_mlo
+                        bindings[code].mlo_capable = eht and not defs.disabled(c.wds) and not defs.disabled(c.mwds)
+                            and not defs.disabled(c.mac_repeater)
+                        local applied_group = vif and vif.config and vif.config.mldgroup
+                        if applied_group ~= nil then applied.mldgroup = tostring(applied_group) end
+                        if c.be14_ucg_managed == "1" and iface then
+                            bindings[code].profile_group = profile_group(dev, iface)
+                        end
                         local master = iface and fs.readlink("/sys/class/net/" .. iface .. "/master")
                         bindings[code].master = master and master:match("([^/]+)$")
                     end
@@ -290,7 +330,7 @@ local function snapshot()
             end)
             if automatic and owned[new] and not cursor:get("wireless", new) then
                 assert(not bindings[code], "multiple AP bindings on one band")
-                bindings[code] = {section=new, device=name, missing=true, eligible=options[new] ~= nil}
+                bindings[code] = {section=new, device=name, missing=true, eligible=options[new] ~= nil, mlo_capable=eht}
                 owned[new] = nil
             end
         end
@@ -330,6 +370,7 @@ local function snapshot()
         management_device=mgmt_dev, ip=addr and addr.address, url=config.inform_url, wlan_id=config.wlan_id or "",
         firmware_version=config.firmware_version, candidates=candidates, sshd_port=tonumber(config.sshd_port or 22),
         automatic=automatic, slots=slots, direct_radios=req.direct and direct_radios or nil,
+        mlo_busy=mlo_busy, stale_mlo=next(stale_mlo) and stale_mlo or nil,
         other_ssids=other_ssids, missing_selection=next(owned) ~= nil,
         management_network=mgmt_net, provision_network=net, provision_device=dev, provision_mac=device_mac(dev),
         upstream_bridge=upstream_error == nil, upstream_error=upstream_error,
@@ -352,11 +393,45 @@ elseif req.op == "stage_direct" then
 elseif req.op == "settings" then
     local _, dev = network_status(config.management_network)
     print(json.encode({url=config.inform_url, mac=device_mac(dev)}))
-elseif req.op == "replace" then
+elseif req.op == "replace" or req.op == "release_stale_mlo" then
     -- Compare all fields we own and validate all bindings before staging one UCI commit.
+    local lock
+    if automatic then
+        local nixio = require("nixio")
+        lock = assert(nixio.open("/var/lock/mtwifi-mlo-manager.lock", nixio.open_flags("rdwr", "creat"), "600"))
+        assert(lock:lock("tlock"), "MLO manager busy")
+    end
     local normal = uci.cursor()
     assert(not next(normal:changes("wireless") or {}), "pending local wireless edits")
     local state = snapshot()
+    if req.op == "release_stale_mlo" then
+        assert(automatic and state.wlan_id ~= "", "automatic WLAN binding required")
+        local remaining = {}
+        for _, b in pairs(state.bindings) do
+            if b.managed_secondary and b.be14_ucg_mlo and b.mldgroup == "1" then
+                local id = b.be14_ucg_mlo
+                remaining[id] = remaining[id] or {}
+                table.insert(remaining[id], b.section)
+            end
+        end
+        local function ungroup(section)
+            assert(cursor:set("wireless", section, "mldgroup", "0"))
+            assert(cursor:delete("wireless", section, "be14_ucg_mlo"))
+        end
+        for section, id in pairs(state.stale_mlo or {}) do
+            ungroup(section)
+            if id == state.wlan_id then assert(cursor:set("wireless", section, "disabled", "1")) end
+            local links = remaining[id]
+            if links and #links == 1 then
+                ungroup(links[1])
+                remaining[id] = nil
+            end
+        end
+        if state.stale_mlo then assert(cursor:commit("wireless")) end
+        lock:close()
+        print("{}")
+        return
+    end
     assert(state.wlan_id == req.wlan_id, "WLAN binding changed")
     assert(automatic == (req.automatic == true), "WLAN management mode changed")
     if automatic then
@@ -365,10 +440,17 @@ elseif req.op == "replace" then
     local allowed = {}
     for _, k in ipairs(fields) do allowed[k] = true end
     if automatic then allowed.disabled = true; allowed.be14_ucg_managed = true; allowed.network = true end
+    -- Saved transactions from older versions did not snapshot the group fields.
+    if automatic and req.group_fields then allowed.mldgroup = true; allowed.be14_ucg_mlo = true end
     for code, change in pairs(req.changes) do
         local current = assert(state.bindings[code])
         assert(current.section == change.section and current.device == change.device, "AP binding changed")
         if automatic then
+            if change.after.be14_ucg_mlo then
+                assert(not state.mlo_busy and not state.stale_mlo and current.mlo_capable
+                    and change.after.mldgroup == "1" and change.after.be14_ucg_managed == "1",
+                    "MLO group unavailable")
+            end
             if req.rollback or change.after.disabled == "1" then
                 assert(current.managed_secondary, "AP ownership changed")
             else
@@ -398,7 +480,7 @@ elseif req.op == "replace" then
                 assert(cursor:set("wireless", c.section, "wifi-iface"))
                 assert(cursor:set("wireless", c.section, "mode", "ap"))
                 assert(cursor:set("wireless", c.section, "device", c.device))
-                assert(cursor:set("wireless", c.section, "mldgroup", "0"))
+                if not req.group_fields then assert(cursor:set("wireless", c.section, "mldgroup", "0")) end
             end
             for k in pairs(allowed) do
                 if c.after[k] then
@@ -410,6 +492,7 @@ elseif req.op == "replace" then
         end
     end
     assert(cursor:commit("wireless"), "wireless commit failed")
+    if lock then lock:close() end
     print("{}")
 else
     error("unknown local operation")

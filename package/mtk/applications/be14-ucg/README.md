@@ -35,6 +35,8 @@ config agent 'main'
 
 自动模式按实际广播的 SSID 和频段上报客户端。UCG 撤下 WLAN 或启用 BE14 无法执行的接入策略（例如 MAC 白名单、定时开放或带标签的 VLAN）时，代理会停用对应的托管 AP。恢复支持的策略后会重新启用。原有主 SSID 继续使用本地配置。
 
+要自动建立 MLO，在 UCG 的「设置 → WiFi」打开这个 SSID 的「Multi-Link Operation (MLO)」，在 R4 选择至少两个使用 Wi-Fi 7（EHT）的频段。各链路须属于同一个控制器 MLD，并使用相同的 SSID、加密、密钥、强制 PMF 和上联网桥。当前 BE14 提供一个多链路组。若已有本地组占用，托管 SSID 按独立 AP 广播，设置页会显示原因。在 UCG 关闭 MLO 后，代理会解除自己的分组。每个频段上的多个 SSID 共用该物理射频的信道。
+
 在这个 SSID 上可以用 UCG 的网关地址打开 UniFi Network。访问 R4 的 LuCI 时，使用「网络 → 接口」里上联网桥的 IPv4 地址。例如 UCG 为 `192.168.1.1`、R4 的 `br-wan` 为 `192.168.1.6` 时，两个后台分别位于这两个地址。UCG 单独分配给「BPI-R4 有线客户端」的地址用于有线设备记录。
 
 如果该网桥属于默认拒绝入站的 `wan` 防火墙区域，可以只授权一台管理终端。在 UCG 为该终端保留 DHCP 地址，在 R4「网络 → 防火墙 → 通信规则」新建 IPv4 入站规则。源区域选 `wan`，源 IP 填保留地址，目标选「本设备（输入）」，目标 IP 填 R4 的上联地址。协议选 TCP，目标端口填 LuCI 实际监听的端口（HTTP 通常为 80，HTTPS 通常为 443），动作选「接受」。
@@ -56,7 +58,7 @@ config agent 'main'
         list section 'be14_ucg_five'
 ```
 
-支持通过 GCM 或经证书验证的 HTTPS 下发测试 SSID、PSK/SAE 口令、PMF、隐藏和客户端隔离，6 GHz 支持 SAE 和 OWE。当前管理范围为一个指定 WLAN 的独立 AP。VLAN、访客门户、MLO 组、控制器远程刷机和全站无线电参数在此版本的管理范围以外。代理只向 UCG 发送 `iwinfo` 实测到的活动 SSID。配置变化后由 netifd 重载，无线回读超时会恢复先前的绑定配置。日志可用 `logread -e be14-ucg` 查看。
+手动绑定支持通过 GCM 或经证书验证的 HTTPS 下发测试 SSID、PSK/SAE 口令、PMF、隐藏和客户端隔离，6 GHz 支持 SAE 和 OWE。MLO 由自动下发模式管理。VLAN、访客门户、控制器远程刷机和全站无线电参数在此版本的管理范围以外。代理只向 UCG 发送 `iwinfo` 实测到的活动 SSID。配置变化后由 netifd 重载，无线回读超时会恢复先前的绑定配置。日志可用 `logread -e be14-ucg` 查看。
 
 ## 实机验收
 
