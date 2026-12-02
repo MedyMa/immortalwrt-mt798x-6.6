@@ -1,0 +1,173 @@
+Subject: [PATCH] net: mediatek: keep external PPE loop VLAN tags per packet
+
+Preserve a customer C-tag in the frame while the external-interface
+marker occupies the hardware tag. Leave deeper stacks on the normal
+network path when the private marker would exceed the PPE format.
+
+--- a/drivers/net/ethernet/mediatek/mtk_hnat/hnat_nf_hook.c
++++ b/drivers/net/ethernet/mediatek/mtk_hnat/hnat_nf_hook.c
+@@ -54,18 +54,12 @@
+ #define do_ge2ext_fast(dev, skb)                                               \
+ 	(skb_hnat_is_hashed(skb) && \
+ 	  skb_hnat_reason(skb) == HIT_BIND_FORCE_TO_CPU)
+-#define do_ext2ge_fast_learn(dev, skb)                                         \
+-	((skb_hnat_sport(skb) == NR_PDMA_PORT ||                           \
+-	  skb_hnat_sport(skb) == NR_QDMA_PORT) &&                       \
+-	  ((get_dev_from_index(skb->vlan_tci & VLAN_VID_MASK)) ||   \
+-		 get_wandev_from_index(skb->vlan_tci & VLAN_VID_MASK)))
+ #define do_mape_w2l_fast(dev, skb)                                          \
+ 		(mape_toggle && IS_WAN(dev) && (!is_from_mape(skb)))
+ 
+ extern struct net_device *ppd_dev;
+ static struct ipv6hdr mape_l2w_v6h;
+ static struct ipv6hdr mape_w2l_v6h;
+-static u16 ext_vlan=0;
+ 
+ enum hnat_tunnel_event {
+ 	TNL_OUTER_SEEN,
+@@ -233,7 +227,6 @@
+ 			strncpy(ext_entry->name, dev->name, IFNAMSIZ - 1);
+ 			dev_hold(dev);
+ 			ext_entry->dev = dev;
+-			ext_vlan = 0;
+ 			ext_if_add(ext_entry);
+ 
+ 			pr_info("%s prefix match (%s)\n", __func__, dev->name);
+@@ -716,27 +709,61 @@
+ 	}
+ }
+ 
++static bool hnat_is_ext_return(const struct sk_buff *skb)
++{
++	unsigned int port = skb_hnat_sport(skb);
++	u16 index;
++
++	if ((port != NR_PDMA_PORT && port != NR_QDMA_PORT) ||
++	    !skb_vlan_tag_present(skb) || skb->vlan_proto != htons(ETH_P_8021Q) ||
++	    !(skb_vlan_tag_get(skb) & VLAN_CFI_MASK))
++		return false;
++	index = skb_vlan_tag_get_id(skb);
++	return get_dev_from_index(index) || get_wandev_from_index(index);
++}
++
++/* The external-device loop uses the outer C-tag for the returning ifindex.
++ * The PPE can carry at most one customer C-tag inside it.
++ */
++static bool hnat_ext_tag_fits(const struct sk_buff *skb, int ifindex)
++{
++	struct vlan_hdr buf;
++	const struct vlan_hdr *vh;
++
++	if (ifindex <= 0 || ifindex >= VLAN_VID_MASK || !skb_mac_header_was_set(skb) ||
++	    skb_mac_header(skb) + ETH_HLEN != skb->data ||
++	    eth_hdr(skb)->h_proto != skb->protocol)
++		return false;
++	if (skb_vlan_tag_present(skb))
++		return skb_headroom(skb) >= FOE_INFO_LEN + ETH_HLEN + VLAN_HLEN &&
++		       skb->vlan_proto == htons(ETH_P_8021Q) && !eth_type_vlan(skb->protocol);
++	if (!eth_type_vlan(skb->protocol))
++		return true;
++	vh = skb_header_pointer(skb, 0, sizeof(buf), &buf);
++	return skb->protocol == htons(ETH_P_8021Q) && vh &&
++	       !eth_type_vlan(vh->h_vlan_encapsulated_proto);
++}
++
+ unsigned int do_hnat_ext_to_ge(struct sk_buff *skb, const struct net_device *in,
+ 			       const char *func)
+ {
+ 	if (hnat_priv->g_ppdev && hnat_priv->g_ppdev->flags & IFF_UP) {
+-		u16 vlan_id = 0;
++		if (skb_headroom(skb) < FOE_INFO_LEN + ETH_HLEN)
++			return -1;
++		if (!hnat_ext_tag_fits(skb, in->ifindex)) {
++			skb_hnat_alg(skb) = 1;
++			return -1;
++		}
+ 		skb_set_network_header(skb, 0);
+ 		skb_push(skb, ETH_HLEN);
++		if (skb_vlan_tag_present(skb)) {
++			skb = __vlan_hwaccel_push_inside(skb);
++			if (!skb)
++				return 0; /* The helper consumed the skb. */
++		}
+ 		set_to_ppe(skb);
+-
+-		vlan_id = skb_vlan_tag_get_id(skb);
+-		if (unlikely(vlan_id)) {
+-			skb = vlan_insert_tag(skb, skb->vlan_proto, skb->vlan_tci);
+-			if (!skb)
+-				return -1;
+-		}
+-	
+-		/*set where we come from*/
+-		if (unlikely(skb_vlan_tag_present(skb))){
+-		 	ext_vlan = skb->vlan_tci;
+-		}
+-		__vlan_hwaccel_put_tag(skb, htons(ETH_P_8021Q), VLAN_CFI_MASK | (in->ifindex & VLAN_VID_MASK)); 
++		__vlan_hwaccel_put_tag(skb, htons(ETH_P_8021Q),
++				       VLAN_CFI_MASK | in->ifindex);
+ 		skb->dev = hnat_priv->g_ppdev;
+ 		dev_queue_xmit(skb);
+ 		return 0;
+@@ -748,7 +775,6 @@
+ 
+ unsigned int do_hnat_ext_to_ge2(struct sk_buff *skb, const char *func)
+ {
+-	struct ethhdr *eth = eth_hdr(skb);
+ 	struct net_device *dev;
+ 	struct foe_entry *entry;
+ 	
+@@ -762,21 +788,14 @@
+ 	dev = get_dev_from_index(skb->vlan_tci & VLAN_VID_MASK);
+ 
+ 	if (dev) {
+-		/*set where we to go*/
+ 		skb->dev = dev;
+-		skb->vlan_proto = 0;
+-		skb->vlan_tci = 0;
+-		if (skb_vlan_tag_present(skb)){
+ 		__vlan_hwaccel_clear_tag(skb);
+-		}
+-		if (ntohs(eth->h_proto) == ETH_P_8021Q) {
++		if (eth_type_vlan(eth_hdr(skb)->h_proto)) {
++			skb->protocol = eth_hdr(skb)->h_proto;
+ 			skb = skb_vlan_untag(skb);
+-			if (unlikely(!skb))
+-				return -1;
+-		}
+-		 /*Restore original vlan */
+-                if (ext_vlan !=0)
+-                        __vlan_hwaccel_put_tag(skb, htons(ETH_P_8021Q), ext_vlan);
++			if (!skb)
++				return 0; /* The helper consumed the skb. */
++		}
+ 
+ 		if (IS_BOND(dev) &&
+ 		    (((hnat_priv->data->version == MTK_HNAT_V2 ||
+@@ -788,7 +807,7 @@
+ 			skb_set_hash(skb, skb_hnat_entry(skb) >> 1, PKT_HASH_TYPE_L4);
+ 
+ 		set_from_extge(skb);
+-		fix_skb_packet_type(skb, skb->dev, eth);
++		fix_skb_packet_type(skb, skb->dev, eth_hdr(skb));
+ 		netif_rx(skb);
+ 		return 0;
+ 	} else {
+@@ -1764,7 +1783,7 @@
+ 			clr_from_extge(skb);
+ 
+ 		/* packets from external devices -> xxx ,step 2, learning stage */
+-		if (do_ext2ge_fast_learn(state->in, skb) && (!qos_toggle ||
++		if (hnat_is_ext_return(skb) && (!qos_toggle ||
+ 		    (qos_toggle && eth_hdr(skb)->h_proto != HQOS_MAGIC_TAG))) {
+ 			if (!do_hnat_ext_to_ge2(skb, __func__))
+ 				return NF_STOLEN;
+@@ -5136,7 +5155,7 @@
+ 		clr_from_extge(skb);
+ 
+ 	/* packets from external devices -> xxx ,step 2, learning stage */
+-	if (do_ext2ge_fast_learn(state->in, skb) && (!qos_toggle ||
++	if (hnat_is_ext_return(skb) && (!qos_toggle ||
+ 	    (qos_toggle && eth_hdr(skb)->h_proto != HQOS_MAGIC_TAG))) {
+ 		if (!do_hnat_ext_to_ge2(skb, __func__))
+ 			return NF_STOLEN;
