@@ -24,6 +24,29 @@ static int fibo_system(const char *shell_cmd)
     return ret;
 }
 
+/* IPv4 and IPv6 share a raw-IP link. Linux disables IPv6 below MTU 1280. */
+static uint32_t raw_ip_mtu(const PROFILE_T *profile, uint32_t *ipv4_route_mtu)
+{
+    uint32_t mtu = 0;
+
+    *ipv4_route_mtu = 0;
+    if (!profile->rawIP)
+        return 0;
+    if (profile->ipv4.Address && profile->ipv4.Mtu >= 576 && profile->ipv4.Mtu <= 65535)
+        mtu = profile->ipv4.Mtu;
+    if (profile->ipv6.PrefixLengthIPAddr) {
+        if (mtu && mtu < 1280) {
+            *ipv4_route_mtu = mtu;
+            mtu = 1280;
+        }
+        if (profile->ipv6.Mtu >= 1280 && profile->ipv6.Mtu <= 65535 &&
+            (!mtu || profile->ipv6.Mtu < mtu))
+            mtu = profile->ipv6.Mtu;
+    }
+    return mtu;
+}
+
+#ifndef FIBO_EXTERNAL_DHCP
 int fibo_raw_ip_mode_check(const char *ifname)
 {
     int fd;
@@ -112,19 +135,10 @@ void udhcpc_start(PROFILE_T *profile)
     {
         ifname = profile->qmapnet_adapter;
     }
-    if (profile->rawIP)
-    {
-        uint32_t mtu = 0;
-
-        if (profile->ipv4.Address && profile->ipv4.Mtu >= 576 && profile->ipv4.Mtu <= 65535)
-            mtu = profile->ipv4.Mtu;
-        if (profile->ipv6.PrefixLengthIPAddr && profile->ipv6.Mtu >= 1280 && profile->ipv6.Mtu <= 65535) {
-            if (!mtu || profile->ipv6.Mtu < mtu)
-                mtu = profile->ipv6.Mtu;
-        }
-        if (mtu)
-            if_set_mtu(ifname, mtu);
-    }
+    uint32_t ipv4_route_mtu;
+    uint32_t mtu = raw_ip_mtu(profile, &ipv4_route_mtu);
+    if (mtu)
+        if_set_mtu(ifname, mtu);
 
     if (strcmp(ifname, profile->usbnet_adapter))
     {
@@ -157,7 +171,7 @@ void udhcpc_start(PROFILE_T *profile)
                        mask_to_prefix_v4(profile->ipv4.SubnetMask),
                        ntohl(profile->ipv4.Gateway),
                        ntohl(profile->ipv4.DnsPrimary),
-                       ntohl(profile->ipv4.DnsSecondary));
+                       ntohl(profile->ipv4.DnsSecondary), ipv4_route_mtu);
     }
     else
     {
@@ -213,13 +227,19 @@ void udhcpc_stop(PROFILE_T *profile)
 	if_link_down(ifname);
 }
 
+#endif
+
 static void fibo_set_mtu(const char *ifname, int ifru_mtu) {
     int inet_sock;
     struct ifreq ifr;
 
     inet_sock = socket(AF_INET, SOCK_DGRAM, 0);
 
-    if (inet_sock > 0) {
+    if (inet_sock >= 0) {
+        if (strlen(ifname) >= sizeof(ifr.ifr_name)) {
+            close(inet_sock);
+            return;
+        }
         strcpy(ifr.ifr_name, ifname);
 
         if (!ioctl(inet_sock, SIOCGIFMTU, &ifr)) {
@@ -232,32 +252,6 @@ static void fibo_set_mtu(const char *ifname, int ifru_mtu) {
 
         close(inet_sock);
     }
-}
-
-static void* udhcpc_thread_function(void* arg) {
-    FILE * udhcpc_fp;
-    char *udhcpc_cmd = (char *)arg;
-
-    if (udhcpc_cmd == NULL)
-        return NULL;
-
-    dbg_time("%s", udhcpc_cmd);
-    udhcpc_fp = popen(udhcpc_cmd, "r");
-    free(udhcpc_cmd);
-    if (udhcpc_fp) {
-        char buf[0xff];
-
-        buf[sizeof(buf)-1] = '\0';
-        while((fgets(buf, sizeof(buf)-1, udhcpc_fp)) != NULL) {
-            if ((strlen(buf) > 1) && (buf[strlen(buf) - 1] == '\n'))
-                buf[strlen(buf) - 1] = '\0';
-            dbg_time("%s", buf);
-        }
-
-        pclose(udhcpc_fp);
-    }
-
-    return NULL;
 }
 
 void udhcpc_start_pcie(PROFILE_T *profile) {
@@ -277,18 +271,10 @@ void udhcpc_start_pcie(PROFILE_T *profile) {
         snprintf(sub_intf_name, sizeof(sub_intf_name) - 1, "%s.%d", ifname, intf_id);
     }
 
-    if (profile->rawIP) {
-        int mtu = 0;
-
-        if (profile->ipv4.Address && profile->ipv4.Mtu >= 576 && profile->ipv4.Mtu <= 65535)
-            mtu = (int)profile->ipv4.Mtu;
-        if (profile->ipv6.PrefixLengthIPAddr && profile->ipv6.Mtu >= 1280 && profile->ipv6.Mtu <= 65535) {
-            if (!mtu || (int)profile->ipv6.Mtu < mtu)
-                mtu = (int)profile->ipv6.Mtu;
-        }
-        if (mtu)
-            fibo_set_mtu(ifname, mtu);
-    }
+    uint32_t ipv4_route_mtu;
+    uint32_t mtu = raw_ip_mtu(profile, &ipv4_route_mtu);
+    if (mtu && !sub_intf_name[0])
+        fibo_set_mtu(ifname, mtu);
 
     fibo_system("echo 1 > /sys/module/fibo_mhi/parameters/macaddr_check");
 
@@ -311,15 +297,20 @@ void udhcpc_start_pcie(PROFILE_T *profile) {
         return;
     }
 
-/* Do DHCP using busybox tools */
+    if (sub_intf_name[0] && (profile->ipv4.Address || profile->ipv6.PrefixLengthIPAddr)) {
+        if (!if_nametoindex(sub_intf_name)) {
+            snprintf(shell_cmd, sizeof(shell_cmd), "ip link add link %s name %s type vlan id %d",
+                     ifname, sub_intf_name, intf_id);
+            if (fibo_system(shell_cmd))
+                return;
+        }
+        if (mtu)
+            fibo_set_mtu(sub_intf_name, mtu);
+        snprintf(shell_cmd, sizeof(shell_cmd), "ip link set %s up", sub_intf_name);
+        fibo_system(shell_cmd);
+    }
+
     {
-        char udhcpc_cmd[128];
-        pthread_attr_t udhcpc_thread_attr;
-        pthread_t udhcpc_thread_id;
-
-        pthread_attr_init(&udhcpc_thread_attr);
-        pthread_attr_setdetachstate(&udhcpc_thread_attr, PTHREAD_CREATE_DETACHED);
-
         if (profile->ipv4.Address) 
         {
              char v4add_str[32] = {0};
@@ -337,20 +328,15 @@ void udhcpc_start_pcie(PROFILE_T *profile) {
                 snprintf(shell_cmd, sizeof(shell_cmd) - 1, "ifconfig %s %s netmask %s", ifname, v4add_str, v4_netmask_str);
                 fibo_system(shell_cmd);
             
-                snprintf(shell_cmd, sizeof(shell_cmd) - 1, "route add default gw %s dev %s", v4gw_str, ifname);
+                if (ipv4_route_mtu)
+                    snprintf(shell_cmd, sizeof(shell_cmd), "ip route add default via %s dev %s mtu %u",
+                             v4gw_str, ifname, ipv4_route_mtu);
+                else
+                    snprintf(shell_cmd, sizeof(shell_cmd) - 1, "route add default gw %s dev %s", v4gw_str, ifname);
                 fibo_system(shell_cmd);
             }
             else if (profile->muxid > 0x81)
             {
-                snprintf(shell_cmd, sizeof(shell_cmd) - 1, "ip link add link %s name %s type vlan id %d", ifname, sub_intf_name, intf_id);
-                fibo_system(shell_cmd);
-            
-                snprintf(shell_cmd, sizeof(shell_cmd) - 1, "ip link set %s up", ifname);
-                fibo_system(shell_cmd);
-            
-                snprintf(shell_cmd, sizeof(shell_cmd) - 1, "ip link set %s up", sub_intf_name);
-                fibo_system(shell_cmd);
-            
                 snprintf(shell_cmd, sizeof(shell_cmd) - 1, "ifconfig %s %s netmask %s", sub_intf_name, v4add_str, v4_netmask_str);
                 fibo_system(shell_cmd);
             }
@@ -387,15 +373,6 @@ void udhcpc_start_pcie(PROFILE_T *profile) {
                    }
                    else if (profile->muxid > 0x81)
                    {
-                       snprintf(shell_cmd, sizeof(shell_cmd) - 1, "ip link add link %s name %s type vlan id %d", ifname, sub_intf_name, intf_id);
-                       fibo_system(shell_cmd);
-
-                       snprintf(shell_cmd, sizeof(shell_cmd) - 1, "ip link set %s up", ifname);
-                       fibo_system(shell_cmd);
-
-                       snprintf(shell_cmd, sizeof(shell_cmd) - 1, "ip link set %s up", sub_intf_name);
-                       fibo_system(shell_cmd);
-
                        snprintf(shell_cmd, sizeof(shell_cmd) - 1, "ifconfig %s add %s/%d", sub_intf_name, v6add_str, profile->ipv6.PrefixLengthIPAddr);
                        fibo_system(shell_cmd);
                        /* start 2021-01-21 add by haopengfei to fix mantis 69056 */

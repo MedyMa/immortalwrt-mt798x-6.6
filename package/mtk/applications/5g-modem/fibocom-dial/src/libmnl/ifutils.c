@@ -574,7 +574,7 @@ int if_flush_v6_addr(const char *ifname)
  * @param gwaddr 
  * @return int 
  */
-int if_act_on_route(bool operate, int proto, const char *ifname, addr_t *dstaddr, uint32_t prefix, addr_t *gwaddr)
+static int if_act_on_route(bool operate, int proto, const char *ifname, addr_t *dstaddr, uint32_t prefix, addr_t *gwaddr, uint32_t mtu)
 {
     struct mnl_socket *nl;
     char buf[MNL_SOCKET_BUFFER_SIZE];
@@ -617,6 +617,11 @@ int if_act_on_route(bool operate, int proto, const char *ifname, addr_t *dstaddr
         mnl_attr_put(nlh, RTA_DST, sizeof(struct in6_addr), dstaddr);
 
     mnl_attr_put_u32(nlh, RTA_OIF, iface);
+    if (mtu) {
+        struct nlattr *metrics = mnl_attr_nest_start(nlh, RTA_METRICS);
+        mnl_attr_put_u32(nlh, RTAX_MTU, mtu);
+        mnl_attr_nest_end(nlh, metrics);
+    }
     if (gwaddr)
     {
         if (family == AF_INET)
@@ -637,6 +642,7 @@ int if_act_on_route(bool operate, int proto, const char *ifname, addr_t *dstaddr
     if (mnl_socket_bind(nl, 0, MNL_SOCKET_AUTOPID) < 0)
     {
         ERRMSG(" mnl_socket_bind");
+        mnl_socket_close(nl);
         return -1;
     }
     portid = mnl_socket_get_portid(nl);
@@ -644,6 +650,7 @@ int if_act_on_route(bool operate, int proto, const char *ifname, addr_t *dstaddr
     if (mnl_socket_sendto(nl, nlh, nlh->nlmsg_len) < 0)
     {
         ERRMSG(" mnl_socket_sendto");
+        mnl_socket_close(nl);
         return -1;
     }
 
@@ -651,6 +658,7 @@ int if_act_on_route(bool operate, int proto, const char *ifname, addr_t *dstaddr
     if (ret < 0)
     {
         ERRMSG(" mnl_socket_recvfrom");
+        mnl_socket_close(nl);
         return -1;
     }
 
@@ -658,6 +666,7 @@ int if_act_on_route(bool operate, int proto, const char *ifname, addr_t *dstaddr
     if (ret < 0)
     {
         ERRMSG(" mnl_cb_run");
+        mnl_socket_close(nl);
         return -1;
     }
 
@@ -666,24 +675,24 @@ int if_act_on_route(bool operate, int proto, const char *ifname, addr_t *dstaddr
     return 0;
 }
 
-int if_set_default_route_v4(const char *ifname)
+int if_set_default_route_v4(const char *ifname, uint32_t mtu)
 {
-    return if_act_on_route(1, AF_INET, ifname, (addr_t *)&in6addr_any, 0, NULL);
+    return if_act_on_route(1, AF_INET, ifname, (addr_t *)&in6addr_any, 0, NULL, mtu);
 }
 
 int if_del_default_route_v4(const char *ifname)
 {
-    return if_act_on_route(0, AF_INET, ifname, (addr_t *)&in6addr_any, 0, NULL);
+    return if_act_on_route(0, AF_INET, ifname, (addr_t *)&in6addr_any, 0, NULL, 0);
 }
 
 int if_set_default_route_v6(const char *ifname)
 {
-    return if_act_on_route(1, AF_INET6, ifname, (addr_t *)&in6addr_any, 0, NULL);
+    return if_act_on_route(1, AF_INET6, ifname, (addr_t *)&in6addr_any, 0, NULL, 0);
 }
 
 int if_del_default_route_v6(const char *ifname)
 {
-    return if_act_on_route(0, AF_INET6, ifname, (addr_t *)&in6addr_any, 0, NULL);
+    return if_act_on_route(0, AF_INET6, ifname, (addr_t *)&in6addr_any, 0, NULL, 0);
 }
 
 /**
@@ -700,7 +709,7 @@ int if_set_route_gw_v4(const char *ifname, in_addr_t gwaddr)
     addr_t addr;
     memset(&addr, 0, sizeof(addr_t));
     addr.ip = gwaddr;
-    return if_act_on_route(1, AF_INET, ifname, (addr_t *)&in6addr_any, 0, &addr);
+    return if_act_on_route(1, AF_INET, ifname, (addr_t *)&in6addr_any, 0, &addr, 0);
 }
 
 int if_del_route_gw_v4(const char *ifname, in_addr_t gwaddr)
@@ -708,7 +717,7 @@ int if_del_route_gw_v4(const char *ifname, in_addr_t gwaddr)
     addr_t addr;
     memset(&addr, 0, sizeof(addr_t));
     addr.ip = gwaddr;
-    return if_act_on_route(0, AF_INET, ifname, (addr_t *)&in6addr_any, 0, &addr);
+    return if_act_on_route(0, AF_INET, ifname, (addr_t *)&in6addr_any, 0, &addr, 0);
 }
 
 int if_set_route_gw_v6(const char *ifname, uint8_t *gwaddr)
@@ -716,7 +725,7 @@ int if_set_route_gw_v6(const char *ifname, uint8_t *gwaddr)
     addr_t addr;
     memset(&addr, 0, sizeof(addr_t));
     memcpy(&addr.ip6, gwaddr, 16);
-    return if_act_on_route(1, AF_INET6, ifname, (addr_t *)&in6addr_any, 0, &addr);
+    return if_act_on_route(1, AF_INET6, ifname, (addr_t *)&in6addr_any, 0, &addr, 0);
 }
 
 int if_del_route_gw_v6(const char *ifname, uint8_t *gwaddr)
@@ -724,7 +733,7 @@ int if_del_route_gw_v6(const char *ifname, uint8_t *gwaddr)
     addr_t addr;
     memset(&addr, 0, sizeof(addr_t));
     memcpy(&addr.ip6, gwaddr, 16);
-    return if_act_on_route(0, AF_INET6, ifname, (addr_t *)&in6addr_any, 0, &addr);
+    return if_act_on_route(0, AF_INET6, ifname, (addr_t *)&in6addr_any, 0, &addr, 0);
 }
 
 static int is_valid_dns_str(const char *s)
@@ -788,7 +797,7 @@ int if_set_dns(const char *dns1, const char *dns2)
 }
 
 int if_set_network_v4(const char *ifname, in_addr_t ipaddr, uint32_t prefix,
-                      in_addr_t gwaddr, in_addr_t dns1, in_addr_t dns2)
+                      in_addr_t gwaddr, in_addr_t dns1, in_addr_t dns2, uint32_t route_mtu)
 {
     char dns1_buf[INET6_ADDRSTRLEN];
     char dns2_buf[INET6_ADDRSTRLEN];
@@ -799,7 +808,7 @@ int if_set_network_v4(const char *ifname, in_addr_t ipaddr, uint32_t prefix,
     if_link_up(ifname);
     sleep(2);
     if_set_addr_v4(ifname, ipaddr, prefix);
-    if_set_default_route_v4(ifname);
+    if_set_default_route_v4(ifname, route_mtu);
     if_set_dns(d1, d2);
     return 0;
 }

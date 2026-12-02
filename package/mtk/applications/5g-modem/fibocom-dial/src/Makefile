@@ -11,7 +11,7 @@ LD:=$(CROSS-COMPILE)ld
 
 SRC=QmiWwanCM.c  GobiNetCM.c main.c MPQMUX.c QMIThread.c util.c qmap_bridge_mode.c query_pcie_mode.c
 
-FB_DHCP=udhcpc.c
+FB_DHCP=udhcpc.c udhcpc_netlink.c
 
 FIBO_PROXY_SRC=fibo_qmimsg_server.c
 
@@ -25,7 +25,7 @@ release: clean
 	$(CC) $(CFLAGS) $(LDFLAGS) -Wall ${FIBO_PROXY_SRC} -o fibo_qmimsg_server -lpthread -ldl
 
 dhcp: clean
-	$(CC) $(CFLAGS) $(LDFLAGS) -Wall ${SRC} ${FB_DHCP} -o fibocom-dial -lpthread -ldl
+	$(CC) $(CFLAGS) $(LDFLAGS) -Wall -DFIBO_EXTERNAL_DHCP ${SRC} ${FB_DHCP} -o fibocom-dial -lpthread -ldl
 	$(CC) $(CFLAGS) $(LDFLAGS) -Wall multi-pdn-manager.c query_pcie_mode.c util.c -o multi-pdn-manager -lpthread -ldl
 	$(CC) $(CFLAGS) $(LDFLAGS) -Wall ${FIBO_PROXY_SRC} -o fibo_qmimsg_server -lpthread -ldl
 

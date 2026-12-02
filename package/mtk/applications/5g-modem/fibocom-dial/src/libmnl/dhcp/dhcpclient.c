@@ -114,7 +114,7 @@ static int dhcp_configure(const char *ifname, dhcp_info *info)
 {
     last_good_info = *info;
     return if_set_network_v4(ifname, info->ipaddr, info->prefixLength, info->gateway,
-                         info->dns1, info->dns2);
+                         info->dns1, info->dns2, 0);
 }
 
 static const char *dhcp_type_to_name(uint32_t type)
