@@ -104,7 +104,7 @@ struct channel_list_basic {
 #define MODE_EHT_ER_SU	13
 #define MODE_EHT_TB	14
 #define MODE_EHT_MU	15
-#define MODE_UNKNOWN 255
+#define MODE_UNKNOWN 12
 
 #define MODE_HE_SU_REMAPPING  5
 #define MODE_HE_EXTSU_REMAPPING  6
@@ -302,6 +302,7 @@ typedef enum _SEC_AKM_MODE {
 #define MTK_L1UTIL_PATH			"/usr/lib/lua/l1dat_parser.lua"
 
 void getRate(HTTRANSMIT_SETTING HTSetting, ULONG *fLastTxRxRate);
+void get_rate_eht(UINT8 mcs, UINT8 bw, UINT8 nss, UINT8 dcm, ULONG *last_tx_rate);
 void get_rate_he(UINT8 mcs, UINT8 bw, UINT8 nss, UINT8 dcm, ULONG *last_tx_rate);
 UINT32 cck_to_mcs(UINT32 mcs);
 

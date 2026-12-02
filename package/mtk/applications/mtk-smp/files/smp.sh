@@ -817,17 +817,15 @@ setup_model()
 
 get_virtual_irq()
 {
-	PHY_POS=`expr $NUM_OF_CPU + 3` #physical irq # position in /proc/interrups may vary with the number of CPU up
-	target_phy_irq=$1
-	cat /proc/interrupts | sed 's/:/ /g'| awk '$1 ~ /^[0-9]+$/' | while read line 
-	do
-		set -- $line
-		phy_irq=$(eval "echo \$$PHY_POS")
-		if [ $phy_irq == $target_phy_irq ]; then 
-			echo $1
-			return
-		fi
-	done
+	awk -v irq="$1" '
+		$1 ~ /^[0-9]+:$/ {
+			for (i = 2; i < NF; i++)
+				if ($i ~ /^GIC(v[23]|-[0-9]+)?$/ && $(i + 1) == irq) {
+					sub(/:$/, "", $1)
+					print $1
+					exit
+				}
+		}' /proc/interrupts
 }
 
 # Improve SW path peak throughput by disabling the GRO fraglist feature.

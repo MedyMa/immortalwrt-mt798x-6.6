@@ -50,27 +50,37 @@ function load_profile(path)
     return cfgs
 end
 
-function save_profile(cfgs, path)
-    if not cfgs then
-        return false
-    end
+-- Publish a complete DAT on the same filesystem, including when the configured
+-- profile is a symlink. A failed datconf commit only affects the private copy.
+local function publish_profile(path, original, fields)
+    local target = fs.realpath(path)
+    if not target then return false end
+    local temp = target .. ".mtwifi." .. nixio.getpid()
+    os.remove(temp)
+    local flags = nixio.open_flags("rdwr", "creat", "excl")
+    local file = nixio.open(temp, flags, "600")
+    if not file then return false end
 
-    if not fs.chmod(path, "600") then
-        nixio.syslog("err", "mtwifi-cfg: cannot set profile permissions on " .. path)
-        return false
+    local ok = file:writeall(original) == #original
+    if ok and fields then
+        local obj = datconf.openfile(temp)
+        if obj then
+            obj:merge(fields)
+            ok = obj:commit() == 0
+            obj:close()
+        else
+            ok = false
+        end
     end
-    local datobj = datconf.openfile(path)
-    if not datobj then return false end
-    datobj:merge(cfgs)
-    local result = datobj:commit()
-    datobj:close()
-    if result ~= 0 then
-        nixio.syslog("err", "mtwifi-cfg: cannot save profile " .. path)
-        return false
-    end
-
-    os.execute("sync")
-    return true
+    ok = ok and file:sync()
+    file:close()
+    local dir = ok and nixio.open(target:match("^(.*)/"), "r")
+    local renamed = dir and os.rename(temp, target)
+    ok = renamed and dir:sync()
+    if dir then dir:close() end
+    if not renamed then os.remove(temp) end
+    if not ok then nixio.syslog("err", "mtwifi-cfg: cannot publish profile " .. path) end
+    return ok, renamed
 end
 
 local function whnat_groups()
@@ -97,8 +107,7 @@ local function whnat_value(group)
 end
 
 -- The netifd wrapper and boot service serialize all writers with mtwifi.lock.
--- Stage every DAT edit before the first write. datconf can truncate on failure,
--- so keep the exact original bytes, including comments, for every touched file.
+-- Keep the original bytes for rollback if a later profile or WHNAT update fails.
 local function stage_profile(changes, path, fields)
     local entry = changes[path]
     if not entry then
@@ -118,15 +127,9 @@ local function restore_profiles(changes)
     local restored = true
     for path, entry in pairs(changes) do
         if entry.written then
-            local temporary = path .. ".mtwifi-restore"
-            local file = io.open(temporary, "wb")
-            local ok = file and fs.chmod(temporary, "600") and file:write(entry.original)
-            if file and not file:close() then ok = false end
-            if ok and os.rename(temporary, path) then
+            if publish_profile(path, entry.original) then
                 entry.written = false
             else
-                os.remove(temporary)
-                nixio.syslog("err", "mtwifi-cfg: cannot restore " .. path)
                 restored = false
             end
         end
@@ -136,8 +139,9 @@ end
 
 local function commit_profiles(changes)
     for path, entry in pairs(changes) do
-        entry.written = true
-        if not save_profile(entry.fields, path) then
+        local ok, renamed = publish_profile(path, entry.original, entry.fields)
+        entry.written = renamed
+        if not ok then
             restore_profiles(changes)
             return false
         end

@@ -1,0 +1,31 @@
+--- a/kvcutil/libkvcutil.c
++++ b/kvcutil/libkvcutil.c
+@@ -575,11 +575,11 @@
+ 
+ 	/* move file pinter to the beginning */
+ 	if (fseek(ctx->f, 0, SEEK_SET))
+-		return -ferror(ctx->f);
++		return -errno;
+ 
+ 	/* truncate all original data */
+ 	if (ftruncate(fd, 0))
+-		goto cleanup;
++		return -errno;
+ 
+ 	/* write items in 'og' - from original file */
+ 	ret = write_conf_items(ctx->f, ctx, &ctx->og);
+@@ -591,10 +591,10 @@
+ 
+ cleanup:
+ 	/* make sure data in cache be written in to storage device */
+-	fflush(ctx->f);
+-
+-	/* make sure data for updating configuration file during system poweroff */
+-	fsync(fd);
++	if (fflush(ctx->f) && !ret)
++		ret = -errno;
++	if (fsync(fd) && !ret)
++		ret = -errno;
+ 
+ 	return ret;
+ }

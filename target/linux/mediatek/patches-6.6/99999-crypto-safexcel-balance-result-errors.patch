@@ -1,0 +1,21 @@
+Subject: [PATCH] crypto: safexcel: reenable bottom halves on result errors
+
+--- a/drivers/crypto/inside-secure/safexcel.c
++++ b/drivers/crypto/inside-secure/safexcel.c
+@@ -1056,7 +1056,7 @@
+ 		if (ndesc < 0) {
+ 			dev_err(priv->dev, "failed to handle result (%d)\n",
+ 				ndesc);
+-			goto acknowledge;
++			break;
+ 		}
+ 
+ 		if (should_complete)
+@@ -1067,7 +1067,6 @@
+ 	}
+ 	local_bh_enable();
+ 
+-acknowledge:
+ 	if (i)
+ 		writel(EIP197_xDR_PROC_xD_PKT(i) |
+ 		       (tot_descs * priv->config.rd_offset),

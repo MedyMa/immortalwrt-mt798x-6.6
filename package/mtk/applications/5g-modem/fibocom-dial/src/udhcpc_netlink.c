@@ -112,9 +112,18 @@ void udhcpc_start(PROFILE_T *profile)
     {
         ifname = profile->qmapnet_adapter;
     }
-    if (profile->rawIP && profile->ipv4.Address && profile->ipv4.Mtu)
+    if (profile->rawIP)
     {
-        if_set_mtu(ifname, (profile->ipv4.Mtu));
+        uint32_t mtu = 0;
+
+        if (profile->ipv4.Address && profile->ipv4.Mtu >= 576 && profile->ipv4.Mtu <= 65535)
+            mtu = profile->ipv4.Mtu;
+        if (profile->ipv6.PrefixLengthIPAddr && profile->ipv6.Mtu >= 1280 && profile->ipv6.Mtu <= 65535) {
+            if (!mtu || profile->ipv6.Mtu < mtu)
+                mtu = profile->ipv6.Mtu;
+        }
+        if (mtu)
+            if_set_mtu(ifname, mtu);
     }
 
     if (strcmp(ifname, profile->usbnet_adapter))
@@ -155,7 +164,7 @@ void udhcpc_start(PROFILE_T *profile)
         dbg_time("The IPv4 Address in profile is NULL");
     }
 
-    if (profile->ipv6.Address && (profile->ipv6.PrefixLengthIPAddr != 0))
+    if (profile->ipv6.PrefixLengthIPAddr != 0)
     {
         //module do not support DHCPv6, only support 'Router Solicit'
         //and it seem if enable /proc/sys/net/ipv6/conf/all/forwarding, Kernel do not send RS
@@ -268,8 +277,17 @@ void udhcpc_start_pcie(PROFILE_T *profile) {
         snprintf(sub_intf_name, sizeof(sub_intf_name) - 1, "%s.%d", ifname, intf_id);
     }
 
-    if (profile->rawIP && profile->ipv4.Address && profile->ipv4.Mtu) {
-        fibo_set_mtu(ifname, (profile->ipv4.Mtu));
+    if (profile->rawIP) {
+        int mtu = 0;
+
+        if (profile->ipv4.Address && profile->ipv4.Mtu >= 576 && profile->ipv4.Mtu <= 65535)
+            mtu = (int)profile->ipv4.Mtu;
+        if (profile->ipv6.PrefixLengthIPAddr && profile->ipv6.Mtu >= 1280 && profile->ipv6.Mtu <= 65535) {
+            if (!mtu || (int)profile->ipv6.Mtu < mtu)
+                mtu = (int)profile->ipv6.Mtu;
+        }
+        if (mtu)
+            fibo_set_mtu(ifname, mtu);
     }
 
     fibo_system("echo 1 > /sys/module/fibo_mhi/parameters/macaddr_check");
@@ -414,7 +432,7 @@ void udhcpc_stop_pcie(PROFILE_T *profile) {
        int intf_id = profile->muxid - 0x81;
        snprintf(sub_intf_name, sizeof(sub_intf_name) - 1, "%s.%d", ifname, intf_id);
 
-       snprintf(shell_cmd, sizeof(shell_cmd) - 1, "ip link del link dev %s", sub_intf_name);
+       snprintf(shell_cmd, sizeof(shell_cmd) - 1, "ip link del dev %s", sub_intf_name);
        fibo_system(shell_cmd);
     }
 }

@@ -1556,7 +1556,8 @@ uint8_t MacTableDeleteEntry(struct _RTMP_ADAPTER *pAd, USHORT wcid, UCHAR *pAddr
 	struct _RTMP_ADAPTER *realpAd;
 #ifdef DOT11_EHT_BE
 	struct mld_entry_t *mld_entry = NULL;
-	uint16_t mld_sta_idx;
+	uint16_t mld_sta_idx = 0;
+	UCHAR link_addr[MAC_ADDR_LEN];
 #endif /* DOT11_EHT_BE */
 
 	if (!pAd)
@@ -1599,25 +1600,39 @@ uint8_t MacTableDeleteEntry(struct _RTMP_ADAPTER *pAd, USHORT wcid, UCHAR *pAddr
 	if (!IS_ENTRY_NONE(pEntry)) {
 		if (pEntry->mlo.mlo_en) {
 			if (pEntry->wdev && pEntry->wdev->wdev_type == WDEV_TYPE_AP) {
+				uint16_t mld_ret = NDIS_STATUS_FAILURE;
+				BOOLEAN has_mld = FALSE;
+				struct wifi_dev *link_wdev = pEntry->wdev;
+
+				/* The caller may have passed pEntry->Addr itself. */
+				COPY_MAC_ADDR(link_addr, pAddr);
+				pAddr = link_addr;
+
 				pEntry->mlo_join = FALSE;
 				mt_rcu_read_lock();
 				mld_entry = get_mld_entry_by_mac(pEntry->mlo.mld_addr);
-				if (mld_entry)
+				if (mld_entry) {
 					mld_sta_idx = mld_entry->mld_sta_idx;
-				else {
-					MTWF_DBG(pAd, DBG_CAT_MLME, CATMLME_WTBL, DBG_LVL_ERROR,
-						"mld_entry=NULL, fail\n");
-					mt_rcu_read_unlock();
-					return FALSE;
+					has_mld = TRUE;
+				} else {
+					MTWF_DBG(pAd, DBG_CAT_MLME, CATMLME_WTBL, DBG_LVL_WARN,
+						"mld_entry=NULL, fallback local delete wcid=%u\n", wcid);
 				}
 				mt_rcu_read_unlock();
-				/* Inform bss_mgr to delete all mld pEntries */
-				bss_mngr_mld_disconn_op(
-					pEntry->wdev,
-					mld_sta_idx,
-					MLD_DISC_OP_DEL_STA_N_ACT);
-
-				return TRUE;
+				if (has_mld) {
+					/* Inform bss_mgr to delete all mld pEntries */
+					mld_ret = bss_mngr_mld_disconn_op(
+						pEntry->wdev,
+						mld_sta_idx,
+						MLD_DISC_OP_DEL_STA_N_ACT);
+					if (IS_ENTRY_NONE(pEntry) || pEntry->wdev != link_wdev ||
+					    !MAC_ADDR_EQUAL(pEntry->Addr, pAddr))
+						return TRUE;
+					MTWF_DBG(pAd, DBG_CAT_MLME, CATMLME_WTBL, DBG_LVL_WARN,
+						"bss_mngr_mld_disconn_op(%u) incomplete (ret=%u, entry_type=%u), fallback local delete wcid=%u\n",
+						mld_sta_idx, mld_ret, pEntry->EntryType, wcid);
+				}
+				pEntry->mlo.mlo_en = 0;
 			} else if (pEntry->wdev && pEntry->wdev->wdev_type == WDEV_TYPE_STA) {
 				sta_mld_disconn_req(pEntry->wdev);
 				return TRUE;

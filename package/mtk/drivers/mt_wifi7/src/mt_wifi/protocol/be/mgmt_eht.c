@@ -2142,7 +2142,7 @@ static VOID peer_eht_txrx_mcs_nss(struct _MAC_TABLE_ENTRY *peer,
 			if (peer->cap.ch_bw.he_ch_width & (SUPP_160M_CW_IN_5G_6G_BAND|SUPP_160M_8080M_CW_IN_5G_6G_BAND))
 				peer_max_bw = BW_160;
 		}
-		if (WMODE_CAP_6G(wdev->PhyMode) && (peer_max_bw == BW_160) && (peer->cap.eht_phy_cap && EHT_320M_6G))
+		if (WMODE_CAP_6G(wdev->PhyMode) && (peer_max_bw == BW_160) && (peer->cap.eht_phy_cap & EHT_320M_6G))
 			peer_max_bw = BW_320;
 	}
 

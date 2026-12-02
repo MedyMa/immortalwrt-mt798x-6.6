@@ -1449,7 +1449,7 @@ UINT8 get_peer_max_bw_cap(struct wifi_dev *wdev, MAC_TABLE_ENTRY *pEntry)
 	if (WMODE_CAP_AX(wdev->PhyMode) && IS_HE_STA(pEntry->cap.modes)) {
 		peer_max_bw = he_bw_2_rf_bw(peer_max_bw_cap(pEntry->cap.ch_bw.he_ch_width));
 #ifdef DOT11_EHT_BE
-		if (WMODE_CAP_6G(wdev->PhyMode) && IS_EHT_STA(pEntry->cap.modes) && (peer_max_bw == BW_160) && (pEntry->cap.eht_phy_cap && EHT_320M_6G))
+		if (WMODE_CAP_6G(wdev->PhyMode) && IS_EHT_STA(pEntry->cap.modes) && (peer_max_bw == BW_160) && (pEntry->cap.eht_phy_cap & EHT_320M_6G))
 			peer_max_bw = BW_320;
 #endif
 	}
@@ -6335,7 +6335,7 @@ VOID RTMPCommSiteSurveyData(
 	UINT        Rssi_Quality = 0;
 	NDIS_802_11_NETWORK_TYPE    wireless_mode;
 	CHAR		Ssid[100] = {0};
-	RTMP_STRING SecurityStr[32] = {0};
+	RTMP_STRING SecurityStr[64] = {0};
 	INT ret;
 	UINT LeftBufSize;
 	//UCHAR max_bw;
@@ -6400,10 +6400,9 @@ VOID RTMPCommSiteSurveyData(
 		return;
 	}
 	/*Security*/
-	RTMPZeroMemory(SecurityStr, 32);
-	LeftBufSize = MsgLen - strlen(msg);
-	ret = snprintf(SecurityStr, LeftBufSize, "%s/%s", GetAuthModeStr(pBss->AKMMap), GetEncryModeStr(pBss->PairwiseCipher));
-	if (os_snprintf_error(LeftBufSize, ret)) {
+	RTMPZeroMemory(SecurityStr, sizeof(SecurityStr));
+	ret = snprintf(SecurityStr, sizeof(SecurityStr), "%s/%s", GetAuthModeStr(pBss->AKMMap), GetEncryModeStr(pBss->PairwiseCipher));
+	if (os_snprintf_error(sizeof(SecurityStr), ret)) {
 		MTWF_DBG(NULL, DBG_CAT_CHN, CATCHN_SCAN, DBG_LVL_ERROR,
 					"Snprintf failed!\n");
 		return;
@@ -7119,6 +7118,7 @@ VOID RTMPIoctlGetSiteSurvey(
 	UINT32		bss_start_idx;
 	BSS_ENTRY *pBss;
 	UINT32 TotalLen, BufLen = IW_SCAN_MAX_DATA;
+	UINT32 row_start;
 	POS_COOKIE pObj = (POS_COOKIE)pAdapter->OS_Cookie;
 	UINT32 IfIdx = pObj->ioctl_if;
 	struct wifi_dev *wdev = get_wdev_by_ioctl_idx_and_iftype(pAdapter, pObj->ioctl_if, pObj->ioctl_if_type);
@@ -7307,6 +7307,7 @@ VOID RTMPIoctlGetSiteSurvey(
 
 		if ((strlen(msg) + max_len) >= BufLen)
 			break;
+		row_start = strlen(msg);
 
 		/*No*/
 		LeftBufSize = TotalLen - strlen(msg);
@@ -7457,6 +7458,10 @@ VOID RTMPIoctlGetSiteSurvey(
 
 #endif /* DOT11R_FT_SUPPORT */
 #endif /* CONFIG_STA_SUPPORT */
+		if (strlen(msg) >= BufLen) {
+			msg[row_start] = '\0';
+			break;
+		}
 	}
 
 #ifdef CONFIG_STA_SUPPORT
@@ -7555,34 +7560,94 @@ USHORT RTMPGetLastTxRate(PRTMP_ADAPTER pAd, MAC_TABLE_ENTRY *pEntry)
 	return lastTxRate.word;
 }
 
+#define MODE_RATE_UNKNOWN_FIX 12
+
+static BOOLEAN mtk_rate_mode_valid(UINT8 mode)
+{
+	return (mode <= MODE_HE_MU) ||
+		(mode >= MODE_EHT_ER_SU && mode <= MODE_EHT_MU);
+}
+
+static BOOLEAN mtk_rate_map_bw_for_wdev(struct wifi_dev *wdev, UINT8 raw_bw, UINT8 *out_bw)
+{
+	UINT8 mapped_bw;
+	UINT8 ch_band;
+
+	if (!out_bw)
+		return FALSE;
+
+	if (raw_bw <= 3)
+		mapped_bw = raw_bw;
+	else if (raw_bw == 4)
+		mapped_bw = BW_320;
+	else
+		return FALSE;
+
+	if (wdev) {
+		ch_band = wlan_config_get_ch_band(wdev);
+		if (ch_band == CMD_CH_BAND_24G && mapped_bw > BW_40)
+			return FALSE;
+		if (ch_band == CMD_CH_BAND_5G && mapped_bw == BW_320)
+			return FALSE;
+	}
+
+	*out_bw = mapped_bw;
+	return TRUE;
+}
+
 UINT32 RTMPGetLastTxRate_FIX(PRTMP_ADAPTER pAd, MAC_TABLE_ENTRY *pEntry)
 {
 	union _HTTRANSMIT_SETTING_FIX lastTxRate;
 #ifdef RACTRL_FW_OFFLOAD_SUPPORT
 	EXT_EVENT_TX_STATISTIC_RESULT_T rTxStatResult;
+	UINT8 raw_mode;
+	UINT8 raw_bw;
+	UINT8 raw_mcs;
+	UINT8 raw_nss;
+	UINT8 mapped_bw;
 #endif
 	os_zero_mem(&lastTxRate, sizeof(union _HTTRANSMIT_SETTING_FIX));
+	lastTxRate.field.MODE = MODE_RATE_UNKNOWN_FIX;
+
+	if (!pEntry || !pEntry->wdev)
+		return lastTxRate.word;
 
 #ifdef RACTRL_FW_OFFLOAD_SUPPORT
 	os_zero_mem(&rTxStatResult, sizeof(EXT_EVENT_TX_STATISTIC_RESULT_T));
-	MtCmdGetTxStatistic(pAd, GET_TX_STAT_ENTRY_TX_RATE, 0/*Don't Care*/, pEntry->wcid, &rTxStatResult);
-	lastTxRate.field.MODE = rTxStatResult.rEntryTxRate.MODE;
+	rTxStatResult.rEntryTxRate.MODE = MODE_RATE_UNKNOWN_FIX;
+	if (MtCmdGetTxStatistic(pAd, GET_TX_STAT_ENTRY_TX_RATE, 0, pEntry->wcid,
+				&rTxStatResult) != NDIS_STATUS_SUCCESS)
+		return lastTxRate.word;
+	raw_mode = rTxStatResult.rEntryTxRate.MODE;
+	raw_bw = rTxStatResult.rEntryTxRate.BW;
+	raw_mcs = rTxStatResult.rEntryTxRate.MCS;
+	raw_nss = rTxStatResult.rEntryTxRate.VhtNss;
+	if (!mtk_rate_mode_valid(raw_mode) ||
+	    !mtk_rate_map_bw_for_wdev(pEntry->wdev, raw_bw, &mapped_bw))
+		return lastTxRate.word;
+	if (raw_mode == MODE_CCK && raw_mcs == 0 && raw_bw == 0 && raw_nss == 0 &&
+	    pEntry->TxPackets.QuadPart == 0)
+		return lastTxRate.word;
+	if (raw_mode >= MODE_VHT) {
+		if (raw_nss == 0)
+			return lastTxRate.word;
+		if (raw_nss > 4)
+			raw_nss = 4;
+		lastTxRate.field.MCS = (((raw_nss - 1) & 0x3) << 4) | (raw_mcs & 0x0F);
+	} else if (raw_mode == MODE_OFDM) {
+		lastTxRate.field.MCS = getLegacyOFDMMCSIndex(raw_mcs & 0x0F) & 0x3F;
+	} else {
+		lastTxRate.field.MCS = raw_mcs & 0x3F;
+	}
+	lastTxRate.field.MODE = raw_mode;
 	/* bw from txrx info should be transfer to oid*/
-	lastTxRate.field.BW = (rTxStatResult.rEntryTxRate.BW < 4) ? rTxStatResult.rEntryTxRate.BW : BW_320;
+	lastTxRate.field.BW = mapped_bw;
 	lastTxRate.field.ldpc = rTxStatResult.rEntryTxRate.ldpc ? 1 : 0;
-	if (lastTxRate.field.MODE >= MODE_HE)
+	if (raw_mode >= MODE_HE)
 		lastTxRate.field.ShortGI = rTxStatResult.rEntryTxRate.ShortGI;
 	else
 		lastTxRate.field.ShortGI = (rTxStatResult.rEntryTxRate.ShortGI == 1) ? 1 : 0;
-	lastTxRate.field.STBC = rTxStatResult.rEntryTxRate.STBC;
-
-	if (lastTxRate.field.MODE >= MODE_VHT)
-		lastTxRate.field.MCS = (((rTxStatResult.rEntryTxRate.VhtNss - 1) & 0x3) << 4) + rTxStatResult.rEntryTxRate.MCS;
-	else if (lastTxRate.field.MODE == MODE_OFDM)
-		lastTxRate.field.MCS = getLegacyOFDMMCSIndex(rTxStatResult.rEntryTxRate.MCS) & 0x0000003F;
-	else
-		lastTxRate.field.MCS = rTxStatResult.rEntryTxRate.MCS;
-
+	lastTxRate.field.STBC = rTxStatResult.rEntryTxRate.STBC ? 1 : 0;
 #else
 	lastTxRate.word = pEntry->HTPhyMode.word;
 #endif /* RACTRL_FW_OFFLOAD_SUPPORT */
@@ -7592,56 +7657,92 @@ UINT32 RTMPGetLastTxRate_FIX(PRTMP_ADAPTER pAd, MAC_TABLE_ENTRY *pEntry)
 UINT32 RTMPGetLastRxRate(PRTMP_ADAPTER pAd, MAC_TABLE_ENTRY *pEntry)
 {
 	union _HTTRANSMIT_SETTING_FIX lastRxRate;
-	UCHAR ucBand = HcGetBandByWdev(pEntry->wdev);
+	UCHAR ucBand;
 #ifdef RACTRL_FW_OFFLOAD_SUPPORT
 	EXT_EVENT_PHY_STATE_RX_RATE rRxStatResult;
+	UINT8 raw_mode;
+	UINT8 raw_bw;
+	UINT8 raw_mcs;
+	UINT8 raw_nsts;
+	UINT8 mapped_bw;
 #endif
 	os_zero_mem(&lastRxRate, sizeof(union _HTTRANSMIT_SETTING_FIX));
- 
+	lastRxRate.field.MODE = MODE_RATE_UNKNOWN_FIX;
+
+	if (!pEntry || !pEntry->wdev)
+		return lastRxRate.word;
+
+	ucBand = HcGetBandByWdev(pEntry->wdev);
+
 #ifdef RACTRL_FW_OFFLOAD_SUPPORT
 	os_zero_mem(&rRxStatResult, sizeof(EXT_EVENT_PHY_STATE_RX_RATE));
-	MtCmdPhyGetRxRate(pAd, CMD_PHY_STATE_CONTENTION_RX_PHYRATE, ucBand, pEntry->wcid, (UINT32 *)&rRxStatResult);
-	lastRxRate.field.MODE = rRxStatResult.u1RxMode;
+	rRxStatResult.u1RxMode = MODE_RATE_UNKNOWN_FIX;
+	if (MtCmdPhyGetRxRate(pAd, CMD_PHY_STATE_CONTENTION_RX_PHYRATE, ucBand,
+			      pEntry->wcid, (UINT32 *)&rRxStatResult) != NDIS_STATUS_SUCCESS)
+		return lastRxRate.word;
+	raw_mode = rRxStatResult.u1RxMode;
+	raw_bw = rRxStatResult.u1BW;
+	raw_mcs = rRxStatResult.u1RxRate;
+	raw_nsts = rRxStatResult.u1RxNsts;
+	if (!mtk_rate_mode_valid(raw_mode) ||
+	    !mtk_rate_map_bw_for_wdev(pEntry->wdev, raw_bw, &mapped_bw))
+		return lastRxRate.word;
+	if (raw_mode == MODE_CCK && raw_mcs == 0 && raw_bw == 0 &&
+	    pEntry->RxPackets.QuadPart == 0)
+		return lastRxRate.word;
+	lastRxRate.field.MODE = raw_mode;
 	/* bw from txrx info should be transfer to oid*/
-	lastRxRate.field.BW = (rRxStatResult.u1BW < 4) ? rRxStatResult.u1BW : BW_320;
-	lastRxRate.field.ldpc = rRxStatResult.u1Coding;
-	if (lastRxRate.field.MODE >= MODE_HE)
+	lastRxRate.field.BW = mapped_bw;
+	lastRxRate.field.ldpc = rRxStatResult.u1Coding ? 1 : 0;
+	if (raw_mode >= MODE_HE)
 		lastRxRate.field.ShortGI = rRxStatResult.u1Gi;
 	else
 		lastRxRate.field.ShortGI = (rRxStatResult.u1Gi == 1) ? 1 : 0;
-	lastRxRate.field.STBC = rRxStatResult.u1Stbc;
-
-	if (rRxStatResult.u1RxMode == MODE_UNKNOWN)
-		lastRxRate.field.MCS = rRxStatResult.u1RxRate;
-	else if (lastRxRate.field.MODE >= MODE_VHT)
-		lastRxRate.field.MCS = ((rRxStatResult.u1RxNsts & 0x3) << 4) + rRxStatResult.u1RxRate;
-	else if (lastRxRate.field.MODE == MODE_OFDM)
-		lastRxRate.field.MCS = getLegacyOFDMMCSIndex(rRxStatResult.u1RxRate & 0xF);
+	lastRxRate.field.STBC = rRxStatResult.u1Stbc ? 1 : 0;
+	if (raw_mode >= MODE_VHT)
+		lastRxRate.field.MCS = ((raw_nsts & 0x3) << 4) | (raw_mcs & 0x0F);
+	else if (raw_mode == MODE_OFDM)
+		lastRxRate.field.MCS = getLegacyOFDMMCSIndex(raw_mcs & 0x0F) & 0x3F;
 	else
-		lastRxRate.field.MCS = rRxStatResult.u1RxRate;
+		lastRxRate.field.MCS = raw_mcs & 0x3F;
 #else
 	lastRxRate.word = pEntry->LastRxRate;
 #endif /* RACTRL_FW_OFFLOAD_SUPPORT */
 	return lastRxRate.word;
 }
 
-VOID RTMPIoctlGetMacTableStaInfo(
+static INT RTMPValidateMacTableStaInfoRequest(RTMP_IOCTL_INPUT_STRUCT *wrq)
+{
+	if (!wrq || !wrq->u.data.pointer)
+		return RTMP_IO_EFAULT;
+	if (wrq->u.data.length < sizeof(RT_802_11_MAC_TABLE_FIX))
+		return RTMP_IO_E2BIG;
+	return NDIS_STATUS_SUCCESS;
+}
+
+INT RTMPIoctlGetMacTableStaInfo(
 	IN PRTMP_ADAPTER pAd,
 	IN RTMP_IOCTL_INPUT_STRUCT *wrq)
 {
-	UINT8 u1Snr = 0;
+	UINT8 u1Snr[4] = {0};
 	INT i, rssi_len;
+	INT status;
 	BOOLEAN need_send = FALSE;
 	RT_802_11_MAC_TABLE_FIX *pMacTab = NULL;
 	PRT_802_11_MAC_ENTRY_FIX pDst;
 	PMAC_TABLE_ENTRY pEntry;
 	CHAR rssi[4] = {-127, -127, -127, -127};
+
+	status = RTMPValidateMacTableStaInfoRequest(wrq);
+	if (status != NDIS_STATUS_SUCCESS)
+		return status;
+
 	/* allocate memory */
 	os_alloc_mem(NULL, (UCHAR **)&pMacTab, sizeof(RT_802_11_MAC_TABLE_FIX)); 
 
 	if (pMacTab == NULL) {
 		MTWF_DBG(pAd, DBG_CAT_CFG, CATCFG_DBGLOG, DBG_LVL_ERROR, "Allocate memory fail!!!\n");
-		return;
+		return RTMP_IO_ENOMEM;
 	}
 
 	NdisZeroMemory(pMacTab, sizeof(RT_802_11_MAC_TABLE_FIX));
@@ -7654,6 +7755,7 @@ VOID RTMPIoctlGetMacTableStaInfo(
 		//pEntry = &(pAd->MacTab->Content[i]);
 		pEntry = entry_get(pAd, i);
 
+		need_send = FALSE;
 		if (pEntry->wdev != NULL && pEntry->wdev->if_dev != NULL) {
 			/* As per new GUI design ifname with index as ra0/ra1/rai0/rai1/... (may not work with older GUI)*/
 			if (!strcmp(wrq->ifr_ifrn.ifrn_name, pEntry->wdev->if_dev->name))
@@ -7665,6 +7767,8 @@ VOID RTMPIoctlGetMacTableStaInfo(
 		if (((IS_ENTRY_CLIENT(pEntry) || IS_ENTRY_PEER_AP(pEntry) || IS_ENTRY_REPEATER(pEntry))
 			&& (pEntry->Sst == SST_ASSOC) && (need_send == TRUE)) ||
 			(IS_ENTRY_WDS(pEntry) && (need_send == TRUE))) {
+			if (pMacTab->Num >= ARRAY_SIZE(pMacTab->Entry))
+				break;
 			pDst = &pMacTab->Entry[pMacTab->Num];
 			pDst->ApIdx = pEntry->func_tb_idx;
 			COPY_MAC_ADDR(pDst->Addr, &pEntry->Addr);
@@ -7680,8 +7784,9 @@ VOID RTMPIoctlGetMacTableStaInfo(
 			pDst->AvgRssi2 = rssi[2];
 			pDst->AvgRssi3 = rssi[3];
 			/* Fill in SNR per entry*/
-			UniCmdPerStaGetSNR(pAd, pEntry->wcid, &u1Snr);
-			pDst->AvgSnr = u1Snr;
+			NdisZeroMemory(u1Snr, sizeof(u1Snr));
+			UniCmdPerStaGetSNR(pAd, pEntry->wcid, u1Snr);
+			pDst->AvgSnr = u1Snr[0];
 			/* the connected time per entry*/
 			pDst->ConnectedTime = pEntry->StaConnectTime;
 			pDst->TxRate.word = RTMPGetLastTxRate_FIX(pAd, pEntry);
@@ -7702,10 +7807,14 @@ VOID RTMPIoctlGetMacTableStaInfo(
 
 	wrq->u.data.length = sizeof(RT_802_11_MAC_TABLE_FIX);
 
-	if (copy_to_user(wrq->u.data.pointer, pMacTab, wrq->u.data.length))
+	if (copy_to_user(wrq->u.data.pointer, pMacTab, wrq->u.data.length)) {
 		MTWF_DBG(pAd, DBG_CAT_CFG, CATCFG_DBGLOG, DBG_LVL_INFO, "copy_to_user() fail\n");
+		os_free_mem(pMacTab);
+		return RTMP_IO_EFAULT;
+	}
 
 	os_free_mem(pMacTab);
+	return NDIS_STATUS_SUCCESS;
 }
 
 INT Set_DynamicAGG_Proc(RTMP_ADAPTER *pAd, RTMP_STRING *arg)

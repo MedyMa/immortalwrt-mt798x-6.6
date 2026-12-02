@@ -2,7 +2,7 @@ ifneq ($(CROSS_COMPILE),)
 CROSS-COMPILE:=$(CROSS_COMPILE)
 endif
 
-CFLAGS += -DGHT_FEATURE_PCIE_AUTO
+override CFLAGS += -DGHT_FEATURE_PCIE_AUTO
 
 ifeq ($(CC),cc)
 CC:=$(CROSS-COMPILE)gcc
@@ -20,22 +20,22 @@ FB_NDHCP=udhcpc_netlink.c
 FB_NDHCP+=${LIBMNL}
 
 release: clean
-	$(CC) $(CFLAGS) -Wall -s ${SRC} ${FB_NDHCP} -o fibocom-dial -lpthread -ldl
-	$(CC) -Wall -s  multi-pdn-manager.c  query_pcie_mode.c util.c -o multi-pdn-manager -lpthread -ldl
-	$(CC) -Wall -s ${FIBO_PROXY_SRC} -o fibo_qmimsg_server -lpthread -ldl
+	$(CC) $(CFLAGS) $(LDFLAGS) -Wall ${SRC} ${FB_NDHCP} -o fibocom-dial -lpthread -ldl
+	$(CC) $(CFLAGS) $(LDFLAGS) -Wall multi-pdn-manager.c query_pcie_mode.c util.c -o multi-pdn-manager -lpthread -ldl
+	$(CC) $(CFLAGS) $(LDFLAGS) -Wall ${FIBO_PROXY_SRC} -o fibo_qmimsg_server -lpthread -ldl
 
 dhcp: clean
-	$(CC) $(CFLAGS) -Wall -s ${SRC} ${FB_DHCP} -o fibocom-dial -lpthread -ldl
-	$(CC) -Wall -s  multi-pdn-manager.c  query_pcie_mode.c util.c -o multi-pdn-manager -lpthread -ldl
-	$(CC) -Wall -s ${FIBO_PROXY_SRC} -o fibo_qmimsg_server -lpthread -ldl
+	$(CC) $(CFLAGS) $(LDFLAGS) -Wall ${SRC} ${FB_DHCP} -o fibocom-dial -lpthread -ldl
+	$(CC) $(CFLAGS) $(LDFLAGS) -Wall multi-pdn-manager.c query_pcie_mode.c util.c -o multi-pdn-manager -lpthread -ldl
+	$(CC) $(CFLAGS) $(LDFLAGS) -Wall ${FIBO_PROXY_SRC} -o fibo_qmimsg_server -lpthread -ldl
 
 ndhcp: clean
-	$(CC) $(CFLAGS) -Wall -s ${SRC} ${FB_NDHCP} -o fibocom-dial -lpthread -ldl
-	$(CC) -Wall -s  multi-pdn-manager.c   query_pcie_mode.cutil.c -o multi-pdn-manager -lpthread -ldl
-	$(CC) -Wall -s ${FIBO_PROXY_SRC} -o fibo_qmimsg_server -lpthread -ldl
+	$(CC) $(CFLAGS) $(LDFLAGS) -Wall ${SRC} ${FB_NDHCP} -o fibocom-dial -lpthread -ldl
+	$(CC) $(CFLAGS) $(LDFLAGS) -Wall multi-pdn-manager.c query_pcie_mode.c util.c -o multi-pdn-manager -lpthread -ldl
+	$(CC) $(CFLAGS) $(LDFLAGS) -Wall ${FIBO_PROXY_SRC} -o fibo_qmimsg_server -lpthread -ldl
 
 qmi-proxy:
-	$(CC) -Wall -s fibo-qmi-proxy.c  -o fibo-qmi-proxy -lpthread -ldl
+	$(CC) $(CFLAGS) $(LDFLAGS) -Wall fibo-qmi-proxy.c -o fibo-qmi-proxy -lpthread -ldl
 
 clean:
 	rm -rf  fibocom-dial *~ multi-pdn-manager fibo_qmimsg_server

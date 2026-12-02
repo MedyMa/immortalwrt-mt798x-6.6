@@ -55,7 +55,7 @@ INT RTMPIoctlRXStatistics(
 	IN RTMP_ADAPTER * pAd,
 	IN RTMP_IOCTL_INPUT_STRUCT * wrq);
 
-VOID RTMPIoctlGetMacTableStaInfo(
+INT RTMPIoctlGetMacTableStaInfo(
         IN PRTMP_ADAPTER pAd,
 	IN RTMP_IOCTL_INPUT_STRUCT * wrq);
 

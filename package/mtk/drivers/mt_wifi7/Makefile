@@ -7,7 +7,7 @@ include $(TOPDIR)/rules.mk
 include $(INCLUDE_DIR)/kernel.mk
 
 PKG_NAME:=mt_wifi7
-PKG_RELEASE:=12
+PKG_RELEASE:=13
 P4REV:=
 PKG_VERSION:=TEST
 PKG_SOURCE_URL:=
@@ -481,9 +481,6 @@ ifeq ($(CONFIG_MTK_WIFI7_CHIP_BLACKHAWK),y)
 endif
 	$(INSTALL_DIR) $(1)/etc/init.d
 	$(INSTALL_BIN) ./files/wifi_e2p.init $(1)/etc/init.d/wifi_e2p
-ifeq ($(CONFIG_MTK_WIFI7_SEL_DUAL_BAND_SUPPORT),y)
-	$(INSTALL_BIN) ./files/wifi_e2p_sdb.init $(1)/etc/init.d/wifi_e2p
-endif
 	$(INSTALL_BIN) ./files/wifi_testmode.init $(1)/etc/init.d/wifi_testmode
 	$(INSTALL_BIN) ./files/wifi_fw_path.init $(1)/etc/init.d/wifi_fw_path
 	$(INSTALL_BIN) ./files/wifi_msp.init $(1)/etc/init.d/wifi_msp

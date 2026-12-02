@@ -90,15 +90,17 @@ mtwifi_vif_sta_set_data() {
 }
 
 drv_mtwifi_setup() {
-	local dev="$1" main_ifname wait_file
-
-	json_add_string device "$dev"
-
-	if ! lock "$LOCK_FILE"; then
+	if ! flock -x 9; then
 		wireless_setup_failed "MTWIFI_LOCK_FAILED"
 		return 1
 	fi
+	mtwifi_setup_locked "$@" 9>&-
+} 9>>"$LOCK_FILE"
 
+mtwifi_setup_locked() {
+	local dev="$1" main_ifname wait_file
+
+	json_add_string device "$dev"
 	main_ifname="$(l1util get "$dev" main_ifname)"
 	case "$(l1util get "$dev" INDEX):$main_ifname" in
 		MT7990:ra0|MT7990:rai0|MT7990:rax0)
@@ -108,7 +110,6 @@ drv_mtwifi_setup() {
 				# The add event may have arrived while publishing the waiter.
 				if [ ! -d "/sys/class/net/$main_ifname" ]; then
 					wireless_setup_failed "MTWIFI_WAITING_FOR_NETDEVICE"
-					lock -u "$LOCK_FILE"
 					return 1
 				fi
 			fi
@@ -129,7 +130,6 @@ drv_mtwifi_setup() {
 
 	if ! json_dump | /sbin/mtwifi_cfg setup; then
 		wireless_setup_failed "MTWIFI_CFG_SETUP_FAILED"
-		lock -u "$LOCK_FILE"
 		return 1
 	fi
 
@@ -144,16 +144,17 @@ drv_mtwifi_setup() {
 	if [ "$MTWIFI_NOTIFY_FAILED" = 1 ] || ! mtwifi_notify _wireless_set_up; then
 		/sbin/mtwifi_cfg down "$dev"
 		wireless_setup_failed "MTWIFI_NETIFD_NOTIFY_FAILED"
-		lock -u "$LOCK_FILE"
 		return 1
 	fi
-	lock -u "$LOCK_FILE"
 }
 
 drv_mtwifi_teardown() {
-	local dev="$1"
+	flock -x 9 || return 1
+	mtwifi_teardown_locked "$@" 9>&-
+} 9>>"$LOCK_FILE"
 
-	lock "$LOCK_FILE" || return 1
+mtwifi_teardown_locked() {
+	local dev="$1"
 
 	logger -t "netifd-mtwifi" "down: $dev"
 
@@ -162,7 +163,6 @@ drv_mtwifi_teardown() {
 	# A disabled primary radio can still change the chip's WHNAT setting.
 	/sbin/mtwifi_cfg whnat || logger -t netifd-mtwifi "WHNAT update failed"
 
-	lock -u "$LOCK_FILE"
 	return "$result"
 }
 

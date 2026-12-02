@@ -8368,6 +8368,28 @@ INT RTMPAPQueryInformation(
 		return -EFAULT;
 	}
 
+	/* Validate this OID before the shared MBSS setup below. */
+	if (cmd == OID_802_11_SECURITY_TYPE) {
+		switch (pObj->ioctl_if_type) {
+		case INT_APCLI:
+			if (ifIndex >= MAX_APCLI_NUM)
+				return -EINVAL;
+			break;
+		case INT_MAIN:
+			if ((ifIndex != MAIN_MBSSID) || !VALID_MBSS(pAd, ifIndex) ||
+				(ifIndex >= pAd->ApCfg.BssidNum) || (ifIndex >= MAX_BEACON_NUM))
+				return -EINVAL;
+			break;
+		case INT_MBSSID:
+			if (!VALID_MBSS(pAd, ifIndex) ||
+				(ifIndex >= pAd->ApCfg.BssidNum) || (ifIndex >= MAX_BEACON_NUM))
+				return -EINVAL;
+			break;
+		default:
+			return -EOPNOTSUPP;
+		}
+	}
+
 	if ((pObj->ioctl_if_type == INT_MBSSID) || (pObj->ioctl_if_type == INT_MAIN)) {
 		if ((ifIndex >= pAd->ApCfg.BssidNum) || (ifIndex >= MAX_BEACON_NUM))
 			return -EFAULT;
@@ -10136,18 +10158,8 @@ INT RTMPAPQueryInformation(
 		PUCHAR pType;
 		struct security_type_new *SecurityType;
 
-		if (!VALID_MBSS(pAd, ifIndex)) {
-			MTWF_DBG(pAd, DBG_CAT_CFG, CATCFG_DBGLOG, DBG_LVL_ERROR, "error index\n");
-			Status = -EINVAL;
-			return FALSE;
-		}
 		MTWF_DBG(pAd, DBG_CAT_CFG, CATCFG_DBGLOG, DBG_LVL_INFO,
 				 "Query:OID_802_11_SECURITY_TYPE\n");
-		if (pObj->ioctl_if_type == INT_APCLI && ifIndex >= MAX_APCLI_NUM) 
-		{	
-			MTWF_DBG(pAd, DBG_CAT_ALL, DBG_SUBCAT_ALL, DBG_LVL_ERROR, "error station index\n");
-			return FALSE;
-		}
 		os_alloc_mem(NULL, &pType, sizeof(*SecurityType));
 		if (pType == NULL) {
 			MTWF_DBG(pAd, DBG_CAT_CFG, CATCFG_DBGLOG, DBG_LVL_ERROR,
@@ -10156,19 +10168,46 @@ INT RTMPAPQueryInformation(
 		} else {
 			SecurityType = (struct security_type_new *)pType;
 			if (pObj->ioctl_if_type == INT_APCLI) {
-				pApCliEntry = &pAd->StaCfg[ifIndex];
-				SecurityType->ifindex = ifIndex;
-				SecurityType->auth_mode = pApCliEntry->wdev.SecConfig.AKMMap;
-				SecurityType->encryp_type = pApCliEntry->wdev.SecConfig.PairwiseCipher;
+				/* Keep the bound next to the StaCfg access. */
+				if (ifIndex < 0 || ifIndex >= MAX_APCLI_NUM) {
+					Status = -EINVAL;
+				} else {
+					pApCliEntry = &pAd->StaCfg[ifIndex];
+					SecurityType->ifindex = ifIndex;
+					SecurityType->auth_mode = pApCliEntry->wdev.SecConfig.AKMMap;
+					SecurityType->encryp_type = pApCliEntry->wdev.SecConfig.PairwiseCipher;
+				}
+			} else if (pObj->ioctl_if_type == INT_MAIN) {
+				/* MAIN uses the primary MBSSID slot; recheck at the access. */
+				if (ifIndex < 0 || ifIndex != MAIN_MBSSID || !VALID_MBSS(pAd, ifIndex) ||
+					ifIndex >= pAd->ApCfg.BssidNum || ifIndex >= MAX_BEACON_NUM) {
+					Status = -EINVAL;
+				} else {
+					pMbss = &pAd->ApCfg.MBSSID[ifIndex];
+					SecurityType->ifindex = ifIndex;
+					SecurityType->auth_mode = pMbss->wdev.SecConfig.AKMMap;
+					SecurityType->encryp_type = pMbss->wdev.SecConfig.PairwiseCipher;
+				}
+			} else if (pObj->ioctl_if_type == INT_MBSSID) {
+				/* MBSSID has its own bounds immediately before the array access. */
+				if (ifIndex < 0 || !VALID_MBSS(pAd, ifIndex) ||
+					ifIndex >= pAd->ApCfg.BssidNum || ifIndex >= MAX_BEACON_NUM) {
+					Status = -EINVAL;
+				} else {
+					pMbss = &pAd->ApCfg.MBSSID[ifIndex];
+					SecurityType->ifindex = ifIndex;
+					SecurityType->auth_mode = pMbss->wdev.SecConfig.AKMMap;
+					SecurityType->encryp_type = pMbss->wdev.SecConfig.PairwiseCipher;
+				}
+			} else {
+				/* Keep the output contract closed if a new type is added. */
+				Status = -EOPNOTSUPP;
+			}
+
+			if (Status == NDIS_STATUS_SUCCESS) {
 				wrq->u.data.length = sizeof(*SecurityType);
-				Status = copy_to_user(wrq->u.data.pointer, pType, sizeof(*SecurityType));
-		} else if(pObj->ioctl_if_type == INT_MAIN || pObj->ioctl_if_type == INT_MBSSID) {
-			pMbss = &pAd->ApCfg.MBSSID[ifIndex];
-			SecurityType->ifindex = ifIndex;
-			SecurityType->auth_mode = pMbss->wdev.SecConfig.AKMMap;
-			SecurityType->encryp_type = pMbss->wdev.SecConfig.PairwiseCipher;
-			wrq->u.data.length = sizeof(*SecurityType);
-			Status = copy_to_user(wrq->u.data.pointer, pType, sizeof(*SecurityType));
+				if (copy_to_user(wrq->u.data.pointer, pType, sizeof(*SecurityType)))
+					Status = -EFAULT;
 			}
 			os_free_mem(pType);
 		}
@@ -11125,11 +11164,7 @@ INT RTMPAPQueryInformation(
 			MTWF_DBG(pAd, DBG_CAT_CFG, CATCFG_DBGLOG, DBG_LVL_INFO,
 				"OID_GET_WIRELESS_BAND, intf %s wireless_band=%d\n", wdev->if_dev->name, wireless_band);
 		} else {
-			wireless_band = wlan_config_get_ch_band(wdev);
-			wrq->u.data.length = sizeof(wireless_band);
-			Status = copy_to_user(wrq->u.data.pointer, &wireless_band, wrq->u.data.length);
-			MTWF_DBG(pAd, DBG_CAT_CFG, CATCFG_DBGLOG, DBG_LVL_INFO,
-				"OID_GET_WIRELESS_BAND, intf %s wireless_band=%d\n", wdev->if_dev->name, wireless_band);
+			Status = -EINVAL;
 		}
 		break;
 	}
@@ -24803,7 +24838,7 @@ INT RTMP_AP_IoctlHandle(
 		break;
 #endif /* DBG */
         case CMD_RTPRIV_IOCTL_GET_MAC_TABLE_STRUCT:
-                RTMPIoctlGetMacTableStaInfo(pAd, wrq);
+                Status = RTMPIoctlGetMacTableStaInfo(pAd, wrq);
                 break;
 	case CMD_RTPRIV_IOCTL_AP_SIOCGIFHWADDR:
 		ifIndex = pObj->ioctl_if;
@@ -29132,6 +29167,24 @@ INT32 rtmp_get_macPower(IN VOID *pAdSrc)
 		retPwr = ad->max_power_2g/2;
 	else
 		retPwr = ad->max_power_5g/2;
+
+	if (ad->CommonCfg.PERCENTAGEenable) {
+		UINT8 pct = ad->CommonCfg.ucTxPowerPercentage;
+		INT32 drop_db = 0;
+
+		if ((pct > 60) && (pct <= 90))
+			drop_db = 1;
+		else if ((pct > 30) && (pct <= 60))
+			drop_db = 3;
+		else if ((pct > 15) && (pct <= 30))
+			drop_db = 6;
+		else if ((pct > 9) && (pct <= 15))
+			drop_db = 9;
+		else if ((pct > 0) && (pct <= 9))
+			drop_db = 12;
+
+		retPwr = (retPwr > drop_db) ? (retPwr - drop_db) : 0;
+	}
 	//MTWF_PRINT("Got %s Power %d\n", (band == BAND0)?"2G":"5G", retPwr);
 	return retPwr;
 }

@@ -602,6 +602,9 @@ INT receive_qos_action_frame(RTMP_ADAPTER *pAd, struct wifi_dev *wdev,
 	struct wapp_qos_action_frame *req_data = NULL;
 	UINT16 buflen = 0;
 
+	if (!wdev || !peer_mac_addr || !frm)
+		return 1;
+
 	/*wapp event header+mscs_header len = 24*/
 #ifndef offsetof
 #define offsetof(TYPE, MEMBER)  ((size_t)&((TYPE *)0)->MEMBER)
@@ -677,6 +680,9 @@ UCHAR QoS_parse_mscs_descriptor_ies(RTMP_ADAPTER *pAd, struct wifi_dev *wdev,
 	UCHAR leftlen = buflen;
 	UCHAR subielen = 0;
 
+	if (!buf || !srcAddr || buflen < 8)
+		return 0;
+
 	if ((*ptr) == IE_EXTENSION_ID_MSCS_DESC) {
 		ptr++;
 		leftlen--;
@@ -688,8 +694,8 @@ UCHAR QoS_parse_mscs_descriptor_ies(RTMP_ADAPTER *pAd, struct wifi_dev *wdev,
 	if ((*ptr) >= SCS_REQ_TYPE_UNKNOWN)
 		return 0;
 
-	if ((((*ptr) == SCS_REQ_TYPE_ADD || (*ptr) == SCS_REQ_TYPE_CHANGE) && buflen < 13) ||
-		(((*ptr) == SCS_REQ_TYPE_REMOVE) && buflen < 7)) {
+	if ((((*ptr) == SCS_REQ_TYPE_ADD || (*ptr) == SCS_REQ_TYPE_CHANGE) && leftlen < 12) ||
+		(((*ptr) == SCS_REQ_TYPE_REMOVE) && leftlen < 6)) {
 		MTWF_DBG(NULL, DBG_CAT_PROTO, CATPROTO_QOS_MAP, DBG_LVL_ERROR,
 			"invalid mscs descriptor element.\n");
 		return 0;
@@ -705,13 +711,16 @@ UCHAR QoS_parse_mscs_descriptor_ies(RTMP_ADAPTER *pAd, struct wifi_dev *wdev,
 		indicate_mscs_classifier_parameter(pAd, wdev, (UCHAR *)&cs_param, sizeof(cs_param));
 		return 0;
 	}
-	while ((*ptr) == IE_WLAN_EXTENSION && (*(ptr + 2)) == IE_EXTENSION_ID_TCLAS_MASK) {
+	while (leftlen >= 4 && (*ptr) == IE_WLAN_EXTENSION &&
+	       (*(ptr + 2)) == IE_EXTENSION_ID_TCLAS_MASK) {
 		subielen = *(ptr + 1);
 		ptr += 2;
 		leftlen -= 2;
-		if (subielen > leftlen)
+		if (subielen < 2 || subielen > leftlen)
 			break;
 		if ((*(ptr+1)) == MSCS_CLASSIFIER_TYPE4) {
+			if (subielen < 3)
+				break;
 			cs_param.cs.header.cs_type = *(ptr + 1);
 			cs_param.cs.header.cs_mask = *(ptr + 2);
 			indicate_mscs_classifier_parameter(pAd, wdev,
@@ -768,19 +777,29 @@ void QoS_Build_WFACapaIE(UCHAR *tmpbuf, UCHAR *ielen, UCHAR bCapa)
 
 void QoS_PeerRobust_AV_Action(struct _RTMP_ADAPTER *pAd, struct _MLME_QUEUE_ELEM *Elem)
 {
-	UINT8 Robust_Action = Elem->Msg[LENGTH_802_11 + 1];
-	UINT8 Elem_ID = Elem->Msg[LENGTH_802_11 + 3];
-	UINT8 Elem_ID_Ext = Elem->Msg[LENGTH_802_11 + 5];
-	UINT8 ie_len = 0;
+	UINT8 Robust_Action;
+	UINT8 Elem_ID;
+	UINT8 Elem_ID_Ext;
+	ULONG ie_len = 0;
 	UINT8 tspec_ie = 0;
 	PMSCS_DESC mscs_desc = NULL;
 #ifdef MSCS_PROPRIETARY
 	UINT8 reasoncode = REQUEST_DECLINED;
-	UINT8 Dialog_Token = Elem->Msg[LENGTH_802_11 + 2];
+	UINT8 Dialog_Token;
 	MAC_TABLE_ENTRY *pEntry = NULL;
 #endif /*MSCS_PROPRIETARY*/
 
 	MTWF_DBG(pAd, DBG_CAT_PROTO, CATPROTO_QOS_MAP, DBG_LVL_INFO, "--->\n");
+
+	if (!Elem || Elem->MsgLen < LENGTH_802_11 + 6)
+		return;
+
+	Robust_Action = Elem->Msg[LENGTH_802_11 + 1];
+	Elem_ID = Elem->Msg[LENGTH_802_11 + 3];
+	Elem_ID_Ext = Elem->Msg[LENGTH_802_11 + 5];
+#ifdef MSCS_PROPRIETARY
+	Dialog_Token = Elem->Msg[LENGTH_802_11 + 2];
+#endif /*MSCS_PROPRIETARY*/
 
 #ifdef MSCS_PROPRIETARY
 	if (VALID_UCAST_ENTRY_WCID(pAd, Elem->Wcid))
@@ -823,6 +842,8 @@ void QoS_PeerRobust_AV_Action(struct _RTMP_ADAPTER *pAd, struct _MLME_QUEUE_ELEM
 		break;
 #endif
 	case ACT_MSCS_REQ:
+		if (Elem->MsgLen < LENGTH_802_11 + 3 + sizeof(MSCS_DESC))
+			break;
 		mscs_desc = (PMSCS_DESC)(Elem->Msg + LENGTH_802_11 + 3);
 		MTWF_DBG(pAd, DBG_CAT_PROTO, CATPROTO_QOS_MAP, DBG_LVL_INFO,
 			"receive mscs req,Elem_ID =%d, Elem_ID_Ext=%d, mscs_desc->Length =%d!!\n",
@@ -833,7 +854,7 @@ void QoS_PeerRobust_AV_Action(struct _RTMP_ADAPTER *pAd, struct _MLME_QUEUE_ELEM
 
 			/*check whether mtk prorietary*/
 			ie_len = Elem->MsgLen - LENGTH_802_11 - 3;
-			if (ie_len > mscs_desc->Length + 2)
+			if ((ULONG)mscs_desc->Length + 2 < ie_len)
 				tspec_ie = *((UINT8 *)mscs_desc + mscs_desc->Length + 2);
 
 			MTWF_DBG(pAd, DBG_CAT_PROTO, CATPROTO_QOS_MAP, DBG_LVL_INFO,
@@ -943,7 +964,7 @@ static void Sync_Dabs_Cfg_To_All_Mld_Link(RTMP_ADAPTER *pAd, MAC_TABLE_ENTRY *pE
 
 void Peer_Vendor_Spec_Action(struct _RTMP_ADAPTER *pAd, struct _MLME_QUEUE_ELEM *Elem)
 {
-	UCHAR *pOUI = &Elem->Msg[LENGTH_802_11 + 1];
+	UCHAR *pOUI;
 #ifdef MSCS_PROPRIETARY
 	FRAME_DABS_ACTION *pdabs_frame;
 	UINT8 status = FALSE;
@@ -959,6 +980,11 @@ void Peer_Vendor_Spec_Action(struct _RTMP_ADAPTER *pAd, struct _MLME_QUEUE_ELEM 
 #endif
 
 	MTWF_DBG(pAd, DBG_CAT_PROTO, CATPROTO_QOS_MAP, DBG_LVL_INFO, "--->\n");
+
+	if (!Elem || Elem->MsgLen < LENGTH_802_11 + 6)
+		return;
+
+	pOUI = &Elem->Msg[LENGTH_802_11 + 1];
 
 	if ((memcmp(pOUI, WFA_OUI, 3) == 0) && (*(pOUI + 3) == QOS_ACT_FRM_OUI_TYPE)) {
 		if (*(pOUI + 4) == DSCP_POLICY_REQ) {
@@ -1114,6 +1140,8 @@ INT Set_DABSkeybitmap_Proc(PRTMP_ADAPTER pAd, char *arg)
 		return FALSE;
 
 	str = strsep(&arg, ":");
+	if (!str || !arg || strlen(arg) == 0)
+		return FALSE;
 
 	keybitmap = os_str_tol(arg, 0, 16);
 	dabs_type = os_str_tol(str, 0, 10);
@@ -1286,16 +1314,20 @@ BOOLEAN QoS_mtk_prop_mscs_ies_parse(struct _RTMP_ADAPTER *pAd,
 #endif
 	memset(&vend_spec_classifier_param, 0, sizeof(struct wapp_vend_spec_classifier_para_report));
 
+	if (!buf || !srcAddr || !reasoncode ||
+	    len < sizeof(MSCS_DESC) + sizeof(TCLAS_ELEM) +
+	          sizeof(FRAME_CLASS_TYPE_4_ipv4) + sizeof(TSPEC_ELEM)) {
+		MTWF_DBG(pAd, DBG_CAT_PROTO, CATPROTO_QOS_MAP, DBG_LVL_ERROR,
+			"frame len error\n");
+		if (reasoncode)
+			*reasoncode = REQUEST_DECLINED;
+		return FALSE;
+	}
+
 	pmscs_desc = (PMSCS_DESC)buf;
 	ptclas_elem = (PTCLAS_ELEM)(buf + sizeof(MSCS_DESC));
 	pclasstpye4_ipv4 = (PFRAME_CLASS_TYPE_4_ipv4)((UCHAR *)ptclas_elem + sizeof(TCLAS_ELEM));
 	ptspec_elem = (PTSPEC_ELEM)((UCHAR *)pclasstpye4_ipv4 + sizeof(FRAME_CLASS_TYPE_4_ipv4));
-
-	if (!pmscs_desc || !ptclas_elem || !pclasstpye4_ipv4) {
-		MTWF_DBG(pAd, DBG_CAT_PROTO, CATPROTO_QOS_MAP, DBG_LVL_ERROR,
-			"frame len error\n");
-		return FALSE;
-	}
 	if ((ptclas_elem->ElementID != IE_WLAN_EXTENSION) ||
 		(ptclas_elem->UP_or_ElementID_Ext) != IE_EXTENSION_ID_TCLAS_MASK) {
 		MTWF_DBG(pAd, DBG_CAT_PROTO, CATPROTO_QOS_MAP, DBG_LVL_ERROR,

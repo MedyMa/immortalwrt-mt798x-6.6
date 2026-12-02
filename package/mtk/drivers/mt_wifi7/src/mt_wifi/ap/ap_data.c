@@ -4137,8 +4137,8 @@ INT ap_rx_pkt_foward(RTMP_ADAPTER *pAd, struct wifi_dev *wdev, PNDIS_PACKET pPac
 					but not to air if match following case:
 						a). pMbss->IsolateInterStaTraffic == TRUE
 				*/
-				to_air = FALSE;
 				to_os = TRUE;
+				to_air = FALSE;
 
 				if (pMbss && (pMbss->IsolateInterStaTraffic == 1)
 #ifdef HOSTAPD_HS_R2_SUPPORT
@@ -4146,7 +4146,7 @@ INT ap_rx_pkt_foward(RTMP_ADAPTER *pAd, struct wifi_dev *wdev, PNDIS_PACKET pPac
 						&& pMbss->WNMCtrl.ProxyARPEnable)
 #endif /* HOSTAPD_HS_R2_SUPPORT */
 				   )
-					to_air = FALSE;
+					to_os = FALSE;
 			} else {
 				/*
 					STAs in different SSID, default send to os and not to air

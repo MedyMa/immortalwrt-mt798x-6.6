@@ -712,7 +712,11 @@ struct wifi_dev *wdev_search_by_band_omac_idx(RTMP_ADAPTER *pAd, UINT8 band_idx,
 	}
 
 	NdisReleaseSpinLock(&pAd->WdevListLock);
-	MTWF_DBG(pAd, DBG_CAT_FW, CATFW_DEVINFO, DBG_LVL_ERROR, "can not find registered wdev\n");
+	MTWF_DBG(pAd, DBG_CAT_FW, CATFW_DEVINFO,
+		((VIRTUAL_IF_NUM(pAd) == 0) ||
+		 RTMP_TEST_FLAG(pAd, fRTMP_ADAPTER_HALT_IN_PROGRESS))
+		? DBG_LVL_INFO : DBG_LVL_ERROR,
+		"can not find registered wdev\n");
 	return NULL;
 }
 

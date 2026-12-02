@@ -704,7 +704,7 @@ static BOOLEAN scan_type_stay_time_checker(
 
 	sc_timer = &ScanCtrl->ScanTimer;
 
-	if (!sc_timer) {
+	if (!sc_timer || !ScanCtrl->ScanTimer.Valid) {
 		MTWF_DBG(pAd, DBG_CAT_CHN, CATCHN_SCAN, DBG_LVL_ERROR, "ScanTimer not assigned!\n");
 		return FALSE;
 	}

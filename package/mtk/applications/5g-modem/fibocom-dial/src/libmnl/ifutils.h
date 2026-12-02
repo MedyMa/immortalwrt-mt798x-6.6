@@ -18,8 +18,10 @@ struct addrinfo_t
     } addrs[MAX_IP_NUM];
 };
 
+const char *ipaddr_to_string_v4_r(in_addr_t ipaddr, char *buf, size_t len);
+const char *ipaddr_to_string_v6_r(const uint8_t *ipaddr, char *buf, size_t len);
 const char *ipaddr_to_string_v4(in_addr_t ipaddr);
-const char *ipaddr_to_string_v6(uint8_t *ipaddr);
+const char *ipaddr_to_string_v6(const uint8_t *ipaddr);
 int mask_to_prefix_v4(in_addr_t mask);
 
 int if_get_hwaddr(const char *name, void *ptr);

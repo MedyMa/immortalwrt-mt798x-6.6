@@ -1171,7 +1171,7 @@ ERR:
     return -1;
 }
 
-int requestSimBindSubscription_NAS_WMS()
+int requestSimBindSubscription_NAS_WMS(void)
 {
     PQCQMIMSG pRequest_nas;
     PQCQMIMSG pResponse_nas;
@@ -1185,7 +1185,7 @@ int requestSimBindSubscription_NAS_WMS()
     return 0;
 }
 
-int requestSimBindSubscription_WDS_DMS_QOS()
+int requestSimBindSubscription_WDS_DMS_QOS(void)
 {
     PQCQMIMSG pRequest_wds;
     PQCQMIMSG pRequest_dms;
@@ -2201,8 +2201,9 @@ int requestSetupDataCall(PROFILE_T *profile, int curIpFamily)
 	    dbg_time("call_end_reason_verbose is %d", verbose_call_end_reason);
 	}
 
+	int qmi_err = le16_to_cpu(pMUXMsg->QMUXMsgHdrResp.QMUXError);
 	free(pResponse);
-	return le16_to_cpu(pMUXMsg->QMUXMsgHdrResp.QMUXError);
+	return qmi_err;
     }
 
     if (curIpFamily == IpFamilyV4) {

@@ -44,11 +44,15 @@ static void flash_bin_read(void *ctrl, UCHAR *p, ULONG a, ULONG b)
 	/*load from request firmware*/
 	os_load_code_from_bin(ad, &buffer, name, &len);
 
-	if (len > 0 && buffer != NULL) {
-		os_move_mem(p, buffer + a, b);
+	if (buffer != NULL) {
+		if (a <= (ULONG)len && b <= (ULONG)len - a)
+			os_move_mem(p, buffer + a, b);
+		else
+			MTWF_DBG(ad, DBG_CAT_FW, CATFW_EFUSE, DBG_LVL_ERROR,
+				 "EEPROM bin %s too short (len=%u, off=%lu, req=%lu)\n",
+				 name ? (char *)name : "(null)", len, a, b);
 		os_free_mem(buffer);
-	} else if (buffer != NULL)
-		os_free_mem(buffer);
+	}
 }
 
 static void flash_bin_write(void *ctrl, UCHAR *p, ULONG a, ULONG b)

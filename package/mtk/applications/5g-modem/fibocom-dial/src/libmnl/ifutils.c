@@ -34,19 +34,37 @@ int mask_to_prefix_v4(uint32_t mask)
     return ret;
 }
 
-const char *ipaddr_to_string_v4(in_addr_t ipaddr)
+const char *ipaddr_to_string_v4_r(in_addr_t ipaddr, char *buf, size_t len)
 {
-    static char buf[INET6_ADDRSTRLEN] = {'\0'};
-    buf[0] = '\0';
     uint32_t addr = ipaddr;
-    return inet_ntop(AF_INET, &addr, buf, sizeof(buf));
+    if (!buf || len < INET_ADDRSTRLEN)
+        return NULL;
+    buf[0] = '\0';
+    return inet_ntop(AF_INET, &addr, buf, len);
 }
 
-const char *ipaddr_to_string_v6(uint8_t *ipaddr)
+const char *ipaddr_to_string_v6_r(const uint8_t *ipaddr, char *buf, size_t len)
 {
-    static char buf[INET6_ADDRSTRLEN] = {'\0'};
+    if (!ipaddr || !buf || len < INET6_ADDRSTRLEN)
+        return NULL;
     buf[0] = '\0';
-    return inet_ntop(AF_INET6, ipaddr, buf, sizeof(buf));
+    return inet_ntop(AF_INET6, ipaddr, buf, len);
+}
+
+const char *ipaddr_to_string_v4(in_addr_t ipaddr)
+{
+    static __thread char ring[4][INET6_ADDRSTRLEN];
+    static __thread unsigned int idx;
+    char *buf = ring[idx++ & 3];
+    return ipaddr_to_string_v4_r(ipaddr, buf, sizeof(ring[0]));
+}
+
+const char *ipaddr_to_string_v6(const uint8_t *ipaddr)
+{
+    static __thread char ring[4][INET6_ADDRSTRLEN];
+    static __thread unsigned int idx;
+    char *buf = ring[idx++ & 3];
+    return ipaddr_to_string_v6_r(ipaddr, buf, sizeof(ring[0]));
 }
 
 static void ifc_init_ifr(const char *name, struct ifreq *ifr)
@@ -121,6 +139,7 @@ static int if_act_on_link(const char *ifname, int state)
     if (mnl_socket_bind(nl, 0, MNL_SOCKET_AUTOPID) < 0)
     {
         ERRMSG(" mnl_socket_bind");
+        mnl_socket_close(nl);
         return -1;
     }
     portid = mnl_socket_get_portid(nl);
@@ -128,6 +147,7 @@ static int if_act_on_link(const char *ifname, int state)
     if (mnl_socket_sendto(nl, nlh, nlh->nlmsg_len) < 0)
     {
         ERRMSG(" mnl_socket_sendto");
+        mnl_socket_close(nl);
         return -1;
     }
 
@@ -135,6 +155,7 @@ static int if_act_on_link(const char *ifname, int state)
     if (ret == -1)
     {
         ERRMSG(" mnl_socket_recvfrom");
+        mnl_socket_close(nl);
         return -1;
     }
 
@@ -142,6 +163,7 @@ static int if_act_on_link(const char *ifname, int state)
     if (ret == -1)
     {
         ERRMSG(" mnl_cb_run");
+        mnl_socket_close(nl);
         return -1;
     }
 
@@ -172,11 +194,9 @@ int if_set_mtu(const char *ifname, uint32_t mtu)
     struct ifinfomsg *ifm;
     int ret;
     int iface;
-    static uint32_t oldmtu = 1500;
 
-    if (mtu == oldmtu)
-        return 0;
-    oldmtu = mtu;
+    if (mtu < 576 || mtu > 65535)
+        return -1;
 
     iface = if_nametoindex(ifname);
     if (iface == 0)
@@ -192,9 +212,9 @@ int if_set_mtu(const char *ifname, uint32_t mtu)
     ifm = mnl_nlmsg_put_extra_header(nlh, sizeof(struct ifinfomsg));
     ifm->ifi_family = AF_UNSPEC;
     ifm->ifi_index = iface;
-    ifm->ifi_change = 0xFFFFFFFF;
+    ifm->ifi_change = 0;
     ifm->ifi_type = 0;
-	ifm->ifi_flags = IFF_NOARP | IFF_MULTICAST;
+    ifm->ifi_flags = 0;
 
     mnl_attr_put_u32(nlh, IFLA_MTU, mtu);
 
@@ -208,6 +228,7 @@ int if_set_mtu(const char *ifname, uint32_t mtu)
     if (mnl_socket_bind(nl, 0, MNL_SOCKET_AUTOPID) < 0)
     {
         ERRMSG(" mnl_socket_bind");
+        mnl_socket_close(nl);
         return -1;
     }
     portid = mnl_socket_get_portid(nl);
@@ -215,6 +236,7 @@ int if_set_mtu(const char *ifname, uint32_t mtu)
     if (mnl_socket_sendto(nl, nlh, nlh->nlmsg_len) < 0)
     {
         ERRMSG(" mnl_socket_sendto");
+        mnl_socket_close(nl);
         return -1;
     }
 
@@ -222,6 +244,7 @@ int if_set_mtu(const char *ifname, uint32_t mtu)
     if (ret == -1)
     {
         ERRMSG(" mnl_socket_recvfrom");
+        mnl_socket_close(nl);
         return -1;
     }
 
@@ -229,6 +252,7 @@ int if_set_mtu(const char *ifname, uint32_t mtu)
     if (ret == -1)
     {
         ERRMSG(" mnl_cb_run");
+        mnl_socket_close(nl);
         return -1;
     }
 
@@ -403,21 +427,23 @@ static int data_cb(const struct nlmsghdr *nlh, void *data)
     {
         char out[INET6_ADDRSTRLEN];
 
-        addr = mnl_attr_get_payload(tb[IFLA_ADDRESS]);
+        if (addrinfo->iface < 0 || ifa->ifa_index != (uint32_t)addrinfo->iface)
+            return MNL_CB_OK;
+        if (ifa->ifa_family == AF_INET6 && ifa->ifa_scope >= RT_SCOPE_LINK)
+            return MNL_CB_OK;
+        if (addrinfo->num >= MAX_IP_NUM)
+            return MNL_CB_OK;
+
         addr = mnl_attr_get_payload(tb[IFA_ADDRESS]);
         if (!inet_ntop(ifa->ifa_family, addr, out, sizeof(out)))
             ERRMSG("inet_ntop");
-        // printf("%d %d-> %d %s\n", addrinfo->iface, ifa->ifa_index, ifa->ifa_scope, out);
 
         addrinfo->addrs[addrinfo->num].prefix = ifa->ifa_prefixlen;
-        if (ifa->ifa_index == addrinfo->iface)
-        {
-            if (ifa->ifa_family == AF_INET6)
-                memcpy(addrinfo->addrs[addrinfo->num].address.ip6.s6_addr, addr, 16);
-            if (ifa->ifa_family == AF_INET)
-                memcpy(&(addrinfo->addrs[addrinfo->num].address.ip), addr, 4);
-            addrinfo->num++;
-        }
+        if (ifa->ifa_family == AF_INET6)
+            memcpy(addrinfo->addrs[addrinfo->num].address.ip6.s6_addr, addr, 16);
+        else if (ifa->ifa_family == AF_INET)
+            memcpy(&(addrinfo->addrs[addrinfo->num].address.ip), addr, 4);
+        addrinfo->num++;
     }
 
     // ifa->ifa_scope
@@ -701,22 +727,58 @@ int if_del_route_gw_v6(const char *ifname, uint8_t *gwaddr)
     return if_act_on_route(0, AF_INET6, ifname, (addr_t *)&in6addr_any, 0, &addr);
 }
 
+static int is_valid_dns_str(const char *s)
+{
+    return s && s[0] != '\0' && strcmp(s, "0.0.0.0") != 0 && strcmp(s, "::") != 0;
+}
+
+static int is_zero_v6(const uint8_t *addr)
+{
+    static const uint8_t zero[16] = {0};
+    return !addr || memcmp(addr, zero, sizeof(zero)) == 0;
+}
+
 int if_set_dns(const char *dns1, const char *dns2)
 {
+    const char *dns_file = "/etc/resolv.conf";
+    char link_target[64];
+    ssize_t link_len;
     int ret = 0;
-    char buf[128] = {'\0'};
-    int fd = open("/etc/resolv.conf", O_CREAT | O_WRONLY | O_TRUNC);
+    char buf[192] = {'\0'};
+    int pos = 0;
+    int fd;
+
+    link_len = readlink(dns_file, link_target, sizeof(link_target) - 1);
+    if (link_len > 0)
+    {
+        link_target[link_len] = '\0';
+        if (strcmp(link_target, "/tmp/resolv.conf") == 0)
+            return 0;
+    }
+
+    if (is_valid_dns_str(dns1))
+    {
+        int n = snprintf(buf + pos, sizeof(buf) - (size_t)pos, "nameserver %s\n", dns1);
+        if (n > 0 && n < (int)sizeof(buf) - pos)
+            pos += n;
+    }
+    if (is_valid_dns_str(dns2))
+    {
+        int n = snprintf(buf + pos, sizeof(buf) - (size_t)pos, "nameserver %s\n", dns2);
+        if (n > 0 && n < (int)sizeof(buf) - pos)
+            pos += n;
+    }
+    if (pos == 0)
+        return 0;
+
+    fd = open(dns_file, O_CREAT | O_WRONLY | O_TRUNC, 0644);
     if (fd < 0)
     {
         ERRMSG(" fail to open /etc/resolv.conf");
         return -1;
     }
 
-    if (dns1)
-        snprintf(buf, sizeof(buf), "nameserver %s\n", dns1);
-    if (dns2)
-        snprintf(buf, sizeof(buf), "nameserver %s\n", dns2);
-    ret = write(fd, buf, strlen(buf));
+    ret = write(fd, buf, (size_t)pos);
     if (ret < 0)
     {
         ERRMSG(" write dns");
@@ -728,21 +790,33 @@ int if_set_dns(const char *dns1, const char *dns2)
 int if_set_network_v4(const char *ifname, in_addr_t ipaddr, uint32_t prefix,
                       in_addr_t gwaddr, in_addr_t dns1, in_addr_t dns2)
 {
+    char dns1_buf[INET6_ADDRSTRLEN];
+    char dns2_buf[INET6_ADDRSTRLEN];
+    const char *d1 = dns1 ? ipaddr_to_string_v4_r(dns1, dns1_buf, sizeof(dns1_buf)) : NULL;
+    const char *d2 = dns2 ? ipaddr_to_string_v4_r(dns2, dns2_buf, sizeof(dns2_buf)) : NULL;
+
+    (void)gwaddr;
     if_link_up(ifname);
     sleep(2);
     if_set_addr_v4(ifname, ipaddr, prefix);
     if_set_default_route_v4(ifname);
-    if_set_dns(ipaddr_to_string_v4(dns1), ipaddr_to_string_v4(dns2));
+    if_set_dns(d1, d2);
     return 0;
 }
 
 int if_set_network_v6(const char *ifname, uint8_t *ipaddr, uint32_t prefix,
                       uint8_t *gwaddr, uint8_t *dns1, uint8_t *dns2)
 {
+    char dns1_buf[INET6_ADDRSTRLEN];
+    char dns2_buf[INET6_ADDRSTRLEN];
+    const char *d1 = !is_zero_v6(dns1) ? ipaddr_to_string_v6_r(dns1, dns1_buf, sizeof(dns1_buf)) : NULL;
+    const char *d2 = !is_zero_v6(dns2) ? ipaddr_to_string_v6_r(dns2, dns2_buf, sizeof(dns2_buf)) : NULL;
+
+    (void)gwaddr;
     if_link_up(ifname);
     sleep(2);
     if_set_addr_v6(ifname, ipaddr, prefix);
     if_set_default_route_v6(ifname);
-    if_set_dns(ipaddr_to_string_v6(dns1), ipaddr_to_string_v6(dns2));
+    if_set_dns(d1, d2);
     return 0;
 }

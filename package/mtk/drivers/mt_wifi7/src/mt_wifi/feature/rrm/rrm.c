@@ -696,7 +696,6 @@ VOID RRM_PeerNeighborReqAction(
 	PMEASURE_REQ_ENTRY pMeasure_Entry = NULL;
 	PNET_DEV NetDev = NULL;
 	UINT32 FrameLen = 0;
-	int ret = 0;
 
 	MTWF_DBG(NULL, DBG_CAT_PROTO, CATPROTO_RRM, DBG_LVL_INFO, "\n");
 
@@ -747,16 +746,16 @@ VOID RRM_PeerNeighborReqAction(
 	} else {
 		if (RRM_PeerNeighborReqSanity(pAd, Elem->Msg, Elem->MsgLen, &DialogToken, &pSsid, &SsidLen)) {
 			MTWF_DBG(NULL, DBG_CAT_PROTO, CATPROTO_RRM, DBG_LVL_INFO, "DialogToken=%x\n", DialogToken);
-			ret = snprintf(ssidbuf, sizeof(ssidbuf), "%s", pSsid);
-			if (os_snprintf_error(sizeof(ssidbuf), ret)) {
-				MTWF_DBG(NULL, DBG_CAT_PROTO, CATPROTO_RRM, DBG_LVL_ERROR,
-						"snprintf error!\n");
-				return;
-			}
+			if (SsidLen > MAX_LEN_OF_SSID)
+				SsidLen = MAX_LEN_OF_SSID;
+			if (pSsid && SsidLen > 0)
+				NdisMoveMemory(ssidbuf, pSsid, SsidLen);
+			else
+				SsidLen = 0;
 			ssidbuf[SsidLen] = '\0';
 			MTWF_DBG(pAd, DBG_CAT_PROTO, CATPROTO_RRM, DBG_LVL_INFO, "pSsid=%s\n", ssidbuf);
 			MTWF_DBG(NULL, DBG_CAT_PROTO, CATPROTO_RRM, DBG_LVL_INFO, "SsidLen=%d\n", SsidLen);
-			RRM_EnqueueNeighborRep(pAd, pEntry, DialogToken, pSsid, SsidLen);
+			RRM_EnqueueNeighborRep(pAd, pEntry, DialogToken, ssidbuf, SsidLen);
 		}
 	}
 

@@ -383,7 +383,7 @@ INT32 MtCmdPhyGetRxRate(
 {
 	INT32 ret = 0;
 #ifdef WIFI_UNIFIED_COMMAND
-	UniCmdPerStaGetRxRate(
+	ret = UniCmdPerStaGetRxRate(
 		pAd, UNI_CMD_PER_STA_CONTENTION_RX_PHYRATE, ucBandIdx,
 		u2Wcid, prRxRateInfo);
 #else

@@ -862,11 +862,13 @@ INT rt28xx_ap_ioctl(void *net_dev_obj, void *data_obj, int cmd) /* snowpin for a
 		case SIOCGIWRANGE:	/*Get range of parameters */
 		if (wrqin->u.data.pointer) {
 #if (KERNEL_VERSION(5, 4, 0) > LINUX_VERSION_CODE)
-                        if (access_ok(VERIFY_WRITE, wrqin->u.data.pointer, sizeof(struct iw_range)) != TRUE)
+                        if (access_ok(VERIFY_WRITE, wrqin->u.data.pointer, sizeof(struct iw_range)) != TRUE) {
 #else
-                        if (access_ok(wrqin->u.data.pointer, sizeof(struct iw_range)) != TRUE)
+                        if (access_ok(wrqin->u.data.pointer, sizeof(struct iw_range)) != TRUE) {
 #endif
+                                Status = RTMP_IO_EFAULT;
                                 break;
+                        }
 
                         if (sizeof(struct iw_range) <= wrq->u.data.length) {
                                 struct iw_range range;
@@ -895,7 +897,8 @@ INT rt28xx_ap_ioctl(void *net_dev_obj, void *data_obj, int cmd) /* snowpin for a
 				} else {
 					Status = RTMP_IO_E2BIG;
 				}
-			break;
+			} else {
+				Status = RTMP_IO_EINVAL;
 			}
 			break;
 		case SIOCGIWRETRY:	/*get retry limits and lifetime */
@@ -1018,7 +1021,7 @@ INT rt28xx_ap_ioctl(void *net_dev_obj, void *data_obj, int cmd) /* snowpin for a
 #endif/*WSC_AP_SUPPORT*/
 	       /* modified by Red@Ralink, 2009/09/30 */
         case RTPRIV_IOCTL_GET_MAC_TABLE_STRUCT:
-               RTMP_AP_IoctlHandle(pAd, wrq, CMD_RTPRIV_IOCTL_GET_MAC_TABLE_STRUCT, 0, NULL, 0);
+               Status = RTMP_AP_IoctlHandle(pAd, wrq, CMD_RTPRIV_IOCTL_GET_MAC_TABLE_STRUCT, 0, NULL, 0);
                break;
                /* end of modification */
 

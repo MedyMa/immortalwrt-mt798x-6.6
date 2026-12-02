@@ -7021,7 +7021,7 @@ INT32 MtCmdGetTxStatistic(struct _RTMP_ADAPTER *pAd, UINT8 ucField, UINT8 ucBand
 			UniCmdStateGetLastTxRate(pAd, ucBand, (UINT32 *)prTxStatResult);
 			ucField = ucField & (~GET_TX_STAT_LAST_TX_RATE);
 		} else if (ucField & GET_TX_STAT_ENTRY_TX_RATE) {
-			UniCmdPerStaGetTxRate(pAd, &u2Wcid, 1, 0, (UINT32 *)prTxStatResult);
+			ret = UniCmdPerStaGetTxRate(pAd, &u2Wcid, 1, 0, (UINT32 *)prTxStatResult);
 			ucField = ucField & (~GET_TX_STAT_ENTRY_TX_RATE);
 		} else if (ucField & GET_TX_STAT_ENTRY_TX_CNT) {
 			UniCmdPerStaGetTxCnt(pAd, &u2Wcid, 1, 0, (UINT32 *)prTxStatResult);

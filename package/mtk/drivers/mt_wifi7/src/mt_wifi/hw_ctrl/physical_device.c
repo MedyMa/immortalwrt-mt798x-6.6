@@ -418,6 +418,31 @@ physical_device_get_first_up_mac_adapter(VOID *physical_dev)
 	return pAd;
 }
 
+int
+physical_device_get_active_mac_adapter_cnt(void)
+{
+	struct physical_device_node *device_node;
+	struct physical_device *device;
+	struct mac_ad_node *mac_ad_node;
+	int active_cnt = 0;
+
+	OS_SEM_LOCK(&physical_device_list_lock);
+	for (device_node = (struct physical_device_node *)physical_device_list.pHead;
+		device_node;
+		device_node = (struct physical_device_node *)device_node->pNext) {
+		device = &device_node->device_entry;
+		for (mac_ad_node = (struct mac_ad_node *)device->mac_ad_list.pHead;
+			mac_ad_node;
+			mac_ad_node = (struct mac_ad_node *)mac_ad_node->pNext) {
+			if (mac_ad_node->ad && VIRTUAL_IF_NUM(mac_ad_node->ad) != 0)
+				active_cnt++;
+		}
+	}
+	OS_SEM_UNLOCK(&physical_device_list_lock);
+
+	return active_cnt;
+}
+
 /**
  * @brief Get the list of MAC adapters associated with a specific chip ID and hardware ID.
  *

@@ -668,6 +668,14 @@ VOID QBSS_LoadUpdate(
 	auto_ch_ctrl = HcGetAutoChCtrl(pAd);
 #endif /* ACS_CTCC_SUPPORT OCE_SUPPORT*/
 
+	if (!pQloadCtrl)
+		return;
+
+	/* check whether channel busy time calculation is enabled */
+	if ((pQloadCtrl->FlgQloadEnable == 0) ||
+		(pQloadCtrl->FlgQloadAlarmIsSuspended == TRUE))
+		return;
+
 	for (BssIdx = 0; BssIdx < pAd->ApCfg.BssidNum; BssIdx++) {
 		wdev = &pAd->ApCfg.MBSSID[BssIdx].wdev;
 		if ((wdev != NULL) && (wdev->pHObj != NULL))
@@ -676,17 +684,13 @@ VOID QBSS_LoadUpdate(
 	}
 
 	if ((wdev == NULL) || (wdev->pHObj == NULL)) {
-		MTWF_DBG(pAd, DBG_CAT_CFG, DBG_SUBCAT_MISC, DBG_LVL_ERROR, "wdev is NULL\n");
+		MTWF_DBG(pAd, DBG_CAT_CFG, DBG_SUBCAT_MISC,
+			((VIRTUAL_IF_NUM(pAd) == 0) ||
+			 RTMP_TEST_FLAG(pAd, fRTMP_ADAPTER_HALT_IN_PROGRESS))
+			? DBG_LVL_INFO : DBG_LVL_ERROR,
+			"wdev is NULL\n");
 		return;
 	}
-
-	if (!pQloadCtrl)
-		return;
-
-	/* check whether channel busy time calculation is enabled */
-	if ((pQloadCtrl->FlgQloadEnable == 0) ||
-		(pQloadCtrl->FlgQloadAlarmIsSuspended == TRUE))
-		return;
 
 	/* calculate new time period if needed */
 	if ((UpTime > 0) &&

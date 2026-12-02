@@ -1,0 +1,85 @@
+Subject: [PATCH] net: mediatek: honor negotiated EEE and ethtool LPI timer units
+
+--- a/drivers/net/ethernet/mediatek/mtk_eth_soc.c
++++ b/drivers/net/ethernet/mediatek/mtk_eth_soc.c
+@@ -1170,7 +1170,10 @@
+ 	struct mtk_eth *eth = mac->hw;
+ 
+ 	if (!mtk_interface_mode_is_xgmii(interface)) {
+-		mtk_m32(mac->hw, MAC_MCR_TX_EN | MAC_MCR_RX_EN | MAC_MCR_FORCE_LINK, 0, MTK_MAC_MCR(mac->id));
++		mac->tx_lpi_enabled = false;
++		mtk_m32(mac->hw, MAC_MCR_TX_EN | MAC_MCR_RX_EN | MAC_MCR_FORCE_LINK |
++			MAC_MCR_FORCE_EEE100 | MAC_MCR_FORCE_EEE1000, 0, MTK_MAC_MCR(mac->id));
++		mtk_w32(mac->hw, 0x00000002, MTK_MAC_EEE(mac->id));
+ 	} else if (mtk_is_netsys_v3_or_greater(mac->hw) && mac->id != MTK_GMAC1_ID) {
+ 		mtk_m32(mac->hw, XMAC_MCR_TRX_DISABLE, XMAC_MCR_TRX_DISABLE, MTK_XMAC_MCR(mac->id));
+ 		if (MTK_HAS_CAPS(eth->soc->caps, MTK_XGMAC_V2))
+@@ -1370,6 +1373,14 @@
+ 		mtk_w32(eth, mcr, MTK_MAC_MCR(mac->id));
+ }
+ 
++static bool mtk_gdm_mac_can_lpi(struct phy_device *phy, phy_interface_t interface,
++				int speed)
++{
++	return phy && phy->rate_matching == RATE_MATCH_NONE &&
++	       interface != PHY_INTERFACE_MODE_2500BASEX &&
++	       (speed == SPEED_100 || speed == SPEED_1000);
++}
++
+ static void mtk_gdm_mac_link_up(struct mtk_mac *mac,
+ 				struct phy_device *phy,
+ 				unsigned int mode, phy_interface_t interface,
+@@ -1406,8 +1417,9 @@
+ 	mcr |= MAC_MCR_TX_EN | MAC_MCR_RX_EN | MAC_MCR_FORCE_LINK;
+ 	mtk_w32(mac->hw, mcr, MTK_MAC_MCR(mac->id));
+ 
+-	if (mode == MLO_AN_PHY && phy)
+-		mtk_gdm_mac_setup_eee(mac, phy_init_eee(phy, false) >= 0);
++	mtk_gdm_mac_setup_eee(mac, mode == MLO_AN_PHY &&
++			      mtk_gdm_mac_can_lpi(phy, interface, speed) &&
++			      phy->enable_tx_lpi && phy_init_eee(phy, false) >= 0);
+ }
+ 
+ static void mtk_xgdm_mac_link_up(struct mtk_mac *mac,
+@@ -6506,7 +6518,8 @@
+ 		reg = mtk_r32(mac->hw, MTK_MAC_EEE(mac->id));
+ 
+ 		eee->tx_lpi_enabled = mac->tx_lpi_enabled;
+-		eee->tx_lpi_timer = FIELD_GET(MAC_EEE_LPI_TXIDLE_THD, reg) * 1000;
++		eee->tx_lpi_timer = mac->tx_lpi_enabled ?
++			FIELD_GET(MAC_EEE_LPI_TXIDLE_THD, reg) * 1000 : mac->tx_lpi_timer;
+ 	}
+ 
+ 	return 0;
+@@ -6515,19 +6528,23 @@
+ static int mtk_set_eee(struct net_device *dev, struct ethtool_keee *eee)
+ {
+ 	struct mtk_mac *mac = netdev_priv(dev);
++	bool gdm = !mtk_interface_mode_is_xgmii(mac->interface);
+ 	int ret;
+ 
+-	return phylink_ethtool_set_eee(mac->phylink, eee);
++	if (gdm && eee->tx_lpi_timer > FIELD_MAX(MAC_EEE_LPI_TXIDLE_THD) * 1000)
++		return -EINVAL;
++
++	ret = phylink_ethtool_set_eee(mac->phylink, eee);
+ 	if (ret)
+ 		return ret;
+ 
+-	if (!mtk_interface_mode_is_xgmii(mac->interface)) {
+-		if (eee->tx_lpi_enabled && eee->tx_lpi_timer > 255)
+-			return -EINVAL;
+-
+-		mac->tx_lpi_timer = eee->tx_lpi_timer * 1000;
+-
+-		mtk_gdm_mac_setup_eee(mac, eee->eee_enabled && eee->tx_lpi_timer);
++	if (gdm) {
++		mac->tx_lpi_timer = eee->tx_lpi_timer;
++		mtk_gdm_mac_setup_eee(mac, eee->eee_enabled && eee->tx_lpi_enabled &&
++				      netif_carrier_ok(dev) &&
++				      mtk_gdm_mac_can_lpi(dev->phydev, mac->interface,
++							  mac->speed) &&
++				      dev->phydev->enable_tx_lpi);
+ 	}
+ 
+ 	return 0;

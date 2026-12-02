@@ -1443,12 +1443,12 @@ INT RTMP_AP_IoctlPrepare(RTMP_ADAPTER *pAd, VOID *pCB)
 				pObj->pSecConfig = &pAd->WdsTab.WdsEntry[index].wdev.SecConfig;
 				break;
 			}
+		}
 
-			if (index == MAX_WDS_ENTRY) {
-				MTWF_DBG(pAd, DBG_CAT_CFG, CATCFG_PROFILE, DBG_LVL_ERROR,
-					"can not find wds I/F\n");
-				return -ENETDOWN;
-			}
+		if (index == MAX_WDS_ENTRY) {
+			MTWF_DBG(pAd, DBG_CAT_CFG, CATCFG_PROFILE, DBG_LVL_ERROR,
+				"can not find wds I/F\n");
+			return -ENETDOWN;
 		}
 	}
 
@@ -1463,12 +1463,13 @@ INT RTMP_AP_IoctlPrepare(RTMP_ADAPTER *pAd, VOID *pCB)
 				pObj->pSecConfig = &pAd->StaCfg[index].wdev.SecConfig;
 				break;
 			}
+		}
 
-			if (index == MAX_APCLI_NUM) {
-				MTWF_DBG(pAd, DBG_CAT_CFG, CATCFG_PROFILE, DBG_LVL_ERROR,
-					"can not find Apcli I/F\n");
-				return -ENETDOWN;
-			}
+		/* Reject a missing interface after the bounded search. */
+		if (index == MAX_APCLI_NUM) {
+			MTWF_DBG(pAd, DBG_CAT_CFG, CATCFG_PROFILE, DBG_LVL_ERROR,
+				"can not find Apcli I/F\n");
+			return -ENETDOWN;
 		}
 
 		APCLI_MR_APIDX_SANITY_CHECK(pObj->ioctl_if);

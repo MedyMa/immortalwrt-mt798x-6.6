@@ -1,88 +1,58 @@
 #!/bin/sh /etc/rc.common
 
+# SPDX-License-Identifier: GPL-2.0
+
 START=07
 
-mtk_wifi_e2p_die() {
-	echo "mtk wifi eeprom:" "$*"
-}
-
-mtk_wifi_e2p_extract() {
-	local part=$1
-	local offset=$2
-	local count=$3
-	local mtd
+wifi_e2p_extract() (
+	local firmware="$1" count="$2" input tmp actual uevent dev
 
 	. /lib/functions.sh
-
-	mtd=$(find_mtd_part $part)
-	mtd=`echo $mtd | sed -e 's/mtdblock/mtd/'`
-	mmc=`blkid -t PARTLABEL=factory -o device`
-
-	if [ -n "$mtd" ]
-	then
-		input_dev=$mtd
-	elif [ -n "$mmc" ]
-	then
-		input_dev=$mmc
+	input=$(find_mtd_part Factory)
+	if [ -n "$input" ]; then
+		input=$(echo "$input" | sed 's|/mtdblock|/mtd|')
 	else
-		mtk_wifi_e2p_die "no flash device found for partition $part"
-		return
+		for uevent in /sys/class/block/mmcblk*p*/uevent; do
+			[ -r "$uevent" ] && grep -qi '^PARTNAME=factory$' "$uevent" || continue
+			dev=${uevent%/uevent}
+			[ -b "/dev/${dev##*/}" ] || continue
+			input="/dev/${dev##*/}"
+			break
+		done
+		[ -n "$input" ] || input=$(blkid -t PARTLABEL=factory -o device 2>/dev/null | head -n 1)
 	fi
+	[ -n "$input" ] || { logger -t wifi-e2p "Factory partition missing for $firmware"; return 1; }
+	mkdir -p "${firmware%/*}" || return 1
+	tmp=$(mktemp "$firmware.tmp.XXXXXX") || return 1
+	trap 'rm -f "$tmp"' EXIT
+	trap 'exit 1' HUP INT TERM
+	head -c "$count" "$input" > "$tmp" || return 1
+	actual=$(wc -c < "$tmp")
+	[ "$actual" -eq "$count" ] || { logger -t wifi-e2p "Short read for $firmware ($actual/$count)"; return 1; }
+	mv -f "$tmp" "$firmware"
+)
 
-	dd if=$input_dev of=/lib/firmware/$FIRMWARE bs=$count skip=$offset count=1 2>/dev/null
+wifi_e2p_field() {
+	sed -n "s/^INDEX${1}_EEPROM_${2}=//p" /etc/wireless/l1profile.dat | head -n 1 | tr -d '\r'
 }
-
-check_e2p() {
-	[ -f "/etc/wireless/l1profile.dat" ] || return
-	# first line "Default" is illegal in shell
-	cat /etc/wireless/l1profile.dat | grep "EEPROM" > /tmp/l1profile.sh
-
-	. /tmp/l1profile.sh
-
-	[ "$FIRMWARE" != "" ] || FIRMWARE=$INDEX0_EEPROM_name
-	FW="/lib/firmware/$FIRMWARE"
-	[ -e "$FW" ] && return
-
-	# This is the ideal way, but driver does not follow...
-	# case "$FIRMWARE" in
-	# $INDEX0_EEPROM_name)
-	# 	mtk_wifi_e2p_extract "Factory" `printf "%d" $INDEX0_EEPROM_offset` `printf "%d" $INDEX0_EEPROM_size`
-	# 	;;
-	# $INDEX1_EEPROM_name)
-	# 	mtk_wifi_e2p_extract "Factory" `printf "%d" $INDEX1_EEPROM_offset` `printf "%d" $INDEX1_EEPROM_size`
-	# 	;;
-	# $INDEX2_EEPROM_name)
-	# 	mtk_wifi_e2p_extract "Factory" `printf "%d" $INDEX2_EEPROM_offset` `printf "%d" $INDEX2_EEPROM_size`
-	# 	;;
-	# esac
-
-	# Then here's the compromised way
-
-	case "$FIRMWARE" in
-	$INDEX2_EEPROM_name)
-		l1_e2p_offset=`printf "%d" $INDEX2_EEPROM_offset`
-		l1_e2p_size=`printf "%d" $INDEX2_EEPROM_size`
-		final_size=`expr $l1_e2p_offset + $l1_e2p_size`
-		mtk_wifi_e2p_extract "Factory" 0 $final_size
-		;;
-	$INDEX1_EEPROM_name)
-		l1_e2p_offset=`printf "%d" $INDEX1_EEPROM_offset`
-		l1_e2p_size=`printf "%d" $INDEX1_EEPROM_size`
-		final_size=`expr $l1_e2p_offset + $l1_e2p_size`
-		mtk_wifi_e2p_extract "Factory" 0 $final_size
-		;;
-	$INDEX0_EEPROM_name)
-		l1_e2p_offset=`printf "%d" $INDEX0_EEPROM_offset`
-		l1_e2p_size=`printf "%d" $INDEX0_EEPROM_size`
-		final_size=`expr $l1_e2p_offset + $l1_e2p_size`
-		mtk_wifi_e2p_extract "Factory" 0 $final_size
-		;;
-	esac
-
-	rm -f /tmp/l1profile.sh
-}
-
 
 boot() {
-	check_e2p
+	local name index offset size end required=0 file
+
+	[ -r /etc/wireless/l1profile.dat ] || return 0
+	name=${FIRMWARE:-$(wifi_e2p_field 0 name)}
+	case "/$name/" in *//*|*/../*|*/./*) return 0;; esac
+	file="/lib/firmware/$name"
+	for index in 0 1 2; do
+		[ "$(wifi_e2p_field "$index" name)" = "$name" ] || continue
+		offset=$(printf '%d' "$(wifi_e2p_field "$index" offset)") || return 1
+		size=$(printf '%d' "$(wifi_e2p_field "$index" size)") || return 1
+		[ "$offset" -ge 0 ] && [ "$size" -gt 0 ] || return 1
+		end=$((offset + size))
+		[ "$end" -ge "$size" ] || return 1
+		[ "$end" -le "$required" ] || required=$end
+	done
+	[ "$required" -gt 0 ] || return 0
+	[ -s "$file" ] && [ "$(wc -c < "$file")" -ge "$required" ] && return 0
+	wifi_e2p_extract "$file" "$required"
 }

@@ -7089,11 +7089,28 @@ VOID uni_event_per_sta_per_handler(struct cmd_msg *msg, char *rsp_payload,
 VOID uni_event_per_sta_snr_handler(struct cmd_msg *msg, char *rsp_payload,
 					UINT16 rsp_payload_len)
 {
-	PUINT8 pu1SNR = (PUINT8) msg->attr.rsp.wb_buf_in_calbk;
-	struct UNI_EVENT_PER_STA_INFO_T *event = (struct UNI_EVENT_PER_STA_INFO_T *)rsp_payload;
-	struct UNI_EVENT_PER_STA_INFO_COMMON_T *tlv = (struct UNI_EVENT_PER_STA_INFO_COMMON_T *) &(event->au1TlvBuffer[0]);
-	struct UNI_EVENT_PER_STA_SNR_T *ptr = (struct UNI_EVENT_PER_STA_SNR_T *) &(tlv->au1PerStaContent[0]);
+	PUINT8 pu1SNR;
+	struct UNI_EVENT_PER_STA_INFO_T *event;
+	struct UNI_EVENT_PER_STA_INFO_COMMON_T *tlv;
+	struct UNI_EVENT_PER_STA_SNR_T *ptr;
 
+	if (!msg || !rsp_payload ||
+	    rsp_payload_len < sizeof(struct UNI_EVENT_PER_STA_INFO_T) +
+				 sizeof(struct UNI_EVENT_PER_STA_INFO_COMMON_T) +
+				 sizeof(struct UNI_EVENT_PER_STA_SNR_T) ||
+	    rsp_payload_len > (0xFFFF - sizeof(EVENT_RXD)))
+		return;
+
+	pu1SNR = (PUINT8)msg->attr.rsp.wb_buf_in_calbk;
+	if (!pu1SNR)
+		return;
+
+	event = (struct UNI_EVENT_PER_STA_INFO_T *)rsp_payload;
+	tlv = (struct UNI_EVENT_PER_STA_INFO_COMMON_T *)&event->au1TlvBuffer[0];
+	if (le2cpu16(tlv->u2Tag) != UNI_EVENT_PER_STA_SNR)
+		return;
+
+	ptr = (struct UNI_EVENT_PER_STA_SNR_T *)&tlv->au1PerStaContent[0];
 	pu1SNR[0] = ptr->au1Snr[0];
 	pu1SNR[1] = ptr->au1Snr[1];
 	pu1SNR[2] = ptr->au1Snr[2];

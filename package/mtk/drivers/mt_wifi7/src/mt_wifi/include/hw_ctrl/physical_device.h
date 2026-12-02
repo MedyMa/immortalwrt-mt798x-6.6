@@ -71,6 +71,9 @@ physical_device_get_first_mac_adapter(void *physical_dev);
 struct _RTMP_ADAPTER *
 physical_device_get_first_up_mac_adapter(void *physical_dev);
 
+int
+physical_device_get_active_mac_adapter_cnt(void);
+
 void
 physical_device_timer_list_add(
 	void *ph_dev_obj, void *pRsc, char *timer_name);

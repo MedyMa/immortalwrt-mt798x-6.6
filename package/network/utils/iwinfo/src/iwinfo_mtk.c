@@ -1,5 +1,6 @@
 #include <ctype.h>
 #include <inttypes.h>
+#include <stddef.h>
 #include "iwinfo.h"
 #include "iwinfo_wext.h"
 #include "mtwifi.h"
@@ -686,78 +687,147 @@ static int mtk_get_quality_max(const char *dev, int *buf)
 	return 0;
 }
 
-static void fill_rate_info(HTTRANSMIT_SETTING HTSetting, struct iwinfo_rate_entry *re,
-	unsigned int mcs, unsigned int nss)
+static void fill_rate_info(HTTRANSMIT_SETTING HTSetting,
+	struct iwinfo_rate_entry *re, unsigned int mcs, unsigned int nss)
 {
+	enum { RATE_UNKNOWN, RATE_LEGACY, RATE_HE, RATE_EHT } family = RATE_UNKNOWN;
 	unsigned long DataRate = 0;
+	unsigned int table_mcs = mcs;
 	uint8_t mode = HTSetting.field.MODE;
 	uint8_t bw = HTSetting.field.BW;
 	uint8_t short_gi = HTSetting.field.ShortGI;
-	uint8_t dcm = HTSetting.field.MCS & 0x10 ? 1 : 0;
+	uint8_t table_bw = 0;
+	int width_valid = 1;
 
 	re->is_eht = 0;
 	re->is_he = 0;
 	re->is_vht = 0;
 	re->is_ht = 0;
+	re->is_short_gi = 0;
+	re->is_40mhz = 0;
+	re->he_gi = 0;
+	re->he_dcm = 0;
+	re->eht_gi = 0;
+	re->eht_dcm = 0;
+	re->mhz_hi = 0;
+	re->mhz = 0;
+	re->rate = 0;
 
-	if (mode >= MODE_HTMIX && mode <= MODE_VHT)
-	{
-		if (short_gi)
+	switch (mode) {
+	case MODE_CCK:
+	case MODE_OFDM:
+	case MODE_HTMIX:
+	case MODE_HTGREENFIELD:
+	case MODE_VHT:
+		family = RATE_LEGACY;
+		break;
+	case MODE_HE:
+	case MODE_HE_24G:
+	case MODE_HE_SU:
+	case MODE_HE_EXT_SU:
+	case MODE_HE_TRIG:
+	case MODE_HE_MU:
+		family = RATE_HE;
+		break;
+	case MODE_EHT:
+	case MODE_EHT_ER_SU:
+	case MODE_EHT_TB:
+	case MODE_EHT_MU:
+		family = RATE_EHT;
+		break;
+	default:
+		family = RATE_UNKNOWN;
+		break;
+	}
+
+	if (family == RATE_UNKNOWN) {
+		re->mcs = 0;
+		re->nss = 0;
+		re->rate = 0;
+		return;
+	}
+
+	if (family == RATE_LEGACY) {
+		if (mode >= MODE_HTMIX && mode <= MODE_VHT && short_gi)
 			re->is_short_gi = 1;
-	}
+		if (mode == MODE_VHT)
+			re->is_vht = 1;
+		else if (mode >= MODE_HTMIX && mode <= MODE_HTGREENFIELD)
+			re->is_ht = 1;
 
-	if (mode >= MODE_HE && mode < MODE_UNKNOWN) {
-		if (mode == MODE_EHT || mode == MODE_EHT_ER_SU || mode == MODE_EHT_TB || mode == MODE_EHT_MU) {
-			re->is_eht = 1;
-			re->eht_gi = short_gi;
-			re->eht_dcm = dcm;
-		} else {
-			re->is_he = 1;
-			re->he_gi = short_gi;
-			re->he_dcm = dcm;
+		switch (bw) {
+		case BW_20: re->mhz = 20; break;
+		case BW_40: re->mhz = 40; break;
+		case BW_80: re->mhz = 80; break;
+		case BW_8080:
+		case BW_160: re->mhz = 160; break;
+		case BW_320: re->mhz_hi = 320 / 256, re->mhz = 320 % 256; break;
+		default: re->mhz = 20; break;
 		}
-	} else if (mode == MODE_VHT) {
-		re->is_vht = 1;
-	} else if (mode >= MODE_HTMIX && mode <= MODE_HTGREENFIELD) {
-		re->is_ht = 1;
-	}
-
-	switch (bw) {
-		case BW_20:
-			re->mhz = 20;
-			break;
-		case BW_40:
-			re->mhz = 40;
-			break;
-		case BW_80:
-			re->mhz = 80;
-			break;
-		case BW_160:
-			re->mhz = 160;
-			break;
-		case BW_320:
-			re->mhz_hi = 320 / 256, re->mhz = 320 % 256;
-			break;
-		default:
-			re->mhz = 20;
-			break;
-	}
-
-	re->is_40mhz = (re->mhz == 40);
-
-	if (mode >= MODE_HE && mode < MODE_UNKNOWN) {
-		if (mode == MODE_EHT || mode == MODE_EHT_ER_SU || mode == MODE_EHT_TB || mode == MODE_EHT_MU) {
-			get_rate_eht((mcs & 0xf), bw, nss, 0, &DataRate);
-		} else {
-			get_rate_he((mcs & 0xf), bw, nss, 0, &DataRate);
-		}
-		if (short_gi == 1)
-			DataRate = (DataRate * 967) >> 10;
-		else if (short_gi == 2)
-			DataRate = (DataRate * 870) >> 10;
-	} else {
+		re->is_40mhz = (re->mhz == 40);
 		getRate(HTSetting, &DataRate);
+		re->rate = (uint32_t)(DataRate * 1000);
+		return;
 	}
+
+	if (family == RATE_HE) {
+		re->is_he = 1;
+		re->he_gi = short_gi;
+		switch (bw) {
+		case BW_20: re->mhz = 20; table_bw = 0; break;
+		case BW_40: re->mhz = 40; table_bw = 1; break;
+		case BW_80: re->mhz = 80; table_bw = 2; break;
+		case BW_8080:
+		case BW_160: re->mhz = 160; table_bw = 3; break;
+		default: width_valid = 0; break;
+		}
+	} else {
+		re->is_eht = 1;
+		re->eht_gi = short_gi;
+		/* NSS shares the MCS byte. Only EHT MCS 15 implies DCM. */
+		re->eht_dcm = (table_mcs == 15);
+		switch (bw) {
+		case BW_20: re->mhz = 20; table_bw = 0; break;
+		case BW_40: re->mhz = 40; table_bw = 1; break;
+		case BW_80: re->mhz = 80; table_bw = 2; break;
+		case BW_8080:
+		case BW_160: re->mhz = 160; table_bw = 3; break;
+		case BW_320:
+			re->mhz_hi = 320 / 256;
+			re->mhz = 320 % 256;
+			table_bw = 4;
+			break;
+		default: width_valid = 0; break;
+		}
+	}
+
+	if (!width_valid) {
+		re->mhz_hi = 0;
+		re->mhz = 0;
+	}
+	re->is_40mhz = (re->mhz_hi * 256 + re->mhz == 40);
+
+	if (!width_valid || nss < 1 || nss > 4 || short_gi > 2 ||
+	    (family == RATE_HE && table_mcs >= 12) ||
+	    (family == RATE_EHT && table_mcs >= 16)) {
+		re->mcs = 0;
+		re->nss = 0;
+		re->he_dcm = 0;
+		re->eht_dcm = 0;
+		re->rate = 0;
+		return;
+	}
+
+	if (family == RATE_EHT)
+		get_rate_eht(table_mcs, table_bw, nss, 0, &DataRate);
+	else
+		get_rate_he(table_mcs, table_bw, nss, 0, &DataRate);
+
+	if (short_gi == 1)
+		DataRate = (DataRate * 967) >> 10;
+	else if (short_gi == 2)
+		DataRate = (DataRate * 870) >> 10;
+
 	re->rate = (uint32_t)(DataRate * 1000);
 }
 
@@ -834,7 +904,11 @@ static RT_802_11_MAC_TABLE *mtk_get_mac_table(const char *dev)
 	wrq.u.data.pointer = (caddr_t)table;
 	wrq.u.data.length  = sizeof(RT_802_11_MAC_TABLE);
 
-	if (mtk_ioctl(ifname, RTPRIV_IOCTL_GET_MAC_TABLE_STRUCT, &wrq) < 0) {
+	if (mtk_ioctl(ifname, RTPRIV_IOCTL_GET_MAC_TABLE_STRUCT, &wrq) < 0 ||
+	    wrq.u.data.length < offsetof(RT_802_11_MAC_TABLE, Entry) ||
+	    wrq.u.data.length > sizeof(*table) ||
+	    table->Num > (wrq.u.data.length - offsetof(RT_802_11_MAC_TABLE, Entry)) /
+	                 sizeof(table->Entry[0])) {
 		free(table);
 		return NULL;
 	}
@@ -870,6 +944,7 @@ static int mtk_get_assoclist(const char *dev, char *buf, int *len)
 		RT_802_11_MAC_ENTRY *pe = &(table->Entry[i]);
 		struct iwinfo_assoclist_entry *e = (struct iwinfo_assoclist_entry *)buf + i;
 
+		memset(e, 0, sizeof(*e));
 		memcpy(e->mac, pe->Addr, 6);
 		e->signal = pe->AvgRssi0;
 		e->signal_avg = pe->AvgRssi0;
@@ -925,17 +1000,43 @@ static int mtk_get_txpwrlist(const char *dev, char *buf, int *len)
 	return -1;
 }
 
-static int mtk_get_scanlist_dump(const char *ifname, int index, char *data, size_t len)
+static int mtk_scan_channel(int band, int channel, uint32_t *mhz, uint8_t *iw_band)
+{
+	if (channel < 1)
+		return -1;
+	if (band < 0)
+		band = channel <= 14 ? MTK_CH_BAND_24G : MTK_CH_BAND_5G;
+	if ((band == MTK_CH_BAND_24G && channel > 14) ||
+	    (band == MTK_CH_BAND_5G && channel > 196) ||
+	    (band == MTK_CH_BAND_6G && channel > 233))
+		return -1;
+
+	*iw_band = mtk_iwinfo_band(band);
+	*mhz = mtk_channel_to_frequency(channel, band);
+	return *iw_band ? 0 : -1;
+}
+
+static int mtk_get_scanlist_dump(const char *ifname, int index, char *data,
+				 size_t len, size_t *response_len)
 {
 	struct iwreq wrq = {};
+	int index_len;
+	int ret;
 
-	snprintf(data, len, "%d", index);
+	index_len = snprintf(data, len, "%d", index);
+	if (index_len < 0 || (size_t)index_len >= len)
+		return -1;
 
 	wrq.u.data.pointer = data;
-	wrq.u.data.length = len;
+	wrq.u.data.length = (uint16_t)index_len;
 	wrq.u.data.flags = GET_MAC_TABLE_STRUCT_FLAG_RAW_SSID;
 
-	return mtk_ioctl(ifname, RTPRIV_IOCTL_GSITESURVEY, &wrq);
+	ret = mtk_ioctl(ifname, RTPRIV_IOCTL_GSITESURVEY, &wrq);
+	if (ret < 0)
+		return ret;
+
+	*response_len = wrq.u.data.length;
+	return 0;
 }
 
 enum {
@@ -945,204 +1046,838 @@ enum {
 	SCAN_DATA_SECURITY,
 	SCAN_DATA_RSSI,
 	SCAN_DATA_SIG,
+	SCAN_DATA_WMODE,
+	SCAN_DATA_EXTCH,
 	SCAN_DATA_NT,
 	SCAN_DATA_SSID_LEN,
 	SCAN_DATA_MAX
 };
 
+#define MTK_SCANLIST_MAX_BSS 512
+#define MTK_SCANLIST_RESPONSE_CAPACITY 5000
+#define MTK_SCANLIST_SECURITY_MAX 64
+/* BSS_ENTRY.Rssi is signed CHAR; the Vendor formatter adds 0x100. */
+#define MTK_SCANLIST_MAX_ENCODED_RSSI 383
+
+static int mtk_scanlist_field_fits(size_t row_len, size_t offset, size_t width)
+{
+	return offset <= row_len && width <= row_len - offset;
+}
+
+static int mtk_scanlist_parse_uint(const char *field, size_t field_len,
+				   unsigned long max_value,
+				   unsigned long *value)
+{
+	size_t i = 0;
+	unsigned long parsed = 0;
+	int digits = 0;
+
+	while (i < field_len && field[i] == ' ')
+		i++;
+
+	while (i < field_len && field[i] >= '0' && field[i] <= '9') {
+		unsigned long digit = (unsigned long)(field[i] - '0');
+
+		if (digit > max_value || parsed > (max_value - digit) / 10)
+			return -1;
+
+		parsed = parsed * 10 + digit;
+		digits++;
+		i++;
+	}
+
+	if (!digits)
+		return -1;
+
+	while (i < field_len && field[i] == ' ')
+		i++;
+
+	if (i != field_len)
+		return -1;
+
+	*value = parsed;
+	return 0;
+}
+
+static int mtk_scanlist_header_offsets(const char *header, size_t header_len,
+				       size_t offsets[SCAN_DATA_MAX])
+{
+	static const size_t expected_offsets[SCAN_DATA_MAX] = {
+		4, 8, 42, 62, 85, 93, 102, 114, 121, 124
+	};
+	static const char * const columns[SCAN_DATA_MAX] = {
+		"Ch ", "SSID ", "BSSID ", "Security ", "Rssi", "Siganl",
+		"W-Mode", "ExtCH", "NT", "SSID_Len"
+	};
+	int i;
+
+	if (header_len < 4 || memcmp(header, "No  ", 4))
+		return -1;
+
+	for (i = 0; i < SCAN_DATA_MAX; i++) {
+		offsets[i] = expected_offsets[i];
+		if (offsets[i] + strlen(columns[i]) > header_len)
+			return -1;
+		if (memcmp(header + offsets[i], columns[i], strlen(columns[i])))
+			return -1;
+	}
+
+	if (offsets[SCAN_DATA_CH] != 4 ||
+	    offsets[SCAN_DATA_SSID] - offsets[SCAN_DATA_CH] != 4 ||
+	    offsets[SCAN_DATA_BSSID] - offsets[SCAN_DATA_SSID] != 34 ||
+	    offsets[SCAN_DATA_SECURITY] - offsets[SCAN_DATA_BSSID] != 20 ||
+	    offsets[SCAN_DATA_RSSI] - offsets[SCAN_DATA_SECURITY] != 23 ||
+	    offsets[SCAN_DATA_SIG] - offsets[SCAN_DATA_RSSI] != 8 ||
+	    offsets[SCAN_DATA_WMODE] - offsets[SCAN_DATA_SIG] != 9 ||
+	    offsets[SCAN_DATA_EXTCH] - offsets[SCAN_DATA_WMODE] != 12 ||
+	    offsets[SCAN_DATA_NT] - offsets[SCAN_DATA_EXTCH] != 7 ||
+	    offsets[SCAN_DATA_SSID_LEN] - offsets[SCAN_DATA_NT] != 3)
+		return -1;
+
+	return 0;
+}
+
+static int mtk_scanlist_fixed_field_matches(const char *field, size_t width,
+					   const char *value)
+{
+	size_t value_len = strlen(value);
+	size_t i;
+
+	if (value_len > width || memcmp(field, value, value_len))
+		return 0;
+
+	for (i = value_len; i < width; i++) {
+		if (field[i] != ' ')
+			return 0;
+	}
+
+	return 1;
+}
+
+static int mtk_scanlist_row_offsets(const char *row, size_t row_len,
+				    const size_t header_offsets[SCAN_DATA_MAX],
+				    size_t row_offsets[SCAN_DATA_MAX])
+{
+	static const char * const wireless_modes[] = {
+		"b", "a", "a/n", "a/n/ac", "b/g", "b/g/n", "b/g/n/ax",
+		"a/n/ac/ax", "b/g/n/ax/be", "a/n/ac/ax/be", "unknown"
+	};
+	static const char * const ext_channels[] = {
+		" ABOVE", " BELOW", " NONE"
+	};
+	size_t security_start = header_offsets[SCAN_DATA_SECURITY];
+	size_t base_rssi = header_offsets[SCAN_DATA_RSSI];
+	size_t candidate;
+	size_t max_candidate;
+	size_t found_rssi = 0;
+	size_t found_wmode_width = 0;
+	unsigned long value;
+	unsigned long ssid_length;
+	int found = 0;
+	int i;
+
+	if (row_len < 47 || base_rssi < security_start ||
+	    base_rssi - security_start < 23)
+		return -1;
+
+	max_candidate = row_len - 47;
+	if (max_candidate > security_start + MTK_SCANLIST_SECURITY_MAX)
+		max_candidate = security_start + MTK_SCANLIST_SECURITY_MAX;
+	if (max_candidate < base_rssi)
+		return -1;
+
+	for (candidate = base_rssi; candidate <= max_candidate; candidate++) {
+		size_t wmode_start = candidate + 17;
+		size_t security_width = candidate - security_start;
+		size_t security_len = security_width;
+		size_t j;
+		int padding = 0;
+
+		if (!mtk_scanlist_field_fits(row_len, candidate, 8) ||
+		    !mtk_scanlist_field_fits(row_len, candidate + 8, 9))
+			continue;
+
+		if (mtk_scanlist_parse_uint(row + candidate, 8,
+					    MTK_SCANLIST_MAX_ENCODED_RSSI, &value) ||
+		    mtk_scanlist_parse_uint(row + candidate + 8, 9, 100, &value))
+			continue;
+
+		if (security_width > MTK_SCANLIST_SECURITY_MAX)
+			continue;
+		for (j = 0; j < security_width; j++) {
+			if (row[security_start + j] == ' ') {
+				padding = 1;
+				security_len = j;
+			} else if (padding || (unsigned char)row[security_start + j] < 0x21 ||
+				   (unsigned char)row[security_start + j] > 0x7e) {
+				break;
+			}
+		}
+		if (j != security_width || security_len == 0)
+			continue;
+
+		for (i = 0; i < (int)(sizeof(wireless_modes) / sizeof(wireless_modes[0])); i++) {
+			size_t wmode_width = strlen(wireless_modes[i]);
+			size_t extch_start;
+			size_t nt_start;
+			size_t ssid_len_start;
+			int matches_extch = 0;
+
+			if (wmode_width < 11)
+				wmode_width = 11;
+			if (!mtk_scanlist_field_fits(row_len, wmode_start, wmode_width) ||
+			    !mtk_scanlist_fixed_field_matches(row + wmode_start, wmode_width,
+							     wireless_modes[i]))
+				continue;
+
+			extch_start = wmode_start + wmode_width;
+			nt_start = extch_start + 7;
+			ssid_len_start = nt_start + 4;
+			if (!mtk_scanlist_field_fits(row_len, extch_start, 7) ||
+			    !mtk_scanlist_field_fits(row_len, nt_start, 3) ||
+			    !mtk_scanlist_field_fits(row_len, ssid_len_start - 1, 1) ||
+			    row[ssid_len_start - 1] != ' ' ||
+			    !mtk_scanlist_field_fits(row_len, ssid_len_start, 8) ||
+			    mtk_scanlist_parse_uint(row + ssid_len_start, 8,
+						    IWINFO_ESSID_MAX_SIZE, &ssid_length))
+				continue;
+
+			if (!((row[nt_start] == ' ' && row[nt_start + 1] == 'I' &&
+			       row[nt_start + 2] == 'n') ||
+			      (row[nt_start] == ' ' && row[nt_start + 1] == 'A' &&
+			       row[nt_start + 2] == 'd')))
+				continue;
+
+			for (j = 0; j < (int)(sizeof(ext_channels) / sizeof(ext_channels[0])); j++) {
+				if (mtk_scanlist_fixed_field_matches(row + extch_start, 7,
+								     ext_channels[j])) {
+					matches_extch = 1;
+					break;
+				}
+			}
+			if (!matches_extch)
+				continue;
+
+			if (found)
+				return -1;
+			found = 1;
+			found_rssi = candidate;
+			found_wmode_width = wmode_width;
+		}
+	}
+
+	if (!found)
+		return -1;
+
+	memcpy(row_offsets, header_offsets, sizeof(size_t) * SCAN_DATA_MAX);
+	row_offsets[SCAN_DATA_RSSI] = found_rssi;
+	row_offsets[SCAN_DATA_SIG] = found_rssi + 8;
+	row_offsets[SCAN_DATA_WMODE] = found_rssi + 17;
+	row_offsets[SCAN_DATA_EXTCH] = found_rssi + 18 + found_wmode_width;
+	row_offsets[SCAN_DATA_NT] = found_rssi + 25 + found_wmode_width;
+	row_offsets[SCAN_DATA_SSID_LEN] = found_rssi + 28 + found_wmode_width;
+	return 0;
+}
+
+static int mtk_scanlist_hex_nibble(char value)
+{
+	if (value >= '0' && value <= '9')
+		return value - '0';
+	if (value >= 'a' && value <= 'f')
+		return value - 'a' + 10;
+	if (value >= 'A' && value <= 'F')
+		return value - 'A' + 10;
+	return -1;
+}
+
+static int mtk_scanlist_parse_bssid(const char *field, size_t field_len,
+				    uint8_t mac[6])
+{
+	size_t pos = 0;
+	int i;
+
+	if (field_len != 20)
+		return -1;
+
+	for (i = 0; i < 6; i++) {
+		int high = mtk_scanlist_hex_nibble(field[pos]);
+		int low = mtk_scanlist_hex_nibble(field[pos + 1]);
+
+		if (high < 0 || low < 0)
+			return -1;
+
+		mac[i] = (uint8_t)((high << 4) | low);
+		pos += 2;
+
+		if (i < 5) {
+			if (field[pos] != ':')
+				return -1;
+			pos++;
+		}
+	}
+
+	if (pos != 17)
+		return -1;
+
+	while (pos < field_len) {
+		if (field[pos] != ' ')
+			return -1;
+		pos++;
+	}
+
+	return 0;
+}
+
+static int mtk_scanlist_has_duplicate(const char *buf, size_t output_len,
+				      const uint8_t mac[6], uint8_t channel)
+{
+	const struct iwinfo_scanlist_entry *cur;
+	size_t off;
+
+	for (off = 0; off + sizeof(*cur) <= output_len; off += sizeof(*cur)) {
+		cur = (const struct iwinfo_scanlist_entry *)(buf + off);
+		if (cur->channel == channel && memcmp(cur->mac, mac, 6) == 0)
+			return 1;
+	}
+
+	return 0;
+}
+
+static void mtk_scanlist_parse_crypto(const char *security,
+				      struct iwinfo_crypto_entry *crypto)
+{
+	if (!strcmp(security, "OPEN/NONE") || !strcmp(security, "UNKNOW/NONE"))
+		return;
+
+	if (strstr(security, "PSK") || strstr(security, "OWE") ||
+	    strstr(security, "SAE") || strstr(security, "WPA") ||
+	    strstr(security, "DPP") || strstr(security, "WEP") ||
+	    strstr(security, "SHARED")) {
+		crypto->enabled = true;
+	} else {
+		return;
+	}
+
+	if (strstr(security, "WPA1") || strstr(security, "WPAPSK") ||
+	    !strncmp(security, "WPA/", 4))
+		crypto->wpa_version |= 1 << 0;
+
+	if (strstr(security, "WPA2"))
+		crypto->wpa_version |= 1 << 1;
+
+	if (strstr(security, "WPA3") || strstr(security, "SAE") ||
+	    strstr(security, "OWE") || strstr(security, "DPP"))
+		crypto->wpa_version |= 1 << 2;
+
+	if (crypto->wpa_version) {
+		if (strstr(security, "PSK"))
+			crypto->auth_suites |= IWINFO_KMGMT_PSK;
+		if (strstr(security, "SAE") || strstr(security, "WPA3PSK"))
+			crypto->auth_suites |= IWINFO_KMGMT_SAE;
+		if (strstr(security, "OWE"))
+			crypto->auth_suites |= IWINFO_KMGMT_OWE;
+		if (!(crypto->auth_suites &
+		      (IWINFO_KMGMT_PSK | IWINFO_KMGMT_SAE | IWINFO_KMGMT_OWE)))
+			crypto->auth_suites |= IWINFO_KMGMT_8021x;
+	} else if (strstr(security, "WEP") || strstr(security, "SHARED")) {
+		crypto->auth_algs |= IWINFO_AUTH_OPEN;
+		if (strstr(security, "SHARED") || strstr(security, "WEPAUTO"))
+			crypto->auth_algs |= IWINFO_AUTH_SHARED;
+		crypto->pair_ciphers |= IWINFO_CIPHER_WEP40 | IWINFO_CIPHER_WEP104;
+	}
+
+	if (strstr(security, "AES"))
+		crypto->pair_ciphers |= IWINFO_CIPHER_CCMP;
+
+	if (strstr(security, "CCMP256"))
+		crypto->pair_ciphers |= IWINFO_CIPHER_CCMP256;
+
+	if (strstr(security, "TKIP"))
+		crypto->pair_ciphers |= IWINFO_CIPHER_TKIP;
+
+	if (strstr(security, "GCMP128"))
+		crypto->pair_ciphers |= IWINFO_CIPHER_GCMP;
+
+	if (strstr(security, "GCMP256"))
+		crypto->pair_ciphers |= IWINFO_CIPHER_GCMP256;
+}
+
+static void mtk_scanlist_fill_ht_info(const char *row,
+				      const size_t row_offsets[SCAN_DATA_MAX],
+				      uint8_t channel,
+				      struct iwinfo_scanlist_ht_chan_entry *ht)
+{
+	char wmode[24];
+	size_t wmode_len;
+	const char *extch = row + row_offsets[SCAN_DATA_EXTCH];
+
+	if (!memcmp(extch, "ABOVE", 5)) {
+		ht->primary_chan = channel;
+		ht->secondary_chan_off = 1;
+		ht->chan_width = 1;
+		return;
+	}
+
+	if (!memcmp(extch, "BELOW", 5)) {
+		ht->primary_chan = channel;
+		ht->secondary_chan_off = 3;
+		ht->chan_width = 1;
+		return;
+	}
+
+	wmode_len = row_offsets[SCAN_DATA_EXTCH] - 1 - row_offsets[SCAN_DATA_WMODE];
+	if (wmode_len >= sizeof(wmode))
+		wmode_len = sizeof(wmode) - 1;
+	memcpy(wmode, row + row_offsets[SCAN_DATA_WMODE], wmode_len);
+	wmode[wmode_len] = '\0';
+
+	if (strstr(wmode, "/n") || strstr(wmode, "ac") ||
+	    strstr(wmode, "ax") || strstr(wmode, "be")) {
+		ht->primary_chan = channel;
+		ht->secondary_chan_off = 0;
+		ht->chan_width = 0;
+	}
+}
+
+static int mtk_scanlist_parse_page(char *data, size_t data_len,
+				   int requested_index,
+				   int radio_band,
+				   char *buf, size_t output_cap,
+				   size_t *output_len, int *total_out,
+				   int *next_index)
+{
+	struct iwinfo_scanlist_entry *entry;
+	char security[MTK_SCANLIST_SECURITY_MAX + 1];
+	char *total_line;
+	char *line_end;
+	char *header;
+	char *row;
+	char *row_end;
+	size_t offsets[SCAN_DATA_MAX];
+	size_t row_offsets[SCAN_DATA_MAX];
+	size_t total_line_len;
+	size_t header_len;
+	size_t row_len;
+	size_t security_len;
+	size_t ssid_len;
+	size_t ssid_field_len;
+	size_t last_row_index = (size_t)requested_index;
+	unsigned long parsed;
+	unsigned long row_index;
+	unsigned long channel;
+	unsigned long signal;
+	unsigned long quality;
+	unsigned long ssid_length;
+	uint32_t entry_mhz;
+	uint8_t entry_band;
+	uint8_t mac[6];
+	int total;
+	int is_infrastructure;
+	int saw_any_row = 0;
+
+	if (data_len < 2 || data[0] != '\n' || data[data_len - 1] != '\n')
+		return -1;
+
+	total_line = data + 1;
+	line_end = memchr(total_line, '\n', data_len - 1);
+	if (!line_end)
+		return -1;
+	total_line_len = (size_t)(line_end - total_line);
+	if (total_line_len < sizeof("Total=") - 1 ||
+	    memcmp(total_line, "Total=", sizeof("Total=") - 1) ||
+	    mtk_scanlist_parse_uint(total_line + sizeof("Total=") - 1,
+				    total_line_len - (sizeof("Total=") - 1),
+				    MTK_SCANLIST_MAX_BSS, &parsed))
+		return -1;
+
+	total = (int)parsed;
+	if (total <= 0 || total > MTK_SCANLIST_MAX_BSS || requested_index < 0)
+		return -1;
+
+	if (requested_index >= total) {
+		if (requested_index == 0)
+			return -1;
+		*total_out = total;
+		*next_index = total;
+		return 0;
+	}
+
+	header = line_end + 1;
+	line_end = memchr(header, '\n', (size_t)((data + data_len) - header));
+	if (!line_end)
+		return -1;
+	header_len = (size_t)(line_end - header);
+	*line_end = '\0';
+	if (mtk_scanlist_header_offsets(header, header_len, offsets))
+		return -1;
+
+	row = line_end + 1;
+	while (row < data + data_len) {
+		if (*output_len == output_cap)
+			break;
+
+		row_end = memchr(row, '\n', (size_t)((data + data_len) - row));
+		if (!row_end)
+			break;
+
+		row_len = (size_t)(row_end - row);
+		if (row_len == 0 ||
+		    !mtk_scanlist_field_fits(row_len, 0, 4) ||
+		    !mtk_scanlist_field_fits(row_len, offsets[SCAN_DATA_CH], 4) ||
+		    !mtk_scanlist_field_fits(row_len, offsets[SCAN_DATA_SSID],
+					     offsets[SCAN_DATA_BSSID] - offsets[SCAN_DATA_SSID]) ||
+		    !mtk_scanlist_field_fits(row_len, offsets[SCAN_DATA_BSSID],
+					     offsets[SCAN_DATA_SECURITY] - offsets[SCAN_DATA_BSSID]) ||
+		    mtk_scanlist_row_offsets(row, row_len, offsets, row_offsets)) {
+			row = row_end + 1;
+			continue;
+		}
+
+		if (mtk_scanlist_parse_uint(row, 4, MTK_SCANLIST_MAX_BSS - 1,
+					    &row_index) ||
+		    row_index < (unsigned long)requested_index ||
+		    row_index >= (unsigned long)total ||
+		    (saw_any_row && row_index <= last_row_index) ||
+		    mtk_scanlist_parse_uint(row + offsets[SCAN_DATA_CH], 4,
+					    UINT8_MAX, &channel) ||
+		    mtk_scanlist_parse_uint(row + row_offsets[SCAN_DATA_RSSI],
+					    row_offsets[SCAN_DATA_SIG] - row_offsets[SCAN_DATA_RSSI],
+					    MTK_SCANLIST_MAX_ENCODED_RSSI, &signal) ||
+		    mtk_scanlist_parse_uint(row + row_offsets[SCAN_DATA_SIG],
+					    row_offsets[SCAN_DATA_WMODE] - row_offsets[SCAN_DATA_SIG],
+					    100, &quality) ||
+		    mtk_scanlist_parse_uint(row + row_offsets[SCAN_DATA_SSID_LEN], 8,
+					    IWINFO_ESSID_MAX_SIZE, &ssid_length)) {
+			row = row_end + 1;
+			continue;
+		}
+
+		if (mtk_scanlist_parse_bssid(row + offsets[SCAN_DATA_BSSID],
+					     offsets[SCAN_DATA_SECURITY] - offsets[SCAN_DATA_BSSID],
+					     mac)) {
+			row = row_end + 1;
+			continue;
+		}
+
+		ssid_field_len = offsets[SCAN_DATA_BSSID] - offsets[SCAN_DATA_SSID];
+		ssid_len = (size_t)ssid_length;
+		if (ssid_len > ssid_field_len ||
+		    !mtk_scanlist_field_fits(row_len, offsets[SCAN_DATA_SSID], ssid_len)) {
+			row = row_end + 1;
+			continue;
+		}
+
+		security_len = row_offsets[SCAN_DATA_RSSI] - offsets[SCAN_DATA_SECURITY];
+		while (security_len > 0 && row[offsets[SCAN_DATA_SECURITY] + security_len - 1] == ' ')
+			security_len--;
+		if (security_len == 0 || security_len >= sizeof(security)) {
+			row = row_end + 1;
+			continue;
+		}
+		memcpy(security, row + offsets[SCAN_DATA_SECURITY], security_len);
+		security[security_len] = '\0';
+
+		if (row[row_offsets[SCAN_DATA_NT]] == 'I' &&
+		    row[row_offsets[SCAN_DATA_NT] + 1] == 'n' &&
+		    row[row_offsets[SCAN_DATA_NT] + 2] == ' ') {
+			is_infrastructure = 1;
+		} else if (row[row_offsets[SCAN_DATA_NT]] == 'A' &&
+			   row[row_offsets[SCAN_DATA_NT] + 1] == 'd' &&
+			   row[row_offsets[SCAN_DATA_NT] + 2] == ' ') {
+			is_infrastructure = 0;
+		} else {
+			row = row_end + 1;
+			continue;
+		}
+
+		last_row_index = row_index;
+		saw_any_row = 1;
+
+		if (is_infrastructure &&
+		    !mtk_scan_channel(radio_band, (int)channel,
+					      &entry_mhz, &entry_band) &&
+		    !mtk_scanlist_has_duplicate(buf, *output_len, mac,
+						 (uint8_t)channel) &&
+		    *output_len <= output_cap &&
+		    output_cap - *output_len >= sizeof(*entry)) {
+			if (signal > 255)
+				signal = 255;
+			else if (signal < 128)
+				signal = 128;
+
+			entry = (struct iwinfo_scanlist_entry *)(buf + *output_len);
+			memset(entry, 0, sizeof(*entry));
+			memcpy(entry->mac, mac, sizeof(mac));
+			entry->band = entry_band;
+			entry->channel = (uint8_t)channel;
+			entry->mhz = entry_mhz;
+			entry->signal = (uint8_t)signal;
+			entry->quality = (uint8_t)quality;
+			entry->quality_max = 100;
+			entry->mode = IWINFO_OPMODE_MASTER;
+
+			mtk_scanlist_fill_ht_info(row, row_offsets,
+						  (uint8_t)channel,
+						  &entry->ht_chan_info);
+			mtk_scanlist_parse_crypto(security, &entry->crypto);
+
+			memcpy(entry->ssid, row + offsets[SCAN_DATA_SSID], ssid_len);
+			entry->ssid[ssid_len] = '\0';
+			*output_len += sizeof(*entry);
+		}
+
+		row = row_end + 1;
+	}
+
+	*total_out = total;
+	*next_index = saw_any_row ? (int)(last_row_index + 1) : total;
+	return 0;
+}
+
 static int mtk_get_scanlist(const char *dev, char *buf, int *len)
 {
-	struct iwinfo_scanlist_entry *e = (struct iwinfo_scanlist_entry *)buf;
+	struct iwreq scan_wrq = {};
+	char scan_cmd[1536] = "SiteSurvey=";
 	char *data = NULL;
-	unsigned int data_len = 5000;
-	int offsets[SCAN_DATA_MAX];
-	char cmd[128];
-	int index = 0;
-	int total = -1;
-	char *pos;
+	size_t data_len = MTK_SCANLIST_RESPONSE_CAPACITY;
+	size_t output_len = 0;
+	size_t output_cap = IWINFO_BUFSIZE;
+	size_t entry_cap = output_cap / sizeof(struct iwinfo_scanlist_entry);
+	size_t response_len;
+	size_t page_count = 0;
+	int radio_band;
 	char ifname[IFNAMSIZ];
+	int requested_index = 0;
+	int total = -1;
+	int page_total;
+	int next_index;
+	int ret = -1;
 
 	if (mtk_dev2phy(dev, ifname))
 		return -1;
 
 	*len = 0;
+	output_cap = entry_cap * sizeof(struct iwinfo_scanlist_entry);
 
-	if ((data = (char *)malloc(data_len)) == NULL)
+	data = (char *)malloc(data_len + 1);
+	if (!data)
 		return -1;
 
-	sprintf(cmd, "iwpriv %s set SiteSurvey=", ifname);
-	system(cmd);
+	radio_band = -1;
+	mtk_get_band(dev, &radio_band);
+
+	scan_wrq.u.data.pointer = scan_cmd;
+	scan_wrq.u.data.length = (uint16_t)(sizeof("SiteSurvey=") - 1);
+	if (mtk_ioctl(ifname, RTPRIV_IOCTL_SET, &scan_wrq) < 0)
+		goto out;
 
 	sleep(5);
 
-	while (1) {
-		memset(data, 0, data_len);
-		if (mtk_get_scanlist_dump(ifname, index, data, sizeof(data))) {
-			free(data);
-			return -1;
-		}
+	while (total < 0 || requested_index < total) {
+		if (++page_count > MTK_SCANLIST_MAX_BSS)
+			goto out;
 
-		//printf("%s\n", data);
-
-		sscanf(data, "\nTotal=%d", &total);
-
-		strtok(data, "\n");
-		pos = strtok(NULL, "\n");
-
-		offsets[SCAN_DATA_CH] = strstr(pos, "Ch ") - pos;
-		offsets[SCAN_DATA_SSID] = strstr(pos, "SSID ") - pos;
-		offsets[SCAN_DATA_BSSID] = strstr(pos, "BSSID ") - pos;
-		offsets[SCAN_DATA_SECURITY] = strstr(pos, "Security ") - pos;
-		offsets[SCAN_DATA_RSSI] = strstr(pos, "Rssi") - pos;
-		offsets[SCAN_DATA_SIG] = strstr(pos, "Siganl") - pos;
-		offsets[SCAN_DATA_NT] = strstr(pos, "NT") - pos;
-		offsets[SCAN_DATA_SSID_LEN] = strstr(pos, "SSID_Len") - pos;
-
-		while (1) {
-			struct iwinfo_crypto_entry *crypto = &e->crypto;
-			const char *security;
-			uint8_t *mac = e->mac;
-			int ssid_len;
-
-			pos = strtok(NULL, "\n");
-			if (!pos)
-				break;
-
-			sscanf(pos, "%d", &index);
-
-			if (strncmp(pos + offsets[SCAN_DATA_NT], "In", 2))
-				continue;
-
-			security = pos + offsets[SCAN_DATA_SECURITY];
-			if (!strstr(security, "PSK") && !strstr(security, "OPEN") && !strstr(security, "OWE"))
-				continue;
-
-			memset(crypto, 0, sizeof(struct iwinfo_crypto_entry));
-
-			if (strstr(security, "PSK") || strstr(security, "OWE")) {
-				crypto->enabled = true;
-
-				if (strstr(security, "WPAPSK")) {
-					crypto->wpa_version |= 1 << 0;
-					crypto->auth_suites |= IWINFO_KMGMT_PSK;
-				}
-
-				if (strstr(security, "WPA2PSK")) {
-					crypto->wpa_version |= 1 << 1;
-					crypto->auth_suites |= IWINFO_KMGMT_PSK;
-				}
-
-				if (strstr(security, "WPA3PSK")) {
-					crypto->wpa_version |= 1 << 2;
-					crypto->auth_suites |= IWINFO_KMGMT_SAE;
-				}
-
-				if (strstr(security, "OWE")) {
-					crypto->wpa_version |= 1 << 2;
-					crypto->auth_suites |= IWINFO_KMGMT_OWE;
-				}
-
-				if (strstr(security, "AES")) {
-					crypto->pair_ciphers |= IWINFO_CIPHER_CCMP;
-				}
-
-				if (strstr(security, "CCMP256")) {
-					crypto->pair_ciphers |= IWINFO_CIPHER_CCMP256;
-				}
-
-				if (strstr(security, "TKIP")) {
-					crypto->pair_ciphers |= IWINFO_CIPHER_TKIP;
-				}
-
-				if (strstr(security, "GCMP128")) {
-					crypto->pair_ciphers |= IWINFO_CIPHER_GCMP;
-				}
-
-				if (strstr(security, "GCMP256")) {
-					crypto->pair_ciphers |= IWINFO_CIPHER_GCMP256;
-				}
+		memset(data, 0, data_len + 1);
+		if (mtk_get_scanlist_dump(ifname, requested_index, data, data_len,
+					  &response_len) < 0) {
+			if (requested_index > 0 && output_len > 0) {
+				*len = (int)output_len;
+				ret = 0;
 			}
-
-			e->mode = IWINFO_OPMODE_MASTER;
-
-			sscanf(pos + offsets[SCAN_DATA_CH], "%"SCNu8, &e->channel);
-			sscanf(pos + offsets[SCAN_DATA_RSSI], "%"SCNu8, &e->signal);
-			sscanf(pos + offsets[SCAN_DATA_SIG], "%"SCNu8, &e->quality);
-			e->quality_max = 100;
-
-			sscanf(pos + offsets[SCAN_DATA_BSSID], "%02"SCNx8":%02"SCNx8":%02"SCNx8":%02"SCNx8":%02"SCNx8":%02"SCNx8"",
-				mac + 0, mac + 1, mac + 2, mac + 3, mac + 4, mac + 5);
-
-			sscanf(pos + offsets[SCAN_DATA_SSID_LEN], "%d", &ssid_len);
-			memcpy(e->ssid, pos + offsets[SCAN_DATA_SSID], ssid_len);
-
-			*len += sizeof(struct iwinfo_scanlist_entry);
-			e++;
-
-			if (index + 1 == total)
-				break;
+			goto out;
 		}
 
-		if (index + 1 == total)
-			break;
-		else
-			index++;
+		if (response_len > data_len || response_len == 0)
+			goto out;
+
+		if (response_len == sizeof("No BssInfo\n") - 1 &&
+		    !memcmp(data, "No BssInfo\n", sizeof("No BssInfo\n") - 1)) {
+			if (requested_index > 0)
+				*len = (int)output_len;
+			ret = 0;
+			goto out;
+		}
+
+		if (requested_index > 0 &&
+		    response_len >= sizeof("BssInfo Idx(") - 1 &&
+		    !memcmp(data, "BssInfo Idx(", sizeof("BssInfo Idx(") - 1)) {
+			*len = (int)output_len;
+			ret = 0;
+			goto out;
+		}
+
+		data[response_len] = '\0';
+		if (data[response_len - 1] != '\n')
+			goto out;
+
+		if (mtk_scanlist_parse_page(data, response_len, requested_index,
+					    radio_band, buf, output_cap,
+					    &output_len, &page_total,
+					    &next_index))
+			goto out;
+
+		total = page_total;
+
+		if (output_len == output_cap || next_index >= total) {
+			*len = (int)output_len;
+			ret = 0;
+			goto out;
+		}
+
+		if (next_index <= requested_index) {
+			if (output_len > 0) {
+				*len = (int)output_len;
+				ret = 0;
+			}
+			goto out;
+		}
+
+		requested_index = next_index;
 	}
 
+	*len = (int)output_len;
+	ret = 0;
+out:
+	if (ret < 0)
+		*len = 0;
 	free(data);
+	return ret;
+}
+
+static int mtk_wext_freq_to_mhz(const struct iw_freq *freq, uint32_t *mhz)
+{
+	int64_t value;
+	int exponent;
+
+	if (!freq || !mhz)
+		return -1;
+
+	/* Some WEXT implementations return MHz directly with exponent zero. */
+	if (!freq->e && mtk_band_from_frequency(freq->m) >= 0) {
+		*mhz = freq->m;
+		return 0;
+	}
+
+	value = freq->m;
+	exponent = freq->e;
+	if (value <= 0 || exponent < 0 || exponent > 9)
+		return -1;
+
+	while (exponent < 6) {
+		if (value % 10)
+			return -1;
+		value /= 10;
+		exponent++;
+	}
+
+	while (exponent > 6) {
+		if (value > UINT32_MAX / 10)
+			return -1;
+		value *= 10;
+		exponent--;
+	}
+
+	if (value <= 0 || value > UINT32_MAX)
+		return -1;
+
+	*mhz = (uint32_t)value;
 	return 0;
+}
+
+static uint8_t mtk_freq_band(uint32_t mhz)
+{
+	/* Match frequencies emitted by the selected Vendor channel_to_frequency(). */
+	if ((mhz >= 2412 && mhz <= 2472 && (mhz - 2407) % 5 == 0) ||
+	    mhz == 2484)
+		return IWINFO_BAND_24;
+	if ((mhz >= 4910 && mhz <= 4980 && (mhz - 4000) % 5 == 0) ||
+	    (mhz >= 5005 && mhz <= 5905 && (mhz - 5000) % 5 == 0))
+		return IWINFO_BAND_5;
+	/* Channel 2 is the 5935 MHz exception; other 6 GHz values use 5950 + 5*channel. */
+	if (mhz == 5935 ||
+	    (mhz >= 5955 && mhz <= 7115 && (mhz - 5950) % 5 == 0))
+		return IWINFO_BAND_6;
+
+	return 0;
+}
+
+static int mtk_build_freqlist(const struct iw_range *range, size_t range_len,
+			      char *buf, size_t buf_len, int *len)
+{
+	struct iwinfo_freqlist_entry entry;
+	size_t count, capacity, required_len, i;
+
+	if (!len)
+		return -1;
+	*len = 0;
+
+	if (!range || !buf ||
+	    range_len < offsetof(struct iw_range, num_frequency) +
+			 sizeof(range->num_frequency) ||
+	    range_len > sizeof(*range))
+		return -1;
+
+	count = range->num_frequency;
+	capacity = buf_len / sizeof(entry);
+	if (count > IW_MAX_FREQUENCIES || count > capacity)
+		return -1;
+
+	required_len = offsetof(struct iw_range, freq) +
+		       count * sizeof(range->freq[0]);
+	if (required_len > range_len)
+		return -1;
+
+	for (i = 0; i < count; i++) {
+		memset(&entry, 0, sizeof(entry));
+		if (mtk_wext_freq_to_mhz(&range->freq[i], &entry.mhz))
+			return -1;
+
+		entry.band = mtk_freq_band(entry.mhz);
+		if (!entry.band)
+			return -1;
+		entry.channel = range->freq[i].i;
+		entry.restricted = 0;
+
+		memcpy(buf + i * sizeof(entry), &entry, sizeof(entry));
+	}
+
+	*len = (int)(count * sizeof(entry));
+	return 0;
+}
+
+static int mtk_get_freqlist_by_ifname(const char *ifname, char *buf, int *len)
+{
+	struct iwreq wrq;
+	struct iw_range range;
+
+	if (!len)
+		return -1;
+	*len = 0;
+
+	if (!ifname || !*ifname || !buf || !mtk_is_ifup(ifname))
+		return -1;
+
+	memset(&wrq, 0, sizeof(wrq));
+	memset(&range, 0, sizeof(range));
+	wrq.u.data.pointer = (caddr_t)&range;
+	wrq.u.data.length = sizeof(range);
+	wrq.u.data.flags = 0;
+
+	if (mtk_ioctl(ifname, SIOCGIWRANGE, &wrq) < 0)
+		return -1;
+
+	return mtk_build_freqlist(&range, wrq.u.data.length, buf,
+				  IWINFO_BUFSIZE, len);
 }
 
 static int mtk_get_freqlist(const char *dev, char *buf, int *len)
 {
-	int device_band = -1;
-	struct iwreq wrq;
-	struct iw_range range;
-	struct iwinfo_freqlist_entry entry;
 	char ifname[IFNAMSIZ];
-	int band;
-	int i, bl;
 
 	if (mtk_dev2phy(dev, ifname))
 		return -1;
 
-	if (!mtk_is_ifup(ifname))
-		return -1;
-
-	wrq.u.data.pointer = (caddr_t) &range;
-	wrq.u.data.length  = sizeof(struct iw_range);
-	wrq.u.data.flags   = 0;
-
-	if (mtk_ioctl(ifname, SIOCGIWRANGE, &wrq) >= 0)
-	{
-		bl = 0;
-		mtk_get_band(dev, &device_band);
-
-		for (i = 0; i < range.num_frequency; i++)
-		{
-			memset(&entry, 0, sizeof(entry));
-			entry.mhz        = range.freq[i].m;
-			entry.channel    = range.freq[i].i;
-			entry.restricted = 0;
-
-			if (device_band >= 0)
-				band = mtk_iwinfo_band(device_band);
-			else
-				band = mtk_iwinfo_band(
-					mtk_band_from_frequency(entry.mhz));
-
-			if (band)
-				entry.band = band;
-
-			memcpy(&buf[bl], &entry, sizeof(struct iwinfo_freqlist_entry));
-			bl += sizeof(struct iwinfo_freqlist_entry);
-		}
-
-		*len = bl;
-		return 0;
-	}
-
-	return -1;
+	return mtk_get_freqlist_by_ifname(ifname, buf, len);
 }
 
 static int mtk_get_country(const char *dev, char *buf)

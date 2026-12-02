@@ -2190,17 +2190,20 @@ static NTSTATUS HwCtrlSetRxFilterCntl(RTMP_ADAPTER *pAd, HwCmdQElmt *CMDQelmt)
 static NTSTATUS HwCtrlGetStaSnr(RTMP_ADAPTER *pAd, HwCmdQElmt *CMDQelmt)
 {
 	UINT8 uwcid = *((UINT8 *)CMDQelmt->buffer);
-	UINT8 snr = 0;
+	UINT8 snr[4] = {0};
 #ifdef WIFI_UNIFIED_COMMAND
 	RTMP_CHIP_CAP * cap = NULL;
 #endif
 
+	if (!CMDQelmt->RspBuffer || CMDQelmt->RspBufferLen != sizeof(snr[0]))
+		return NDIS_STATUS_INVALID_DATA;
+
 #ifdef WIFI_UNIFIED_COMMAND
 	cap = hc_get_chip_cap(pAd->hdev_ctrl);
 	if (cap->uni_cmd_support)
-		UniCmdPerStaGetSNR(pAd, uwcid, &snr);
+		UniCmdPerStaGetSNR(pAd, uwcid, snr);
 #endif /* WIFI_UNIFIED_COMMAND */
-	os_move_mem(CMDQelmt->RspBuffer, &snr, CMDQelmt->RspBufferLen);
+	os_move_mem(CMDQelmt->RspBuffer, &snr[0], sizeof(snr[0]));
 	return NDIS_STATUS_SUCCESS;
 }
 static NTSTATUS HwCtrlUpdateChannelInfo(RTMP_ADAPTER *pAd, HwCmdQElmt *CMDQelmt)

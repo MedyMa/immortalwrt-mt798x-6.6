@@ -30,6 +30,7 @@
 #include "rt_os_util.h"
 #include "rt_os_net.h"
 #include <linux/pci.h>
+#include "hw_ctrl/physical_device.h"
 
 /* Index 0 for Card_1, Index 1 for Card_2 */
 VOID *adapt_list[MAX_NUM_OF_INF] = {NULL, NULL, NULL};
@@ -53,18 +54,20 @@ VOID *multi_inf_get_pAd_by_Band(VOID *pAd, UINT BandIdx)
 
 int multi_inf_active_cnt(void)
 {
-	int active_cnt = 0; /* use number 0 as default */
+	int active_cnt = physical_device_get_active_mac_adapter_cnt();
 	int idx;
 
-	for (idx = 0; idx < MAX_NUM_OF_INF; idx++) {
-		if (adapt_list[idx] != NULL) {
-			if (VIRTUAL_IF_NUM(adapt_list[idx]) != 0)
-				active_cnt++;
+	if (active_cnt == 0) {
+		for (idx = 0; idx < MAX_NUM_OF_INF; idx++) {
+			if (adapt_list[idx] != NULL) {
+				if (VIRTUAL_IF_NUM(adapt_list[idx]) != 0)
+					active_cnt++;
+			}
 		}
 	}
 	if (active_cnt == 0)
-		MTWF_DBG(NULL, DBG_CAT_INIT, CATCFG_DBGLOG, DBG_LVL_ERROR,
-			 "failed to find nonempty adapt_list!\n");
+		MTWF_DBG(NULL, DBG_CAT_INIT, CATCFG_DBGLOG, DBG_LVL_INFO,
+			 "no active adapter remaining\n");
 	return active_cnt;
 }
 

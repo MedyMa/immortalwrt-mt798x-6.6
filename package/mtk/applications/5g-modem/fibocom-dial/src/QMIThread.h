@@ -229,6 +229,10 @@ extern int requestGetIPAddress(PROFILE_T *profile, int curIpFamily);
 extern int requestSetOperatingMode(UCHAR OperatingMode);
 int requestRegistrationState2(UCHAR *pPSAttachedState);
 
+extern int requestGetSIMCardNumber(PROFILE_T *profile);
+extern int requestSimBindSubscription_NAS_WMS(void);
+extern int requestSimBindSubscription_WDS_DMS_QOS(void);
+extern int get_private_gateway(char *outgateway);
 extern int fibo_qmap_mode_set(PROFILE_T *profile);
 extern int fibo_bridge_mode_detect(PROFILE_T *profile);
 extern int fibo_qmap_mode_detect(PROFILE_T *profile);

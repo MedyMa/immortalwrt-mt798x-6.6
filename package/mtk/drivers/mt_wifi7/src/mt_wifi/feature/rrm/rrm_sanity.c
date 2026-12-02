@@ -79,13 +79,18 @@ BOOLEAN RRM_PeerNeighborReqSanity(
 	MsgLen -= 1;
 	eid_ptr = (PEID_STRUCT)pFramePtr;
 
-	while (((UCHAR *)eid_ptr + eid_ptr->Len + 1) < ((PUCHAR)pFramePtr + MsgLen)) {
+	while (((UCHAR *)eid_ptr + 2 <= (PUCHAR)pFramePtr + MsgLen) &&
+	       ((UCHAR *)eid_ptr + 2 + eid_ptr->Len <= (PUCHAR)pFramePtr + MsgLen)) {
 		switch (eid_ptr->Eid) {
 		case RRM_NEIGHBOR_REQ_SSID_SUB_ID:
+			if (eid_ptr->Len > MAX_LEN_OF_SSID)
+				return FALSE;
 			*pSsid = (PCHAR)eid_ptr->Octet;
 			*pSsidLen = eid_ptr->Len;
 			break;
 		case RRM_NEIGHBOR_REQ_MEASUREMENT_REQUEST_SUB_ID:
+			if (eid_ptr->Len < 3)
+				break;
 			MTWF_DBG(NULL, DBG_CAT_PROTO, CATPROTO_RRM, DBG_LVL_INFO,
 				"Got STA Measurement Request\n");
 			pRrmCfg->PeerMeasurementToken = eid_ptr->Octet[0];

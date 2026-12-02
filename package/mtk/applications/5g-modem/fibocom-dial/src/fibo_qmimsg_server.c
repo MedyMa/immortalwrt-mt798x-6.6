@@ -1134,7 +1134,7 @@ qmi_proxy_loop_exit:
     return NULL;
 }
 
-static void qmidevice_detect(char **device_name, char **idproduct) {
+static void qmidevice_detect(char **device_name, char *idproduct, size_t idproduct_len) {
     struct dirent* ent = NULL;
     DIR *pDir;
 
@@ -1210,9 +1210,9 @@ static void qmidevice_detect(char **device_name, char **idproduct) {
             }
         }
 
-        strncpy(idproduct,idProduct, sizeof(idProduct));
+        snprintf(idproduct, idproduct_len, "%s", idProduct);
             psubDir = opendir(pl->subdir);
-            if (pDir == NULL)  {
+            if (psubDir == NULL)  {
                 dprintf("Cannot open directory: %s, errno: %d (%s)\n", dir, errno, strerror(errno));
                 continue;
             }
@@ -1270,7 +1270,7 @@ int main(int argc, char *argv[]) {
     }
     
     if (cdc_wdm == NULL)
-        qmidevice_detect(&cdc_wdm, &getidproduct);
+        qmidevice_detect(&cdc_wdm, getidproduct, sizeof(getidproduct));
     if (cdc_wdm == NULL) {
         dprintf("Fail to find any /dev/cdc-wdm device. break\n");
         return -1;
