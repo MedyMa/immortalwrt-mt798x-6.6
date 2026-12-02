@@ -31,6 +31,7 @@ MODEL = "E7"
 DEFAULT_VERSION = "8.8.14.20179"
 LAST_INFORM = Path("/var/run/be14-ucg.last-inform")
 LAST_FAILURE = Path("/var/run/be14-ucg.last-failure")
+BOOT_ID = Path("/proc/sys/kernel/random/boot_id")
 
 SYSTEM_STATS = SystemStats()
 RADIO_SURVEYS = RadioSurveys()
@@ -377,14 +378,16 @@ def finish_pending(state, read=None, reload=None, wait=time.sleep):
         if changes and "mlo_reload_at" not in pending:
             reload()
             if mlo_reload:
-                pending["mlo_reload_at"] = int(time.time())
+                pending.update(mlo_reload_at=int(time.time()), mlo_boot=BOOT_ID.read_text().strip(),
+                               mlo_uptime=int(time.monotonic()))
                 save(state)
         attempts = 1 if mlo_reload else 21
         for attempt in range(attempts):
             fresh = read("snapshot", stations=False)
             if not still_bound(fresh):
                 return
-            if active(fresh["bindings"], pending["expected"]):
+            bindings = fresh["bindings"]
+            if active(bindings, pending["expected"]):
                 confirm_revision(state, pending["version"], fresh, pending["expected"])
                 return
             if attempt + 1 < attempts:
@@ -394,8 +397,18 @@ def finish_pending(state, read=None, reload=None, wait=time.sleep):
             raise
     # A multi-radio restart can include a DFS channel check. Keep sending informs
     # while the radios settle, and request the reload only once per transaction.
-    if "mlo_reload_at" in pending and 0 <= time.time() - pending["mlo_reload_at"] < 180:
-        return
+    if "mlo_reload_at" in pending:
+        boot = BOOT_ID.read_text().strip()
+        now = int(time.monotonic())
+        if pending.get("mlo_boot") != boot or "mlo_uptime" not in pending:
+            # A reboot or an upgrade from a wall-clock-only transaction.
+            pending.update(mlo_boot=boot, mlo_uptime=now)
+            save(state)
+        # The vendor driver's 5 GHz weather-radar CAC takes 605 seconds.
+        target_5g = pending["expected"].get("na", {}).get("settings")
+        waiting_for_5g = target_5g and bindings["na"].get("observed") != target_5g["ssid"]
+        if now - pending["mlo_uptime"] < (660 if waiting_for_5g else 180):
+            return
     pending["rollback"] = True
     save(state)
     rollback()

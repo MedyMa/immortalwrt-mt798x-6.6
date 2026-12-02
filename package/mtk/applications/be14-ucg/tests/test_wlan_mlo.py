@@ -87,12 +87,12 @@ class MloProvisioning(unittest.TestCase):
 
         reloads = []
         with patch.object(agent, "controller_bridge", return_value=True), patch.object(agent, "save"):
-            with patch.object(agent.time, "time", return_value=1000):
+            with patch.object(agent.time, "monotonic", return_value=1000):
                 for _ in range(2):
                     agent.finish_pending(state, read=read, reload=lambda: reloads.append(True))
                 self.assertEqual(len(reloads), 1)
                 self.assertIn("pending", state)
-            with patch.object(agent.time, "time", return_value=1200), self.assertRaisesRegex(ValueError, "revision withheld"):
+            with patch.object(agent.time, "monotonic", return_value=1200), self.assertRaisesRegex(ValueError, "revision withheld"):
                 agent.finish_pending(state, read=read, reload=lambda: reloads.append(True))
         self.assertNotIn("pending", state)
         self.assertEqual(state["cfgversion"], "old")
@@ -100,6 +100,63 @@ class MloProvisioning(unittest.TestCase):
         self.assertTrue(writes[-1]["rollback"])
         self.assertTrue(all(b.get("be14_ucg_mlo") is None and b["mldgroup"] == "0" for b in self.snap["bindings"].values()))
         self.assertTrue(all(self.snap["bindings"][b]["disabled"] == "1" for b in ("ng", "na")))
+
+    def test_slow_5ghz_cac_confirms_without_a_second_reload(self):
+        changes, expected = self.provision(controller(self.bands))
+        self.install(expected)
+        self.snap["bindings"]["na"]["observed"] = None
+        pending = dict(wlan_id="7", automatic=True, group_fields=True, network="wan",
+                       changes=changes, expected=expected, version="new")
+        state = dict(cfgversion="old", pending=pending)
+        reloads = []
+
+        def read(op, **unused):
+            self.assertEqual(op, "snapshot")
+            return self.snap
+
+        with patch.object(agent, "save"), patch.object(agent.time, "monotonic") as clock:
+            clock.return_value = 1000
+            with patch.object(agent.time, "time", return_value=1000):
+                agent.finish_pending(state, read=read, reload=lambda: reloads.append(True))
+            self.snap["bindings"]["na"]["observed"] = "previous-SSID"
+            clock.return_value = 1500
+            with patch.object(agent.time, "time", return_value=9000):
+                agent.finish_pending(state, read=read, reload=lambda: reloads.append(True))
+            self.assertIn("pending", state)
+            self.assertEqual(state["cfgversion"], "old")
+            clock.return_value = 1610
+            self.snap["bindings"]["na"]["observed"] = "UniFi"
+            agent.finish_pending(state, read=read, reload=lambda: reloads.append(True))
+        self.assertEqual(state["cfgversion"], "new")
+        self.assertNotIn("pending", state)
+        self.assertEqual(len(reloads), 1)
+
+    def test_resumed_cac_wait_expires_after_reboot_or_agent_upgrade(self):
+        changes, expected = self.provision(controller(self.bands))
+        self.install(expected)
+        self.snap["bindings"]["na"]["observed"] = None
+        for previous in ({}, {"mlo_boot": "earlier-boot", "mlo_uptime": 6000}):
+            with self.subTest(previous=previous):
+                pending = dict(wlan_id="7", automatic=True, group_fields=True, network="wan", version="new",
+                               changes=changes, expected=expected, mlo_reload_at=800, **previous)
+                state = dict(cfgversion="old", pending=pending)
+                ops = []
+                def read(op, **unused):
+                    ops.append(op)
+                    return self.snap
+                with patch.object(agent, "save"), patch.object(agent.time, "monotonic") as clock:
+                    clock.return_value = 10
+                    agent.finish_pending(state, read=read, reload=lambda: self.fail("repeated reload"))
+                    self.assertEqual(pending["mlo_uptime"], 10)
+                    clock.return_value = 669
+                    agent.finish_pending(state, read=read, reload=lambda: self.fail("repeated reload"))
+                    self.assertIn("pending", state)
+                    clock.return_value = 670
+                    with self.assertRaisesRegex(ValueError, "revision withheld"):
+                        agent.finish_pending(state, read=read, reload=lambda: ops.append("reload"))
+                self.assertNotIn("pending", state)
+                self.assertEqual(ops.count("replace"), 1)
+                self.assertEqual(ops.count("reload"), 1)
 
     def test_local_reservation_while_pending(self):
         changes, targets = self.provision(controller(self.bands))
