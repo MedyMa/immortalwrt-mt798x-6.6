@@ -456,10 +456,12 @@ INT32 wdev_init(RTMP_ADAPTER *pAd, struct wifi_dev *wdev, enum WDEV_TYPE wdev_ty
 
 	wdev_idx = wdev_idx_reg(pAd, wdev);
 
-	init_vie_ctrl(wdev);
-
-	if (wdev_idx < 0)
+	if (wdev_idx < 0) {
+		RTMP_SEM_EVENT_DESTORY(&wdev->wdev_op_lock);
 		return FALSE;
+	}
+
+	init_vie_ctrl(wdev);
 
 	MTWF_DBG(pAd, DBG_CAT_FW, CATFW_DEVINFO, DBG_LVL_INFO, "(caller:%pS), wdev(%d)\n",
 			 OS_TRACE, wdev->wdev_idx);
@@ -544,7 +546,7 @@ INT32 wdev_deinit(RTMP_ADAPTER *pAd, struct wifi_dev *wdev)
 
 	wdev->client_num = 0;
 	deinit_vie_ctrl(wdev);
-	RTMP_SEM_EVENT_DESTORY(&wifi_dev->wdev_op_lock);
+	RTMP_SEM_EVENT_DESTORY(&wdev->wdev_op_lock);
 	RTMP_OS_COMPLETE_ALL(&wdev->ScanInfo.scan_complete);
 
 	if (wdev->wdev_type != WDEV_TYPE_REPEATER) {

@@ -176,8 +176,8 @@ typedef struct _MAT_STRUCT_ {
 
 typedef struct _MATProtoOps {
 	NDIS_STATUS(*init)(MAT_STRUCT * pMatCfg);
-	PUCHAR			(*tx)(MAT_STRUCT * pMatCfg, PNDIS_PACKET pSkb, PUCHAR pLayerHdr, PUCHAR pMacAddr);
-	PUCHAR			(*rx)(MAT_STRUCT * pMatCfg, PNDIS_PACKET pSkb, PUCHAR pLayerHdr, PUCHAR pMacAddr);
+	PUCHAR			(*tx)(struct _RTMP_ADAPTER *pAd, MAT_STRUCT * pMatCfg, PNDIS_PACKET pSkb, PUCHAR pLayerHdr, PUCHAR pMacAddr);
+	PUCHAR			(*rx)(struct _RTMP_ADAPTER *pAd, MAT_STRUCT * pMatCfg, PNDIS_PACKET pSkb, PUCHAR pLayerHdr, PUCHAR pMacAddr);
 	NDIS_STATUS(*exit)(MAT_STRUCT * pMatCfg);
 } MATProtoOps, *PMATProtoOps;
 

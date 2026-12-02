@@ -38,8 +38,8 @@ const UCHAR IPV6_LOOPBACKADDR[] = {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 
 
 static NDIS_STATUS MATProto_IPv6_Init(MAT_STRUCT *pMatCfg);
 static NDIS_STATUS MATProto_IPv6_Exit(MAT_STRUCT *pMatCfg);
-static PUCHAR MATProto_IPv6_Rx(MAT_STRUCT *pMatCfg, PNDIS_PACKET pSkb, PUCHAR pLayerHdr, PUCHAR pDevMacAdr);
-static PUCHAR MATProto_IPv6_Tx(MAT_STRUCT *pMatCfg, PNDIS_PACKET pSkb, PUCHAR pLayerHdr, PUCHAR pDevMacAdr);
+static PUCHAR MATProto_IPv6_Rx(struct _RTMP_ADAPTER *pAd, MAT_STRUCT *pMatCfg, PNDIS_PACKET pSkb, PUCHAR pLayerHdr, PUCHAR pDevMacAdr);
+static PUCHAR MATProto_IPv6_Tx(struct _RTMP_ADAPTER *pAd, MAT_STRUCT *pMatCfg, PNDIS_PACKET pSkb, PUCHAR pLayerHdr, PUCHAR pDevMacAdr);
 
 #define RT_UDP_HDR_LEN	8
 
@@ -341,6 +341,7 @@ INLINE unsigned short int icmpv6_csum(
 
 
 static PUCHAR MATProto_IPv6_Rx(
+	IN struct _RTMP_ADAPTER *pAd,
 	IN MAT_STRUCT		*pMatCfg,
 	IN PNDIS_PACKET		pSkb,
 	IN PUCHAR			pLayerHdr,
@@ -561,6 +562,7 @@ PNDIS_PACKET ICMPv6_Handle_Tx(
 
 
 static PUCHAR MATProto_IPv6_Tx(
+	IN struct _RTMP_ADAPTER *pAd,
 	IN MAT_STRUCT		*pMatCfg,
 	IN PNDIS_PACKET		pSkb,
 	IN PUCHAR			pLayerHdr,

@@ -22490,7 +22490,7 @@ NDIS_STATUS update_sta_ip(IN PRTMP_ADAPTER	pAd,
 
 #ifdef MAC_REPEATER_SUPPORT
         pRepEntry = RTMPLookupRepeaterCliEntry(pAd, TRUE, pSMac, TRUE);
-        if (pAd->MatCfg.bMACRepeaterEn && pRepEntry != NULL && isUcastMac && isGoodIP) {
+        if (repeater_enable_by_any_band(pAd) && pRepEntry != NULL && isUcastMac && isGoodIP) {
             if(pRepEntry != NULL && isUcastMac && isGoodIP) {
                 pRepEntry->ipaddr = ((UINT)pSIP[0]<<24) + (((UINT)pSIP[1]<<16)) + (((UINT)pSIP[2]<<8)) + (UINT)pSIP[3];
                 MTWF_PRINT("%s(): Got the Mac("MACSTR") of IP(%d.%d.%d.%d)\n",
@@ -22625,7 +22625,7 @@ NDIS_STATUS update_sta_hostname(IN PRTMP_ADAPTER	pAd,
 #ifdef MAC_REPEATER_SUPPORT
                             pRepEntry = RTMPLookupRepeaterCliEntry(pAd, TRUE, pCliMacAdr, TRUE);
 
-                            if (pAd->MatCfg.bMACRepeaterEn && pRepEntry) {
+                            if (repeater_enable_by_any_band(pAd) && pRepEntry) {
                                 if(pRepEntry != NULL) {
                                     NdisZeroMemory(pRepEntry->hostname, HOSTNAME_LEN);
                                     NdisMoveMemory(pRepEntry->hostname, pOptCode+2, *pOptLen > HOSTNAME_LEN ? HOSTNAME_LEN : *pOptLen);

@@ -1528,6 +1528,10 @@ hwifi_get_omac(struct wifi_dev *wdev)
 	struct mtk_mac_bss *bss = NULL;
 	u32 omac_idx = 0;
 
+#ifdef MAC_REPEATER_SUPPORT
+	if (wdev->wdev_type == WDEV_TYPE_REPEATER)
+		return wdev->OmacIdx;
+#endif
 	mt_rcu_read_lock();
 	bss = rcu_dereference(wdev->pHObj);
 	if (bss != NULL)

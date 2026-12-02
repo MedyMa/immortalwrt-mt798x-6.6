@@ -2315,7 +2315,7 @@ inline PSTA_ADMIN_CONFIG GetStaCfgByWdev(RTMP_ADAPTER *pAd, struct wifi_dev *pwd
 #ifdef MAC_REPEATER_SUPPORT
 		else if (pwdev->wdev_type == WDEV_TYPE_REPEATER) {
 			REPEATER_CLIENT_ENTRY *rept_cli = (struct _REPEATER_CLIENT_ENTRY *)pwdev->func_dev;
-			return (struct _STA_ADMIN_CONFIG *)rept_cli->main_wdev->func_dev;
+			return rept_cli->main_wdev ? rept_cli->main_wdev->func_dev : NULL;
 		}
 #endif /* MAC_REPEATER_SUPPORT */
 	}

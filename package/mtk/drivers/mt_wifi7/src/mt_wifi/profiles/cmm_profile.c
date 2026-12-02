@@ -5080,7 +5080,7 @@ NDIS_STATUS	RTMPSetProfileParameters(
 						MTWF_DBG(pAd,
 							DBG_CAT_CFG, CATCFG_PROFILE, DBG_LVL_INFO,
 							"MacAddress%d = "MACSTR"\n",
-							i, MAC2STR(pAd->ExtendMBssAddr[i]));
+							i, MAC2STR(i ? pAd->ExtendMBssAddr[i - 1] : pAd->CurrentAddress));
 				}
 			}
 
@@ -5095,6 +5095,7 @@ NDIS_STATUS	RTMPSetProfileParameters(
 						"ApcliMacAddress = "MACSTR"\n",
 						MAC2STR(pAd->ApcliAddr[0]));
 			}
+#if MAX_MULTI_STA > 1
 			if (RTMPGetKeyParameter("ApcliMacAddress1", tmpbuf, 25, pBuffer, TRUE) && tmpbuf[0]) {
 				retval = RT_CfgSetMacAddress(pAd, tmpbuf, 1, OPMODE_STA);
 
@@ -5103,6 +5104,7 @@ NDIS_STATUS	RTMPSetProfileParameters(
 						"ApcliMacAddress1 = "MACSTR"\n",
 						MAC2STR(pAd->ApcliAddr[1]));
 			}
+#endif
 #endif /* CONFIG_APSTA_MIXED_SUPPORT */
 
 		}
@@ -6904,20 +6906,17 @@ NDIS_STATUS	RTMPSetProfileParameters(
 #endif /* MWDS */
 #ifdef MAC_REPEATER_SUPPORT
 
+			pAd->ApCfg.bMACRepeaterEn_precfg = FALSE;
 			if (RTMPGetKeyParameter("MACRepeaterEn", tmpbuf, 10, pBuffer, FALSE)) {
-				BOOLEAN bEnable = FALSE;
-				for (i = 0, macptr = rstrtok(tmpbuf, ";"); macptr; macptr = rstrtok(NULL, ";"), i++) {
-					if (os_str_tol(macptr, 0, 10) != 0)
-						bEnable = TRUE;
-					else
-						bEnable = FALSE;
+				char *band_value = tmpbuf;
+				UCHAR band = hc_get_hw_band_idx(pAd);
 
-					AsicSetReptFuncEnable(pAd, bEnable, i);
-					pAd->ApCfg.bMACRepeaterEn_precfg = bEnable;
-					MTWF_DBG(pAd, DBG_CAT_CFG, CATCFG_PROFILE, DBG_LVL_INFO,
-						"MACRepeaterEn=%d Band=%d\n",
-						pAd->ApCfg.bMACRepeaterEn_precfg, i);
+				if (strchr(tmpbuf, ';')) {
+					for (i = 0; band_value && i < band; i++)
+						strsep(&band_value, ";");
+					band_value = band_value ? strsep(&band_value, ";") : NULL;
 				}
+				pAd->ApCfg.bMACRepeaterEn_precfg = band_value && os_str_tol(band_value, 0, 10) == 1;
 				/* Disable DFS zero wait support */
 #if defined(MT_DFS_SUPPORT) && defined(BACKGROUND_SCAN_SUPPORT)
 

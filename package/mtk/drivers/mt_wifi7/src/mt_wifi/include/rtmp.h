@@ -4382,6 +4382,11 @@ typedef struct _REPEATER_CLIENT_ENTRY {
 	BOOLEAN CliValid;
 	UCHAR CliIdx;
 	UINT8 Cli_Type; /*Bitmap for client type*/
+	UINT32 generation;
+	struct work_struct add_work, remove_work;
+	BOOLEAN add_pending;
+	UINT32 add_epoch, remove_generation;
+	UCHAR requested_addr[MAC_ADDR_LEN];
 	UCHAR MatchLinkIdx;
 	UCHAR CliConnectState; /* 0: disconnect 1: connecting 2: connected */
 	UCHAR CliDisconnectState; /* 0: unknown 1: disconnecting */
@@ -4537,7 +4542,14 @@ typedef struct _AP_ADMIN_CONFIG {
 #ifdef MAC_REPEATER_SUPPORT
 	BOOLEAN bMACRepeaterEn_precfg;
 	BOOLEAN bMACRepeaterEn; /* MAC Repeater feature enable */
-	BOOLEAN mac_repeater_en; /* MAC Reoeater band related enable */
+	BOOLEAN mac_repeater_en; /* Accept new clients on this adapter's band */
+	BOOLEAN ReptStopping;
+	BOOLEAN ReptDisablePending;
+	UCHAR ReptPoolSize;
+	UINT32 ReptEpoch;
+	struct mutex ReptLock;
+	struct workqueue_struct *ReptWorkQueue;
+	wait_queue_head_t ReptWait;
 	UCHAR MACRepeaterOuiMode;
 	UINT8 EthApCliIdx;
 	UCHAR RepeaterCliSize;
@@ -10192,7 +10204,7 @@ INT	RT_CfgSetWepKey(
 	IN	INT				keyIdx);
 
 INT	RT_CfgSetFixedTxPhyMode(RTMP_STRING *arg);
-INT	RT_CfgSetMacAddress(RTMP_ADAPTER *pAd, RTMP_STRING *arg, UCHAR idx, INT opmode);
+INT	RT_CfgSetMacAddress(RTMP_ADAPTER *pAd, const RTMP_STRING *arg, INT idx, INT opmode);
 INT	RT_CfgSetTxMCSProc(RTMP_STRING *arg, BOOLEAN *pAutoRate);
 INT	RT_CfgSetAutoFallBack(RTMP_ADAPTER *pAd, RTMP_STRING *arg);
 

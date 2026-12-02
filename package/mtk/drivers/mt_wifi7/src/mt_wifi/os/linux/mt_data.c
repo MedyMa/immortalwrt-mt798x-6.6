@@ -1105,8 +1105,7 @@ VOID RTMPFreeAdapter(VOID *pAdSrc)
 #ifdef APCLI_SUPPORT
 #ifdef MAC_REPEATER_SUPPORT
 
-	if (pAd->ApCfg.bMACRepeaterEn == TRUE)
-		AsicSetReptFuncEnable(pAd, FALSE, hc_get_hw_band_idx(pAd));
+	RepeaterFreePool(pAd);
 
 	NdisFreeSpinLock(&pAd->ApCfg.CliLinkMapLock);
 	NdisFreeSpinLock(&pAd->ApCfg.ReptCliEntryLock);

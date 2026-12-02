@@ -20052,7 +20052,7 @@ INT Set_ReptMode_Enable_Proc(
 	IN  PRTMP_ADAPTER pAd,
 	IN  RTMP_STRING *arg)
 {
-	UCHAR Enable = os_str_tol(arg, 0, 10);
+	bool enable;
 	POS_COOKIE pObj = (POS_COOKIE) pAd->OS_Cookie;
 	struct wifi_dev *wdev;
 	UCHAR band_idx = 0;
@@ -20087,8 +20087,11 @@ INT Set_ReptMode_Enable_Proc(
 
 	}
 
-	AsicSetReptFuncEnable(pAd, Enable, band_idx);
-
+	if (!arg || kstrtobool(arg, &enable) || band_idx != hc_get_hw_band_idx(pAd))
+		return FALSE;
+	if (pAd->StaCfg[0].wdev.DevInfo.WdevActive && !RepeaterSetEnable(pAd, enable))
+		return FALSE;
+	pAd->ApCfg.bMACRepeaterEn_precfg = enable;
 	return TRUE;
 }
 

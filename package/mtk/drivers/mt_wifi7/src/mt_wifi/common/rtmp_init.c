@@ -106,6 +106,8 @@ NDIS_STATUS RTMPAllocAdapterBlock(VOID *handle, VOID **ppAdapter, INT type)
 #ifdef CONFIG_AP_SUPPORT
 #ifdef APCLI_SUPPORT
 #ifdef MAC_REPEATER_SUPPORT
+		mutex_init(&pAd->ApCfg.ReptLock);
+		init_waitqueue_head(&pAd->ApCfg.ReptWait);
 		NdisAllocateSpinLock(pAd, &pAd->ApCfg.ReptCliEntryLock);
 		NdisAllocateSpinLock(pAd, &pAd->ApCfg.CliLinkMapLock);
 		NdisAllocateSpinLock(pAd, &pAd->ApCfg.btwt_ie_lock);

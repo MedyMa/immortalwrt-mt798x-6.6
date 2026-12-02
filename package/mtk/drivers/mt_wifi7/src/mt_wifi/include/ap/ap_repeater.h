@@ -49,9 +49,8 @@
 #define IS_REPT_LINK_UP(_pRept) ((_pRept) ? (_pRept)->CliConnectState == REPT_ENTRY_CONNTED : 0)
 #define IS_REPT_IN_DISCONNECTING(_pRept) ((_pRept) ? (_pRept)->CliDisconnectState == REPT_ENTRY_DISCONNT_STATE_DISCONNTING : 0)
 
-VOID RepeaterCtrlInit(RTMP_ADAPTER *pAd);
-VOID RepeaterCliReset(RTMP_ADAPTER *pAd);
-VOID RepeaterCtrlExit(RTMP_ADAPTER *pAd, UCHAR band_idx);
+BOOLEAN RepeaterSetEnable(RTMP_ADAPTER *ad, BOOLEAN enable);
+VOID RepeaterFreePool(RTMP_ADAPTER *ad);
 VOID CliLinkMapInit(RTMP_ADAPTER *pAd);
 
 enum _REPT_ENTRY_CONNT_STATE {
@@ -90,8 +89,6 @@ UINT32 ReptTxPktCheckHandler(
 	IN PNDIS_PACKET pPacket,
 	OUT UINT16 *pWcid);
 
-INT ReptGetMuarIdxByCliIdx(RTMP_ADAPTER *pAd, UCHAR CliIdx, UCHAR *muar_idx);
-
 VOID RepeaterFillMlmeParaThenEnq(
 	RTMP_ADAPTER *pAd,
 	ULONG Machine,
@@ -127,11 +124,11 @@ BOOLEAN RTMPRepeaterVaildMacEntry(
 
 INVAILD_TRIGGER_MAC_ENTRY *RepeaterInvaildMacLookup(
 	IN RTMP_ADAPTER *pAd,
-	IN UCHAR * pAddr);
+	IN const UCHAR *pAddr);
 
 VOID InsertIgnoreAsRepeaterEntryTable(
 	IN RTMP_ADAPTER *pAd,
-	IN UCHAR * pAddr);
+	IN const UCHAR *pAddr);
 
 BOOLEAN RepeaterRemoveIngoreEntry(
 	IN RTMP_ADAPTER *pAd,
@@ -177,10 +174,10 @@ BOOLEAN MtRepeaterGetTxRxInfo(
 #endif /* REPEATER_TX_RX_STATISTIC */
 REPEATER_CLIENT_ENTRY *lookup_rept_entry(RTMP_ADAPTER *pAd, PUCHAR address);
 
-VOID ReptWaitLinkDown(REPEATER_CLIENT_ENTRY *pReptEntry);
-
 BOOLEAN repeater_enable_by_any_band(RTMP_ADAPTER *ad);
 BOOLEAN repeater_get_enable(RTMP_ADAPTER *ad, UINT8 idx);
 PNET_DEV repeater_get_apcli_ifdev(RTMP_ADAPTER *ad, MAC_TABLE_ENTRY *mac_entry);
 
+VOID HW_ADD_REPT_ENTRY(RTMP_ADAPTER *ad, struct wifi_dev *parent, UCHAR *addr);
+VOID HW_REMOVE_REPT_ENTRY(RTMP_ADAPTER *ad, UCHAR slot);
 #endif  /* __AP_REPEATER_H__ */

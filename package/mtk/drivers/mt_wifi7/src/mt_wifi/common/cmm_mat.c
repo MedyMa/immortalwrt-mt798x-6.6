@@ -152,7 +152,7 @@ PUCHAR MATEngineTxHandle(
 
 	pPktHdr = GET_OS_PKT_DATAPTR(pPkt);
 
-	if (!pPktHdr)
+	if (!pPktHdr || skb_headlen(RTPKT_TO_OSPKT(pPkt)) < MAT_ETHER_HDR_LEN)
 		return NULL;
 
 	protoType_ori = get_unaligned((PUINT16)(pPktHdr + 12));
@@ -161,6 +161,8 @@ PUCHAR MATEngineTxHandle(
 
 	/* handle 802.1q enabled packet. Skip the VLAN tag field to get the protocol type. */
 	if (protoType == 0x8100) {
+		if (skb_headlen(RTPKT_TO_OSPKT(pPkt)) < MAT_VLAN_ETH_HDR_LEN)
+			return NULL;
 		protoType_ori = get_unaligned((PUINT16)(pPktHdr + 12 + 4));
 		protoType = OS_NTOHS(protoType_ori);
 		bVLANPkt = TRUE;
@@ -176,11 +178,15 @@ PUCHAR MATEngineTxHandle(
 			switch (entry_type) {
 #ifdef CONFIG_STA_SUPPORT
 			case ENTRY_AP: /*Device is client, connecting to peer AP*/
+				if (ifIdx >= MAX_MULTI_STA)
+					return NULL;
 				pMacAddr = &pAd->StaCfg[ifIdx].wdev.if_addr[0];
 				break;
 #endif /* CONFIG_STA_SUPPORT */
 #ifdef MAC_REPEATER_SUPPORT
 			case ENTRY_REPEATER: /*Device is repeater, connecting to RootAP*/
+				if (ifIdx >= pAd->ApCfg.ReptPoolSize)
+					return NULL;
 				pMacAddr = &pAd->ApCfg.pRepeaterCliPool[ifIdx].CurrentAddress[0];
 				break;
 #endif /* MAC_REPEATER_SUPPORT */
@@ -192,7 +198,7 @@ PUCHAR MATEngineTxHandle(
 				break;
 			}
 #ifdef DOT11_EHT_BE
-			if (protoType == ETH_P_ARP || protoType == ETH_P_IPV6) {
+			if (entry_type == ENTRY_AP && (protoType == ETH_P_ARP || protoType == ETH_P_IPV6)) {
 				struct wifi_dev *wdev = &pAd->StaCfg[ifIdx].wdev;
 				MAC_TABLE_ENTRY *peer_entry = GetAssociatedAPByWdev(pAd, wdev);
 
@@ -201,7 +207,7 @@ PUCHAR MATEngineTxHandle(
 			}
 #endif
 			if (pHandle->tx != NULL)
-				retSkb = pHandle->tx((PVOID)PD_GET_MAT_CFG_PTR(pAd->physical_dev),
+				retSkb = pHandle->tx(pAd, PD_GET_MAT_CFG_PTR(pAd->physical_dev),
 					RTPKT_TO_OSPKT(pPkt), pLayerHdr, pMacAddr);
 			return retSkb;
 		}
@@ -249,7 +255,7 @@ PUCHAR MATEngineRxHandle(
 
 	pPktHdr = GET_OS_PKT_DATAPTR(pPkt);
 
-	if (!pPktHdr)
+	if (!pPktHdr || skb_headlen(RTPKT_TO_OSPKT(pPkt)) < MAT_ETHER_HDR_LEN)
 		return NULL;
 
 	/* If it's a multicast/broadcast packet, we do nothing. */
@@ -261,6 +267,8 @@ PUCHAR MATEngineRxHandle(
 	pLayerHdr = (pPktHdr + MAT_ETHER_HDR_LEN);
 
 	if (protoType == ETH_P_VLAN) {
+		if (skb_headlen(RTPKT_TO_OSPKT(pPkt)) < MAT_VLAN_ETH_HDR_LEN)
+			return NULL;
 		protoType = OS_NTOHS(get_unaligned((PUINT16)(pPktHdr + 12 + LENGTH_802_1Q))); /* Shift VLAN Tag Length (4 byte) */
 		pLayerHdr = (pPktHdr + MAT_VLAN_ETH_HDR_LEN);
 	}
@@ -272,8 +280,7 @@ PUCHAR MATEngineRxHandle(
 
 			/*			OS_SEM_LOCK(&MATDBLock); */
 			if (pHandle->rx != NULL)
-				pMacAddr = pHandle->rx(
-					(PVOID)PD_GET_MAT_CFG_PTR(pAd->physical_dev),
+				pMacAddr = pHandle->rx(pAd, PD_GET_MAT_CFG_PTR(pAd->physical_dev),
 					RTPKT_TO_OSPKT(pPkt), pLayerHdr, NULL);
 			/*			OS_SEM_UNLOCK(&MATDBLock); */
 			break;
@@ -281,7 +288,7 @@ PUCHAR MATEngineRxHandle(
 	}
 
 	if (pMacAddr)
-		NdisMoveMemory(pPktHdr, pMacAddr, MAC_ADDR_LEN);
+		NdisMoveMemory(GET_OS_PKT_DATAPTR(pPkt), pMacAddr, MAC_ADDR_LEN);
 
 	return NULL;
 }

@@ -523,6 +523,14 @@ INT sta_inf_open(struct wifi_dev *wdev)
 
 	sta_os_completion_initialize(pStaCfg);
 
+#ifdef MAC_REPEATER_SUPPORT
+	if (pAd->ApCfg.bMACRepeaterEn_precfg && !RepeaterSetEnable(pAd, TRUE)) {
+		MTWF_DBG(pAd, DBG_CAT_CLIENT, CATCLIENT_APCLI, DBG_LVL_ERROR,
+			"could not enable MAC repeater on band %u\n", hc_get_hw_band_idx(pAd));
+		sta_inf_close(wdev);
+		return FALSE;
+	}
+#endif
 	MTWF_DBG(pAd, DBG_CAT_INIT, CATINIT_INTF, DBG_LVL_INFO,
 		"MSTA interface up for %s%x func_idx=%d OmacIdx=%d\n",
 			 (IF_COMBO_HAVE_AP_STA(pAd)) ? "apcli" : "ra",
@@ -550,6 +558,9 @@ INT sta_inf_close(struct wifi_dev *wdev)
 		pStaCfg = &pAd->StaCfg[wdev->func_idx];
 	else
 		return FALSE;
+#ifdef MAC_REPEATER_SUPPORT
+	RepeaterSetEnable(pAd, FALSE);
+#endif
 #if defined(DOT11_SAE_SUPPORT) && !defined(RT_CFG80211_SUPPORT)
 	if (IS_AKM_SAE(wdev->SecConfig.AKMMap)) {
 		sae_pt_list_deinit(&wdev->SecConfig.pt_list);
@@ -1088,7 +1099,7 @@ INT apcli_fp_tx_pkt_allowed(
 #ifdef MAC_REPEATER_SUPPORT
 	case WDEV_TYPE_REPEATER:
 	{
-		UCHAR MaxNumChipRept = GET_MAX_REPEATER_ENTRY_NUM(pChipCap);
+		UCHAR MaxNumChipRept = pAd->ApCfg.ReptPoolSize;
 		REPEATER_CLIENT_ENTRY *rept = NULL;
 		/* Case EAPOL */
 		if ((wdev->func_idx >= 0) && (wdev->func_idx < MaxNumChipRept))
@@ -1640,8 +1651,6 @@ BOOLEAN apcli_fill_non_offload_tx_blk(RTMP_ADAPTER *pAd, struct wifi_dev *wdev, 
 
 					if (IS_REPT_LINK_UP(pMacEntry->pReptCli) && (pAd->ApCfg.bMACRepeaterEn)) {
 
-						pAd->MatCfg.bMACRepeaterEn = pAd->ApCfg.bMACRepeaterEn;
-
 						if (pAd->ApCfg.MACRepeaterOuiMode != CASUALLY_DEFINE_MAC_ADDR) {
 							/* TODO: shiang-lock, fix ME! */
 							apCliPkt = (PNDIS_PACKET)MATEngineTxHandle(pAd, pPacket, pMacEntry->pReptCli->CliIdx, pMacEntry->EntryType);
@@ -1831,7 +1840,8 @@ BOOLEAN apcli_fill_offload_tx_blk(RTMP_ADAPTER *pAd, struct wifi_dev *wdev, stru
 #endif /* A4_CONN */
 
 #ifdef APCLI_AS_WDS_STA_SUPPORT
-	if (pAd->StaCfg[pMacEntry->func_tb_idx].wdev.wds_enable == 1) {
+	if (IS_ENTRY_PEER_AP(pMacEntry) && pMacEntry->func_tb_idx < MAX_MULTI_STA &&
+	    pAd->StaCfg[pMacEntry->func_tb_idx].wdev.wds_enable == 1) {
 		pTxBlk->pMacEntry = pMacEntry;
 		pTxBlk->pApCliEntry = GetStaCfgByWdev(pAd, pMacEntry->wdev);
 	} else
@@ -1852,8 +1862,6 @@ BOOLEAN apcli_fill_offload_tx_blk(RTMP_ADAPTER *pAd, struct wifi_dev *wdev, stru
 			if (IS_ENTRY_REPEATER(pMacEntry) &&
 				IS_REPT_LINK_UP(pMacEntry->pReptCli) &&
 				(pAd->ApCfg.bMACRepeaterEn)) {
-
-				pAd->MatCfg.bMACRepeaterEn = pAd->ApCfg.bMACRepeaterEn;
 
 				if (pAd->ApCfg.MACRepeaterOuiMode != CASUALLY_DEFINE_MAC_ADDR) {
 					convertPkt = (PNDIS_PACKET)MATEngineTxHandle(pAd, pPacket, pMacEntry->pReptCli->CliIdx, pMacEntry->EntryType);
@@ -3718,7 +3726,6 @@ VOID sta_delete_pmkid_cache_all(
 	PSTA_ADMIN_CONFIG papcli_entry = NULL;
 #ifdef MAC_REPEATER_SUPPORT
 	PREPEATER_CLIENT_ENTRY preptcli_entry = NULL;
-	RTMP_CHIP_CAP *cap = hc_get_chip_cap(pAd->hdev_ctrl);
 #endif
 #if (defined(DOT11_SAE_SUPPORT) || defined(SUPP_SAE_SUPPORT)) && !defined(RT_CFG80211_SUPPORT)
 	SAE_INSTANCE *pSaeIns = NULL;
@@ -3782,11 +3789,11 @@ VOID sta_delete_pmkid_cache_all(
 
 #ifdef MAC_REPEATER_SUPPORT
 	if (pAd->ApCfg.bMACRepeaterEn == TRUE) {
-		for (cli_idx = 0; cli_idx < GET_MAX_REPEATER_ENTRY_NUM(cap); cli_idx++) {
+		for (cli_idx = 0; cli_idx < pAd->ApCfg.ReptPoolSize; cli_idx++) {
 			preptcli_entry = &pAd->ApCfg.pRepeaterCliPool[cli_idx];
 
 			if (preptcli_entry && (preptcli_entry->CliValid == TRUE)) {
-#ifdef DOT11_SAE_SUPPORT
+#if defined(DOT11_SAE_SUPPORT) && !defined(RT_CFG80211_SUPPORT)
 				/* Delete all SAE instances for this Rept entry */
 				NdisAcquireSpinLock(&pSaeCfg->sae_cfg_lock);
 				ins_cnt = 0;
@@ -3856,7 +3863,6 @@ VOID sta_delete_pmkid_cache_by_akm(
 	PSTA_ADMIN_CONFIG papcli_entry = NULL;
 #ifdef MAC_REPEATER_SUPPORT
 	PREPEATER_CLIENT_ENTRY preptcli_entry = NULL;
-	RTMP_CHIP_CAP *cap = hc_get_chip_cap(pAd->hdev_ctrl);
 #endif
 #if defined(DOT11_SAE_SUPPORT) && !defined(RT_CFG80211_SUPPORT)
 	SAE_INSTANCE *pSaeIns = NULL;
@@ -3928,7 +3934,7 @@ VOID sta_delete_pmkid_cache_by_akm(
 
 #ifdef MAC_REPEATER_SUPPORT
 	if (pAd->ApCfg.bMACRepeaterEn == TRUE) {
-		for (cli_idx = 0; cli_idx < GET_MAX_REPEATER_ENTRY_NUM(cap); cli_idx++) {
+		for (cli_idx = 0; cli_idx < pAd->ApCfg.ReptPoolSize; cli_idx++) {
 			preptcli_entry = &pAd->ApCfg.pRepeaterCliPool[cli_idx];
 
 			if (preptcli_entry && (preptcli_entry->CliValid == TRUE)) {
@@ -4005,7 +4011,6 @@ VOID sta_delete_psk_pmkid_cache_all(
 	PSTA_ADMIN_CONFIG papcli_entry = NULL;
 #ifdef MAC_REPEATER_SUPPORT
 	PREPEATER_CLIENT_ENTRY preptcli_entry = NULL;
-	RTMP_CHIP_CAP *cap = hc_get_chip_cap(pAd->hdev_ctrl);
 #endif
 #if defined(DOT11_SAE_SUPPORT) && !defined(RT_CFG80211_SUPPORT)
 	SAE_INSTANCE *pSaeIns = NULL;
@@ -4075,7 +4080,7 @@ VOID sta_delete_psk_pmkid_cache_all(
 
 #ifdef MAC_REPEATER_SUPPORT
 	if (pAd->ApCfg.bMACRepeaterEn == TRUE) {
-		for (cli_idx = 0; cli_idx < GET_MAX_REPEATER_ENTRY_NUM(cap); cli_idx++) {
+		for (cli_idx = 0; cli_idx < pAd->ApCfg.ReptPoolSize; cli_idx++) {
 			preptcli_entry = &pAd->ApCfg.pRepeaterCliPool[cli_idx];
 
 			if (preptcli_entry && (preptcli_entry->CliValid == TRUE)) {

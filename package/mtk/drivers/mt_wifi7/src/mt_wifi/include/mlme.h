@@ -1677,6 +1677,9 @@ typedef struct _MLME_QUEUE_ELEM {
 	ULONG Priv;
 	UCHAR RxPhyMode;
 	struct wifi_dev *wdev;
+#ifdef MAC_REPEATER_SUPPORT
+	UINT32 rept_generation;
+#endif
 #ifdef DOT11V_MBSSID_SUPPORT
 	struct nonTx_bss_query multip_bss_info;
 #endif

@@ -34,13 +34,13 @@
 
 static NDIS_STATUS MATProto_PPPoEDis_Init(MAT_STRUCT *pMatStruct);
 static NDIS_STATUS MATProto_PPPoEDis_Exit(MAT_STRUCT *pMatStruct);
-static PUCHAR MATProto_PPPoEDis_Rx(MAT_STRUCT *pMatStruct, PNDIS_PACKET pSkb, PUCHAR pLayerHdr, PUCHAR pDevMacAdr);
-static PUCHAR MATProto_PPPoEDis_Tx(MAT_STRUCT *pMatStruct, PNDIS_PACKET pSkb, PUCHAR pLayerHdr, PUCHAR pDevMacAdr);
+static PUCHAR MATProto_PPPoEDis_Rx(struct _RTMP_ADAPTER *pAd, MAT_STRUCT *pMatStruct, PNDIS_PACKET pSkb, PUCHAR pLayerHdr, PUCHAR pDevMacAdr);
+static PUCHAR MATProto_PPPoEDis_Tx(struct _RTMP_ADAPTER *pAd, MAT_STRUCT *pMatStruct, PNDIS_PACKET pSkb, PUCHAR pLayerHdr, PUCHAR pDevMacAdr);
 
 static NDIS_STATUS MATProto_PPPoESes_Init(MAT_STRUCT *pMatStruct);
 static NDIS_STATUS MATProto_PPPoESes_Exit(MAT_STRUCT *pMatStruct);
-static PUCHAR MATProto_PPPoESes_Rx(MAT_STRUCT *pMatStruct, PNDIS_PACKET pSkb, PUCHAR pLayerHdr, PUCHAR pDevMacAdr);
-static PUCHAR MATProto_PPPoESes_Tx(MAT_STRUCT *pMatStruct, PNDIS_PACKET pSkb, PUCHAR pLayerHdr, PUCHAR pDevMacAdr);
+static PUCHAR MATProto_PPPoESes_Rx(struct _RTMP_ADAPTER *pAd, MAT_STRUCT *pMatStruct, PNDIS_PACKET pSkb, PUCHAR pLayerHdr, PUCHAR pDevMacAdr);
+static PUCHAR MATProto_PPPoESes_Tx(struct _RTMP_ADAPTER *pAd, MAT_STRUCT *pMatStruct, PNDIS_PACKET pSkb, PUCHAR pLayerHdr, PUCHAR pDevMacAdr);
 
 
 /*
@@ -539,6 +539,7 @@ static NDIS_STATUS SesMacTableUpdate(
 	If exists, we check our database and convert the dstMac to correct one.
  */
 static PUCHAR MATProto_PPPoEDis_Rx(
+	IN struct _RTMP_ADAPTER *pAd,
 	IN MAT_STRUCT		*pMatCfg,
 	IN PNDIS_PACKET		pSkb,
 	IN PUCHAR			pLayerHdr,
@@ -688,6 +689,7 @@ static PUCHAR MATProto_PPPoEDis_Rx(
     AC-Cookie TAG ID= 0x0104
  */
 static PUCHAR MATProto_PPPoEDis_Tx(
+	IN struct _RTMP_ADAPTER *pAd,
 	IN MAT_STRUCT		*pMatStruct,
 	IN PNDIS_PACKET		pSkb,
 	IN PUCHAR			pLayerHdr,
@@ -919,6 +921,7 @@ static NDIS_STATUS MATProto_PPPoEDis_Exit(
 
  */
 static PUCHAR MATProto_PPPoESes_Rx(
+	IN struct _RTMP_ADAPTER *pAd,
 	IN MAT_STRUCT		*pMatCfg,
 	IN PNDIS_PACKET		pSkb,
 	IN PUCHAR			pLayerHdr,
@@ -943,6 +946,7 @@ static PUCHAR MATProto_PPPoESes_Rx(
 
 /* PPPoE Session stage Tx handler */
 static PUCHAR MATProto_PPPoESes_Tx(
+	IN struct _RTMP_ADAPTER *pAd,
 	IN MAT_STRUCT		*pMatStruct,
 	IN PNDIS_PACKET		pSkb,
 	IN PUCHAR			pLayerHdr,

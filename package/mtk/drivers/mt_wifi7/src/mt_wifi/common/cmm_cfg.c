@@ -900,60 +900,37 @@ INT	RT_CfgSetFixedTxPhyMode(RTMP_STRING *arg)
 	return fix_tx_mode;
 }
 
-INT	RT_CfgSetMacAddress(RTMP_ADAPTER *pAd, RTMP_STRING *arg, UCHAR idx, INT opmode)
+INT	RT_CfgSetMacAddress(RTMP_ADAPTER *pAd, const RTMP_STRING *arg, INT idx, INT opmode)
 {
-	INT	i, mac_len;
-	/* Mac address acceptable format 01:02:03:04:05:06 length 17 */
-	mac_len = strlen(arg);
+	UCHAR addr[MAC_ADDR_LEN] __aligned(2);
 
-	if (mac_len != 17) {
-		MTWF_DBG(pAd, DBG_CAT_HW, CATHW_MAC, DBG_LVL_ERROR,
-			"invalid length (%d)\n", mac_len);
+	if (!arg || strlen(arg) != MAC_ADDR_STR_LEN || !mac_pton(arg, addr) ||
+	    !is_valid_ether_addr(addr)) {
+		MTWF_DBG(pAd, DBG_CAT_HW, CATHW_MAC, DBG_LVL_ERROR, "invalid MAC address\n");
 		return FALSE;
 	}
 
-	if (strcmp(arg, "00:00:00:00:00:00") == 0) {
-		MTWF_DBG(pAd, DBG_CAT_HW, CATHW_MAC, DBG_LVL_ERROR, "invalid mac setting\n");
-		return FALSE;
+	if (opmode == OPMODE_AP && idx == 0) {
+		COPY_MAC_ADDR(pAd->CurrentAddress, addr);
+		pAd->bLocalAdminMAC = TRUE;
+		return TRUE;
 	}
-
-	if (opmode == OPMODE_AP) {
-		if (idx == 0) {
-			for (i = 0; i < MAC_ADDR_LEN; i++) {
-				AtoH(arg, &pAd->CurrentAddress[i], 1);
-				arg = arg + 3;
-			}
-
-			pAd->bLocalAdminMAC = TRUE;
-		}
-
-#ifdef MT_MAC
-#ifdef MBSS_SUPPORT
-		else {
-			for (i = 0; i < MAC_ADDR_LEN; i++) {
-				AtoH(arg, &pAd->ExtendMBssAddr[idx - 1][i], 1);
-				arg = arg + 3;
-			}
-
-			/* TODO: Carter, is the below code still has its meaning? */
-			pAd->bLocalAdminExtendMBssMAC = TRUE;
-		}
-#endif /* MBSS_SUPPORT */
-
-#ifdef CONFIG_APSTA_MIXED_SUPPORT
-	} else if (opmode == OPMODE_STA) {
-		for (i = 0; i < MAC_ADDR_LEN; i++) {
-			AtoH(arg, &pAd->ApcliAddr[idx][i], 1);
-			arg = arg + 3;
-		}
-#endif /* CONFIG_APSTA_MIXED_SUPPORT */
-#endif /* MT_MAC */
-	} else {
-		MTWF_DBG(pAd, DBG_CAT_HW, CATHW_MAC, DBG_LVL_ERROR,
-				 " idx(%d) non-supported opmode(%d)\n", idx, opmode);
+#if defined(MT_MAC) && defined(MBSS_SUPPORT)
+	if (opmode == OPMODE_AP && idx > 0 && idx <= EXTEND_MBSS_MAC_MAX) {
+		COPY_MAC_ADDR(pAd->ExtendMBssAddr[idx - 1], addr);
+		pAd->bLocalAdminExtendMBssMAC = TRUE;
+		return TRUE;
 	}
-
-	return TRUE;
+#endif
+#if defined(MT_MAC) && defined(CONFIG_APSTA_MIXED_SUPPORT)
+	if (opmode == OPMODE_STA && idx >= 0 && idx < MAX_MULTI_STA) {
+		COPY_MAC_ADDR(pAd->ApcliAddr[idx], addr);
+		return TRUE;
+	}
+#endif
+	MTWF_DBG(pAd, DBG_CAT_HW, CATHW_MAC, DBG_LVL_ERROR,
+		 "invalid MAC interface index %d for opmode %d\n", idx, opmode);
+	return FALSE;
 }
 
 INT	RT_CfgSetTxMCSProc(RTMP_STRING *arg, BOOLEAN *pAutoRate)
@@ -12472,30 +12449,29 @@ INT show_traffic_separation_info(RTMP_ADAPTER *pAd, RTMP_STRING *arg)
 INT set_apmacaddress(RTMP_ADAPTER *pAd, RTMP_STRING *arg)
 {
 	POS_COOKIE pObj = (POS_COOKIE) pAd->OS_Cookie;
-	UCHAR apidx = pObj->ioctl_if;
+	INT apidx = pObj->ioctl_if;
 
-	if (apidx >= pAd->ApCfg.BssidNum)
+	if ((pObj->ioctl_if_type != INT_MAIN && pObj->ioctl_if_type != INT_MBSSID) ||
+	    apidx < 0 || apidx >= pAd->ApCfg.BssidNum)
 		return FALSE;
 
-	RT_CfgSetMacAddress(pAd, arg, apidx, OPMODE_AP);
+	if (!RT_CfgSetMacAddress(pAd, arg, apidx, OPMODE_AP))
+		return FALSE;
 	MTWF_PRINT("ApMacAddress%d = "MACSTR"\n",
-			 apidx, MAC2STR(pAd->ExtendMBssAddr[apidx-1]));
+			 apidx, MAC2STR(apidx ? pAd->ExtendMBssAddr[apidx - 1] : pAd->CurrentAddress));
 	return TRUE;
 }
 
 INT set_apclimacaddress(RTMP_ADAPTER *pAd, RTMP_STRING *arg)
 {
 	POS_COOKIE pObj = (POS_COOKIE) pAd->OS_Cookie;
-	UCHAR ifIndex;
-
-	pObj = (POS_COOKIE) pAd->OS_Cookie;
+	INT ifIndex = pObj->ioctl_if;
 
 	if (pObj->ioctl_if_type != INT_APCLI)
 		return FALSE;
 
-	ifIndex = pObj->ioctl_if;
-
-	RT_CfgSetMacAddress(pAd, arg, ifIndex, OPMODE_STA);
+	if (!RT_CfgSetMacAddress(pAd, arg, ifIndex, OPMODE_STA))
+		return FALSE;
 	MTWF_PRINT("ApCliMacAddress%d = "MACSTR"\n",
 			ifIndex, MAC2STR(pAd->ApcliAddr[ifIndex]));
 

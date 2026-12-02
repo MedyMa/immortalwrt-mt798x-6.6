@@ -2207,3 +2207,54 @@ UINT32 mt_asic_get_gi_cnts(RTMP_ADAPTER *pAd, UINT8 ucBandIdx)
 
 #endif /* TXRX_STAT_SUPPORT*/
 
+#ifdef MAC_REPEATER_SUPPORT
+static INT repeater_muar_command(RTMP_ADAPTER *ad, EXT_CMD_MUAR_T *cmd, BOOLEAN add)
+{
+#ifdef WIFI_UNIFIED_COMMAND
+	if (hc_get_chip_cap(ad->hdev_ctrl)->uni_cmd_support)
+		return UniCmdMuarConfigSet(ad, (UCHAR *)cmd, FALSE, add);
+#endif
+	return MtCmdMuarConfigSet(ad, (UCHAR *)cmd);
+}
+
+INT AsicSetReptFuncEnable(RTMP_ADAPTER *ad, BOOLEAN enable, UINT8 band)
+{
+	EXT_CMD_MUAR_T cmd = {
+		.ucMuarModeSel = enable ? MUAR_REPEATER : MUAR_NORMAL,
+		.ucBand = band,
+	};
+
+	return repeater_muar_command(ad, &cmd, FALSE) == NDIS_STATUS_SUCCESS;
+}
+
+INT AsicSetRepeaterClient(RTMP_ADAPTER *ad, UCHAR slot, const UCHAR *mac)
+{
+	struct {
+		EXT_CMD_MUAR_T header;
+		EXT_CMD_MUAR_MULTI_ENTRY_T entries[2];
+	} cmd = { .header = {
+		.ucMuarModeSel = MUAR_REPEATER,
+		.ucAccessMode = MUAR_WRITE,
+		.ucBand = hc_get_hw_band_idx(ad),
+		.ucEntryCnt = 2,
+	} };
+	struct wifi_dev *parent;
+	int i;
+
+	if (slot >= ad->ApCfg.ReptPoolSize)
+		return FALSE;
+	parent = ad->ApCfg.pRepeaterCliPool[slot].main_wdev;
+	if (!parent)
+		return FALSE;
+
+	/* Each client owns two adjacent addresses on the same hardware band. */
+	for (i = 0; i < cmd.header.ucEntryCnt; i++) {
+		cmd.entries[i].ucMuarIdx = slot * 2 + i;
+		cmd.entries[i].ucBssid = parent->OmacIdx;
+		if (mac)
+			COPY_MAC_ADDR(cmd.entries[i].aucMacAddr, i ? parent->bssid : mac);
+	}
+
+	return repeater_muar_command(ad, &cmd.header, !!mac) == NDIS_STATUS_SUCCESS;
+}
+#endif /* MAC_REPEATER_SUPPORT */

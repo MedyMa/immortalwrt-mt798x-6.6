@@ -1418,16 +1418,10 @@ static VOID sta_mlme_assoc_req_action(
 	/* insert MacRepeater Mac Entry here */
 #ifdef MAC_REPEATER_SUPPORT
 	if (wdev->wdev_type == WDEV_TYPE_REPEATER) {
-		pAPEntry = MacTableInsertEntry(
-					   pAd,
-					   (PUCHAR)(pStaCfg->MlmeAux.Bssid),
-					   &rept->wdev,
-					   ENTRY_REPEATER,
-					   OPMODE_AP,
-					   TRUE,
-					   MLD_STA_NONE,
-					   NULL);
-
+		sta_mac_entry_lookup(pAd, ApAddr, wdev, &pAPEntry);
+		if (!pAPEntry)
+			pAPEntry = MacTableInsertEntry(pAd, ApAddr, wdev, ENTRY_REPEATER,
+						      OPMODE_AP, TRUE, MLD_STA_NONE, NULL);
 
 		if (pAPEntry) {
 #ifdef DOT11_SAE_SUPPORT
@@ -1441,7 +1435,6 @@ static VOID sta_mlme_assoc_req_action(
 				NdisMoveMemory(pAPEntry->SecConfig.PMK, rept->rept_PMK, LEN_PMK);
 				pAPEntry->SecConfig.PmfCfg.MFPR = TRUE;
 				pAPEntry->SecConfig.PmfCfg.MFPC = TRUE;
-				hex_dump_with_lvl("repeater mode: SecConfig.PMK:", (char *)pAPEntry->SecConfig.PMK, LEN_PMK, DBG_LVL_INFO);
 			}
 #endif
 			pAPEntry->SecConfig.rsnxe_len = pStaCfg->MlmeAux.rsnxe_len;
@@ -1793,6 +1786,9 @@ static VOID sta_mlme_reassoc_req_action(
 	MAC_TABLE_ENTRY *pAPEntry = GetAssociatedAPByWdev(pAd, Elem->wdev);
 	struct legacy_rate *rate = &pStaCfg->MlmeAux.rate;
 	UCHAR rsne_idx = 0;
+#ifdef MAC_REPEATER_SUPPORT
+	REPEATER_CLIENT_ENTRY *rept = NULL;
+#endif /* MAC_REPEATER_SUPPORT */
 #if defined(DOT11_SAE_SUPPORT) || defined(CONFIG_OWE_SUPPORT) || defined(DPP_SUPPORT) || defined(SUPP_SAE_SUPPORT) || defined(SUPP_OWE_SUPPORT)
 	USHORT ifIndex = wdev->func_idx;
 #endif
@@ -2312,6 +2308,8 @@ static VOID sta_mlme_reassoc_req_action(
 #endif
 #ifdef MAC_REPEATER_SUPPORT
 					if ((pAd->ApCfg.bMACRepeaterEn) && (wdev->wdev_type == WDEV_TYPE_REPEATER)) {
+						rept = (REPEATER_CLIENT_ENTRY *) wdev->func_dev;
+						ASSERT(rept);
 						pentry = rept->pMacEntry;
 						psaved_pmk = &(rept->SavedPMK[0]);
 						psaved_pmk_lock = (void *)&(rept->SavedPMK_lock);

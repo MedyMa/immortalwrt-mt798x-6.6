@@ -367,6 +367,11 @@ VOID AsicSetExtTTTTHwCRSetting(RTMP_ADAPTER *pAd, UCHAR mbss_idx, BOOLEAN enable
 #endif /* CONFIG_AP_SUPPORT */
 INT32 AsicGetAntMode(struct _RTMP_ADAPTER *pAd, UCHAR *AntMode);
 
+#ifdef MAC_REPEATER_SUPPORT
+INT AsicSetReptFuncEnable(struct _RTMP_ADAPTER *pAd, BOOLEAN bEnable, UINT8 band_idx);
+INT AsicSetRepeaterClient(RTMP_ADAPTER *ad, UCHAR slot, const UCHAR *mac);
+#endif /* MAC_REPEATER_SUPPORT */
+
 VOID AsicNotSupportFunc(struct _RTMP_ADAPTER *pAd, const RTMP_STRING *caller);
 
 #ifdef IGMP_SNOOP_SUPPORT

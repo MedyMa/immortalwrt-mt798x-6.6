@@ -1220,12 +1220,11 @@ BOOLEAN AdjustBwToSyncAp(RTMP_ADAPTER *pAd, BCN_IE_LIST *ie_list, struct wifi_de
 			if (pAd->ApCfg.bMACRepeaterEn) {
 				UCHAR CliIdx, update_bw, update_ext_ch;
 				REPEATER_CLIENT_ENTRY *rept = NULL;
-				RTMP_CHIP_CAP *cap = hc_get_chip_cap(pAd->hdev_ctrl);
 
 				update_bw = wlan_operate_get_ht_bw(wdev);
 				update_ext_ch = wlan_operate_get_ext_cha(wdev);
 
-				for (CliIdx = 0; CliIdx < GET_MAX_REPEATER_ENTRY_NUM(cap); CliIdx++) {
+				for (CliIdx = 0; CliIdx < pAd->ApCfg.ReptPoolSize; CliIdx++) {
 					rept = &pAd->ApCfg.pRepeaterCliPool[CliIdx];
 					if (IS_REPT_LINK_UP(rept) && (rept->main_wdev == &pStaCfg->wdev)) {
 						if (rept->pMacEntry) {

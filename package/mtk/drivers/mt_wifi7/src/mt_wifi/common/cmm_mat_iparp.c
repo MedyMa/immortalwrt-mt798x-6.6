@@ -32,13 +32,13 @@
 
 static NDIS_STATUS MATProto_IP_Init(MAT_STRUCT *pMatCfg);
 static NDIS_STATUS MATProto_IP_Exit(MAT_STRUCT *pMatCfg);
-static PUCHAR MATProto_IP_Rx(MAT_STRUCT *pMatCfg, PNDIS_PACKET pSkb, PUCHAR pLayerHdr, PUCHAR pMacAddr);
-static PUCHAR MATProto_IP_Tx(MAT_STRUCT *pMatCfg, PNDIS_PACKET pSkb, PUCHAR pLayerHdr, PUCHAR pMacAddr);
+static PUCHAR MATProto_IP_Rx(struct _RTMP_ADAPTER *pAd, MAT_STRUCT *pMatCfg, PNDIS_PACKET pSkb, PUCHAR pLayerHdr, PUCHAR pMacAddr);
+static PUCHAR MATProto_IP_Tx(struct _RTMP_ADAPTER *pAd, MAT_STRUCT *pMatCfg, PNDIS_PACKET pSkb, PUCHAR pLayerHdr, PUCHAR pMacAddr);
 
 static NDIS_STATUS MATProto_ARP_Init(MAT_STRUCT *pMatCfg);
 static NDIS_STATUS MATProto_ARP_Exit(MAT_STRUCT *pMatCfg);
-static PUCHAR MATProto_ARP_Rx(MAT_STRUCT *pMatCfg, PNDIS_PACKET pSkb, PUCHAR pLayerHdr, PUCHAR pMacAddr);
-static PUCHAR MATProto_ARP_Tx(MAT_STRUCT *pMatCfg, PNDIS_PACKET pSkb, PUCHAR pLayerHdr, PUCHAR pMacAddr);
+static PUCHAR MATProto_ARP_Rx(struct _RTMP_ADAPTER *pAd, MAT_STRUCT *pMatCfg, PNDIS_PACKET pSkb, PUCHAR pLayerHdr, PUCHAR pMacAddr);
+static PUCHAR MATProto_ARP_Tx(struct _RTMP_ADAPTER *pAd, MAT_STRUCT *pMatCfg, PNDIS_PACKET pSkb, PUCHAR pLayerHdr, PUCHAR pMacAddr);
 
 #define IPV4_ADDR_LEN 4
 
@@ -326,6 +326,7 @@ static NDIS_STATUS MATProto_ARP_Exit(
 }
 
 static PUCHAR MATProto_ARP_Rx(
+	IN struct _RTMP_ADAPTER *pAd,
 	IN MAT_STRUCT		*pMatCfg,
 	IN PNDIS_PACKET		pSkb,
 	IN PUCHAR			pLayerHdr,
@@ -362,6 +363,7 @@ static PUCHAR MATProto_ARP_Rx(
 }
 
 static PUCHAR MATProto_ARP_Tx(
+	IN struct _RTMP_ADAPTER *pAd,
 	IN MAT_STRUCT		*pMatCfg,
 	IN PNDIS_PACKET		pSkb,
 	IN PUCHAR			pLayerHdr,
@@ -441,229 +443,170 @@ static NDIS_STATUS MATProto_IP_Exit(
 }
 
 
-static PUCHAR MATProto_IP_Rx(
-	IN MAT_STRUCT		*pMatCfg,
-	IN PNDIS_PACKET		pSkb,
-	IN PUCHAR			pLayerHdr,
-	IN PUCHAR			pDevMacAdr)
+/* The MAT engine passes a linear Ethernet/VLAN header and the IPv4 offset. */
+static UCHAR *mat_dhcp_udp(UCHAR *ip, unsigned int linear_len, unsigned int src, unsigned int dst)
 {
-#ifdef MAC_REPEATER_SUPPORT
-	PRTMP_ADAPTER pAd = (PRTMP_ADAPTER) pMatCfg->pPriv;
-	USHORT wcid = 0xFF;
-	PMAC_TABLE_ENTRY pEntry = NULL;
-	PREPEATER_CLIENT_ENTRY pReptEntry = NULL;
-#endif /* MAC_REPEATER_SUPPORT */
-	PUCHAR	 pMacAddr;
-	UINT  	dstIP = 0;
-	/* Fetch the IP addres from the packet header. */
-	getDstIPFromIpPkt(pLayerHdr, &dstIP);
-	pMacAddr = IPMacTableLookUp(pMatCfg, dstIP);
-#ifdef MAC_REPEATER_SUPPORT
+	unsigned int ihl, ip_len, udp_len;
+	UCHAR *udp;
 
-	if (pAd == NULL) {
-		MTWF_DBG(NULL, DBG_CAT_PROTO, CATPROTO_MAT, DBG_LVL_ERROR, "ERROR! pAd is null!\n");
-		return pMacAddr;
-	}
-
-	wcid = RTMP_GET_PACKET_WCID(pSkb);
-	pEntry = entry_get(pAd, wcid);
-	pReptEntry = pEntry->pReptCli;
-
-	if (pAd->ApCfg.bMACRepeaterEn) {
-		if (IS_REPT_LINK_UP(pEntry->pReptCli)) {
-			UINT  ip;
-			struct wifi_dev *wdev;
-
-			ip = ntohl(dstIP);
-			wdev = pEntry->wdev;
-
-			/* avoid duplicate packet in IGMP case */
-			if (IS_MULTICAST_IP(ip))
-				return pReptEntry->OriginalAddress;
-		}
-
-		if (pAd->ApCfg.MACRepeaterOuiMode != CASUALLY_DEFINE_MAC_ADDR) {
-			if (IS_REPT_LINK_UP(pEntry->pReptCli)) {
-				/*For UDP packet, we need to check about the DHCP packet. */
-				if (*(pLayerHdr + 9) == 0x11) {
-					PUCHAR pUdpHdr;
-					UINT16 srcPort, dstPort;
-					BOOLEAN bHdrChanged;
-
-					bHdrChanged = FALSE;
-					pUdpHdr = pLayerHdr + 20;
-					srcPort = OS_NTOHS(get_unaligned((PUINT16)(pUdpHdr)));
-					dstPort = OS_NTOHS(get_unaligned((PUINT16)(pUdpHdr + 2)));
-
-					if (srcPort == 67 && dstPort == 68) { /*It's a DHCP packet */
-						PUCHAR bootpHdr, dhcpHdr, pCliHwAddr;
-
-						bootpHdr = pUdpHdr + 8;
-						dhcpHdr = bootpHdr + 236;
-						pCliHwAddr = (bootpHdr + 28);
-						if (pReptEntry)
-							NdisMoveMemory(pCliHwAddr, pReptEntry->OriginalAddress, MAC_ADDR_LEN);
-						else
-							MTWF_DBG(NULL, DBG_CAT_PROTO, CATPROTO_MAT, DBG_LVL_INFO,
-							"MatchAPCLITabIdx = %u\n",
-							pEntry->func_tb_idx);
-						bHdrChanged = TRUE;
-					}
-
-					if (bHdrChanged == TRUE) {
-						NdisZeroMemory((pUdpHdr + 6), 2); /*modify the UDP chksum as zero */
-#ifdef DHCP_UC_SUPPORT
-						*(UINT16 *)(pUdpHdr + 6) = RTMP_UDP_Checksum(pSkb);
-#endif /* DHCP_UC_SUPPORT */
-					}
-				}
-			}
-		}
-	}
-
-#endif /* MAC_REPEATER_SUPPORT */
-	return pMacAddr;
+	if (linear_len < 20 || (ip[0] >> 4) != 4 || ip[9] != IPPROTO_UDP ||
+	    (get_unaligned_be16(ip + 6) & 0x3fff))
+		return NULL;
+	ihl = (ip[0] & 0xf) * 4;
+	ip_len = get_unaligned_be16(ip + 2);
+	if (ihl < 20 || ip_len > linear_len || ip_len < ihl + 8 + 240)
+		return NULL;
+	udp = ip + ihl;
+	udp_len = get_unaligned_be16(udp + 4);
+	if (udp_len < 8 + 240 || udp_len > ip_len - ihl ||
+	    get_unaligned_be16(udp) != src || get_unaligned_be16(udp + 2) != dst ||
+	    get_unaligned_be32(udp + 8 + 236) != 0x63825363)
+		return NULL;
+	return udp;
 }
 
-static UCHAR  DHCP_MAGIC[] =  {0x63, 0x82, 0x53, 0x63};
-static PUCHAR MATProto_IP_Tx(
-	IN MAT_STRUCT		*pMatCfg,
-	IN PNDIS_PACKET		pSkb,
-	IN PUCHAR			pLayerHdr,
-	IN PUCHAR			pDevMacAdr)
+#ifdef MAC_REPEATER_SUPPORT
+static void mat_dhcp_client_id(UCHAR *option, UCHAR *end, const UCHAR *addr)
 {
-#if defined(DHCP_UC_SUPPORT) && defined(MAC_REPEATER_SUPPORT)
-	PRTMP_ADAPTER pAd = (PRTMP_ADAPTER) pMatCfg->pPriv;
-	BOOLEAN use_dhcpbroadcast = TRUE;
-#endif /* DHCP_UC_SUPPORT && MAC_REPEATER_SUPPORT */
-	PUCHAR pSrcMac;
-	PUCHAR pSrcIP;
-	BOOLEAN needUpdate;
-	PUCHAR pPktHdr;
-	PNDIS_PACKET newSkb = NULL;
-	pPktHdr = GET_OS_PKT_DATAPTR(pSkb);
-	pSrcMac = pPktHdr + 6;
-	pSrcIP = pLayerHdr + 12;
-	needUpdate = NEED_UPDATE_IPMAC_TB(pSrcMac, get_unaligned32((PUINT)(pSrcIP)));
+	while (option < end) {
+		unsigned int code = *option++;
+		unsigned int len;
 
-	if (needUpdate)
-		IPMacTableUpdate(pMatCfg, pSrcMac, get_unaligned32((PUINT)(pSrcIP)));
-
-	/*For UDP packet, we need to check about the DHCP packet, to modify the flag of DHCP discovey/request as broadcast. */
-	if (*(pLayerHdr + 9) == 0x11) {
-		PUCHAR udpHdr;
-		UINT16 srcPort, dstPort;
-		BOOLEAN bHdrChanged = FALSE;
-		udpHdr = pLayerHdr + 20;
-		srcPort = OS_NTOHS(get_unaligned((PUINT16)(udpHdr)));
-		dstPort = OS_NTOHS(get_unaligned((PUINT16)(udpHdr + 2)));
-
-		if (srcPort == 68 && dstPort == 67) { /*It's a DHCP packet */
-			PUCHAR bootpHdr;
-			UINT16 bootpFlag;
-			PUCHAR dhcpHdr;
-
-			if (OS_PKT_CLONED(pSkb)) {
-				OS_PKT_COPY(pSkb, newSkb);
-
-				if (newSkb) {
-					/* reassign packet header pointer for new skb*/
-					if (IS_VLAN_PACKET(GET_OS_PKT_DATAPTR(newSkb))) {
-						pPktHdr = GET_OS_PKT_DATAPTR(newSkb);
-						pLayerHdr = (pPktHdr + MAT_VLAN_ETH_HDR_LEN);
-						udpHdr = pLayerHdr + 20;
-					} else {
-						pPktHdr = GET_OS_PKT_DATAPTR(newSkb);
-						pLayerHdr = (pPktHdr + MAT_ETHER_HDR_LEN);
-						udpHdr = pLayerHdr + 20;
-					}
-				}
-			}
-
-			bootpHdr = udpHdr + 8;
-			bootpFlag = OS_NTOHS(get_unaligned((PUINT16)(bootpHdr + 10)));
-			MTWF_DBG(NULL, DBG_CAT_PROTO, CATPROTO_MAT, DBG_LVL_INFO, "is bootp packet! bootpFlag=0x%x\n", bootpFlag);
-			dhcpHdr = bootpHdr + 236;
-#if defined(DHCP_UC_SUPPORT) && defined(MAC_REPEATER_SUPPORT)
-
-			if (pAd->DhcpUcEnable == TRUE) {
-				if (pMatCfg->bMACRepeaterEn) { /* check repeater case*/
-					REPEATER_CLIENT_ENTRY *pReptEntry = NULL;
-					pReptEntry = RTMPLookupRepeaterCliEntry(pMatCfg->pPriv, FALSE, pDevMacAdr, TRUE);
-
-					if (pReptEntry != NULL)
-						use_dhcpbroadcast = FALSE;
-				}
-			}
-
-#endif /* DHCP_UC_SUPPORT && MAC_REPEATER_SUPPORT */
-#if defined(DHCP_UC_SUPPORT) && defined(MAC_REPEATER_SUPPORT)
-
-			if ((bootpFlag != 0x8000) && (use_dhcpbroadcast == TRUE)) /*check if it's a broadcast request. */
-#else
-			if (bootpFlag != 0x8000) /*check if it's a broadcast request. */
+		if (code == 0)
+			continue;
+		if (code == 255 || option == end)
+			break;
+		len = *option++;
+		if (len > end - option)
+			break;
+		if (code == 61 && len == MAC_ADDR_LEN + 1 && option[0] == 1) {
+			COPY_MAC_ADDR(option + 1, addr);
+			break;
+		}
+		option += len;
+	}
+}
 #endif
-			{
-				MTWF_DBG(NULL, DBG_CAT_PROTO, CATPROTO_MAT, DBG_LVL_INFO, "the DHCP flag is a unicast, dhcp_magic=%02x:%02x:%02x:%02x\n",
-						 dhcpHdr[0], dhcpHdr[1], dhcpHdr[2], dhcpHdr[3]);
 
-				if (NdisEqualMemory(dhcpHdr, DHCP_MAGIC, 4)) {
-					MTWF_DBG(NULL, DBG_CAT_PROTO, CATPROTO_MAT, DBG_LVL_INFO, "dhcp magic macthed!\n");
-					bootpFlag = OS_HTONS(0x8000);
-					NdisMoveMemory((bootpHdr + 10), &bootpFlag, 2);	/*Set the bootp flag as broadcast */
-					bHdrChanged = TRUE;
-				}
-			}
-
-#ifdef MAC_REPEATER_SUPPORT
-
-			if (pMatCfg->bMACRepeaterEn) {
-				REPEATER_CLIENT_ENTRY *pReptEntry = NULL;
-				pReptEntry = RTMPLookupRepeaterCliEntry(pMatCfg->pPriv, FALSE, pDevMacAdr, TRUE);
-
-				if (pReptEntry != NULL) {
-					UINT16 udpLen = OS_NTOHS(get_unaligned((PUINT16)(udpHdr + 4)));
-					ASSERT(pReptEntry->CliValid == TRUE);
-					NdisMoveMemory((bootpHdr + 28), pDevMacAdr, MAC_ADDR_LEN);
-
-					if (NdisEqualMemory(dhcpHdr, DHCP_MAGIC, 4) && (udpLen < 1500)) {
-						PUCHAR pOptCode, pOptLen;
-						pOptCode = (dhcpHdr + 4);
-
-						do {
-							pOptLen = pOptCode + 1;
-
-							if (*pOptCode == 61) {	/* Client Identifier */
-								MTWF_DBG(NULL, DBG_CAT_PROTO, CATPROTO_MAT, DBG_LVL_INFO,
-										 "Client Identifier found, change Hardware Address to "
-										  MACSTR"\n", MAC2STR(pDevMacAdr));
-								/* Change Hardware Address */
-								NdisMoveMemory((pOptCode + 3), pDevMacAdr, MAC_ADDR_LEN);
-								break;
-							}
-
-							pOptCode += (2 + *pOptLen);
-						} while ((*pOptCode != 0xFF) && ((pOptCode - udpHdr) <= udpLen));
-					}
-
-					bHdrChanged = TRUE;
-				}
-			}
-
-#endif /* MAC_REPEATER_SUPPORT */
-		}
-
-		if (bHdrChanged == TRUE) {
-			NdisZeroMemory((udpHdr + 6), 2); /* Modify the UDP chksum as zero */
+static void mat_dhcp_checksum(struct sk_buff *skb, UCHAR *ip, UCHAR *udp)
+{
+	put_unaligned_be16(0, udp + 6);
 #ifdef DHCP_UC_SUPPORT
-			*(UINT16 *)(udpHdr + 6) = RTMP_UDP_Checksum((newSkb == NULL) ? pSkb : newSkb);
-#endif /* DHCP_UC_SUPPORT */
-		}
-	}
+	{
+		unsigned int len = get_unaligned_be16(udp + 4);
+		__sum16 sum = csum_tcpudp_magic(get_unaligned((__be32 *)(ip + 12)),
+			get_unaligned((__be32 *)(ip + 16)), len, IPPROTO_UDP, csum_partial(udp, len, 0));
 
-	return (PUCHAR)newSkb;
+		put_unaligned(sum ? sum : CSUM_MANGLED_0, (__sum16 *)(udp + 6));
+	}
+#endif
+	skb->ip_summed = CHECKSUM_NONE;
 }
 
+static PUCHAR MATProto_IP_Rx(
+	IN struct _RTMP_ADAPTER *pAd,
+	IN MAT_STRUCT *pMatCfg,
+	IN PNDIS_PACKET pSkb,
+	IN PUCHAR ip,
+	IN PUCHAR pDevMacAdr)
+{
+	struct sk_buff *skb = RTPKT_TO_OSPKT(pSkb);
+	unsigned int offset = ip - skb->data;
+	UINT dst_ip;
+#ifdef MAC_REPEATER_SUPPORT
+	UINT16 wcid = RTMP_GET_PACKET_WCID(pSkb);
+	MAC_TABLE_ENTRY *peer;
+	REPEATER_CLIENT_ENTRY *entry;
+	UCHAR *udp;
+#endif
+
+	if (skb_headlen(skb) < offset + 20)
+		return NULL;
+	getDstIPFromIpPkt(ip, &dst_ip);
+#ifdef MAC_REPEATER_SUPPORT
+	if (repeater_enable_by_any_band(pAd) && VALID_UCAST_ENTRY_WCID(pAd, wcid)) {
+		peer = entry_get(pAd, wcid);
+		entry = peer->pReptCli;
+		if (IS_ENTRY_REPEATER(peer) && IS_REPT_LINK_UP(entry) && entry->pAd == pAd) {
+			udp = mat_dhcp_udp(ip, skb_headlen(skb) - offset, 67, 68);
+			if (udp && pAd->ApCfg.MACRepeaterOuiMode != CASUALLY_DEFINE_MAC_ADDR &&
+			    udp[8 + 1] == 1 && udp[8 + 2] == MAC_ADDR_LEN) {
+				unsigned int udp_offset = udp - skb->data;
+				unsigned int len = get_unaligned_be16(udp + 4);
+
+				if (!skb_ensure_writable(skb, udp_offset + len)) {
+					udp = skb->data + udp_offset;
+					COPY_MAC_ADDR(udp + 8 + 28, entry->OriginalAddress);
+					mat_dhcp_client_id(udp + 8 + 240, udp + len, entry->OriginalAddress);
+					mat_dhcp_checksum(skb, skb->data + offset, udp);
+				}
+			}
+			return entry->OriginalAddress;
+		}
+	}
+#endif
+	return IPMacTableLookUp(pMatCfg, dst_ip);
+}
+
+static PUCHAR MATProto_IP_Tx(
+	IN struct _RTMP_ADAPTER *pAd,
+	IN MAT_STRUCT *pMatCfg,
+	IN PNDIS_PACKET pSkb,
+	IN PUCHAR ip,
+	IN PUCHAR mac)
+{
+	struct sk_buff *skb = RTPKT_TO_OSPKT(pSkb);
+	unsigned int offset = ip - skb->data;
+	unsigned int udp_offset;
+	UCHAR *src = skb->data + MAC_ADDR_LEN;
+	UCHAR *udp, *bootp;
+	UINT ip_addr;
+	BOOLEAN use_broadcast = TRUE;
+	PNDIS_PACKET copy = NULL;
+#ifdef MAC_REPEATER_SUPPORT
+	REPEATER_CLIENT_ENTRY *entry = NULL;
+#endif
+
+	if (skb_headlen(skb) < offset + 20)
+		return NULL;
+	ip_addr = get_unaligned32((PUINT)(ip + 12));
+	if (NEED_UPDATE_IPMAC_TB(src, ip_addr))
+		IPMacTableUpdate(pMatCfg, src, ip_addr);
+	udp = mat_dhcp_udp(ip, skb_headlen(skb) - offset, 68, 67);
+	if (!udp)
+		return NULL;
+	udp_offset = udp - skb->data;
+	if (OS_PKT_CLONED(pSkb)) {
+		OS_PKT_COPY(pSkb, copy);
+		if (!copy)
+			return NULL;
+		skb = RTPKT_TO_OSPKT(copy);
+		udp = skb->data + udp_offset;
+	}
+	bootp = udp + 8;
+#ifdef MAC_REPEATER_SUPPORT
+	if (repeater_enable_by_any_band(pAd))
+		entry = RTMPLookupRepeaterCliEntry(pAd, FALSE, mac, TRUE);
+	if (entry && bootp[1] == 1 && bootp[2] == MAC_ADDR_LEN) {
+		COPY_MAC_ADDR(bootp + 28, mac);
+		mat_dhcp_client_id(bootp + 240, udp + get_unaligned_be16(udp + 4), mac);
+#ifdef DHCP_UC_SUPPORT
+		use_broadcast = !pAd->DhcpUcEnable;
+#endif
+	}
+#endif
+	if (use_broadcast && !(get_unaligned_be16(bootp + 10) & 0x8000))
+		put_unaligned_be16(get_unaligned_be16(bootp + 10) | 0x8000, bootp + 10);
+#ifdef MAC_REPEATER_SUPPORT
+	else if (!entry)
+		return (PUCHAR)copy;
+#else
+	else
+		return (PUCHAR)copy;
+#endif
+	mat_dhcp_checksum(skb, skb->data + offset, udp);
+	return (PUCHAR)copy;
+}
 
 static NDIS_STATUS MATProto_IP_Init(
 	IN MAT_STRUCT *pMatCfg)

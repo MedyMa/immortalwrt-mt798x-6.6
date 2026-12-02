@@ -2273,7 +2273,7 @@ VOID LinkUp_Infra(RTMP_ADAPTER *pAd, struct wifi_dev *wdev, MAC_TABLE_ENTRY *pEn
 
 			rept->CliValid = TRUE;
 			pEntry->pReptCli->ReptCliIdleCount = 0;
-			tr_entry->OmacIdx = HcGetRepeaterOmac(wdev);
+			tr_entry->OmacIdx = wdev->OmacIdx;
 
 			/*Check the client if it is a bridge*/
 			if (IS_REPT_CLI_TYPE(rept, REPT_ETH_CLI) /*TBD : This statement might be unnecessary*/
@@ -2343,21 +2343,9 @@ VOID LinkUp_Infra(RTMP_ADAPTER *pAd, struct wifi_dev *wdev, MAC_TABLE_ENTRY *pEn
 	}
 #endif /* MWDS */
 
-#ifdef MT_MAC
-#ifdef MAC_REPEATER_SUPPORT
-
-		if (wdev->wdev_type == WDEV_TYPE_REPEATER) {
-			AsicInsertRepeaterRootEntry(
-				pAd,
-				pEntry->wcid,
-				(PUCHAR)(pStaCfg->MlmeAux.Bssid),
-				wdev->func_idx);
-		}
-
-#endif /* MAC_REPEATER_SUPPORT */
-#endif /* MT_MAC */
 #ifdef CONFIG_AP_SUPPORT
-		pAd->ApCfg.ApCliInfRunned++;
+		if (wdev->wdev_type == WDEV_TYPE_STA)
+			pAd->ApCfg.ApCliInfRunned++;
 #endif /* CONFIG_AP_SUPPORT */
 
 #ifdef CONVERTER_MODE_SWITCH_SUPPORT
@@ -2768,9 +2756,6 @@ VOID LinkUp(RTMP_ADAPTER *pAd, UCHAR BssType, struct wifi_dev *wdev, UINT link_u
 #endif /* MAC_REPEATER_SUPPORT */
 		pEntry = GetAssociatedAPByWdev(pAd, wdev);
 
-	MTWF_DBG(pAd, DBG_CAT_MLME, CATMLME_CNTL, DBG_LVL_ERROR,
-			"pEntry(%d): 0x%p, mac: %pM\n",
-			pEntry->wcid, pEntry, pEntry->Addr);
 
 	if (pEntry == NULL) {
 		MTWF_DBG(pAd, DBG_CAT_MLME, CATMLME_CNTL, DBG_LVL_ERROR,
@@ -2778,6 +2763,10 @@ VOID LinkUp(RTMP_ADAPTER *pAd, UCHAR BssType, struct wifi_dev *wdev, UINT link_u
 			wdev->wdev_type, wdev->func_idx);
 		return;
 	}
+
+	MTWF_DBG(pAd, DBG_CAT_MLME, CATMLME_CNTL, DBG_LVL_ERROR,
+			"pEntry(%d): 0x%p, mac: %pM\n",
+			pEntry->wcid, pEntry, pEntry->Addr);
 
 	addht = wlan_operate_get_addht(wdev);
 	tr_entry = tr_entry_get(pAd, pEntry->wcid);
@@ -3111,12 +3100,13 @@ INT LinkDown_Infra(RTMP_ADAPTER *pAd, struct wifi_dev *wdev, BOOLEAN ReqByAP, ML
 	ASSERT(pStaCfg);
 
 #ifdef MAC_REPEATER_SUPPORT
-	if (!pEntry) {
-		if (wdev->wdev_type == WDEV_TYPE_REPEATER) {
-			rept = (REPEATER_CLIENT_ENTRY *) wdev->func_dev;
-			if (VALID_UCAST_ENTRY_WCID(pAd, rept->pMacEntry->wcid))
-			pEntry = rept->pMacEntry;
-		}
+	if (wdev->wdev_type == WDEV_TYPE_REPEATER) {
+		rept = wdev->func_dev;
+		if (!rept || !rept->CliEnable)
+			return FALSE;
+#ifdef RACTRL_FW_OFFLOAD_SUPPORT
+		pEntry = rept->pMacEntry;
+#endif
 	}
 #endif /* MAC_REPEATER_SUPPORT */
 
@@ -3379,9 +3369,6 @@ VOID _LinkDown(RTMP_ADAPTER *pAd, UINT linkdown_type, struct wifi_dev *wdev, MLM
 	UCHAR BandIdx;
 	CHANNEL_CTRL *pChCtrl;
 	SCAN_INFO *ScanInfo = NULL;
-#ifdef MAC_REPEATER_SUPPORT
-	REPEATER_CLIENT_ENTRY *rept = NULL;
-#endif
 	UINT8 TxPath = pAd->Antenna.field.TxPath;
 	struct _STA_TR_ENTRY *tr_entry;
 
@@ -3396,6 +3383,13 @@ VOID _LinkDown(RTMP_ADAPTER *pAd, UINT linkdown_type, struct wifi_dev *wdev, MLM
 		return;
 	}
 
+#ifdef MAC_REPEATER_SUPPORT
+	if (wdev->wdev_type == WDEV_TYPE_REPEATER) {
+		HW_REMOVE_REPT_ENTRY(pAd, wdev->func_idx);
+		return;
+	}
+#endif /* MAC_REPEATER_SUPPORT */
+
 	pStaCfg = GetStaCfgByWdev(pAd, wdev);
 
 #ifdef APCLI_CFG80211_SUPPORT
@@ -3403,20 +3397,6 @@ VOID _LinkDown(RTMP_ADAPTER *pAd, UINT linkdown_type, struct wifi_dev *wdev, MLM
 		pStaCfg->ApcliInfStat.Enable = FALSE;
 #endif
 
-#ifdef MAC_REPEATER_SUPPORT
-	if (wdev->wdev_type == WDEV_TYPE_REPEATER) {
-		rept = (REPEATER_CLIENT_ENTRY *)wdev->func_dev;
-
-		if (!rept)
-			return;
-
-		if (!rept->pMacEntry)
-			return;
-
-		if (VALID_UCAST_ENTRY_WCID(pAd, rept->pMacEntry->wcid))
-			pEntry = rept->pMacEntry;
-	} else
-#endif /* MAC_REPEATER_SUPPORT */
 	{
 		pEntry = GetAssociatedAPByWdev(pAd, wdev);
 		if (pStaCfg && (pEntry != entry_get(pAd, pStaCfg->MacTabWCID)))

@@ -778,6 +778,9 @@ VOID RTMPDrvClose(VOID *pAdSrc, VOID *net_dev)
 	prCtl = PD_GET_MCU_CTRL_PTR(pAd->physical_dev);
 #ifdef CONFIG_STA_SUPPORT
 #endif /* CONFIG_STA_SUPPORT */
+#ifdef MAC_REPEATER_SUPPORT
+	RepeaterSetEnable(pAd, FALSE);
+#endif
 	RTMP_SET_FLAG(pAd, fRTMP_ADAPTER_POLL_IDLE);
 #ifdef CONFIG_STA_SUPPORT
 	IF_DEV_CONFIG_OPMODE_ON_STA(pAd) {
@@ -1008,9 +1011,6 @@ VOID RTMPDrvClose(VOID *pAdSrc, VOID *net_dev)
 #ifdef CONFIG_AP_SUPPORT
 	AutoChSelRelease(pAd);
 #endif/* CONFIG_AP_SUPPORT */
-#ifdef MAC_REPEATER_SUPPORT
-	RepeaterCliReset(pAd);
-#endif /* MAC_REPEATER_SUPPORT */
 	/* release all timers */
 	RtmpusecDelay(2000);
 	MeasureReqTabExit(pAd);

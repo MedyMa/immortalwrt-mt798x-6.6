@@ -1375,6 +1375,15 @@ VOID MlmeHandler(RTMP_ADAPTER *pAd)
 			}
 #endif
 
+#ifdef MAC_REPEATER_SUPPORT
+			if (wdev && wdev->wdev_type == WDEV_TYPE_REPEATER) {
+				REPEATER_CLIENT_ENTRY *entry = wdev->func_dev;
+
+				if (!READ_ONCE(entry->CliEnable) ||
+				    Elem->rept_generation != READ_ONCE(entry->generation))
+					goto release_elem;
+			}
+#endif
 			/* if dequeue success*/
 			switch (Elem->Machine) {
 
@@ -1552,6 +1561,9 @@ VOID MlmeHandler(RTMP_ADAPTER *pAd)
 				break;
 			} /* end of switch*/
 
+#ifdef MAC_REPEATER_SUPPORT
+release_elem:
+#endif
 			/* free MLME element*/
 			Elem->MsgLen = 0;
 			if (Elem->need_wait) {
@@ -5200,6 +5212,18 @@ BOOLEAN MlmeEnqueue(
 
 #endif
 
+static void mlme_set_queue_wdev(MLME_QUEUE_ELEM *elem, struct wifi_dev *wdev)
+{
+	elem->wdev = wdev;
+#ifdef MAC_REPEATER_SUPPORT
+	if (wdev && wdev->wdev_type == WDEV_TYPE_REPEATER) {
+		REPEATER_CLIENT_ENTRY *entry = wdev->func_dev;
+
+		elem->rept_generation = READ_ONCE(entry->generation);
+	}
+#endif
+}
+
 BOOLEAN MlmeEnqueueWithWdev(
 	IN RTMP_ADAPTER *pAd,
 	IN ULONG Machine,
@@ -5260,7 +5284,7 @@ BOOLEAN MlmeEnqueueWithWdev(
 	elem->MsgType = MsgType;
 	elem->MsgLen = MsgLen;
 	elem->Priv = Priv;
-	elem->wdev = wdev;
+	mlme_set_queue_wdev(elem, wdev);
 
 	if (need_wait) {
 		elem->need_wait = TRUE;
@@ -5442,7 +5466,11 @@ BOOLEAN MlmeEnqueueForRecv(
 
 #ifdef MAC_REPEATER_SUPPORT
 			if ((pAd->ApCfg.bMACRepeaterEn) && (bToApCli == TRUE) &&
-				(pFrame->Hdr.FC.SubType == SUBTYPE_AUTH)) {
+				(pFrame->Hdr.FC.SubType == SUBTYPE_AUTH ||
+			     pFrame->Hdr.FC.SubType == SUBTYPE_ASSOC_RSP ||
+			     pFrame->Hdr.FC.SubType == SUBTYPE_REASSOC_RSP ||
+			     pFrame->Hdr.FC.SubType == SUBTYPE_DEAUTH ||
+			     pFrame->Hdr.FC.SubType == SUBTYPE_DISASSOC)) {
 				REPEATER_CLIENT_ENTRY *rept = NULL;
 				/* At this moment, for auth rps wcid and wdev will be those of apcli, */
 				/* mac table inserted when assoc. So we need to do sw search for rept */
@@ -5654,7 +5682,7 @@ BOOLEAN MlmeEnqueueForRecv(
 	NdisReleaseSpinLock(&(Queue->Lock));
 
 	os_zero_mem(elem, sizeof(MLME_QUEUE_ELEM));
-	elem->wdev = msg_recv_wdev;
+	mlme_set_queue_wdev(elem, msg_recv_wdev);
 	elem->Machine = Machine;
 	elem->MsgType = MsgType;
 	elem->MsgLen = MsgLen;
@@ -5765,7 +5793,7 @@ BOOLEAN MlmeEnqueueForWsc(
 	elem->TimeStamp.u.HighPart = senderID;
 	if (Msg != NULL)
 		NdisMoveMemory(elem->Msg, Msg, MsgLen);
-	elem->wdev = wdev;
+	mlme_set_queue_wdev(elem, wdev);
 
 	NdisAcquireSpinLock(&(Queue->Lock));
 	list_add_tail(&elem->list, &Queue->EntryInuseHead);

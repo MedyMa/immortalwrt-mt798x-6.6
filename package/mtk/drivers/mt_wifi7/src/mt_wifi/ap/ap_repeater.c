@@ -44,100 +44,21 @@ static UCHAR  rept_vendor_def_oui_table_size = (sizeof(VENDOR_DEFINED_OUI_ADDR) 
 /* IOCTL */
 INT Show_ReptTable_Proc(RTMP_ADAPTER *pAd, RTMP_STRING *arg)
 {
-	int CliIdx;
-	UINT8 band_idx = hc_get_hw_band_idx(pAd);
-	RTMP_CHIP_CAP *cap = hc_get_chip_cap(pAd->hdev_ctrl);
-	struct wifi_dev *wdev = NULL;
+	UINT8 band = hc_get_hw_band_idx(pAd);
+	unsigned int i;
 
-	RETURN_ZERO_IF_PAD_NULL(pAd);
+	MTWF_PRINT("Band %u: MAC repeater %s, %u clients\n", band,
+		repeater_get_enable(pAd, band) ? "on" : "off", pAd->ApCfg.RepeaterCliSize);
+	NdisAcquireSpinLock(&pAd->ApCfg.ReptCliEntryLock);
+	for (i = 0; i < pAd->ApCfg.ReptPoolSize; i++) {
+		REPEATER_CLIENT_ENTRY *entry = &pAd->ApCfg.pRepeaterCliPool[i];
 
-	MTWF_PRINT("Band_%d_RpEn(%d),RpEnByAnyBand(%d),RpEn(%d)\n",
-		band_idx,
-		repeater_get_enable(pAd, band_idx),
-		repeater_enable_by_any_band(pAd),
-		pAd->ApCfg.bMACRepeaterEn);
-
-	if (!pAd->ApCfg.bMACRepeaterEn)
-		return TRUE;
-
-	MTWF_PRINT("---------------------------------\n");
-	MTWF_PRINT("--------pRepeaterCliPool --------\n");
-	MTWF_PRINT("---------------------------------\n");
-	MTWF_PRINT("\n%-3s%-5s%-4s%-5s%-4s%-4s%-8s%-6s%-5s%-5s%-5s%-5s%-19s%-19s%-19s%-19s%-10s\n",
-		   "AP", "Band", "CLI", "WCID", "En", "Vld", "CliType", "Block", "Conn", "CTRL", "AUTH", "ASSO", "REAL_MAC", "FAKE_MAC", "MUAR_MAC", "MUAR_ROOT", "Time");
-
-	for (CliIdx = 0; CliIdx < GET_MAX_REPEATER_ENTRY_NUM(cap); CliIdx++) {
-		PREPEATER_CLIENT_ENTRY		pReptCliEntry;
-
-		pReptCliEntry = &pAd->ApCfg.pRepeaterCliPool[CliIdx];
-		wdev = &pReptCliEntry->wdev;
-
-		MTWF_PRINT("%-3d", wdev->func_idx);
-		MTWF_PRINT("%-5d", HcGetBandByWdev(wdev));
-		MTWF_PRINT("%-4d", pReptCliEntry->MatchLinkIdx);
-		MTWF_PRINT("%-5d", pReptCliEntry->pMacEntry ? pReptCliEntry->pMacEntry->wcid : 0);
-		MTWF_PRINT("%-4d", pReptCliEntry->CliEnable);
-		MTWF_PRINT("%-4d", pReptCliEntry->CliValid);
-		MTWF_PRINT("%-8d", pReptCliEntry->Cli_Type);
-		MTWF_PRINT("%-6d", pReptCliEntry->bBlockAssoc);
-		MTWF_PRINT("%-5d", pReptCliEntry->CliConnectState);
-		MTWF_PRINT("%-5lu", wdev->cntl_machine.CurrState);
-		MTWF_PRINT("%-5lu", wdev->auth_machine.CurrState);
-		MTWF_PRINT("%-5lu", wdev->assoc_machine.CurrState);
-		MTWF_PRINT(""MACSTR"  ", MAC2STR(pReptCliEntry->OriginalAddress));
-		MTWF_PRINT(""MACSTR"  ", MAC2STR(pReptCliEntry->OriginalAddress));
-		/* read muar cr MAR0,MAR1 */
-		{
-			/* UINT32	mar_val; */
-			RMAC_MAR0_STRUC mar0_val;
-			RMAC_MAR1_STRUC mar1_val;
-
-			memset(&mar0_val, 0x0, sizeof(mar0_val));
-			memset(&mar1_val, 0x0, sizeof(mar1_val));
-			mar1_val.field.access_start = 1;
-			mar1_val.field.multicast_addr_index = pReptCliEntry->MatchLinkIdx*2;
-			/* Issue a read command */
-			HW_IO_WRITE32(pAd->hdev_ctrl, RMAC_MAR1, (UINT32)mar1_val.word);
-
-			/* wait acess complete*/
-			do {
-				HW_IO_READ32(pAd->hdev_ctrl, RMAC_MAR1, (UINT32 *)&mar1_val);
-				/* delay */
-			} while (mar1_val.field.access_start == 1);
-
-			HW_IO_READ32(pAd->hdev_ctrl, RMAC_MAR0, (UINT32 *)&mar0_val);
-			MTWF_PRINT("%02x:%02x:%02x:%02x:%02x:%02x  ",
-				  (UINT8)(mar0_val.addr_31_0 & 0x000000ff),
-				  (UINT8)((mar0_val.addr_31_0 & 0x0000ff00) >> 8),
-				  (UINT8)((mar0_val.addr_31_0 & 0x00ff0000) >> 16),
-				  (UINT8)((mar0_val.addr_31_0 & 0xff000000) >> 24),
-				  (UINT8)mar1_val.field.addr_39_32,
-				  (UINT8)mar1_val.field.addr_47_40);
-			memset(&mar0_val, 0x0, sizeof(mar0_val));
-			memset(&mar1_val, 0x0, sizeof(mar1_val));
-			mar1_val.field.access_start = 1;
-			mar1_val.field.multicast_addr_index = pReptCliEntry->MatchLinkIdx*2+1;
-			/* Issue a read command */
-			HW_IO_WRITE32(pAd->hdev_ctrl, RMAC_MAR1, (UINT32)mar1_val.word);
-
-			/* wait acess complete*/
-			do {
-				HW_IO_READ32(pAd->hdev_ctrl, RMAC_MAR1, (UINT32 *)&mar1_val);
-				/* delay */
-			} while (mar1_val.field.access_start == 1);
-
-			HW_IO_READ32(pAd->hdev_ctrl, RMAC_MAR0, (UINT32 *)&mar0_val);
-			MTWF_PRINT("%02x:%02x:%02x:%02x:%02x:%02x",
-				  (UINT8)(mar0_val.addr_31_0 & 0x000000ff),
-				  (UINT8)((mar0_val.addr_31_0 & 0x0000ff00) >> 8),
-				  (UINT8)((mar0_val.addr_31_0 & 0x00ff0000) >> 16),
-				  (UINT8)((mar0_val.addr_31_0 & 0xff000000) >> 24),
-				  (UINT8)mar1_val.field.addr_39_32,
-				  (UINT8)mar1_val.field.addr_47_40);
-		}
-		MTWF_PRINT("  (%ld)\n", pReptCliEntry->CliTriggerTime);
+		if (entry->CliEnable)
+			MTWF_PRINT("slot %u OMAC %u WCID %u state %u client "MACSTR" uplink "MACSTR"\n",
+				i, entry->wdev.OmacIdx, entry->pMacEntry ? entry->pMacEntry->wcid : 0,
+				entry->CliConnectState, MAC2STR(entry->OriginalAddress), MAC2STR(entry->CurrentAddress));
 	}
-
+	NdisReleaseSpinLock(&pAd->ApCfg.ReptCliEntryLock);
 	return TRUE;
 }
 
@@ -153,7 +74,8 @@ VOID ApCliAuthTimeoutExt(
 	PRTMP_ADAPTER pAd;
 	struct wifi_dev *wdev = &pRepeaterCliEntry->wdev;
 
-	ASSERT(wdev);
+	if (!READ_ONCE(pRepeaterCliEntry->CliEnable))
+		return;
 	MTWF_DBG(NULL, DBG_CAT_CLIENT, CATCLIENT_APCLI, DBG_LVL_INFO,
 			 "Repeater Cli AUTH - AuthTimeout\n");
 	pAd = pRepeaterCliEntry->pAd;
@@ -187,7 +109,8 @@ VOID ApCliAssocTimeoutExt(
 	PRTMP_ADAPTER pAd;
 	struct wifi_dev *wdev = &pRepeaterCliEntry->wdev;
 
-	ASSERT(wdev);
+	if (!READ_ONCE(pRepeaterCliEntry->CliEnable))
+		return;
 
 	MTWF_DBG(NULL, DBG_CAT_CLIENT, CATCLIENT_APCLI, DBG_LVL_INFO, "Repeater Cli ASSOC - enqueue APCLI_MT2_ASSOC_TIMEOUT\n");
 	pAd = pRepeaterCliEntry->pAd;
@@ -203,26 +126,6 @@ VOID ApCliAssocTimeoutExt(
 DECLARE_TIMER_FUNCTION(ApCliAssocTimeoutExt);
 BUILD_TIMER_FUNCTION(ApCliAssocTimeoutExt);
 
-static VOID ReptCompleteInit(REPEATER_CLIENT_ENTRY *pReptEntry)
-{
-	RTMP_OS_INIT_COMPLETION(&pReptEntry->free_ack);
-}
-
-static VOID ReptLinkDownComplete(REPEATER_CLIENT_ENTRY *pReptEntry)
-{
-	RTMP_OS_COMPLETE(&pReptEntry->free_ack);
-}
-
-VOID ReptWaitLinkDown(REPEATER_CLIENT_ENTRY *pReptEntry)
-{
-	if (pReptEntry->CliEnable && !RTMP_OS_WAIT_FOR_COMPLETION_TIMEOUT(&pReptEntry->free_ack, REPT_WAIT_TIMEOUT)) {
-		MTWF_DBG(NULL, DBG_CAT_CLIENT, CATCLIENT_APCLI, DBG_LVL_INFO,
-				 "ApCli Rept[%d] can't done.\n", pReptEntry->MatchLinkIdx);
-	}
-}
-
-
-
 VOID CliLinkMapInit(RTMP_ADAPTER *pAd)
 {
 	UCHAR MbssIdx;
@@ -237,7 +140,7 @@ VOID CliLinkMapInit(RTMP_ADAPTER *pAd)
 		mbss_link_wdev = &pAd->ApCfg.MBSSID[MbssIdx].wdev;
 		pMbssToCliLinkMap = &pAd->ApCfg.MbssToCliLinkMap[MbssIdx];
 
-		if (pAd->CommonCfg.dbdc_mode == TRUE) {
+		if (pAd->CommonCfg.dbdc_mode == TRUE && pAd->ApCfg.ApCliNum > 1) {
 			for (apcli_idx = 0; apcli_idx < pAd->ApCfg.ApCliNum; apcli_idx++) {
 				cli_link_wdev = &pAd->StaCfg[apcli_idx].wdev;
 
@@ -262,175 +165,59 @@ VOID CliLinkMapInit(RTMP_ADAPTER *pAd)
 	NdisReleaseSpinLock(&pAd->ApCfg.CliLinkMapLock);
 }
 
-VOID repeater_unbind_rp_wdev(RTMP_ADAPTER *pAd)
-{
-	RTMP_CHIP_CAP *cap = hc_get_chip_cap(pAd->hdev_ctrl);
-	INT CliIdx = 0;
-	PREPEATER_CLIENT_ENTRY pReptCliEntry = NULL;
+static void repeater_add_work(struct work_struct *work);
+static void repeater_remove_work(struct work_struct *work);
 
-	for (CliIdx = 0; CliIdx < GET_MAX_REPEATER_ENTRY_NUM(cap); CliIdx++) {
-		pReptCliEntry = &pAd->ApCfg.pRepeaterCliPool[CliIdx];
-		if (pReptCliEntry->wdev_bound)
-			wdev_deinit(pAd, &pReptCliEntry->wdev);
+/* Slot storage is stable across disconnects and live configuration changes.
+ * RX, MLME and the hardware command thread can all refer to a repeater wdev.
+ */
+static BOOLEAN repeater_alloc_pool(RTMP_ADAPTER *ad)
+{
+	RTMP_CHIP_CAP *cap = hc_get_chip_cap(ad->hdev_ctrl);
+	REPEATER_CLIENT_ENTRY *pool;
+	REPEATER_CLIENT_ENTRY_MAP *map;
+	struct workqueue_struct *wq;
+	unsigned int i, count;
+
+	if (ad->ApCfg.pRepeaterCliPool)
+		return TRUE;
+	if (!cap || !cap->band_cnt)
+		return FALSE;
+	count = GET_PER_BAND_MAX_REPEATER_ENTRY_NUM(cap);
+	if (!count || count > 128 || cap->RepeaterStartIdx + count > 256)
+		return FALSE;
+	pool = kvcalloc(count, sizeof(*pool), GFP_KERNEL);
+	map = kcalloc(count, sizeof(*map), GFP_KERNEL);
+	if (!pool || !map) {
+		kvfree(pool);
+		kfree(map);
+		return FALSE;
 	}
+	/* Peer disconnect may wait for a Wi-Fi system command on the hardware thread. */
+	wq = mt_create_workqueue("mtwifi_rept");
+	if (!wq) {
+		kvfree(pool);
+		kfree(map);
+		return FALSE;
+	}
+	for (i = 0; i < count; i++) {
+		INIT_WORK(&pool[i].add_work, repeater_add_work);
+		INIT_WORK(&pool[i].remove_work, repeater_remove_work);
+		pool[i].pAd = ad;
+		pool[i].MatchLinkIdx = i;
+		pool[i].CliIdx = i;
+		map[i].pReptCliEntry = &pool[i];
+	}
+	NdisAcquireSpinLock(&ad->ApCfg.ReptCliEntryLock);
+	ad->ApCfg.pRepeaterCliPool = pool;
+	ad->ApCfg.pRepeaterCliMapPool = map;
+	ad->ApCfg.ReptPoolSize = count;
+	ad->ApCfg.ReptWorkQueue = wq;
+	NdisReleaseSpinLock(&ad->ApCfg.ReptCliEntryLock);
+	return TRUE;
 }
 
-VOID RepeaterCtrlInit(RTMP_ADAPTER *pAd)
-{
-	RTMP_CHIP_CAP *pChipCap = hc_get_chip_cap(pAd->hdev_ctrl);
-	UCHAR MaxNumChipRept = GET_MAX_REPEATER_ENTRY_NUM(pChipCap);
-	UINT32 Ret = FALSE;
-	UCHAR i;
-	REPEATER_CLIENT_ENTRY *pReptEntry = NULL;
-	UINT32 PoolMemSize;
-
-	NdisAcquireSpinLock(&pAd->ApCfg.ReptCliEntryLock);
-
-	if (pAd->ApCfg.bMACRepeaterEn == TRUE) {
-		NdisReleaseSpinLock(&pAd->ApCfg.ReptCliEntryLock);
-		MTWF_DBG(pAd, DBG_CAT_CLIENT, CATCLIENT_APCLI, DBG_LVL_INFO,
-				 "repeater feature already init. by one of bands repeater\n");
-		return;
-	}
-
-	PoolMemSize = sizeof(REPEATER_CLIENT_ENTRY) * MaxNumChipRept;
-	Ret = os_alloc_mem(NULL,
-					   (UCHAR **)&pAd->ApCfg.pRepeaterCliPool,
-					   PoolMemSize);
-
-	if (Ret != NDIS_STATUS_SUCCESS) {
-		NdisReleaseSpinLock(&pAd->ApCfg.ReptCliEntryLock);
-		MTWF_DBG(pAd, DBG_CAT_CLIENT, CATCLIENT_APCLI, DBG_LVL_ERROR,
-				 " Alloc memory for pRepeaterCliPool failed.\n");
-		return;
-	}
-
-	os_zero_mem(pAd->ApCfg.pRepeaterCliPool, PoolMemSize);
-	PoolMemSize = sizeof(REPEATER_CLIENT_ENTRY_MAP) * MaxNumChipRept;
-	Ret = os_alloc_mem(NULL,
-					   (UCHAR **)&pAd->ApCfg.pRepeaterCliMapPool,
-					   PoolMemSize);
-
-	if (Ret != NDIS_STATUS_SUCCESS) {
-		if (pAd->ApCfg.pRepeaterCliPool)
-			os_free_mem(pAd->ApCfg.pRepeaterCliPool);
-
-		MTWF_DBG(pAd, DBG_CAT_CLIENT, CATCLIENT_APCLI, DBG_LVL_ERROR,
-				 " Alloc memory for pRepeaterCliMapPool failed.\n");
-		NdisReleaseSpinLock(&pAd->ApCfg.ReptCliEntryLock);
-		return;
-	}
-
-	os_zero_mem(pAd->ApCfg.pRepeaterCliMapPool, PoolMemSize);
-
-	/*initialize RepeaterEntryPool*/
-	for (i = 0; i < MaxNumChipRept; i++) {
-		pReptEntry = &pAd->ApCfg.pRepeaterCliPool[i];
-		pReptEntry->CliConnectState = REPT_ENTRY_DISCONNT;
-		pReptEntry->CliDisconnectState = REPT_ENTRY_DISCONNT_STATE_UNKNOWN;
-		pReptEntry->CliEnable = FALSE;
-		pReptEntry->CliValid = FALSE;
-		pReptEntry->wdev_bound = FALSE;
-		pReptEntry->pAd = pAd;
-		pReptEntry->MatchLinkIdx = i;
-		pReptEntry->CliIdx = 0;
-		pReptEntry->pMacEntry = NULL;
-		pReptEntry->ReptCliIdleCount = 0;
-		CLEAN_REPT_CLI_TYPE(pReptEntry); /*Clear client type*/
-		ReptCompleteInit(pReptEntry);
-		/* RTMPInitTimer(pAd, */
-		/* &pReptEntry->ApCliAssocTimer, */
-		/* GET_TIMER_FUNCTION(ApCliAssocTimeoutExt), */
-		/* pReptEntry, FALSE); */
-		/*  */
-		/* RTMPInitTimer(pAd, &pReptEntry->ApCliAuthTimer, */
-		/* GET_TIMER_FUNCTION(ApCliAuthTimeoutExt), pReptEntry, FALSE); */
-	}
-
-	pAd->ApCfg.RepeaterCliSize = 0;
-	os_zero_mem(&pAd->ApCfg.ReptControl, sizeof(REPEATER_CTRL_STRUCT));
-	pAd->ApCfg.bMACRepeaterEn = TRUE;
-	MTWF_DBG(pAd, DBG_CAT_CLIENT, CATCLIENT_APCLI, DBG_LVL_INFO, "() is done\n");
-	NdisReleaseSpinLock(&pAd->ApCfg.ReptCliEntryLock);
-}
-
-VOID RepeaterCliReset(RTMP_ADAPTER *pAd)
-{
-	RTMP_CHIP_CAP *pChipCap = hc_get_chip_cap(pAd->hdev_ctrl);
-	REPEATER_CLIENT_ENTRY *pReptEntry = NULL;
-	UCHAR MaxNumChipRept = GET_MAX_REPEATER_ENTRY_NUM(pChipCap);
-	UCHAR i = 0;
-
-	if (pAd->ApCfg.bMACRepeaterEn != TRUE)
-		return;
-
-	NdisAcquireSpinLock(&pAd->ApCfg.ReptCliEntryLock);
-
-	/*initialize RepeaterEntryPool*/
-	for (i = 0; i < MaxNumChipRept; i++) {
-		pReptEntry = &pAd->ApCfg.pRepeaterCliPool[i];
-		pReptEntry->CliEnable = FALSE;
-	}
-
-	pAd->ApCfg.RepeaterCliSize = 0;
-	os_zero_mem(&pAd->ApCfg.ReptControl, sizeof(REPEATER_CTRL_STRUCT));
-	os_zero_mem(pAd->ApCfg.ReptCliHash, sizeof(pAd->ApCfg.ReptCliHash));
-	os_zero_mem(pAd->ApCfg.ReptMapHash, sizeof(pAd->ApCfg.ReptMapHash));
-	MTWF_DBG(NULL, DBG_CAT_CLIENT, CATCLIENT_APCLI, DBG_LVL_INFO, "%s() is done\n", __func__);
-
-	NdisReleaseSpinLock(&pAd->ApCfg.ReptCliEntryLock);
-}
-
-
-VOID RepeaterCtrlExit(RTMP_ADAPTER *pAd, UCHAR band_idx)
-{
-	/* TODO: check whole repeater control release. */
-	int wait_cnt = 0;
-	/*
-		Add MacRepeater Entry De-Init Here, and let "iwpriv ra0 set MACRepeaterEn=0"
-		can do this instead of "iwpriv apcli0 set ApCliEnable=0"
-	*/
-	repeater_disconnect_by_band(pAd, band_idx);
-
-	while (pAd->ApCfg.RepeaterCliSize > 0) {
-		MTWF_DBG(pAd, DBG_CAT_CLIENT, CATCLIENT_APCLI, DBG_LVL_INFO,
-				 "wait entry to be deleted\n");
-		OS_WAIT(10);
-		wait_cnt++;
-
-		if (wait_cnt > 1000)
-			break;
-	}
-
-	NdisAcquireSpinLock(&pAd->ApCfg.ReptCliEntryLock);
-
-	if ((pAd->ApCfg.bMACRepeaterEn == FALSE) || repeater_enable_by_any_band(pAd)) {
-		NdisReleaseSpinLock(&pAd->ApCfg.ReptCliEntryLock);
-		MTWF_DBG(pAd, DBG_CAT_CLIENT, CATCLIENT_APCLI, DBG_LVL_INFO,
-				 "wrong state(%d,%d)\n",
-				 pAd->ApCfg.bMACRepeaterEn,
-				 repeater_enable_by_any_band(pAd));
-		return;
-	}
-
-	repeater_unbind_rp_wdev(pAd);
-
-	pAd->ApCfg.bMACRepeaterEn = FALSE;
-
-	if (pAd->ApCfg.pRepeaterCliMapPool != NULL) {
-		os_free_mem(pAd->ApCfg.pRepeaterCliMapPool);
-		pAd->ApCfg.pRepeaterCliMapPool = NULL;
-	}
-
-	if (pAd->ApCfg.pRepeaterCliPool != NULL) {
-		os_free_mem(pAd->ApCfg.pRepeaterCliPool);
-		pAd->ApCfg.pRepeaterCliPool = NULL;
-	}
-	MTWF_DBG(pAd, DBG_CAT_CLIENT, CATCLIENT_APCLI, DBG_LVL_INFO, "() is done\n");
-	NdisReleaseSpinLock(&pAd->ApCfg.ReptCliEntryLock);
-}
-
-REPEATER_CLIENT_ENTRY *RTMPLookupRepeaterCliEntry(
+static REPEATER_CLIENT_ENTRY *RTMPLookupRepeaterCliEntry_NoLock(
 	IN PVOID pData,
 	IN BOOLEAN bRealMAC,
 	IN PUCHAR pAddr,
@@ -438,59 +225,56 @@ REPEATER_CLIENT_ENTRY *RTMPLookupRepeaterCliEntry(
 {
 	ULONG HashIdx;
 	UCHAR tempMAC[6];
-	REPEATER_CLIENT_ENTRY *pEntry = NULL, *pSearchEntry = NULL;
+	REPEATER_CLIENT_ENTRY *pEntry = NULL;
 	REPEATER_CLIENT_ENTRY_MAP *pMapEntry = NULL;
 
 	COPY_MAC_ADDR(tempMAC, pAddr);
 	HashIdx = MAC_ADDR_HASH_INDEX(tempMAC);
 
-	/* NdisAcquireSpinLock(&pAd->ApCfg.ReptCliEntryLock); */
-	if (bIsPad == TRUE)
-		NdisAcquireSpinLock(&((PRTMP_ADAPTER)pData)->ApCfg.ReptCliEntryLock);
-	else
-		NdisAcquireSpinLock(((REPEATER_ADAPTER_DATA_TABLE *)pData)->EntryLock);
 
 	if (bRealMAC == TRUE) {
 		if (bIsPad == TRUE)
 			pMapEntry = ((PRTMP_ADAPTER)pData)->ApCfg.ReptMapHash[HashIdx];
 		else
-			pMapEntry = (REPEATER_CLIENT_ENTRY_MAP *)((((REPEATER_ADAPTER_DATA_TABLE *)pData)->MapHash)
-						+ HashIdx);
+			pMapEntry = *((((REPEATER_ADAPTER_DATA_TABLE *)pData)->MapHash) + HashIdx);
 
 		while (pMapEntry) {
-			pSearchEntry = pMapEntry->pReptCliEntry;
+			pEntry = pMapEntry->pReptCliEntry;
 
-			if (pSearchEntry) {
-				if (pSearchEntry->CliEnable && MAC_ADDR_EQUAL(pSearchEntry->OriginalAddress, tempMAC)) {
-					pEntry = pSearchEntry;
+			if (pEntry) {
+				if (pEntry->CliEnable && MAC_ADDR_EQUAL(pEntry->OriginalAddress, tempMAC))
 					break;
-				}
+				pEntry = NULL;
 				pMapEntry = pMapEntry->pNext;
 			} else
 				pMapEntry = pMapEntry->pNext;
 		}
 	} else {
 		if (bIsPad == TRUE)
-			pSearchEntry = ((PRTMP_ADAPTER)pData)->ApCfg.ReptCliHash[HashIdx];
+			pEntry = ((PRTMP_ADAPTER)pData)->ApCfg.ReptCliHash[HashIdx];
 		else
-			pSearchEntry = (REPEATER_CLIENT_ENTRY *)((((REPEATER_ADAPTER_DATA_TABLE *)pData)->CliHash) + HashIdx);
+			pEntry = *((((REPEATER_ADAPTER_DATA_TABLE *)pData)->CliHash) + HashIdx);
 
-		while (pSearchEntry) {
-			if (pSearchEntry->CliEnable && MAC_ADDR_EQUAL(pSearchEntry->CurrentAddress, tempMAC)) {
-				pEntry = pSearchEntry;
+		while (pEntry) {
+			if (pEntry->CliEnable && MAC_ADDR_EQUAL(pEntry->CurrentAddress, tempMAC))
 				break;
-			}
-			pSearchEntry = pSearchEntry->pNext;
+			pEntry = pEntry->pNext;
 		}
 	}
 
-	/* NdisReleaseSpinLock(&pAd->ApCfg.ReptCliEntryLock); */
-	if (bIsPad == TRUE)
-		NdisReleaseSpinLock(&((PRTMP_ADAPTER)pData)->ApCfg.ReptCliEntryLock);
-	else
-		NdisReleaseSpinLock(((REPEATER_ADAPTER_DATA_TABLE *)pData)->EntryLock);
-
 	return pEntry;
+}
+
+REPEATER_CLIENT_ENTRY *RTMPLookupRepeaterCliEntry(PVOID data, BOOLEAN real, PUCHAR addr, BOOLEAN is_ad)
+{
+	NDIS_SPIN_LOCK *lock = is_ad ? &((RTMP_ADAPTER *)data)->ApCfg.ReptCliEntryLock :
+		((REPEATER_ADAPTER_DATA_TABLE *)data)->EntryLock;
+	REPEATER_CLIENT_ENTRY *entry;
+
+	NdisAcquireSpinLock(lock);
+	entry = RTMPLookupRepeaterCliEntry_NoLock(data, real, addr, is_ad);
+	NdisReleaseSpinLock(lock);
+	return entry;
 }
 
 BOOLEAN RTMPQueryLookupRepeaterCliEntryMT(
@@ -538,33 +322,6 @@ REPEATER_CLIENT_ENTRY *lookup_rept_entry(RTMP_ADAPTER *pAd, PUCHAR address)
 	return NULL;
 }
 
-INT ReptGetMuarIdxByCliIdx(RTMP_ADAPTER *pAd, UCHAR CliIdx, UCHAR *muar_idx)
-{
-	REPEATER_CLIENT_ENTRY *pReptEntry = NULL;
-	HD_REPT_ENRTY *pHReptEntry = NULL;
-	RTMP_CHIP_CAP *cap = hc_get_chip_cap(pAd->hdev_ctrl);
-	UCHAR ReptOmacIdx;
-
-	if (CliIdx >= GET_MAX_REPEATER_ENTRY_NUM(cap)) {
-		MTWF_DBG(pAd, DBG_CAT_CLIENT, CATCLIENT_APCLI, DBG_LVL_ERROR,
-						 "Error CliIdx(%d)\n", CliIdx);
-
-		return 0;
-	}
-
-	pReptEntry = &pAd->ApCfg.pRepeaterCliPool[CliIdx];
-
-	pHReptEntry = OcGetRepeaterEntry(pReptEntry->wdev.pHObj, pReptEntry->MatchLinkIdx);
-	if (pHReptEntry)
-		ReptOmacIdx = pHReptEntry->ReptOmacIdx;
-	else
-		return FALSE;
-
-
-	*muar_idx = ((ReptOmacIdx - cap->RepeaterStartIdx) * 2);
-	return TRUE;
-}
-
 UINT32 ReptTxPktCheckHandler(
 	RTMP_ADAPTER *pAd,
 	IN struct wifi_dev *cli_link_wdev,
@@ -585,30 +342,33 @@ UINT32 ReptTxPktCheckHandler(
 	wsc_control = &cli_link_wdev->WscControl;
 #endif /* WSC_AP_SUPPORT */
 
+	if (RTMP_GET_PKT_LEN(pPacket) < ETH_HLEN)
+		return INSERT_REPT_ENTRY;
 	pSrcBufVA = RTMP_GET_PKT_SRC_VA(pPacket);
 
 	eth_type = (pSrcBufVA[12] << 8) | pSrcBufVA[13];
 
 #ifdef VLAN_SUPPORT
-	if ((pAd->CommonCfg.bEnableVlan) && (eth_type == ETH_TYPE_VLAN))
+	if (pAd->CommonCfg.bEnableVlan && eth_type == ETH_TYPE_VLAN) {
+		if (RTMP_GET_PKT_LEN(pPacket) < ETH_HLEN + LENGTH_802_1Q)
+			return INSERT_REPT_ENTRY;
 		eth_type = (pSrcBufVA[16] << 8) | pSrcBufVA[17];
+	}
 #endif /*VLAN_SUPPORT*/
 
-	pReptEntry = RTMPLookupRepeaterCliEntry(
-					 pAd,
-					 TRUE,
-					 (pSrcBufVA + MAC_ADDR_LEN),
-					 TRUE);
+	NdisAcquireSpinLock(&pAd->ApCfg.ReptCliEntryLock);
+	pReptEntry = RTMPLookupRepeaterCliEntry_NoLock(pAd, TRUE, pSrcBufVA + MAC_ADDR_LEN, TRUE);
+	if (pReptEntry) {
+		BOOLEAN ready = (pReptEntry->CliValid || eth_type == ETH_TYPE_EAPOL) &&
+			pReptEntry->pMacEntry &&
+			pReptEntry->main_wdev == cli_link_wdev;
 
-	if (pReptEntry  && pReptEntry->CliValid) {
-		if ((pReptEntry->main_wdev->func_idx != pApCliEntry->wdev.func_idx)) {
-			RepeaterDisconnectRootAP(pAd, pReptEntry, APCLI_DISCONNECT_SUB_REASON_CHANGE_APCLI_IF);
-			return INSERT_REPT_ENTRY;
-		}
-
-		*pWcid = pReptEntry->pMacEntry->wcid;
-		return REPEATER_ENTRY_EXIST;
+		if (ready)
+			*pWcid = pReptEntry->pMacEntry->wcid;
+		NdisReleaseSpinLock(&pAd->ApCfg.ReptCliEntryLock);
+		return ready ? REPEATER_ENTRY_EXIST : INSERT_REPT_ENTRY;
 	}
+	NdisReleaseSpinLock(&pAd->ApCfg.ReptCliEntryLock);
 	/* check SA valid. */
 	if (RTMPRepeaterVaildMacEntry(pAd, pSrcBufVA + MAC_ADDR_LEN, HcGetBandByWdev(cli_link_wdev))
 			&& (pApCliEntry->MacTabWCID >= 0) &&  IS_WCID_VALID(pAd, pApCliEntry->MacTabWCID)) {
@@ -619,7 +379,7 @@ UINT32 ReptTxPktCheckHandler(
 			pMacEntry = MacTableLookup(pAd, (pSrcBufVA + MAC_ADDR_LEN));
 
 			if (eth_type == ETH_TYPE_EAPOL)
-				return INSERT_REPT_ENTRY_AND_ALLOW;
+				return USE_CLI_LINK_INFO;
 
 			if (pMacEntry && IS_ENTRY_CLIENT(pMacEntry)) {
 				STA_TR_ENTRY *sta_tr_entry = NULL;
@@ -638,7 +398,7 @@ UINT32 ReptTxPktCheckHandler(
 				if ((mbss_wdev->func_idx >= 0) && (mbss_wdev->func_idx < MAX_BEACON_NUM))
 					pMbssToCliLinkMap = &pAd->ApCfg.MbssToCliLinkMap[mbss_wdev->func_idx];
 
-				if (pMbssToCliLinkMap && (pMbssToCliLinkMap->cli_link_wdev->PortSecured != WPA_802_1X_PORT_SECURED
+				if (pMbssToCliLinkMap && pMbssToCliLinkMap->cli_link_wdev && (pMbssToCliLinkMap->cli_link_wdev->PortSecured != WPA_802_1X_PORT_SECURED
 					|| pMbssToCliLinkMap->cli_link_wdev == cli_link_wdev)) {
 #ifdef WSC_AP_SUPPORT
 					if (!((wsc_control->WscConfMode != WSC_DISABLE) &&
@@ -692,7 +452,7 @@ the eth pkt or upper layer pkt connecting rule should be refined.
 }
 
 /* Sync Phy capability, Security, and sys op */
-VOID RepeaterSyncWdevWithMainSta(
+static VOID RepeaterSyncWdevWithMainSta(
 	struct wifi_dev *rept_wdev,
 	struct wifi_dev *main_wdev)
 {
@@ -736,7 +496,7 @@ VOID RepeaterSyncWdevWithMainSta(
 	rept_wdev->bWmmCapable = main_wdev->bWmmCapable;
 }
 
-BOOLEAN RepeaterInitWdev(
+static BOOLEAN RepeaterInitWdev(
 	PRTMP_ADAPTER pAd,
 	REPEATER_CLIENT_ENTRY *rept_cli,
 	struct wifi_dev *main_wdev,
@@ -769,61 +529,12 @@ BOOLEAN RepeaterInitWdev(
 	rept_wdev->PortSecured = WPA_802_1X_PORT_NOT_SECURED;
 	rept_wdev->SecConfig.Handshake.WpaState = AS_INITPSK;
 	COPY_MAC_ADDR(rept_wdev->if_addr, rept_cli->CurrentAddress);
-	HcAddRepeaterEntry(rept_wdev);
-	rept_wdev->OmacIdx = HcGetRepeaterOmac(rept_wdev);
+	rept_wdev->OmacIdx = hc_get_chip_cap(pAd->hdev_ctrl)->RepeaterStartIdx + rept_cli->CliIdx;
 
 	return ret;
 }
 
-REPEATER_CLIENT_ENTRY *RTMPLookupRepeaterCliEntry_NoLock(
-	IN PVOID pData,
-	IN BOOLEAN bRealMAC,
-	IN PUCHAR pAddr,
-	IN BOOLEAN bIsPad)
-{
-	ULONG HashIdx;
-	UCHAR tempMAC[6];
-	REPEATER_CLIENT_ENTRY *pEntry = NULL;
-	REPEATER_CLIENT_ENTRY_MAP *pMapEntry = NULL;
-
-	COPY_MAC_ADDR(tempMAC, pAddr);
-	HashIdx = MAC_ADDR_HASH_INDEX(tempMAC);
-
-	/* NdisAcquireSpinLock(&pAd->ApCfg.ReptCliEntryLock); */
-
-	if (bRealMAC == TRUE) {
-		if (bIsPad == TRUE)
-			pMapEntry = ((PRTMP_ADAPTER)pData)->ApCfg.ReptMapHash[HashIdx];
-		else
-			pMapEntry = *((((REPEATER_ADAPTER_DATA_TABLE *)pData)->MapHash) + HashIdx);
-
-		while (pMapEntry) {
-			pEntry = pMapEntry->pReptCliEntry;
-
-			if (pEntry) {
-				if (pEntry->CliEnable && MAC_ADDR_EQUAL(pEntry->OriginalAddress, tempMAC))
-					break;
-				pEntry = NULL;
-				pMapEntry = pMapEntry->pNext;
-			} else
-				pMapEntry = pMapEntry->pNext;
-		}
-	} else {
-		if (bIsPad == TRUE)
-			pEntry = ((PRTMP_ADAPTER)pData)->ApCfg.ReptCliHash[HashIdx];
-		else
-			pEntry = *((((REPEATER_ADAPTER_DATA_TABLE *)pData)->CliHash) + HashIdx);
-
-		while (pEntry) {
-			if (pEntry->CliEnable && MAC_ADDR_EQUAL(pEntry->CurrentAddress, tempMAC))
-				break;
-			pEntry = pEntry->pNext;
-		}
-	}
-
-	return pEntry;
-}
-BOOLEAN RepeaterAssignMacAddress(
+static BOOLEAN RepeaterAssignMacAddress(
 	PRTMP_ADAPTER pAd,
 	UINT8 mode,
 	CHAR *cli_addr,
@@ -892,7 +603,6 @@ BOOLEAN RepeaterAssignMacAddress(
 	}
 
 	if (RTMPLookupRepeaterCliEntry_NoLock(pAd, FALSE, tempMAC, TRUE) != NULL) {
-		NdisReleaseSpinLock(&pAd->ApCfg.ReptCliEntryLock);
 		MTWF_DBG(pAd, DBG_CAT_CLIENT, CATCLIENT_APCLI, DBG_LVL_ERROR,
 				"ReptCLI duplicate Insert "MACSTR" !\n",
 				MAC2STR(tempMAC));
@@ -988,15 +698,11 @@ BOOLEAN RTMPRepeaterVaildMacEntry(
 	IN UCHAR band_idx)
 {
 	INVAILD_TRIGGER_MAC_ENTRY *pEntry = NULL;
-	RTMP_CHIP_CAP *cap = hc_get_chip_cap(pAd->hdev_ctrl);
 
-	if (pAd->ApCfg.RepeaterCliSize >= GET_PER_BAND_MAX_REPEATER_ENTRY_NUM(cap))
+	if (pAd->ApCfg.RepeaterCliSize >= pAd->ApCfg.ReptPoolSize)
 		return FALSE;
 
-	if (IS_MULTICAST_MAC_ADDR(pAddr))
-		return FALSE;
-
-	if (IS_BROADCAST_MAC_ADDR(pAddr))
+	if (!is_valid_ether_addr(pAddr) || MAC_ADDR_EQUAL(pAddr, pAd->StaCfg[0].wdev.if_addr))
 		return FALSE;
 
 	pEntry = RepeaterInvaildMacLookup(pAd, pAddr);
@@ -1009,7 +715,7 @@ BOOLEAN RTMPRepeaterVaildMacEntry(
 
 INVAILD_TRIGGER_MAC_ENTRY *RepeaterInvaildMacLookup(
 	IN PRTMP_ADAPTER pAd,
-	IN PUCHAR pAddr)
+	IN const UCHAR *pAddr)
 {
 	ULONG HashIdx;
 	INVAILD_TRIGGER_MAC_ENTRY *pEntry = NULL;
@@ -1031,7 +737,7 @@ INVAILD_TRIGGER_MAC_ENTRY *RepeaterInvaildMacLookup(
 
 VOID InsertIgnoreAsRepeaterEntryTable(
 	IN PRTMP_ADAPTER pAd,
-	IN PUCHAR pAddr)
+	IN const UCHAR *pAddr)
 {
 	UCHAR HashIdx, idx = 0;
 	INVAILD_TRIGGER_MAC_ENTRY *pEntry = NULL;
@@ -1138,7 +844,6 @@ VOID RepeaterLinkMonitor(RTMP_ADAPTER *pAd)
 {
 	REPEATER_CLIENT_ENTRY *ReptPool = pAd->ApCfg.pRepeaterCliPool;
 	REPEATER_CLIENT_ENTRY *pReptCliEntry = NULL;
-	RTMP_CHIP_CAP *cap = hc_get_chip_cap(pAd->hdev_ctrl);
 	UINT16 Wcid = 0;
 	STA_TR_ENTRY *tr_entry = NULL;
 	UCHAR CliIdx;
@@ -1146,7 +851,7 @@ VOID RepeaterLinkMonitor(RTMP_ADAPTER *pAd)
 	STA_ADMIN_CONFIG *pApCliEntry = NULL;
 #endif
 	if ((pAd->ApCfg.bMACRepeaterEn) && (ReptPool != NULL)) {
-		for (CliIdx = 0; CliIdx < GET_MAX_REPEATER_ENTRY_NUM(cap); CliIdx++) {
+		for (CliIdx = 0; CliIdx < pAd->ApCfg.ReptPoolSize; CliIdx++) {
 			pReptCliEntry = &pAd->ApCfg.pRepeaterCliPool[CliIdx];
 #if defined(DOT11_SAE_SUPPORT) || defined(CONFIG_OWE_SUPPORT)
 			if(pReptCliEntry->main_wdev != NULL)
@@ -1157,6 +862,8 @@ VOID RepeaterLinkMonitor(RTMP_ADAPTER *pAd)
 			if (pReptCliEntry->CliEnable && pReptCliEntry->pMacEntry) {
 				Wcid = pReptCliEntry->pMacEntry->wcid;
 				tr_entry = tr_entry_get(pAd, Wcid);
+				if (!tr_entry)
+					continue;
 
 				MTWF_DBG(NULL, DBG_CAT_CLIENT, CATCLIENT_APCLI, DBG_LVL_INFO,
 					"%s:repeater_entry(%d),p_sec(%d),wcid(%d),En(%d),Vld(%d)\n",
@@ -1180,7 +887,7 @@ VOID RepeaterLinkMonitor(RTMP_ADAPTER *pAd)
 						if (!VALID_UCAST_ENTRY_WCID(pAd, Wcid))
 							continue;
 
-#if defined(DOT11_SAE_SUPPORT) || defined(CONFIG_OWE_SUPPORT)
+#if (defined(DOT11_SAE_SUPPORT) || defined(CONFIG_OWE_SUPPORT)) && !defined(RT_CFG80211_SUPPORT)
 						if (IS_AKM_SAE_SHA256(pApCliEntry->MlmeAux.AKMMap) || IS_AKM_OWE(pApCliEntry->MlmeAux.AKMMap)) {
 							UCHAR pmkid[LEN_PMKID];
 							UCHAR pmk[LEN_PMK];
@@ -1370,26 +1077,25 @@ VOID repeater_disconnect_by_band(
 {
 	UCHAR cli_idx = 0;
 	REPEATER_CLIENT_ENTRY *rept_entry = NULL;
-	struct _RTMP_CHIP_CAP *cap = hc_get_chip_cap(ad->hdev_ctrl);
 	struct wifi_dev *wdev = NULL;
 
 	if (ad->ApCfg.bMACRepeaterEn) {
-		for (cli_idx = 0; cli_idx < GET_MAX_REPEATER_ENTRY_NUM(cap); cli_idx++) {
+		for (cli_idx = 0; cli_idx < ad->ApCfg.ReptPoolSize; cli_idx++) {
 			rept_entry = &ad->ApCfg.pRepeaterCliPool[cli_idx];
 			wdev = &rept_entry->wdev;
 
 			/* Check if wdev band index match input band index */
-			if (!wdev)
+			if (!rept_entry->CliEnable || !rept_entry->wdev_bound)
 				continue;
 
 			if (HcGetBandByWdev(wdev) != band_idx)
 				continue;
 
 			/* Disconnect the rept_entry which is bind on the cli_idx */
-			if (rept_entry->CliEnable)
-				RepeaterDisconnectRootAP(ad,
-					rept_entry,
-					APCLI_DISCONNECT_SUB_REASON_REPEATER_BAND_DISABLE);
+			if (rept_entry->CliValid)
+				RepeaterDisconnectRootAP(ad, rept_entry, APCLI_DISCONNECT_SUB_REASON_REPEATER_BAND_DISABLE);
+			else
+				HW_REMOVE_REPT_ENTRY(ad, cli_idx);
 		}
 	}
 }
@@ -1482,12 +1188,12 @@ BOOLEAN MtRepeaterGetTxRxInfo(RTMP_ADAPTER *pAd, UINT16 wcid, UCHAR CliIfIndex, 
 
 BOOLEAN repeater_enable_by_any_band(RTMP_ADAPTER *ad)
 {
-	return ad->ApCfg.mac_repeater_en;
+	return READ_ONCE(ad->ApCfg.mac_repeater_en);
 }
 
 BOOLEAN repeater_get_enable(RTMP_ADAPTER *ad, UINT8 idx)
 {
-	return ad->ApCfg.mac_repeater_en;
+	return idx == hc_get_hw_band_idx(ad) && READ_ONCE(ad->ApCfg.mac_repeater_en);
 }
 
 PNET_DEV repeater_get_apcli_ifdev(RTMP_ADAPTER *ad, MAC_TABLE_ENTRY *mac_entry)
@@ -1513,5 +1219,254 @@ PNET_DEV repeater_get_apcli_ifdev(RTMP_ADAPTER *ad, MAC_TABLE_ENTRY *mac_entry)
 	return if_dev;
 }
 
-#endif /* MAC_REPEATER_SUPPORT */
+VOID HW_ADD_REPT_ENTRY(RTMP_ADAPTER *ad, struct wifi_dev *parent, UCHAR *addr)
+{
+	REPEATER_CLIENT_ENTRY *slot = NULL;
+	unsigned int i;
 
+	NdisAcquireSpinLock(&ad->ApCfg.ReptCliEntryLock);
+	if (!READ_ONCE(ad->ApCfg.mac_repeater_en) || !ad->ApCfg.ReptWorkQueue ||
+	    parent != &ad->StaCfg[0].wdev || RTMPLookupRepeaterCliEntry_NoLock(ad, TRUE, addr, TRUE))
+		goto out;
+	for (i = 0; i < ad->ApCfg.ReptPoolSize; i++) {
+		REPEATER_CLIENT_ENTRY *entry = &ad->ApCfg.pRepeaterCliPool[i];
+
+		if (entry->add_pending && MAC_ADDR_EQUAL(entry->requested_addr, addr))
+			goto out;
+		if (!slot && !entry->CliEnable && !entry->add_pending)
+			slot = entry;
+	}
+	if (slot) {
+		COPY_MAC_ADDR(slot->requested_addr, addr);
+		slot->add_epoch = READ_ONCE(ad->ApCfg.ReptEpoch);
+		slot->add_pending = TRUE;
+		queue_work(ad->ApCfg.ReptWorkQueue, &slot->add_work);
+	}
+out:
+	NdisReleaseSpinLock(&ad->ApCfg.ReptCliEntryLock);
+}
+
+static void repeater_add_work(struct work_struct *work)
+{
+	REPEATER_CLIENT_ENTRY *entry = container_of(work, REPEATER_CLIENT_ENTRY, add_work);
+	RTMP_ADAPTER *ad = entry->pAd;
+	struct wifi_dev *parent = &ad->StaCfg[0].wdev;
+	UCHAR *addr = entry->requested_addr;
+	UCHAR i = entry->CliIdx;
+	REPEATER_CLIENT_ENTRY_MAP *map;
+	UCHAR client_hash, original_hash;
+
+	mutex_lock(&ad->ApCfg.ReptLock);
+	if (!ad->ApCfg.mac_repeater_en || entry->add_epoch != ad->ApCfg.ReptEpoch ||
+	    !parent->pHObj || !ad->StaCfg[0].ApcliInfStat.Valid)
+		goto out;
+	NdisAcquireSpinLock(&ad->ApCfg.ReptCliEntryLock);
+	if (!RepeaterAssignMacAddress(ad, ad->ApCfg.MACRepeaterOuiMode,
+			(CHAR *)addr, (CHAR *)entry->CurrentAddress))
+		goto unlock_hash;
+	NdisReleaseSpinLock(&ad->ApCfg.ReptCliEntryLock);
+
+	entry->main_wdev = parent;
+	COPY_MAC_ADDR(entry->OriginalAddress, addr);
+	if (!RepeaterInitWdev(ad, entry, parent, &entry->wdev))
+		goto out;
+	if (!AsicSetRepeaterClient(ad, i, entry->CurrentAddress)) {
+		AsicSetRepeaterClient(ad, i, NULL);
+		entry->wdev.if_up_down_state = FALSE;
+		goto out;
+	}
+	RTMPInitTimer(ad, &entry->ApCliAssocTimer, GET_TIMER_FUNCTION(ApCliAssocTimeoutExt), entry, FALSE);
+	RTMPInitTimer(ad, &entry->ApCliAuthTimer, GET_TIMER_FUNCTION(ApCliAuthTimeoutExt), entry, FALSE);
+#if defined(DOT11_SAE_SUPPORT) && !defined(RT_CFG80211_SUPPORT)
+	entry->sae_cfg_group = ad->StaCfg[parent->func_idx].sae_cfg_group;
+#endif
+#if defined(DOT11_SAE_SUPPORT) || defined(CONFIG_OWE_SUPPORT)
+	NdisAllocateSpinLock(ad, &entry->SavedPMK_lock);
+#endif
+	entry->CliDisconnectState = REPT_ENTRY_DISCONNT_STATE_UNKNOWN;
+	entry->LinkDownReason = APCLI_LINKDOWN_NONE;
+	entry->Disconnect_Sub_Reason = APCLI_DISCONNECT_SUB_REASON_NONE;
+	entry->ReptCliIdleCount = 0;
+	entry->AuthReqCnt = 0;
+	entry->AssocReqCnt = 0;
+	entry->bBlockAssoc = FALSE;
+#ifdef FAST_EAPOL_WAR
+	entry->pre_entry_alloc = FALSE;
+#endif
+	CLEAN_REPT_CLI_TYPE(entry);
+	NdisGetSystemUpTime(&entry->CliTriggerTime);
+
+	client_hash = MAC_ADDR_HASH_INDEX(entry->CurrentAddress);
+	original_hash = MAC_ADDR_HASH_INDEX(entry->OriginalAddress);
+	map = &ad->ApCfg.pRepeaterCliMapPool[i];
+	NdisAcquireSpinLock(&ad->ApCfg.ReptCliEntryLock);
+	WRITE_ONCE(entry->generation, entry->generation + 1);
+	entry->CliConnectState = REPT_ENTRY_CONNTING;
+	WRITE_ONCE(entry->CliEnable, TRUE);
+	entry->pNext = ad->ApCfg.ReptCliHash[client_hash];
+	ad->ApCfg.ReptCliHash[client_hash] = entry;
+	map->pNext = ad->ApCfg.ReptMapHash[original_hash];
+	ad->ApCfg.ReptMapHash[original_hash] = map;
+	ad->ApCfg.RepeaterCliSize++;
+	NdisReleaseSpinLock(&ad->ApCfg.ReptCliEntryLock);
+
+	cntl_join_start_conf(&entry->wdev, MLME_SUCCESS);
+	goto out;
+unlock_hash:
+	NdisReleaseSpinLock(&ad->ApCfg.ReptCliEntryLock);
+out:
+	NdisAcquireSpinLock(&ad->ApCfg.ReptCliEntryLock);
+	entry->add_pending = FALSE;
+	NdisReleaseSpinLock(&ad->ApCfg.ReptCliEntryLock);
+	mutex_unlock(&ad->ApCfg.ReptLock);
+}
+
+static VOID repeater_remove_client(RTMP_ADAPTER *ad, REPEATER_CLIENT_ENTRY *entry)
+{
+	REPEATER_CLIENT_ENTRY **link;
+	REPEATER_CLIENT_ENTRY_MAP **map, *item;
+	MAC_TABLE_ENTRY *peer, *downstream;
+	BOOLEAN cancelled;
+
+	if (!entry->CliEnable)
+		return;
+	NdisAcquireSpinLock(&ad->ApCfg.ReptCliEntryLock);
+	link = &ad->ApCfg.ReptCliHash[MAC_ADDR_HASH_INDEX(entry->CurrentAddress)];
+	while (*link && *link != entry)
+		link = &(*link)->pNext;
+	if (*link)
+		*link = entry->pNext;
+	item = &ad->ApCfg.pRepeaterCliMapPool[entry->CliIdx];
+	map = &ad->ApCfg.ReptMapHash[MAC_ADDR_HASH_INDEX(entry->OriginalAddress)];
+	while (*map && *map != item)
+		map = &(*map)->pNext;
+	if (*map)
+		*map = item->pNext;
+	WRITE_ONCE(entry->CliEnable, FALSE);
+	entry->CliValid = FALSE;
+	entry->CliConnectState = REPT_ENTRY_DISCONNT;
+	peer = entry->pMacEntry;
+	entry->pMacEntry = NULL;
+	entry->wdev.if_up_down_state = FALSE;
+	ad->ApCfg.RepeaterCliSize--;
+	NdisReleaseSpinLock(&ad->ApCfg.ReptCliEntryLock);
+
+	RTMPCancelTimer(&entry->ApCliAuthTimer, &cancelled);
+	RTMPCancelTimer(&entry->ApCliAssocTimer, &cancelled);
+	RTMPReleaseTimer(&entry->ApCliAuthTimer, &cancelled);
+	RTMPReleaseTimer(&entry->ApCliAssocTimer, &cancelled);
+	downstream = MacTableLookup(ad, entry->OriginalAddress);
+	if (downstream && downstream->ProxySta == entry)
+		downstream->ProxySta = NULL;
+	if (peer && peer->pReptCli == entry)
+		MacTableDeleteEntry(ad, peer->wcid, peer->Addr);
+	if (!AsicSetRepeaterClient(ad, entry->CliIdx, NULL))
+		MTWF_DBG(ad, DBG_CAT_HW, CATHW_MAC, DBG_LVL_ERROR,
+			"failed to clear repeater addresses for slot %u\n", entry->CliIdx);
+#if defined(DOT11_SAE_SUPPORT)
+	memzero_explicit(entry->rept_PMK, sizeof(entry->rept_PMK));
+#endif
+#if defined(DOT11_SAE_SUPPORT) || defined(CONFIG_OWE_SUPPORT)
+	memzero_explicit(entry->SavedPMK, sizeof(entry->SavedPMK));
+	entry->SavedPMKNum = 0;
+	NdisFreeSpinLock(&entry->SavedPMK_lock);
+#endif
+	wake_up_all(&ad->ApCfg.ReptWait);
+}
+
+VOID HW_REMOVE_REPT_ENTRY(RTMP_ADAPTER *ad, UCHAR slot)
+{
+	REPEATER_CLIENT_ENTRY *entry;
+
+	NdisAcquireSpinLock(&ad->ApCfg.ReptCliEntryLock);
+	if (slot < ad->ApCfg.ReptPoolSize && ad->ApCfg.ReptWorkQueue) {
+		entry = &ad->ApCfg.pRepeaterCliPool[slot];
+		if (entry->CliEnable) {
+			WRITE_ONCE(entry->remove_generation, entry->generation);
+			queue_work(ad->ApCfg.ReptWorkQueue, &entry->remove_work);
+		}
+	}
+	NdisReleaseSpinLock(&ad->ApCfg.ReptCliEntryLock);
+}
+
+static void repeater_remove_work(struct work_struct *work)
+{
+	REPEATER_CLIENT_ENTRY *entry = container_of(work, REPEATER_CLIENT_ENTRY, remove_work);
+	RTMP_ADAPTER *ad = entry->pAd;
+
+	mutex_lock(&ad->ApCfg.ReptLock);
+	if (READ_ONCE(entry->remove_generation) == entry->generation)
+		repeater_remove_client(ad, entry);
+	mutex_unlock(&ad->ApCfg.ReptLock);
+}
+
+BOOLEAN RepeaterSetEnable(RTMP_ADAPTER *ad, BOOLEAN enable)
+{
+	UCHAR band = hc_get_hw_band_idx(ad);
+	BOOLEAN ok = FALSE;
+	unsigned int i;
+
+	mutex_lock(&ad->ApCfg.ReptLock);
+	while (ad->ApCfg.ReptStopping) {
+		mutex_unlock(&ad->ApCfg.ReptLock);
+		wait_event(ad->ApCfg.ReptWait, !READ_ONCE(ad->ApCfg.ReptStopping));
+		mutex_lock(&ad->ApCfg.ReptLock);
+	}
+	if (ad->ApCfg.mac_repeater_en == enable && !ad->ApCfg.ReptDisablePending) {
+		ok = TRUE;
+		goto out;
+	}
+	if (enable) {
+		if (!repeater_alloc_pool(ad) || !AsicSetReptFuncEnable(ad, TRUE, band))
+			goto out;
+		ad->ApCfg.ReptDisablePending = FALSE;
+		WRITE_ONCE(ad->ApCfg.bMACRepeaterEn, TRUE);
+		WRITE_ONCE(ad->ApCfg.mac_repeater_en, TRUE);
+		ok = TRUE;
+		goto out;
+	}
+
+	WRITE_ONCE(ad->ApCfg.mac_repeater_en, FALSE);
+	WRITE_ONCE(ad->ApCfg.ReptEpoch, ad->ApCfg.ReptEpoch + 1);
+	WRITE_ONCE(ad->ApCfg.ReptStopping, TRUE);
+	mutex_unlock(&ad->ApCfg.ReptLock);
+	repeater_disconnect_by_band(ad, band);
+	wait_event_timeout(ad->ApCfg.ReptWait, !READ_ONCE(ad->ApCfg.RepeaterCliSize), REPT_WAIT_TIMEOUT);
+	mutex_lock(&ad->ApCfg.ReptLock);
+	for (i = 0; i < ad->ApCfg.ReptPoolSize; i++)
+		repeater_remove_client(ad, &ad->ApCfg.pRepeaterCliPool[i]);
+	ok = AsicSetReptFuncEnable(ad, FALSE, band);
+	WRITE_ONCE(ad->ApCfg.bMACRepeaterEn, FALSE);
+	ad->ApCfg.ReptDisablePending = !ok;
+	WRITE_ONCE(ad->ApCfg.ReptStopping, FALSE);
+	wake_up_all(&ad->ApCfg.ReptWait);
+out:
+	mutex_unlock(&ad->ApCfg.ReptLock);
+	return ok;
+}
+
+VOID RepeaterFreePool(RTMP_ADAPTER *ad)
+{
+	struct workqueue_struct *wq;
+	unsigned int i;
+
+	if (!ad->ApCfg.pRepeaterCliPool)
+		return;
+	NdisAcquireSpinLock(&ad->ApCfg.ReptCliEntryLock);
+	wq = ad->ApCfg.ReptWorkQueue;
+	ad->ApCfg.ReptWorkQueue = NULL;
+	NdisReleaseSpinLock(&ad->ApCfg.ReptCliEntryLock);
+	mt_destroy_workqueue(wq);
+	for (i = 0; i < ad->ApCfg.ReptPoolSize; i++) {
+		REPEATER_CLIENT_ENTRY *entry = &ad->ApCfg.pRepeaterCliPool[i];
+
+		if (entry->wdev_bound)
+			wdev_deinit(ad, &entry->wdev);
+	}
+	kvfree(ad->ApCfg.pRepeaterCliPool);
+	kfree(ad->ApCfg.pRepeaterCliMapPool);
+	ad->ApCfg.pRepeaterCliPool = NULL;
+	ad->ApCfg.pRepeaterCliMapPool = NULL;
+	ad->ApCfg.ReptPoolSize = 0;
+}
+#endif /* MAC_REPEATER_SUPPORT */
