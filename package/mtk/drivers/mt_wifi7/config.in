@@ -56,7 +56,6 @@ endif
 
 choice
 	prompt "Choose First WiFi7 Interface"
-	default MTK_WIFI7_FIRST_IF_MT7990 if TARGET_mediatek_filogic_hwifi_a73
 	config MTK_WIFI7_FIRST_IF_NONE
 	bool "None"
 
@@ -97,7 +96,6 @@ endchoice
 
 choice
 	prompt "Choose Second WiFi7 Interface"
-	default MTK_WIFI7_SECOND_IF_MT7990 if TARGET_mediatek_filogic_hwifi_a73
 	config MTK_WIFI7_SECOND_IF_NONE
 	bool "None"
 
@@ -138,7 +136,6 @@ endchoice
 
 choice
 	prompt "Choose Third WiFi7 Interface"
-	default MTK_THIRD_IF_MT7990 if TARGET_mediatek_filogic_hwifi_a73
 	config MTK_WIFI7_THIRD_IF_NONE
 	bool "None"
 
@@ -190,7 +187,6 @@ config  MTK_WIIF7_THIRD_IF_RF_OFFSET
 
 config MTK_WIFI7_MT_WIFI
 	tristate "MT WIFI7 Driver"
-	default m if TARGET_mediatek_filogic_hwifi_a73
 	select MTK_WIFI7_BASIC_FUNC if MTK_WIFI7_MT_WIFI
 
 config MTK_WIFI7_MT_WIFI_PATH
@@ -220,7 +216,6 @@ config MTK_WIFI7_PWHM_SUPPORT
 
 config MTK_WIFI7_OSAL_SUPPORT
 	bool "OS Abstraction Layer"
-	default y if TARGET_mediatek_filogic_hwifi_a73
 	select MTK_WIFI_OSAL_CFG80211_SUPPORT if MTK_WIFI7_CFG80211_SUPPORT
 	default n
 
@@ -423,7 +418,6 @@ config MTK_WIFI7_DBDC_MODE
 
 config MTK_WIFI7_MULTI_PROFILE_SUPPORT
         bool "Multi Profile Support"
-        default y if TARGET_mediatek_filogic_hwifi_a73
 	depends on MTK_WIFI7_DRIVER
         default n
 
@@ -459,13 +453,11 @@ config MTK_WIFI7_TXBF_SUPPORT
 
 config MTK_WIFI7_FAST_NAT_SUPPORT
        bool "Fast-NAT support"
-       default y if TARGET_mediatek_filogic_hwifi_a73
        depends on MTK_WIFI7_DRIVER
        default n
 
 config MTK_WIFI7_WHNAT_SUPPORT
 	tristate "Wifi Hardware NAT support"
-	default m if TARGET_mediatek_filogic_hwifi_a73
 	depends on MTK_WIFI7_WLAN_HOOK
 	depends on MTK_WIFI7_FAST_NAT_SUPPORT
 	depends on PACKAGE_kmod-hw_nat || PACKAGE_kmod-mediatek_hnat
@@ -720,7 +712,6 @@ config MTK_WIFI7_FW_BIN_LOAD
 config MTK_WIFI7_SKU_TYPE
        depends on MTK_WIFI7_DRIVER
        string "SKU Type Eagle: BE19000 or BE13000_255, Kite: BE7200, BE6500, BE5040, BE3600SDB"
-       default "BE14000" if TARGET_mediatek_filogic_hwifi_a73
        default "BE19000"
 
 config MTK_WIFI7_FW_LOG_TYPE
@@ -751,7 +742,6 @@ config MTK_WIFI7_DUAL_ADIE_MT7977
 choice
 	prompt "A-die Type (MT7990)"
 	depends on MTK_WIFI7_CHIP_MT7990
-	default MTK_WIFI7_2ADIE_TRIBAND if TARGET_mediatek_filogic_hwifi_a73
 	default MTK_WIFI7_3ADIE_TRIBAND
 
 	config MTK_WIFI7_3ADIE_TRIBAND
@@ -861,7 +851,6 @@ endchoice
 
 config MTK_WIFI7_MT_AP_SUPPORT
 	tristate "Mediatek AP support"
-	default m if TARGET_mediatek_filogic_hwifi_a73
 	select MTK_WIFI7_WIRELESS_EXT
 	select MTK_WIFI7_WEXT_SPY
 	select MTK_WIFI7_WEXT_PRIV
@@ -1164,7 +1153,6 @@ config MTK_WIFI7_LED_CONTROL_SUPPORT
 
 config MTK_WIFI7_WLAN_HOOK
        bool "WLAN hook Support"
-       default y if TARGET_mediatek_filogic_hwifi_a73
        depends on MTK_WIFI7_DRIVER
        default n
 

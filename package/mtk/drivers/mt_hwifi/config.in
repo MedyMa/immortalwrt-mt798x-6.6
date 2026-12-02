@@ -14,7 +14,6 @@ config MTK_HWIFI_CONNAC_IF_SUPPORT
 
 config MTK_HWIFI_WED_SUPPORT
 	bool "HWIFI WED Support"
-	default y if TARGET_mediatek_filogic_hwifi_a73
 	select PACKAGE_kmod-mtk_wed
 	depends on PACKAGE_kmod-warp && PACKAGE_kmod-mtk_pci
 	default n
@@ -109,14 +108,12 @@ endif
 
 config MTK_HWIFI_FW_BE14000
 	bool "BE14000 custom firmware support"
-	default y if TARGET_mediatek_filogic_hwifi_a73
 	depends on ! MTK_HWIFI_FW_HDR_SUPPORT
 	default n
 
 if MTK_HWIFI_FW_BE14000
 choice
 	prompt "BE14000 firmware version"
-	default MTK_HWIFI_FW_BE14000_20260721 if TARGET_mediatek_filogic_hwifi_a73
 	default MTK_HWIFI_FW_BE14000_20251226
 
 	config MTK_HWIFI_FW_BE14000_20251226
@@ -196,12 +193,10 @@ menu "HWIFI Chips Support"
 
 	config MTK_HWIFI_MT7990
 		bool "mt7990"
-		default y if TARGET_mediatek_filogic_hwifi_a73
 		select PACKAGE_kmod-mt7990
 		depends on PACKAGE_kmod-mt_hwifi
 	config MTK_HWIFI_MT7991
 		bool "mt7991"
-		default y if TARGET_mediatek_filogic_hwifi_a73
 		select PACKAGE_kmod-mt7991
 		depends on PACKAGE_kmod-mt_hwifi
 	config MTK_HWIFI_MT7992
