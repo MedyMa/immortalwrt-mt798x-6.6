@@ -629,8 +629,17 @@ struct npu_tnl_info *mtk_npu_tnl_info_alloc(struct npu_tnl_type *tnl_type)
 }
 EXPORT_SYMBOL(mtk_npu_tnl_info_alloc);
 
+static bool mtk_npu_tnl_uses_dev(const struct npu_tnl_info *info,
+				 const struct net_device *dev)
+{
+	return info->dev == dev || info->underlay == dev || info->egress == dev ||
+	       info->vlan_dev[0] == dev || info->vlan_dev[1] == dev;
+}
+
 static void mtk_npu_tnl_info_put_devices(struct npu_tnl_info *tnl_info)
 {
+	unsigned int i;
+
 	if (tnl_info->dev)
 		dev_put(tnl_info->dev);
 	if (tnl_info->underlay)
@@ -641,8 +650,12 @@ static void mtk_npu_tnl_info_put_devices(struct npu_tnl_info *tnl_info)
 	tnl_info->underlay = NULL;
 	tnl_info->egress = NULL;
 	tnl_info->egress_flags = 0;
-	tnl_info->vlan_proto = 0;
-	tnl_info->vlan_tci = 0;
+	for (i = 0; i < ARRAY_SIZE(tnl_info->vlan_dev); i++) {
+		if (tnl_info->vlan_dev[i])
+			dev_put(tnl_info->vlan_dev[i]);
+		tnl_info->vlan_dev[i] = NULL;
+	}
+	tnl_info->vlans.count = 0;
 	tnl_info->pppoe_sid = 0;
 }
 
@@ -823,7 +836,7 @@ static void tnl_info_invalidate(struct net_device *dev, const u8 *ha)
 		info = &npu_tnl.tnl_infos[i];
 		spin_lock(&info->lock);
 		if (test_bit(i, npu_tnl.tnl_used) &&
-		    (!dev || info->dev == dev || info->underlay == dev || info->egress == dev) &&
+		    (!dev || mtk_npu_tnl_uses_dev(info, dev)) &&
 		    (!ha || !ether_addr_equal(info->cache.params.mac.eth.h_dest, ha))) {
 			if (!++info->generation)
 				info->generation++;
@@ -877,7 +890,7 @@ int mtk_npu_tnl_info_quiesce_ppp(struct net_device *dev)
 		info = &npu_tnl.tnl_infos[i];
 		spin_lock(&info->lock);
 		if (test_bit(i, npu_tnl.tnl_used) &&
-		    (info->dev == dev || info->underlay == dev || info->egress == dev)) {
+		    mtk_npu_tnl_uses_dev(info, dev)) {
 			if (!++info->generation)
 				info->generation++;
 			generations[i] = info->allocation_cookie;
@@ -1333,8 +1346,7 @@ void mtk_npu_tnl_info_match_netdev_and_down(struct net_device *ndev,
 	hash_for_each(npu_tnl.ht, bkt, tnl_info, hlist) {
 		spin_lock(&tnl_info->lock);
 
-		if (tnl_info->dev == ndev || tnl_info->underlay == ndev ||
-		    tnl_info->egress == ndev) {
+		if (mtk_npu_tnl_uses_dev(tnl_info, ndev)) {
 			ndev_down_handler(tnl_info);
 			mtk_npu_tnl_info_put_devices(tnl_info);
 		}

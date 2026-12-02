@@ -11,6 +11,7 @@
 #include <linux/bitmap.h>
 #include <linux/hashtable.h>
 #include <linux/if_ether.h>
+#include <net/netfilter/nf_flow_table.h>
 #include <linux/ip.h>
 #include <linux/kthread.h>
 #include <linux/netdevice.h>
@@ -139,7 +140,9 @@ struct npu_tnl_info {
 	/* Host lifetime/identity, separate from the fixed firmware ABI. */
 	struct net_device *underlay, *egress;
 	u32 egress_flags;
-	u16 vlan_proto, vlan_tci, pppoe_sid;
+	struct flow_offload_vlan_stack vlans;
+	struct net_device *vlan_dev[2];
+	u16 pppoe_sid;
 	u64 session_cookie;
 	u64 allocation_cookie;
 	struct npu_tnl_info_ops *ops;

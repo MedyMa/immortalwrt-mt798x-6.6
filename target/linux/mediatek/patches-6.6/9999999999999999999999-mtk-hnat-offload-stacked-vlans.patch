@@ -1,0 +1,1459 @@
+mediatek: offload QinQ on MT7988 HNAT
+
+Collect up to two VLAN tags in wire order across VLAN devices, skb
+metadata and inline headers. Program the legacy PPE TPID/VPM format
+and reserve the switch tag where the DSA tagging protocol requires it.
+Classify the encapsulated IP packet, validate bridged unicast egress,
+and preserve the session ID for PPPoE. Keep unsupported stacks on
+their software forwarding path.
+
+Retain both VLAN devices and tags in the TOPS host egress token so a
+changed or removed underlay invalidates previously installed actions.
+
+Upstream: https://github.com/mediatek/mtk-openwrt-feeds/commit/2e76f78fd912b25d81eab3066b3015eda0fd4e7c
+
+--- a/drivers/net/ethernet/mediatek/mtk_hnat/hnat.h
++++ b/drivers/net/ethernet/mediatek/mtk_hnat/hnat.h
+@@ -16,6 +16,7 @@
+ #include <linux/string.h>
+ #include <linux/if.h>
+ #include <linux/if_ether.h>
++#include <net/netfilter/nf_flow_table.h>
+ #include <linux/list.h>
+ #include <net/netevent.h>
+ #include <linux/mod_devicetable.h>
+@@ -1157,7 +1158,9 @@
+ 	/* Host-side lease only; never part of the firmware parameter ABI. */
+ 	struct net_device *underlay, *egress;
+ 	u32 egress_flags;
+-	u16 vlan_proto, vlan_tci, pppoe_sid;
++	struct flow_offload_vlan_stack vlans;
++	struct net_device *vlan_dev[2];
++	u16 pppoe_sid;
+ };
+ struct hnat_tunnel_ops {
+ 	bool (*decap_offloadable)(struct sk_buff *skb);
+@@ -1343,6 +1346,36 @@
+ 						    -EINVAL)
+ 
+ 
++/* The legacy PPE uses VPM=1 for the default 0x8100 TPID and VPM=0
++ * for an explicit outer EtherType or an MTK DSA special tag.
++ */
++#define HNAT_STAG_TPID_8021Q	BIT(8)
++#define HNAT_STAG_TPID_8021AD	BIT(9)
++#define HNAT_STAG_TPID_MASK	(HNAT_STAG_TPID_8021Q | HNAT_STAG_TPID_8021AD)
++
++static inline bool hnat_uses_8021q_tag(const struct dsa_port *cpu)
++{
++	return cpu->tag_ops && (cpu->tag_ops->proto == DSA_TAG_PROTO_8021Q ||
++				cpu->tag_ops->proto == DSA_TAG_PROTO_MXL862_8021Q);
++}
++
++static inline bool hnat_vlan_fields(struct foe_entry *entry, u16 **vlan1,
++				    u16 **vlan2, u16 **etype)
++{
++	if (IS_IPV4_GRP(entry)) {
++		*vlan1 = &entry->ipv4_hnapt.vlan1;
++		*vlan2 = &entry->ipv4_hnapt.vlan2;
++		*etype = &entry->ipv4_hnapt.etype;
++	} else if (IS_IPV6_GRP(entry)) {
++		*vlan1 = &entry->ipv6_5t_route.vlan1;
++		*vlan2 = &entry->ipv6_5t_route.vlan2;
++		*etype = &entry->ipv6_5t_route.etype;
++	} else {
++		return false;
++	}
++	return true;
++}
++
+ extern const struct of_device_id of_hnat_match[];
+ extern struct mtk_hnat *hnat_priv;
+ 
+@@ -1358,10 +1391,8 @@
+ 	return !!(udf & UDF_HNAT_PRE_FILLED);
+ }
+ 
+-int hnat_dsa_fill_stag(const struct net_device *netdev,
+-		       struct foe_entry *entry,
+-		       struct flow_offload_hw_path *hw_path,
+-		       u16 eth_proto, int mape);
++int hnat_dsa_fill_stag(const struct net_device *dev, struct foe_entry *entry,
++		       const struct sk_buff *skb, bool mape);
+ int hnat_dsa_get_port(struct net_device **dev);
+ static inline bool hnat_dsa_is_enable(struct mtk_hnat *priv)
+ {
+--- a/drivers/net/ethernet/mediatek/mtk_hnat/hnat_api.c
++++ b/drivers/net/ethernet/mediatek/mtk_hnat/hnat_api.c
+@@ -5,6 +5,8 @@
+  */
+ 
+ #include <linux/debugfs.h>
++#include <linux/dsa/8021q.h>
++#include <linux/if_vlan.h>
+ #include <linux/module.h>
+ #include <linux/of.h>
+ #include "../mtk_eth_soc.h"
+@@ -763,6 +765,41 @@
+ 	unsigned short vlan2;
+ };
+ 
++/* tag_8021q consumes the outer VID as the switch/port destination. */
++static bool hnat_reserved_dsa_vid(struct foe_entry *entry, u16 tci)
++{
++#if defined(CONFIG_NET_DSA)
++	struct net_device *dev;
++	bool reserved = false;
++	int gmac = IS_IPV4_GRP(entry) ? entry->ipv4_hnapt.iblk2.dp :
++				       entry->ipv6_5t_route.iblk2.dp;
++
++	if (!entry->bfib1.vlan_layer || !entry->bfib1.vpm ||
++	    !vid_is_dsa_8021q(tci & VLAN_VID_MASK))
++		return false;
++	rcu_read_lock();
++	for_each_netdev_rcu(&init_net, dev) {
++		struct mtk_eth *eth;
++		int i;
++
++		if (!netdev_uses_dsa(dev) || !hnat_uses_8021q_tag(dev->dsa_ptr) ||
++		    !dev->dev.parent ||
++		    !of_device_is_compatible(dev->dev.parent->of_node, "mediatek,mt7988-eth"))
++			continue;
++		eth = dev_get_drvdata(dev->dev.parent);
++		for (i = 0; eth && i < MTK_MAX_DEVS; i++)
++			if (eth->netdev[i] == dev && HNAT_GMAC_FP(i) == gmac)
++				reserved = true;
++		if (reserved)
++			break;
++	}
++	rcu_read_unlock();
++	return reserved;
++#else
++	return false;
++#endif
++}
++
+ static int hnat_entry_set_vlan(struct foe_entry *entry, void *data)
+ {
+ 	struct vlan_data *d = (struct vlan_data *)data;
+@@ -776,33 +813,25 @@
+ 	if (!d->vlan1 && d->vlan2)
+ 		return HNAT_FAIL;
+ 
+-	if (IS_IPV4_GRP(entry)) {
+-		vlan1 = &entry->ipv4_hnapt.vlan1;
+-		vlan2 = &entry->ipv4_hnapt.vlan2;
+-		sp_tag = &entry->ipv4_hnapt.etype;
+-	} else if (IS_IPV6_GRP(entry)) {
+-		vlan1 = &entry->ipv6_5t_route.vlan1;
+-		vlan2 = &entry->ipv6_5t_route.vlan2;
+-		sp_tag = &entry->ipv6_5t_route.etype;
+-	} else {
+-		return HNAT_FAIL;
+-	}
+-
+-	vlan_layer = (d->vlan1 != 0) + (d->vlan2 != 0);
++	if (!hnat_vlan_fields(entry, &vlan1, &vlan2, &sp_tag) ||
++	    hnat_reserved_dsa_vid(entry, *vlan1))
++		return HNAT_FAIL;
++
++	vlan_layer = !!d->vlan1 + !!d->vlan2;
+ 	new_sp_tag = *sp_tag;
+-
+-	/* MTK special tag counts as one VLAN layer, BIT(8) flags a VLAN behind it.
+-	 * NOTE: tag_8021q DSA (DSA tag in vlan1) is not handled.
++	/* A VID update must preserve an explicit service TPID or the port
++	 * encoded in an MTK special tag. A default 802.1Q entry uses VPM.
+ 	 */
+-	if (entry->bfib1.vlan_layer && *sp_tag != htons(ETH_P_8021Q)) {
+-		if (vlan_layer) {
+-			new_sp_tag |= BIT(8);
+-		} else {
+-			new_sp_tag &= ~BIT(8);
++	if (entry->bfib1.vlan_layer && !entry->bfib1.vpm &&
++	    *sp_tag != ETH_P_8021AD && *sp_tag != ETH_P_8021Q) {
++		if (!vlan_layer) {
++			new_sp_tag &= ~HNAT_STAG_TPID_MASK;
+ 			vlan_layer = 1;
++		} else if (!(new_sp_tag & HNAT_STAG_TPID_MASK)) {
++			new_sp_tag |= HNAT_STAG_TPID_8021Q;
+ 		}
+-	} else if (vlan_layer) {
+-		new_sp_tag = htons(ETH_P_8021Q);
++	} else if (vlan_layer && (entry->bfib1.vpm || !entry->bfib1.vlan_layer)) {
++		new_sp_tag = ETH_P_8021Q;
+ 	}
+ 
+ 	/* Prevent unnecessary update */
+@@ -810,6 +839,8 @@
+ 	    *vlan1 == d->vlan1 && *vlan2 == d->vlan2)
+ 		return HNAT_ALREADY_SET;
+ 
++	if (!vlan_layer || new_sp_tag == ETH_P_8021Q)
++		entry->bfib1.vpm = !!vlan_layer;
+ 	entry->bfib1.vlan_layer = vlan_layer;
+ 	*vlan1 = d->vlan1;
+ 	*vlan2 = d->vlan2;
+--- a/drivers/net/ethernet/mediatek/mtk_hnat/hnat_nf_hook.c
++++ b/drivers/net/ethernet/mediatek/mtk_hnat/hnat_nf_hook.c
+@@ -17,6 +17,7 @@
+ #include <linux/netfilter_ipv6.h>
+ #include <linux/of.h>
+ #include <linux/if_vlan.h>
++#include <linux/dsa/8021q.h>
+ #include <linux/if_bridge.h>
+ #include <net/arp.h>
+ #include <net/neighbour.h>
+@@ -284,7 +285,7 @@
+ 	struct foe_entry *entry, snapshot;
+ 	u64 account_generation = 0;
+ 	struct mtk_mac *mac;
+-	bool match_dev = false;
++	bool match_dev = false, tag_8021q = false;
+ 	int port_id, gmac;
+ 	u32 i, hash_index;
+ 	u32 dsa_tag;
+@@ -295,14 +296,14 @@
+ 	gmac = HNAT_GMAC_FP(mac->id);
+ 	if (gmac < 0)
+ 		return;
+-	if (port_id >= 0) {
++	if (IS_ENABLED(CONFIG_NET_DSA) && port_id >= 0) {
+ 		dp = dsa_port_from_netdev(dev);
+ 		if (IS_ERR(dp))
+ 			return;
+-		if (0)
+-			dsa_tag = port_id + BIT(11);
+-		else
+-			dsa_tag = BIT(port_id);
++		if (!dp->cpu_dp || !dp->cpu_dp->tag_ops)
++			return;
++		tag_8021q = hnat_uses_8021q_tag(dp->cpu_dp);
++		dsa_tag = tag_8021q ? dsa_tag_8021q_standalone_vid(dp) : BIT(port_id);
+ 	}
+ 	for (i = 0; i < CFG_PPE_NUM; i++) {
+ 		for (hash_index = 0; hash_index < hnat_priv->foe_etry_num; hash_index++) {
+@@ -318,10 +319,10 @@
+ 			match_dev = (IS_IPV4_GRP(entry)) ? entry->ipv4_hnapt.iblk2.dp == gmac :
+ 							   entry->ipv6_5t_route.iblk2.dp == gmac;
+ 			if (match_dev && port_id >= 0) {
+-				if (0) {
++				if (tag_8021q) {
+ 					match_dev = (IS_IPV4_GRP(entry)) ?
+-						entry->ipv4_hnapt.vlan1 == dsa_tag :
+-						entry->ipv6_5t_route.vlan1 == dsa_tag;
++						(entry->ipv4_hnapt.vlan1 & VLAN_VID_MASK) == dsa_tag :
++						(entry->ipv6_5t_route.vlan1 & VLAN_VID_MASK) == dsa_tag;
+ 				} else {
+ 					match_dev = (IS_IPV4_GRP(entry)) ?
+ 						!!(entry->ipv4_hnapt.etype & dsa_tag) :
+@@ -978,7 +979,7 @@
+ 	}
+ }
+ 
+-static void ppe_fill_flow_lbl(struct foe_entry *entry, struct ipv6hdr *ip6h)
++static void ppe_fill_flow_lbl(struct foe_entry *entry, const struct ipv6hdr *ip6h)
+ {
+ 	entry->ipv4_dslite.flow_lbl[0] = ip6h->flow_lbl[2];
+ 	entry->ipv4_dslite.flow_lbl[1] = ip6h->flow_lbl[1];
+@@ -1053,22 +1054,178 @@
+ 		       sizeof(struct hnat_desc));
+ }
+ 
++struct hnat_frame {
++	struct flow_offload_vlan_stack vlans;
++	__be16 protocol;
++	u16 pppoe_sid;
++	int offset;	/* L3 offset from skb->data */
++	unsigned int end;
++};
++
++static bool hnat_append_vlan(struct flow_offload_vlan_stack *vlans,
++			     __be16 proto, u16 tci)
++{
++	unsigned int i = vlans->count;
++
++	if (i >= ARRAY_SIZE(vlans->tag) || !eth_type_vlan(proto) ||
++	    (i && proto != htons(ETH_P_8021Q)) ||
++	    (tci & VLAN_VID_MASK) == VLAN_VID_MASK)
++		return false;
++	vlans->tag[i].proto = proto;
++	vlans->tag[i].tci = tci;
++	vlans->count++;
++	return true;
++}
++
++/* Routed skbs can retain an ingress MAC header. Use skb->protocol, except
++ * while br_netfilter has actually pulled a VLAN or PPPoE header.
++ */
++static bool hnat_parse_frame(const struct sk_buff *skb, struct hnat_frame *frame)
++{
++	__be16 proto = skb->protocol;
++	int offset = skb_network_offset(skb);
++#if IS_ENABLED(CONFIG_BRIDGE_NETFILTER)
++	const struct nf_bridge_info *nf_bridge = nf_bridge_info_get(skb);
++
++	if (nf_bridge && skb_mac_header_was_set(skb) &&
++	    (proto == htons(ETH_P_IP) || proto == htons(ETH_P_IPV6))) {
++		if (nf_bridge->orig_proto == BRNF_PROTO_8021Q &&
++		    skb_mac_header_len(skb) == ETH_HLEN + VLAN_HLEN)
++			proto = htons(ETH_P_8021Q);
++		else if (nf_bridge->orig_proto == BRNF_PROTO_PPPOE &&
++			 skb_mac_header_len(skb) == ETH_HLEN + PPPOE_SES_HLEN)
++			proto = htons(ETH_P_PPP_SES);
++	}
++#endif
++
++	frame->vlans.count = 0;
++	frame->pppoe_sid = 0;
++	frame->end = skb->len;
++	if (skb_vlan_tag_present(skb) &&
++	    !hnat_append_vlan(&frame->vlans, skb->vlan_proto, skb_vlan_tag_get(skb)))
++		return false;
++	if (eth_type_vlan(proto) || proto == htons(ETH_P_PPP_SES)) {
++		if (!skb_mac_header_was_set(skb))
++			return false;
++		offset = skb_mac_offset(skb) + ETH_HLEN;
++		if (offset < -(int)skb_headroom(skb) || offset > (int)skb->len)
++			return false;
++	}
++
++	while (eth_type_vlan(proto)) {
++		struct vlan_hdr buf;
++		const struct vlan_hdr *vh;
++
++		vh = skb_header_pointer(skb, offset, sizeof(buf), &buf);
++		if (!vh || !hnat_append_vlan(&frame->vlans, proto, ntohs(vh->h_vlan_TCI)))
++			return false;
++		proto = vh->h_vlan_encapsulated_proto;
++		offset += VLAN_HLEN;
++	}
++
++	if (proto == htons(ETH_P_PPP_SES)) {
++		struct {
++			struct pppoe_hdr hdr;
++			__be16 protocol;
++		} buf, *ph;
++		unsigned int len;
++
++		ph = skb_header_pointer(skb, offset, sizeof(buf), &buf);
++		if (!ph || ph->hdr.ver != 1 || ph->hdr.type != 1 ||
++		    ph->hdr.code || !ph->hdr.sid)
++			return false;
++		len = ntohs(ph->hdr.length);
++		offset += PPPOE_SES_HLEN;
++		if (len < sizeof(__be16) || offset < 0 || offset > (int)skb->len ||
++		    len - sizeof(__be16) > skb->len - offset)
++			return false;
++		frame->end = offset + len - sizeof(__be16);
++		frame->pppoe_sid = ntohs(ph->hdr.sid);
++		if (ph->protocol == htons(PPP_IP))
++			proto = htons(ETH_P_IP);
++		else if (ph->protocol == htons(PPP_IPV6))
++			proto = htons(ETH_P_IPV6);
++		else
++			return false;
++	}
++
++	if (offset < 0 || offset > (int)frame->end)
++		return false;
++	frame->offset = offset;
++	frame->protocol = proto;
++	return true;
++}
++
++static const struct iphdr *hnat_frame_ipv4(const struct sk_buff *skb,
++					  const struct hnat_frame *frame,
++					  struct iphdr *buf)
++{
++	const struct iphdr *ip;
++	unsigned int avail = frame->end - frame->offset;
++
++	if (avail < sizeof(*ip))
++		return NULL;
++	ip = skb_header_pointer(skb, frame->offset, sizeof(*ip), buf);
++	if (!ip || ip->version != 4 || ip->ihl < 5 ||
++	    ntohs(ip->tot_len) < ip->ihl * 4 || ntohs(ip->tot_len) > avail)
++		return NULL;
++	return ip;
++}
++
++static const struct ipv6hdr *hnat_frame_ipv6(const struct sk_buff *skb,
++					    const struct hnat_frame *frame,
++					    struct ipv6hdr *buf)
++{
++	const struct ipv6hdr *ip;
++	unsigned int avail = frame->end - frame->offset;
++
++	if (avail < sizeof(*ip))
++		return NULL;
++	ip = skb_header_pointer(skb, frame->offset, sizeof(*ip), buf);
++	if (!ip || ip->version != 6 || ntohs(ip->payload_len) > avail - sizeof(*ip))
++		return NULL;
++	return ip;
++}
++
++static bool hnat_fill_vlans(struct foe_entry *entry,
++			    const struct flow_offload_vlan_stack *vlans)
++{
++	u16 *vlan1, *vlan2, *etype;
++
++	if (!hnat_vlan_fields(entry, &vlan1, &vlan2, &etype) ||
++	    vlans->count > ARRAY_SIZE(vlans->tag) ||
++	    (vlans->count && !eth_type_vlan(vlans->tag[0].proto)) ||
++	    (vlans->count == 2 && vlans->tag[1].proto != htons(ETH_P_8021Q)))
++		return false;
++
++	*vlan1 = vlans->count ? vlans->tag[0].tci : 0;
++	*vlan2 = vlans->count == 2 ? vlans->tag[1].tci : 0;
++	entry->bfib1.vlan_layer = vlans->count;
++	entry->bfib1.vpm = vlans->count && vlans->tag[0].proto == htons(ETH_P_8021Q);
++	if (vlans->count)
++		*etype = ntohs(vlans->tag[0].proto);
++	return true;
++}
++
+ static unsigned int is_ppe_support_type(struct sk_buff *skb)
+ {
+-	struct ethhdr *eth = NULL;
+-	struct iphdr *iph = NULL;
+-	struct ipv6hdr *ip6h = NULL;
++	const struct iphdr *iph;
++	struct ipv6hdr ip6buf;
++	const struct ipv6hdr *ip6h;
++	struct hnat_frame frame;
+ 	struct iphdr _iphdr;
+ 	struct net *net = skb->dev ? dev_net(skb->dev) : &init_net;
+ 
+-	eth = eth_hdr(skb);
+-	if (!is_magic_tag_valid(skb) || !IS_SPACE_AVAILABLE_HEAD(skb) ||
+-	    is_broadcast_ether_addr(eth->h_dest))
++	if (!skb_mac_header_was_set(skb) || !IS_SPACE_AVAILABLE_HEAD(skb) ||
++	    !is_magic_tag_valid(skb) || is_broadcast_ether_addr(eth_hdr(skb)->h_dest) ||
++	    !hnat_parse_frame(skb, &frame))
+ 		return 0;
+ 
+-	switch (ntohs(skb->protocol)) {
++	switch (ntohs(frame.protocol)) {
+ 	case ETH_P_IP:
+-		iph = ip_hdr(skb);
++		iph = hnat_frame_ipv4(skb, &frame, &_iphdr);
++		if (!iph)
++			return 0;
+ 
+ 		/* do not accelerate non tcp/udp traffic */
+ 		if ((iph->protocol == IPPROTO_TCP) ||
+@@ -1084,7 +1241,9 @@
+ 
+ 		break;
+ 	case ETH_P_IPV6:
+-		ip6h = ipv6_hdr(skb);
++		ip6h = hnat_frame_ipv6(skb, &frame, &ip6buf);
++		if (!ip6h)
++			return 0;
+ 
+ 		if ((ip6h->nexthdr == NEXTHDR_TCP) ||
+ 		    (ip6h->nexthdr == NEXTHDR_UDP)) {
+@@ -1095,7 +1254,7 @@
+ 
+ 			return 1;
+ 		} else if (ip6h->nexthdr == NEXTHDR_IPIP) {
+-			iph = skb_header_pointer(skb, IPV6_HDR_LEN,
++			iph = skb_header_pointer(skb, frame.offset + IPV6_HDR_LEN,
+ 						 sizeof(_iphdr), &_iphdr);
+ 			if (unlikely(!iph))
+ 				return 0;
+@@ -1108,8 +1267,6 @@
+ 		}
+ 
+ 		break;
+-	case ETH_P_8021Q:
+-		return 1;
+ 	}
+ 
+ 	return 0;
+@@ -1791,7 +1948,7 @@
+ 	return 0;
+ }
+ 
+-static u16 ppe_get_chkbase(struct iphdr *iph)
++static u16 ppe_get_chkbase(const struct iphdr *iph)
+ {
+ 	u16 org_chksum = ntohs(iph->check);
+ 	u16 org_tot_len = ntohs(iph->tot_len);
+@@ -1845,8 +2002,6 @@
+ 				   struct flow_offload_hw_path *hw_path)
+ {
+ 	entry.bfib1.psn = (hw_path->flags & BIT(DEV_PATH_PPPOE)) ? 1 : 0;
+-	entry.bfib1.vlan_layer += (hw_path->flags & BIT(DEV_PATH_VLAN)) ? 1 : 0;
+-	entry.bfib1.vpm = (entry.bfib1.vlan_layer) ? 1 : 0;
+ 	entry.bfib1.cah = 1;
+ 	entry.bfib1.time_stamp = (hnat_priv->data->version == MTK_HNAT_V2 ||
+ 				  hnat_priv->data->version == MTK_HNAT_V3) ?
+@@ -2274,16 +2429,18 @@
+ {
+ 	struct iphdr iph_buf, *iph;
+ 	struct tcpudphdr ports_buf, *ports;
+-	int offset = skb_network_offset(skb);
++	struct hnat_frame frame;
++	int offset;
+ 	unsigned int ihl;
+ 	u16 total_len;
+ 
+ 	if (entry->udib1.pkt_type != IPV4_HNAPT &&
+ 	    entry->udib1.pkt_type != IPV4_HNAT)
+ 		return true;
+-	if (skb->protocol != htons(ETH_P_IP) || offset < 0 ||
+-	    (unsigned int)offset > skb->len || skb->encapsulation)
++	if (!hnat_parse_frame(skb, &frame) || frame.protocol != htons(ETH_P_IP) ||
++	    skb->encapsulation)
+ 		return false;
++	offset = frame.offset;
+ 
+ 	iph = skb_header_pointer(skb, offset, sizeof(iph_buf), &iph_buf);
+ 	if (!iph || iph->version != 4 || iph->ihl < 5 || ip_is_fragment(iph))
+@@ -2291,7 +2448,7 @@
+ 	ihl = iph->ihl * 4;
+ 	total_len = ntohs(iph->tot_len);
+ 	if (total_len < ihl + sizeof(ports_buf) ||
+-	    total_len > skb->len - (unsigned int)offset)
++	    total_len > frame.end - offset)
+ 		return false;
+ 	if (iph->protocol != IPPROTO_TCP && iph->protocol != IPPROTO_UDP)
+ 		return false;
+@@ -2364,11 +2521,13 @@
+ 	struct iphdr iph_buf, *iph;
+ 	struct ipv6hdr ip6h_buf, *ip6h;
+ 	struct tcphdr tcp_buf, *tcp;
+-	int offset = skb_network_offset(skb);
++	struct hnat_frame frame;
++	int offset;
+ 	u32 len, l3_len, l4_len;
+ 
+-	if (offset < 0 || (unsigned int)offset > skb->len || skb->encapsulation)
++	if (skb->encapsulation || !hnat_parse_frame(skb, &frame))
+ 		return false;
++	offset = frame.offset;
+ 	if (h_proto == ETH_P_IP) {
+ 		iph = skb_header_pointer(skb, offset, sizeof(iph_buf), &iph_buf);
+ 		if (!iph || iph->version != 4 || iph->ihl < 5 ||
+@@ -2385,7 +2544,7 @@
+ 	} else {
+ 		return false;
+ 	}
+-	if (len > skb->len - (unsigned int)offset ||
++	if (len > frame.end - offset ||
+ 	    len < l3_len + sizeof(tcp_buf))
+ 		return false;
+ 	tcp = skb_header_pointer(skb, offset + l3_len, sizeof(tcp_buf), &tcp_buf);
+@@ -2441,7 +2600,8 @@
+ static unsigned int skb_to_hnat_info(struct sk_buff *skb,
+ 				     const struct net_device *dev,
+ 				     struct foe_entry *foe,
+-				     struct flow_offload_hw_path *hw_path)
++				     struct flow_offload_hw_path *hw_path,
++				     const struct hnat_frame *frame)
+ {
+ 	struct net_device *master_dev = (struct net_device *)dev;
+ 	struct foe_entry entry = { 0 };
+@@ -2453,8 +2613,10 @@
+ 		(hw_path->flags & BIT(DEV_PATH_TNL));
+ #endif
+ 	struct ethhdr *eth;
+-	struct iphdr *iph;
+-	struct ipv6hdr *ip6h;
++	struct iphdr ipbuf;
++	const struct iphdr *iph;
++	struct ipv6hdr ip6buf;
++	const struct ipv6hdr *ip6h;
+ 	struct tcpudphdr _ports;
+ 	const struct tcpudphdr *pptr;
+ 	struct nf_conn *ct;
+@@ -2469,12 +2631,17 @@
+ 	int mape = 0;
+ 	u8  dscp = 0;
+ 
+-
+ 	ct = nf_ct_get(skb, &ctinfo);
+ 
+ 	eth = hnat_skb_ethhdr(skb, hw_path);
+ 	if (!eth)
+ 		return hnat_diag_skip(skb, HNAT_DIAG_NO_MAC_HEADER);
++
++	/* The multicast backend uses an untagged replication template. */
++	if (is_multicast_ether_addr(eth->h_dest) &&
++	    (hw_path->vlans.count || frame->pppoe_sid ||
++	     (hw_path->flags & BIT(DEV_PATH_PPPOE))))
++		return hnat_diag_skip(skb, HNAT_DIAG_VLAN_POLICY);
+ 
+ 	/*do not bind multicast if PPE mcast not enable*/
+ 	if (!hnat_priv->data->mcast && !hnat_npu_mcast_active() &&
+@@ -2494,9 +2661,11 @@
+ 	entry.bfib1.sp = foe->udib1.sp;
+ #endif
+ 
+-	switch (ntohs(eth->h_proto)) {
++	switch (ntohs(frame->protocol)) {
+ 	case ETH_P_IP:
+-		iph = ip_hdr(skb);
++		iph = hnat_frame_ipv4(skb, frame, &ipbuf);
++		if (!iph)
++			return hnat_diag_skip(skb, HNAT_DIAG_UNSUPPORTED_PROTOCOL);
+ 		/* Do not bind if pkt is fragmented */
+ 		if (ip_is_fragment(iph))
+ 			return hnat_diag_skip(skb, HNAT_DIAG_FRAGMENT);
+@@ -2507,6 +2676,8 @@
+ 			fallthrough;
+ 			/* fallthrough */
+ 		case IPPROTO_TCP:
++			if (ntohs(iph->tot_len) < iph->ihl * 4 + sizeof(_ports))
++				return hnat_diag_skip(skb, HNAT_DIAG_FRAGMENT);
+ 			entry.ipv4_hnapt.etype = htons(ETH_P_IP);
+ 
+ 			/* DS-Lite WAN->LAN */
+@@ -2522,7 +2693,7 @@
+ #if defined(CONFIG_MEDIATEK_NETSYS_V2) || defined(CONFIG_MEDIATEK_NETSYS_V3)
+ 				if (entry.bfib1.pkt_type == IPV4_MAP_E) {
+ 					pptr = skb_header_pointer(skb,
+-								  iph->ihl * 4,
++								  frame->offset + iph->ihl * 4,
+ 								  sizeof(_ports),
+ 								  &_ports);
+ 					if (unlikely(!pptr))
+@@ -2563,7 +2734,7 @@
+ 
+ 				entry.ipv4_dslite.bfib1.rmt = 1;
+ 				entry.ipv4_dslite.iblk2.dscp = iph->tos;
+-				entry.ipv4_dslite.vlan1 = hw_path->vlan_id;
++
+ 				if (hnat_priv->data->per_flow_accounting)
+ 					entry.ipv4_dslite.iblk2.mibf = 1;
+ 
+@@ -2577,19 +2748,6 @@
+ 				dscp = iph->tos;
+ 				if (hnat_priv->data->per_flow_accounting)
+ 					entry.ipv4_hnapt.iblk2.mibf = 1;
+-
+-				entry.ipv4_hnapt.vlan1 = hw_path->vlan_id;
+-
+-				if (skb_vlan_tagged(skb)) {
+-					entry.bfib1.vlan_layer += 1;
+-
+-					if (entry.ipv4_hnapt.vlan1)
+-						entry.ipv4_hnapt.vlan2 =
+-							skb->vlan_tci;
+-					else
+-						entry.ipv4_hnapt.vlan1 =
+-							skb->vlan_tci;
+-			}
+ 
+ 				entry.ipv4_hnapt.sip = foe->ipv4_hnapt.sip;
+ 				entry.ipv4_hnapt.dip = foe->ipv4_hnapt.dip;
+@@ -2616,7 +2774,7 @@
+ 
+ 			entry.ipv4_hnapt.bfib1.udp = udp;
+ 			if (IS_IPV4_HNAPT(foe) || IS_IPV4_HNAT(foe)) {
+-				pptr = skb_header_pointer(skb, iph->ihl * 4,
++				pptr = skb_header_pointer(skb, frame->offset + iph->ihl * 4,
+ 							  sizeof(_ports),
+ 							  &_ports);
+ 				if (unlikely(!pptr))
+@@ -2631,6 +2789,38 @@
+ 			entry.ipv4_hnapt.eg_keep_dscp = 1;
+ #endif
+ 
++			break;
++
++		case IPPROTO_IPV6: /* 6RD LAN->WAN */
++			if (!IS_IPV6_6RD(foe))
++				return hnat_diag_skip(skb, HNAT_DIAG_UNSUPPORTED_PROTOCOL);
++			entry.ipv6_6rd.ipv6_sip0 = foe->ipv6_6rd.ipv6_sip0;
++			entry.ipv6_6rd.ipv6_sip1 = foe->ipv6_6rd.ipv6_sip1;
++			entry.ipv6_6rd.ipv6_sip2 = foe->ipv6_6rd.ipv6_sip2;
++			entry.ipv6_6rd.ipv6_sip3 = foe->ipv6_6rd.ipv6_sip3;
++
++			entry.ipv6_6rd.ipv6_dip0 = foe->ipv6_6rd.ipv6_dip0;
++			entry.ipv6_6rd.ipv6_dip1 = foe->ipv6_6rd.ipv6_dip1;
++			entry.ipv6_6rd.ipv6_dip2 = foe->ipv6_6rd.ipv6_dip2;
++			entry.ipv6_6rd.ipv6_dip3 = foe->ipv6_6rd.ipv6_dip3;
++
++			entry.ipv6_6rd.sport = foe->ipv6_6rd.sport;
++			entry.ipv6_6rd.dport = foe->ipv6_6rd.dport;
++			entry.ipv6_6rd.tunnel_sipv4 = ntohl(iph->saddr);
++			entry.ipv6_6rd.tunnel_dipv4 = ntohl(iph->daddr);
++			entry.ipv6_6rd.hdr_chksum = ppe_get_chkbase(iph);
++			entry.ipv6_6rd.flag = (ntohs(iph->frag_off) >> 13);
++			entry.ipv6_6rd.ttl = iph->ttl;
++			entry.ipv6_6rd.dscp = iph->tos;
++			entry.ipv6_6rd.per_flow_6rd_id = 1;
++
++			if (hnat_priv->data->per_flow_accounting)
++				entry.ipv6_6rd.iblk2.mibf = 1;
++
++#if defined(CONFIG_MEDIATEK_NETSYS_V3)
++			entry.ipv6_6rd.eg_keep_ecn = 1;
++			entry.ipv6_6rd.eg_keep_cls = 1;
++#endif
+ 			break;
+ 
+ 		default:
+@@ -2643,27 +2833,18 @@
+ 		break;
+ 
+ 	case ETH_P_IPV6:
+-		ip6h = ipv6_hdr(skb);
++		ip6h = hnat_frame_ipv6(skb, frame, &ip6buf);
++		if (!ip6h)
++			return hnat_diag_skip(skb, HNAT_DIAG_UNSUPPORTED_PROTOCOL);
+ 		switch (ip6h->nexthdr) {
+ 		case NEXTHDR_UDP:
+ 			udp = 1;
+ 			fallthrough;
+ 			/* fallthrough */
+ 		case NEXTHDR_TCP: /* IPv6-5T or IPv6-3T */
++			if (ntohs(ip6h->payload_len) < sizeof(_ports))
++				return hnat_diag_skip(skb, HNAT_DIAG_FRAGMENT);
+ 			entry.ipv6_5t_route.etype = htons(ETH_P_IPV6);
+-
+-			entry.ipv6_5t_route.vlan1 = hw_path->vlan_id;
+-
+-			if (skb_vlan_tagged(skb)) {
+-				entry.bfib1.vlan_layer += 1;
+-
+-				if (entry.ipv6_5t_route.vlan1)
+-					entry.ipv6_5t_route.vlan2 =
+-						skb->vlan_tci;
+-				else
+-					entry.ipv6_5t_route.vlan1 =
+-						skb->vlan_tci;
+-			}
+ 
+ 			if (hnat_priv->data->per_flow_accounting)
+ 				entry.ipv6_5t_route.iblk2.mibf = 1;
+@@ -2750,7 +2931,7 @@
+ 						ntohl(ip6h->daddr.s6_addr32[3]);
+ 				}
+ 
+-				pptr = skb_header_pointer(skb, IPV6_HDR_LEN,
++				pptr = skb_header_pointer(skb, frame->offset + IPV6_HDR_LEN,
+ 							  sizeof(_ports),
+ 							  &_ports);
+ 				if (unlikely(!pptr))
+@@ -2773,7 +2954,14 @@
+ 			break;
+ 
+ 		case NEXTHDR_IPIP:
+-			iph = (struct iphdr *)skb_inner_network_header(skb);
++			if (ntohs(ip6h->payload_len) < sizeof(ipbuf))
++				return hnat_diag_skip(skb, HNAT_DIAG_FRAGMENT);
++			iph = skb_header_pointer(skb, frame->offset + sizeof(ip6buf),
++						 sizeof(ipbuf), &ipbuf);
++			if (!iph || iph->version != 4 || iph->ihl < 5 ||
++			    ntohs(iph->tot_len) < iph->ihl * 4 ||
++			    ntohs(iph->tot_len) > ntohs(ip6h->payload_len))
++				return hnat_diag_skip(skb, HNAT_DIAG_FRAGMENT);
+ 			/* don't process inner fragment packets */
+ 			if (ip_is_fragment(iph))
+ 				return hnat_diag_skip(skb, HNAT_DIAG_FRAGMENT);
+@@ -2814,7 +3002,7 @@
+ 
+ 				entry.ipv4_dslite.priority = ip6h->priority;
+ 				entry.ipv4_dslite.hop_limit = ip6h->hop_limit;
+-				entry.ipv4_dslite.vlan1 = hw_path->vlan_id;
++
+ 				if (hnat_priv->data->per_flow_accounting)
+ 					entry.ipv4_dslite.iblk2.mibf = 1;
+ #if defined(CONFIG_MEDIATEK_NETSYS_V3)
+@@ -2845,11 +3033,6 @@
+ 				if (hnat_priv->data->per_flow_accounting)
+ 					entry.ipv4_hnapt.iblk2.mibf = 1;
+ 
+-				if (IS_GMAC1_MODE)
+-					entry.ipv4_hnapt.vlan1 = 1;
+-				else
+-					entry.ipv4_hnapt.vlan1 = hw_path->vlan_id;
+-
+ 				entry.ipv4_hnapt.sip = foe->ipv4_hnapt.sip;
+ 				entry.ipv4_hnapt.dip = foe->ipv4_hnapt.dip;
+ 				entry.ipv4_hnapt.sport = foe->ipv4_hnapt.sport;
+@@ -2908,42 +3091,21 @@
+ 		break;
+ 
+ 	default:
+-		iph = ip_hdr(skb);
+-		switch (entry.bfib1.pkt_type) {
+-		case IPV6_6RD: /* 6RD LAN->WAN */
+-			entry.ipv6_6rd.ipv6_sip0 = foe->ipv6_6rd.ipv6_sip0;
+-			entry.ipv6_6rd.ipv6_sip1 = foe->ipv6_6rd.ipv6_sip1;
+-			entry.ipv6_6rd.ipv6_sip2 = foe->ipv6_6rd.ipv6_sip2;
+-			entry.ipv6_6rd.ipv6_sip3 = foe->ipv6_6rd.ipv6_sip3;
+-
+-			entry.ipv6_6rd.ipv6_dip0 = foe->ipv6_6rd.ipv6_dip0;
+-			entry.ipv6_6rd.ipv6_dip1 = foe->ipv6_6rd.ipv6_dip1;
+-			entry.ipv6_6rd.ipv6_dip2 = foe->ipv6_6rd.ipv6_dip2;
+-			entry.ipv6_6rd.ipv6_dip3 = foe->ipv6_6rd.ipv6_dip3;
+-
+-			entry.ipv6_6rd.sport = foe->ipv6_6rd.sport;
+-			entry.ipv6_6rd.dport = foe->ipv6_6rd.dport;
+-			entry.ipv6_6rd.tunnel_sipv4 = ntohl(iph->saddr);
+-			entry.ipv6_6rd.tunnel_dipv4 = ntohl(iph->daddr);
+-			entry.ipv6_6rd.hdr_chksum = ppe_get_chkbase(iph);
+-			entry.ipv6_6rd.flag = (ntohs(iph->frag_off) >> 13);
+-			entry.ipv6_6rd.ttl = iph->ttl;
+-			entry.ipv6_6rd.dscp = iph->tos;
+-			entry.ipv6_6rd.per_flow_6rd_id = 1;
+-			entry.ipv6_6rd.vlan1 = hw_path->vlan_id;
+-			if (hnat_priv->data->per_flow_accounting)
+-				entry.ipv6_6rd.iblk2.mibf = 1;
+-
+-#if defined(CONFIG_MEDIATEK_NETSYS_V3)
+-			entry.ipv6_6rd.eg_keep_ecn = 1;
+-			entry.ipv6_6rd.eg_keep_cls = 1;
+-#endif
+-			break;
+-
+-		default:
+-			return hnat_diag_fail(skb, HNAT_DIAG_UNSUPPORTED_PROTOCOL);
+-		}
+-	}
++		return hnat_diag_skip(skb, HNAT_DIAG_UNSUPPORTED_PROTOCOL);
++	}
++
++	if (frame->pppoe_sid) {
++		if (hw_path->flags & BIT(DEV_PATH_PPPOE))
++			return hnat_diag_skip(skb, HNAT_DIAG_VLAN_POLICY);
++		hw_path->flags |= BIT(DEV_PATH_PPPOE);
++		hw_path->pppoe_sid = frame->pppoe_sid;
++	}
++	if (!hnat_fill_vlans(&entry, &hw_path->vlans))
++		return hnat_diag_skip(skb, HNAT_DIAG_VLAN_POLICY);
++	if (mape && hw_path->vlans.count && (IS_GMAC1_MODE || IS_WAN(dev)))
++		return hnat_diag_skip(skb, HNAT_DIAG_VLAN_POLICY);
++	if (mape && IS_GMAC1_MODE)
++		entry.ipv4_hnapt.vlan1 = 1;
+ 
+ 	/* Fill Layer2 Info.*/
+ 	entry = ppe_fill_L2_info(eth, entry, hw_path);
+@@ -2957,8 +3119,7 @@
+ 	} else if (IS_LAN_GRP(dev) || IS_WAN(dev)) { /* Forward to GMAC Ports */
+ 		port_id = hnat_dsa_get_port(&master_dev);
+ 		if (port_id >= 0) {
+-			if (hnat_dsa_fill_stag(dev, &entry, hw_path,
+-					       ntohs(eth->h_proto), mape) < 0)
++			if (hnat_dsa_fill_stag(dev, &entry, skb, mape) < 0)
+ 				return hnat_diag_skip(skb, HNAT_DIAG_VLAN_POLICY);
+ 		}
+ 		mac = netdev_priv(master_dev);
+@@ -2971,6 +3132,8 @@
+ 		}
+ 	} else if (IS_EXT(dev)) {
+ 		if (!hnat_priv->data->whnat && IS_GMAC1_MODE) {
++			if (hw_path->vlans.count)
++				return hnat_diag_skip(skb, HNAT_DIAG_VLAN_POLICY);
+ 			entry.bfib1.vpm = 1;
+ 			entry.bfib1.vlan_layer = 1;
+ 
+@@ -3003,7 +3166,7 @@
+ 				   skb_hnat_iface(skb), dev->name);
+ 		return hnat_diag_skip(skb, HNAT_DIAG_UNSUPPORTED_DEVICE);
+  	}
+-	qid = hnat_select_qid(skb, dev, port_id, dscp, ntohs(eth->h_proto));
++	qid = hnat_select_qid(skb, dev, port_id, dscp, ntohs(frame->protocol));
+ 
+ 	if (IS_IPV4_GRP(foe)) {
+ 		entry.ipv4_hnapt.iblk2.dp = gmac;
+@@ -3025,6 +3188,8 @@
+ 				      FROM_GE_WAN(skb) || FROM_GE_VIRTUAL(skb))) ||
+ 				      ((mape_toggle && mape == 1) && !FROM_EXT(skb))) &&
+ 				      (!whnat)) {
++					if (hw_path->vlans.count)
++						return hnat_diag_skip(skb, HNAT_DIAG_VLAN_POLICY);
+ 					entry.ipv4_hnapt.etype = htons(HQOS_MAGIC_TAG);
+ 					entry.ipv4_hnapt.vlan1 = skb_hnat_entry(skb);
+ 					entry.bfib1.vlan_layer = 1;
+@@ -3059,6 +3224,8 @@
+ 				if (IS_EXT(dev) && (FROM_GE_LAN_GRP(skb) ||
+ 				    FROM_GE_WAN(skb) || FROM_GE_VIRTUAL(skb)) &&
+ 				    (!whnat)) {
++					if (hw_path->vlans.count)
++						return hnat_diag_skip(skb, HNAT_DIAG_VLAN_POLICY);
+ 					entry.ipv6_5t_route.etype = htons(HQOS_MAGIC_TAG);
+ 					entry.ipv6_5t_route.vlan1 = skb_hnat_entry(skb);
+ 					entry.bfib1.vlan_layer = 1;
+@@ -3203,6 +3370,7 @@
+ 	u64 account_generation = 0, shadow_sequence;
+ 	bool account_handled, accepted = false, notify_bind = false;
+ 	struct ethhdr *eth;
++	struct hnat_frame frame;
+ 	struct hnat_tunnel_token rx_token = {};
+ 	const struct mtk_npu_rx_meta *rx = mtk_npu_rx_meta_find(skb);
+ 
+@@ -3294,20 +3462,12 @@
+ 		break;
+ 	}
+ 
+-	if (skb_vlan_tagged(skb)) {
+-		entry.bfib1.vlan_layer = 1;
+-		entry.bfib1.vpm = 1;
+-		if (IS_IPV4_GRP(&entry)) {
+-			entry.ipv4_hnapt.etype = htons(ETH_P_8021Q);
+-			entry.ipv4_hnapt.vlan1 = skb->vlan_tci;
+-		} else if (IS_IPV6_GRP(&entry)) {
+-			entry.ipv6_5t_route.etype = htons(ETH_P_8021Q);
+-			entry.ipv6_5t_route.vlan1 = skb->vlan_tci;
+-		}
+-	} else {
+-		entry.bfib1.vpm = 0;
+-		entry.bfib1.vlan_layer = 0;
+-	}
++	if (!hnat_parse_frame(skb, &frame) || !hnat_fill_vlans(&entry, &frame.vlans))
++		return NF_ACCEPT;
++	if (!!frame.pppoe_sid != !!entry.bfib1.psn ||
++	    (frame.pppoe_sid && frame.pppoe_sid != (IS_IPV4_GRP(&entry) ?
++	     entry.ipv4_hnapt.pppoe_id : entry.ipv6_5t_route.pppoe_id)))
++		return NF_ACCEPT;
+ 
+ 	/* MT7622 wifi hw_nat not support QoS */
+ 	if (IS_IPV4_GRP(&entry)) {
+@@ -3345,6 +3505,8 @@
+ #endif
+ 		} else {
+ 			if (IS_GMAC1_MODE && !hnat_dsa_is_enable(hnat_priv)) {
++				if (frame.vlans.count)
++					return NF_ACCEPT;
+ 				entry.bfib1.vpm = 1;
+ 				entry.bfib1.vlan_layer = 1;
+ 
+@@ -3357,6 +3519,8 @@
+ 			if (IS_HQOS_MODE &&
+ 			    (FROM_GE_LAN_GRP(skb) || FROM_GE_WAN(skb) || FROM_GE_VIRTUAL(skb))) {
+ 				entry.bfib1.vpm = 0;
++				if (frame.vlans.count)
++					return NF_ACCEPT;
+ 				entry.bfib1.vlan_layer = 1;
+ 				entry.ipv4_hnapt.etype = htons(HQOS_MAGIC_TAG);
+ 				entry.ipv4_hnapt.vlan1 = skb_hnat_entry(skb);
+@@ -3453,6 +3617,8 @@
+ #endif
+ 		} else {
+ 			if (IS_GMAC1_MODE && !hnat_dsa_is_enable(hnat_priv)) {
++				if (frame.vlans.count)
++					return NF_ACCEPT;
+ 				entry.bfib1.vpm = 1;
+ 				entry.bfib1.vlan_layer = 1;
+ 
+@@ -3465,6 +3631,8 @@
+ 			if (IS_HQOS_MODE &&
+ 			    (FROM_GE_LAN_GRP(skb) || FROM_GE_WAN(skb) || FROM_GE_VIRTUAL(skb))) {
+ 				entry.bfib1.vpm = 0;
++				if (frame.vlans.count)
++					return NF_ACCEPT;
+ 				entry.bfib1.vlan_layer = 1;
+ 				entry.ipv6_5t_route.etype = htons(HQOS_MAGIC_TAG);
+ 				entry.ipv6_5t_route.vlan1 = skb_hnat_entry(skb);
+@@ -3749,22 +3917,29 @@
+ 
+ static void mtk_hnat_dscp_update(struct sk_buff *skb, struct foe_entry *entry)
+ {
+-	struct iphdr *iph;
+-	struct ethhdr *eth;
+-	struct ipv6hdr *ip6h;
++	struct iphdr ipbuf;
++	struct ipv6hdr ip6buf;
++	const struct iphdr *iph;
++	const struct ipv6hdr *ip6h;
++	struct hnat_frame frame;
+ 	bool flag = false;
+ 
+-	eth = eth_hdr(skb);
+-	switch (ntohs(eth->h_proto)) {
++	if (!hnat_parse_frame(skb, &frame))
++		return;
++	switch (ntohs(frame.protocol)) {
+ 	case ETH_P_IP:
+-		iph = ip_hdr(skb);
++		iph = hnat_frame_ipv4(skb, &frame, &ipbuf);
++		if (!iph)
++			return;
+ 		if (IS_IPV4_GRP(entry) && entry->ipv4_hnapt.iblk2.dscp != iph->tos) {
+ 			entry->ipv4_hnapt.iblk2.dscp = iph->tos;
+ 			flag = true;
+ 		}
+ 		break;
+ 	case ETH_P_IPV6:
+-		ip6h = ipv6_hdr(skb);
++		ip6h = hnat_frame_ipv6(skb, &frame, &ip6buf);
++		if (!ip6h)
++			return;
+ 		if ((IS_IPV6_3T_ROUTE(entry) || IS_IPV6_5T_ROUTE(entry)) &&
+ 			(entry->ipv6_5t_route.iblk2.dscp !=
+ 			(ip6h->priority << 4 | (ip6h->flow_lbl[0] >> 4)))) {
+@@ -4065,6 +4240,9 @@
+ 	    !hnat_priv->foe_table_cpu[headroom_ppe(headroom[hash])])
+ 		return -1;
+ 	foe = &hnat_priv->foe_table_cpu[headroom_ppe(headroom[hash])][hash];
++
++	if (is_vlan_dev(out) || skb_vlan_tag_present(skb) || netif_is_bridge_master(out))
++		return 0;
+ 
+ 	mtk_464xlat_fill_info1(&entry, skb, l2w);
+ 
+@@ -4324,56 +4502,58 @@
+ 	return valid && ports == 1;
+ }
+ 
+-/* One 802.1Q tag and/or a connected PPPoE channel, or the bridge above,
+- * resolved by native ndo callbacks to an actual MT7988 MAC. Do not cast
+- * virtual netdev private storage to mtk_mac or flatten QinQ/DSA paths.
++/* Only cache a stack resolved from live devices directly above the MAC.
++ * skb-only tags have no netdev lifetime to attach to a TOPS template.
+  */
+-static bool hnat_tunnel_outer_path(const struct sk_buff *skb,
+-				   const struct net_device *underlay,
++static bool hnat_tunnel_outer_path(const struct net_device *underlay,
+ 				   const struct flow_offload_hw_path *path,
+ 				   struct hnat_tunnel_token *token)
+ {
+ 	u32 flags = BIT(DEV_PATH_ETHERNET) | BIT(DEV_PATH_VLAN) | BIT(DEV_PATH_PPPOE);
+-	u16 tci = 0;
+-
+-	if (!path->dev || path->flags & ~flags ||
+-	    !hnat_tunnel_eth_mac(path->dev) || netdev_uses_dsa(path->dev) ||
+-	    !netif_running(underlay) || !netif_running(path->dev) ||
+-	    dev_net(underlay) != &init_net || dev_net(path->dev) != &init_net ||
+-	    !hnat_tunnel_bridge_path(underlay, path))
++	struct net_device *lower = path->dev;
++	unsigned int i;
++
++	if (!lower || path->flags & ~flags || !hnat_tunnel_eth_mac(lower) ||
++	    netdev_uses_dsa(lower) || !netif_running(underlay) || !netif_running(lower) ||
++	    dev_net(underlay) != &init_net || dev_net(lower) != &init_net ||
++	    !hnat_tunnel_bridge_path(underlay, path) ||
++	    path->vlans.count > ARRAY_SIZE(path->vlans.tag) ||
++	    !!path->vlans.count != !!(path->flags & BIT(DEV_PATH_VLAN)))
+ 		return false;
+-	if (path->flags & BIT(DEV_PATH_VLAN)) {
+-		if (path->vlan_proto != htons(ETH_P_8021Q) ||
+-		    path->vlan_id >= VLAN_VID_MASK || !path->virt_dev ||
+-		    !is_vlan_dev(path->virt_dev) ||
+-		    vlan_dev_real_dev(path->virt_dev) != path->dev ||
+-		    vlan_dev_vlan_id(path->virt_dev) != path->vlan_id)
++	for (i = 0; i < path->vlans.count; i++) {
++		struct net_device *vlan = path->vlan_dev[i];
++
++		if (!vlan || !is_vlan_dev(vlan) || !netif_running(vlan) ||
++		    dev_net(vlan) != &init_net || vlan_dev_priv(vlan)->real_dev != lower ||
++		    vlan_dev_vlan_proto(vlan) != path->vlans.tag[i].proto ||
++		    vlan_dev_vlan_id(vlan) != (path->vlans.tag[i].tci & VLAN_VID_MASK))
+ 			return false;
+-		tci = path->vlan_id | vlan_dev_get_egress_qos_mask(path->virt_dev, skb->priority);
+-	}
+-	if ((path->flags & BIT(DEV_PATH_PPPOE)) && !path->pppoe_sid)
++		token->vlan_dev[i] = vlan;
++		lower = vlan;
++	}
++	if (path->flags & BIT(DEV_PATH_PPPOE)) {
++		if (!path->pppoe_sid || (path->vlans.count && path->pppoe_lower != lower))
++			return false;
++	} else if (path->vlans.count && lower != underlay) {
+ 		return false;
++	}
+ 	token->underlay = (struct net_device *)underlay;
+ 	token->egress = path->dev;
+ 	token->egress_flags = path->flags;
+-	token->vlan_proto = path->flags & BIT(DEV_PATH_VLAN) ? path->vlan_proto : 0;
+-	token->vlan_tci = tci;
+-	token->pppoe_sid = path->flags & BIT(DEV_PATH_PPPOE) ? path->pppoe_sid : 0;
++	token->vlans = path->vlans;
++	token->pppoe_sid = path->pppoe_sid;
+ 	return true;
+ }
+ 
+-static void hnat_tunnel_outer_l2(struct foe_entry *entry,
++static bool hnat_tunnel_outer_l2(struct foe_entry *entry,
+ 				 const struct hnat_tunnel_token *token)
+ {
+-	/* Native PPE actions insert PPPoE/VLAN; the TOPS firmware ABI remains
+-	 * Ethernet plus IP/tunnel parameters, exactly as in the vendor path.
++	/* PPE inserts the tags and session. The firmware sees the ordinary
++	 * Ethernet/IP tunnel header it already knows how to construct.
+ 	 */
+ 	entry->bfib1.psn = !!(token->egress_flags & BIT(DEV_PATH_PPPOE));
+-	entry->bfib1.vlan_layer = !!(token->egress_flags & BIT(DEV_PATH_VLAN));
+-	entry->bfib1.vpm = entry->bfib1.vlan_layer != 0;
+-	entry->ipv4_hnapt.vlan1 = token->vlan_tci;
+-	entry->ipv4_hnapt.vlan2 = 0;
+ 	entry->ipv4_hnapt.pppoe_id = token->pppoe_sid;
++	return hnat_fill_vlans(entry, &token->vlans);
+ }
+ 
+ static void hnat_tunnel_confirm(struct sk_buff *skb, const struct net_device *out,
+@@ -4393,7 +4573,7 @@
+ 	bool handled, accepted = false;
+ 	int ret;
+ 
+-	if (!hnat_tunnel_outer_path(skb, out, path, &token)) {
++	if (!hnat_tunnel_outer_path(out, path, &token)) {
+ 		hnat_tunnel_event(TNL_OUTER_TOPOLOGY_REJECT);
+ 		hnat_diag_note(skb, HNAT_DIAG_UNSUPPORTED_DEVICE, 0, 1, -1, 0, -1);
+ 		goto reject;
+@@ -4472,7 +4652,8 @@
+ 	entry.ipv4_hnapt.tport_id = 5; /* official NR_TDMA_QDMA_TPORT */
+ 	entry.ipv4_hnapt.iblk2.qid = 14;
+ 	entry.ipv4_hnapt.iblk2.fqos = 1;
+-	hnat_tunnel_outer_l2(&entry, &token);
++	if (!hnat_tunnel_outer_l2(&entry, &token))
++		goto flow_unlock;
+ 	entry.bfib1.state = BIND;
+ 	entry.bfib1.ttl = 1;
+ 	entry.bfib1.time_stamp = foe_timestamp(hnat_priv);
+@@ -4527,6 +4708,25 @@
+ 	return 0;
+ }
+ 
++/* A flooded copy must never pin a wrapped unicast flow to one port.
++ * Netfilter holds RCU across the bridge FDB and egress membership lookup.
++ */
++static bool hnat_bridge_egress(const struct net_device *out, const u8 *dest,
++			       const struct flow_offload_vlan_stack *vlans)
++{
++	struct net_device *bridge = netdev_master_upper_dev_get_rcu((struct net_device *)out);
++	struct flow_offload_hw_path path = {
++		.dev = bridge, .bridge_port = (struct net_device *)out,
++		.vlans = *vlans, .flags = BIT(DEV_PATH_ETHERNET),
++	};
++
++	if (!bridge || !netif_is_bridge_master(bridge) ||
++	    !bridge->netdev_ops->ndo_flow_offload_check)
++		return false;
++	ether_addr_copy(path.eth_dest, dest);
++	return !bridge->netdev_ops->ndo_flow_offload_check(&path);
++}
++
+ static unsigned int mtk_hnat_nf_post_routing(
+ 	struct sk_buff *skb, const struct net_device *out,
+ 	unsigned int (*fn)(struct sk_buff *, const struct net_device *,
+@@ -4534,8 +4734,10 @@
+ 	const char *func)
+ {
+ 	struct foe_entry *entry;
++	struct hnat_frame frame = {};
+ 	struct flow_offload_hw_path hw_path = { .dev = (struct net_device*)out,
+ 						.virt_dev = (struct net_device*)out,
++						.priority = skb->priority,
+ 						.skb_hash = skb_hnat_entry(skb) };
+ 	const struct net_device *arp_dev = out;
+ 	const struct net_device *route_out = out;
+@@ -4607,12 +4809,38 @@
+ 		}
+ 	}
+ #endif
++	if (!hnat_parse_frame(skb, &frame))
++		return hnat_diag_skip(skb, HNAT_DIAG_VLAN_POLICY);
++	if (!fn && skb_hnat_reason(skb) == HIT_UNBIND_RATE_REACH &&
++	    (frame.vlans.count || frame.pppoe_sid || is_vlan_dev(out)) &&
++	    netif_is_bridge_port(out) && is_unicast_ether_addr(eth_hdr(skb)->h_dest) &&
++	    !hnat_bridge_egress(out, eth_hdr(skb)->h_dest, &frame.vlans))
++		return hnat_diag_skip(skb, HNAT_DIAG_VLAN_POLICY);
++	hw_path.vlans = frame.vlans;
+ 	if (out->netdev_ops->ndo_flow_offload_check) {
++		if (fn && !(hw_path.flags & BIT(DEV_PATH_ETHERNET)) &&
++		    (netif_is_bridge_master(out) || is_vlan_dev(out))) {
++			struct dst_entry *dst = skb_dst(skb);
++			struct neighbour *n = dst && dst->dev == out ?
++				dst_neigh_lookup_skb(dst, skb) : NULL;
++
++			if (n) {
++				if (READ_ONCE(n->nud_state) & NUD_VALID) {
++					neigh_ha_snapshot(hw_path.eth_dest, n, out);
++					hw_path.flags |= BIT(DEV_PATH_ETHERNET);
++				}
++				neigh_release(n);
++			}
++		} else if (!fn) {
++			ether_addr_copy(hw_path.eth_dest, eth_hdr(skb)->h_dest);
++			hw_path.flags |= BIT(DEV_PATH_ETHERNET);
++		}
+ 		path_err = out->netdev_ops->ndo_flow_offload_check(&hw_path);
+ 		/* A failed/partial resolution cannot supply a device or hardware
+ 		 * action for publication. Leave this packet on its software path.
+ 		 */
+-		if (path_err || !hw_path.dev || !hw_path.virt_dev) {
++		if (path_err || !hw_path.dev || !hw_path.virt_dev ||
++		    netif_is_bridge_master(hw_path.dev)) {
+ #if defined(CONFIG_MEDIATEK_NETSYS_V3)
+ 			if (tunnel_outer) {
+ 				hnat_tunnel_event(TNL_OUTER_PATH_REJECT);
+@@ -4621,7 +4849,12 @@
+ #endif
+ 			return 0;
+ 		}
+-		out = (IS_GMAC1_MODE) ? hw_path.virt_dev : hw_path.dev;
++		if (hw_path.dsa_dev)
++			out = hw_path.dsa_dev;
++		else if (!IS_GMAC1_MODE || (hw_path.flags & BIT(DEV_PATH_VLAN)))
++			out = hw_path.dev;
++		else
++			out = hw_path.virt_dev;
+ 	}
+ 
+ #if defined(CONFIG_MEDIATEK_NETSYS_V3)
+@@ -4705,7 +4938,7 @@
+ 			if (rx)
+ 				hnat_diag_note(skb, HNAT_DIAG_PARAMETERS, 0, 2, rx_token.index, rx_token.generation, -1);
+ 			spin_lock_bh(&hnat_priv->entry_lock);
+-			skb_to_hnat_info(skb, out, entry, &hw_path);
++			skb_to_hnat_info(skb, out, entry, &hw_path, &frame);
+ 			spin_unlock_bh(&hnat_priv->entry_lock);
+ 			if (rx)
+ 				hnat_tunnel_bind_unlock(&rx_token);
+--- a/drivers/net/ethernet/mediatek/mtk_hnat/hnat_stag.c
++++ b/drivers/net/ethernet/mediatek/mtk_hnat/hnat_stag.c
+@@ -3,7 +3,8 @@
+  * Copyright (c) 2020 MediaTek Inc.
+  * Author: Landen Chao <landen.chao@mediatek.com>
+  */
+-#include <linux/of_device.h>
++#include <linux/dsa/8021q.h>
++#include <linux/if_vlan.h>
+ #include <net/netfilter/nf_flow_table.h>
+ #include "hnat.h"
+ int hnat_dsa_get_port(struct net_device **dev)
+@@ -19,47 +20,55 @@
+ 	return -ENODEV;
+ #endif
+ }
+-int hnat_dsa_fill_stag(const struct net_device *netdev,
+-		       struct foe_entry *entry,
+-		       struct flow_offload_hw_path *hw_path,
+-		       u16 eth_proto,
+-		       int mape)
++
++int hnat_dsa_fill_stag(const struct net_device *dev, struct foe_entry *entry,
++		       const struct sk_buff *skb, bool mape)
+ {
+ #if defined(CONFIG_NET_DSA)
+-	const unsigned int *port_reg;
+-	const struct dsa_port *dp;
+-	struct net_device *ndev;
+-	int port_index;
+-	u16 dsa_tag;
+-	if (hw_path->flags & BIT(DEV_PATH_VLAN))
+-		ndev = hw_path->dev;
+-	else
+-		ndev = (struct net_device *)netdev;
+-	port_reg = of_get_property(ndev->dev.of_node, "reg", NULL);
+-	if (unlikely(!port_reg))
++	const struct dsa_port *dp = dsa_port_from_netdev((struct net_device *)dev);
++	enum dsa_tag_protocol proto;
++	u16 *vlan1, *vlan2, *etype;
++	u16 tag;
++
++	if (IS_ERR(dp) || !dp->cpu_dp || !dp->cpu_dp->tag_ops)
++		return -ENODEV;
++	if (IS_WAN(dev) && mape)
++		return dp->index;
++	if (!hnat_vlan_fields(entry, &vlan1, &vlan2, &etype))
+ 		return -EINVAL;
+-	port_index = be32_to_cpup(port_reg);
+-	/* In the case MAPE LAN --> WAN, binding entry is to CPU.
+-	 * Do not add special tag.
+-	 */
+-	if (IS_WAN(ndev) && mape)
+-		return port_index;
+-	dp = dsa_port_from_netdev(ndev);
+-	if (IS_ERR(dp))
+-		return -ENODEV;
+-	dsa_tag = BIT(port_index);
+-	if (!entry->bfib1.vlan_layer)
+-		entry->bfib1.vlan_layer = 1;
+-	else
+-		/* VLAN existence indicator */
+-		dsa_tag |= BIT(8);
+-	if (IS_IPV4_GRP(entry))
+-		entry->ipv4_hnapt.etype = dsa_tag;
+-	else
+-		entry->ipv6_5t_route.etype = dsa_tag;
+-	entry->bfib1.vpm = 0;
+-	return port_index;
++
++	proto = dp->cpu_dp->tag_ops->proto;
++	if (proto == DSA_TAG_PROTO_MTK) {
++		if (dp->index >= 6)
++			return -EINVAL;
++		tag = BIT(dp->index);
++		if (!entry->bfib1.vlan_layer)
++			entry->bfib1.vlan_layer = 1;
++		else if (*etype == ETH_P_8021Q)
++			tag |= HNAT_STAG_TPID_8021Q;
++		else if (*etype == ETH_P_8021AD)
++			tag |= HNAT_STAG_TPID_8021AD;
++		else
++			return -EINVAL;
++		*etype = tag;
++		entry->bfib1.vpm = 0;
++	} else if (hnat_uses_8021q_tag(dp->cpu_dp)) {
++		int tc = netdev_txq_to_tc(dp->slave, skb_get_queue_mapping(skb));
++
++		if (entry->bfib1.vlan_layer > 1 ||
++		    (entry->bfib1.vlan_layer && *etype != ETH_P_8021Q))
++			return -EOPNOTSUPP;
++		*vlan2 = entry->bfib1.vlan_layer ? *vlan1 : 0;
++		*vlan1 = dsa_tag_8021q_standalone_vid(dp) |
++			 ((tc & 7) << VLAN_PRIO_SHIFT);
++		*etype = ETH_P_8021Q;
++		entry->bfib1.vlan_layer++;
++		entry->bfib1.vpm = 1;
++	} else {
++		return -EOPNOTSUPP;
++	}
++	return dp->index;
+ #else
+-	return -EINVAL;
++	return -EOPNOTSUPP;
+ #endif
+ }
+--- a/drivers/net/ppp/pppoe.c
++++ b/drivers/net/ppp/pppoe.c
+@@ -1021,7 +1021,8 @@
+ 		return -ENODEV;
+ 
+ 	path->dev = po->pppoe_dev;
+-	path->flags |= BIT(DEV_PATH_PPPOE);
++	path->pppoe_lower = path->dev;
++	path->flags |= BIT(DEV_PATH_PPPOE) | BIT(DEV_PATH_ETHERNET);
+ 	memcpy(path->eth_src, po->pppoe_dev->dev_addr, ETH_ALEN);
+ 	memcpy(path->eth_dest, po->pppoe_pa.remote, ETH_ALEN);
+ 	path->pppoe_sid = be16_to_cpu(po->num);
+--- a/include/net/netfilter/nf_flow_table.h
++++ b/include/net/netfilter/nf_flow_table.h
+@@ -201,6 +201,14 @@
+ 	__FLOW_OFFLOAD_MAX,
+ };
+ 
++struct flow_offload_vlan_stack {
++	struct {
++		__be16 proto;
++		u16 tci;
++	} tag[2];	/* wire order, outermost first */
++	u8 count;
++};
++
+ struct flow_offload_hw_path {
+ 	struct net_device *dev;
+ 	struct net_device *virt_dev;
+@@ -209,8 +217,12 @@
+ 
+ 	u8 eth_src[ETH_ALEN];
+ 	u8 eth_dest[ETH_ALEN];
+-	u16 vlan_proto;
+-	u16 vlan_id;
++	struct flow_offload_vlan_stack vlans;
++	struct net_device *dsa_dev;
++	struct net_device *bridge_port;	/* optional FDB egress to validate */
++	struct net_device *pppoe_lower;	/* device of the resolved session */
++	struct net_device *vlan_dev[2];	/* device tags only */
++	u32 priority;
+ 	u16 pppoe_sid;
+ 	u16 dsa_port;
+ 	u32 skb_hash;
+--- a/net/8021q/vlan_dev.c
++++ b/net/8021q/vlan_dev.c
+@@ -791,12 +791,28 @@
+ 	struct net_device *dev = path->dev;
+ 	struct vlan_dev_priv *vlan = vlan_dev_priv(dev);
+ 
+-	if (path->flags & BIT(DEV_PATH_VLAN))
+-		return -EEXIST;
+-
++	/* With reordering disabled a matching in-band header may already
++	 * be the device tag. Let vlan_dev_hard_start_xmit() decide. */
++	if (!(vlan->flags & VLAN_FLAG_REORDER_HDR) && path->vlans.count &&
++	    vlan->vlan_proto == path->vlans.tag[0].proto)
++		return -EOPNOTSUPP;
++	if (path->vlans.count >= ARRAY_SIZE(path->vlans.tag) ||
++	    (path->vlans.count && path->vlans.tag[0].proto != htons(ETH_P_8021Q)))
++		return -EOPNOTSUPP;
++
++	/* A lower VLAN device adds the next outer tag. Metadata/in-band tags
++	 * already in the path stay behind the device tags.
++	 */
++	if (path->vlans.count) {
++		path->vlans.tag[1] = path->vlans.tag[0];
++		path->vlan_dev[1] = path->vlan_dev[0];
++	}
++	path->vlan_dev[0] = dev;
++	path->vlans.tag[0].proto = vlan->vlan_proto;
++	path->vlans.tag[0].tci = vlan->vlan_id |
++				vlan_dev_get_egress_qos_mask(dev, path->priority);
++	path->vlans.count++;
+ 	path->flags |= BIT(DEV_PATH_VLAN);
+-	path->vlan_proto = vlan->vlan_proto;
+-	path->vlan_id = vlan->vlan_id;
+ 	path->virt_dev = dev;
+ 	path->dev = vlan->real_dev;
+ 
+--- a/net/bridge/br_device.c
++++ b/net/bridge/br_device.c
+@@ -457,18 +457,43 @@
+ #if IS_ENABLED(CONFIG_NF_FLOW_TABLE)
+ static int br_flow_offload_check(struct flow_offload_hw_path *path)
+ {
+-	struct net_device *dev = path->dev;
+-	struct net_bridge *br = netdev_priv(dev);
+-	struct net_bridge_fdb_entry *dst;
++	struct net_bridge *br = netdev_priv(path->dev);
++	struct net_bridge_fdb_entry *f;
++	struct net_bridge_port *dst;
++	bool filtering = br_vlan_enabled(path->dev);
++	u16 proto;
++	u16 vid = 0;
+ 
+ 	if (!(path->flags & BIT(DEV_PATH_ETHERNET)))
+ 		return -EINVAL;
+-
+-	dst = br_fdb_find_rcu(br, path->eth_dest, path->vlan_id);
+-	if (!dst || !dst->dst)
++	if (filtering) {
++		/* Untagged/PVID translation is left to the bridge. */
++		if (!path->vlans.count || br_vlan_get_proto(path->dev, &proto) ||
++		    path->vlans.tag[0].proto != htons(proto))
++			return -EOPNOTSUPP;
++		vid = path->vlans.tag[0].tci & VLAN_VID_MASK;
++		if (!vid)
++			return -EOPNOTSUPP;
++	}
++
++	f = br_fdb_find_rcu(br, path->eth_dest, vid);
++	if (!f || test_bit(BR_FDB_LOCAL, &f->flags))
+ 		return -ENOENT;
+-
+-	path->dev = dst->dst->dev;
++	dst = READ_ONCE(f->dst);
++	if (!dst || READ_ONCE(dst->state) != BR_STATE_FORWARDING)
++		return -ENOENT;
++	if (filtering) {
++		struct bridge_vlan_info info;
++
++		if (br_vlan_get_info_rcu(dst->dev, vid, &info) ||
++		    (info.flags & BRIDGE_VLAN_INFO_UNTAGGED))
++			return -EOPNOTSUPP;
++	}
++
++	if (path->bridge_port)
++		return path->bridge_port == dst->dev ? 0 : -ENOENT;
++
++	path->dev = dst->dev;
+ 	if (path->dev->netdev_ops->ndo_flow_offload_check)
+ 		return path->dev->netdev_ops->ndo_flow_offload_check(path);
+ 
+--- a/net/dsa/slave.c
++++ b/net/dsa/slave.c
+@@ -2420,6 +2420,7 @@
+ 		return -EINVAL;
+ 
+ 	dp = dsa_slave_to_port(dev);
++	path->dsa_dev = dev;
+ 	path->dsa_port = dp->index;
+ 	path->dev = dsa_slave_to_master(dev);
+ 	path->flags|= BIT(DEV_PATH_DSA);

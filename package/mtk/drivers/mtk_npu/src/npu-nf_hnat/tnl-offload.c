@@ -5,6 +5,7 @@
  * Author: Ren-Ting Wang <ren-ting.wang@mediatek.com>
  */
 
+#include <linux/if_vlan.h>
 #include <linux/err.h>
 #include <linux/module.h>
 #include <linux/if_arp.h>
@@ -299,14 +300,20 @@ static bool mtk_npu_egress_matches(const struct npu_tnl_info *info,
 	return token && info->underlay == token->underlay &&
 	       info->egress == token->egress &&
 	       info->egress_flags == token->egress_flags &&
-	       info->vlan_proto == token->vlan_proto &&
-	       info->vlan_tci == token->vlan_tci &&
+	       info->vlans.count == token->vlans.count &&
+	       token->vlans.count <= ARRAY_SIZE(token->vlans.tag) &&
+	       !memcmp(info->vlans.tag, token->vlans.tag,
+		       token->vlans.count * sizeof(token->vlans.tag[0])) &&
+	       info->vlan_dev[0] == token->vlan_dev[0] &&
+	       info->vlan_dev[1] == token->vlan_dev[1] &&
 	       info->pppoe_sid == token->pppoe_sid;
 }
 
 static void mtk_npu_egress_replace(struct npu_tnl_info *info,
 				   const struct hnat_tunnel_token *token)
 {
+	unsigned int i;
+
 	/* Caller owns the tunnel lock; no borrowed session/socket escapes. */
 	dev_hold(token->underlay);
 	dev_hold(token->egress);
@@ -317,8 +324,14 @@ static void mtk_npu_egress_replace(struct npu_tnl_info *info,
 	info->underlay = token->underlay;
 	info->egress = token->egress;
 	info->egress_flags = token->egress_flags;
-	info->vlan_proto = token->vlan_proto;
-	info->vlan_tci = token->vlan_tci;
+	for (i = 0; i < ARRAY_SIZE(info->vlan_dev); i++) {
+		if (token->vlan_dev[i])
+			dev_hold(token->vlan_dev[i]);
+		if (info->vlan_dev[i])
+			dev_put(info->vlan_dev[i]);
+		info->vlan_dev[i] = token->vlan_dev[i];
+	}
+	info->vlans = token->vlans;
 	info->pppoe_sid = token->pppoe_sid;
 }
 
@@ -431,7 +444,7 @@ static bool mtk_npu_tnl_decap_offloadable(struct sk_buff *skb)
 	u32 i;
 
 	/* Ignore ordinary traffic before protocol checks and shared counters. */
-	if (!mtk_npu_tunnel_candidate(skb))
+	if (eth_type_vlan(skb->protocol) || !mtk_npu_tunnel_candidate(skb))
 		return false;
 
 	if (!mtk_npu_is_ready() || dev_net(skb->dev) != &init_net)
@@ -461,7 +474,11 @@ static bool mtk_npu_tnl_decap_offloadable(struct sk_buff *skb)
 	hw_path.virt_dev = skb->dev;
 
 	if (skb->dev->netdev_ops->ndo_flow_offload_check) {
-		skb->dev->netdev_ops->ndo_flow_offload_check(&hw_path);
+		int err = skb->dev->netdev_ops->ndo_flow_offload_check(&hw_path);
+
+		if (err && (is_vlan_dev(skb->dev) ||
+			    (hw_path.flags & (BIT(DEV_PATH_VLAN) | BIT(DEV_PATH_PPPOE)))))
+			return false;
 		if (hw_path.flags & BIT(DEV_PATH_PPPOE))
 			skb_hnat_set_is_pppoe(skb, 1);
 	}
@@ -790,6 +807,8 @@ static bool mtk_npu_bind_lock(struct net_device *dev, struct hnat_tunnel_token *
 	    (dev->type == ARPHRD_PPP && !ppp_netdev_tunnel_offload_allowed(dev)) ||
 	    !mtk_npu_egress_matches(info, token) ||
 	    !netif_running(token->underlay) || !netif_running(token->egress) ||
+	    (token->vlan_dev[0] && !netif_running(token->vlan_dev[0])) ||
+	    (token->vlan_dev[1] && !netif_running(token->vlan_dev[1])) ||
 	    info->generation != token->generation ||
 	    info->allocation_cookie != token->allocation ||
 	    info->synced_generation != info->generation ||
