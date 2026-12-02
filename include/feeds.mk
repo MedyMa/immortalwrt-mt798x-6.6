@@ -31,13 +31,23 @@ $(strip $(if $(CONFIG_PER_FEED_REPO), \
   $(PACKAGE_DIR)))
 endef
 
+# Public releases publish the shared userspace feed, while R4 kmods use a private ABI.
+opkg_target_feeds := y
+opkg_arch_feeds := $(CONFIG_PER_FEED_REPO)
+ifeq ($(BOARD)/$(SUBTARGET),mediatek/filogic_hwifi_a73)
+  ifneq ($(filter https://downloads.immortalwrt.org/% http://downloads.immortalwrt.org/%,$(VERSION_REPO)),)
+    opkg_target_feeds :=
+    opkg_arch_feeds := y
+  endif
+endif
+
 # 1: destination file
 define FeedSourcesAppendOPKG
 ( \
-  echo 'src/gz %d_core %U/targets/%S/packages'; \
-  $(strip $(if $(CONFIG_PER_FEED_REPO), \
+  $(if $(opkg_target_feeds),echo 'src/gz %d_core %U/targets/%S/packages',:); \
+  $(strip $(if $(opkg_arch_feeds), \
 	echo 'src/gz %d_base %U/packages/%A/base'; \
-	$(if $(CONFIG_BUILDBOT), \
+	$(if $(and $(opkg_target_feeds),$(CONFIG_BUILDBOT)), \
 		echo 'src/gz %d_kmods %U/targets/%S/kmods/$(LINUX_VERSION)-$(LINUX_RELEASE)-$(LINUX_VERMAGIC)';) \
 	$(foreach feed,$(FEEDS_AVAILABLE), \
 		$(if $(CONFIG_FEED_$(feed)), \

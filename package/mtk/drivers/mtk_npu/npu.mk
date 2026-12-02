@@ -55,7 +55,7 @@ define KernelPackage/npu
   DEFAULT:=n
   DEPENDS:= \
 	@TARGET_mediatek \
-	@(TARGET_mediatek_filogic||TARGET_mediatek_filogic_a73||TARGET_mediatek_mt7988) \
+	@(TARGET_mediatek_filogic||TARGET_mediatek_filogic_a73||TARGET_mediatek_filogic_hwifi_a73||TARGET_mediatek_mt7988) \
 	+kmod-pce \
 	+kmod-ppp \
 	+MTK_NPU_FLOW:kmod-nf-flow \

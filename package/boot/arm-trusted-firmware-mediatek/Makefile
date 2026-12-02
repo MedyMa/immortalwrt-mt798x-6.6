@@ -481,7 +481,7 @@ define Trusted-Firmware-A/mt7988-ram-comb
   DRAM_USE_COMB:=1
   RAM_BOOT_UART_DL:=1
   HIDDEN:=
-  DEFAULT:=TARGET_mediatek_filogic_a73
+  DEFAULT:=y if TARGET_mediatek_filogic_a73 || TARGET_mediatek_filogic_hwifi_a73
 endef
 
 define Trusted-Firmware-A/mt7988-ram-ddr3

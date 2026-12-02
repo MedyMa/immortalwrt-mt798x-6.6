@@ -43,7 +43,7 @@ define KernelPackage/pce
   FILES+=$(PKG_BUILD_DIR)/pce.ko
   KCONFIG:=
   DEPENDS:= \
-	@(TARGET_mediatek_filogic||TARGET_mediatek_filogic_a73||TARGET_mediatek_mt7988)
+	@(TARGET_mediatek_filogic||TARGET_mediatek_filogic_a73||TARGET_mediatek_filogic_hwifi_a73||TARGET_mediatek_mt7988)
 endef
 
 define KernelPackage/pce/description

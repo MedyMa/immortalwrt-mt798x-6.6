@@ -46,6 +46,9 @@ define Trusted-Firmware-A/Init
 endef
 
 TARGET_DEP = TARGET_$(BUILD_TARGET)$(if $(BUILD_SUBTARGET),_$(BUILD_SUBTARGET))
+# Bootloader metadata is scanned before a target is selected.
+TARGET_DEPS = $(TARGET_DEP) $(if $(filter mediatek/filogic_a73,$(BUILD_TARGET)/$(BUILD_SUBTARGET)),TARGET_mediatek_filogic_hwifi_a73)
+TARGET_DEP_EXPR = $(if $(word 2,$(TARGET_DEPS)),($(subst $(space),||,$(strip $(TARGET_DEPS)))),$(TARGET_DEP))
 
 define Build/Trusted-Firmware-A/Target
   $(eval $(call Trusted-Firmware-A/Init,$(1)))
@@ -60,11 +63,12 @@ define Build/Trusted-Firmware-A/Target
     DEPENDS:=@!IN_SDK $(DEPENDS)
     HIDDEN:=$(HIDDEN)
     ifneq ($(BUILD_TARGET),)
-      DEPENDS += @$(TARGET_DEP)
+      DEPENDS += @$(TARGET_DEP_EXPR)
       ifneq ($(BUILD_DEVICES),)
-        DEFAULT := y if ($(TARGET_DEP)_Default \
-		$(patsubst %,|| $(TARGET_DEP)_DEVICE_%,$(BUILD_DEVICES)) \
-		$(patsubst %,|| $(patsubst TARGET_%,TARGET_DEVICE_%,$(TARGET_DEP))_DEVICE_%,$(BUILD_DEVICES)))
+        DEFAULT := y if ($(subst $(space), || ,$(patsubst %,%_Default,$(strip $(TARGET_DEPS)))) \
+		$(foreach dep,$(TARGET_DEPS), \
+			$(patsubst %,|| $(dep)_DEVICE_%,$(BUILD_DEVICES)) \
+			$(patsubst %,|| $(patsubst TARGET_%,TARGET_DEVICE_%,$(dep))_DEVICE_%,$(BUILD_DEVICES))))
       endif
     endif
     $(if $(DEFAULT),DEFAULT:=$(DEFAULT))

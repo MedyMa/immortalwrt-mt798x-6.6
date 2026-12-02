@@ -7,7 +7,7 @@ include $(TOPDIR)/rules.mk
 include $(INCLUDE_DIR)/kernel.mk
 
 PKG_NAME:=mt_hwifi
-PKG_RELEASE:=8
+PKG_RELEASE:=9
 WIFI_DRIVER_NAME:=mt_hwifi
 P4REV:=
 PKG_VERSION:=TEST
@@ -166,6 +166,7 @@ define KernelPackage/mt7990/config
 
 	config MTK_HWIFI_MT7990_OPTION_TYPE
 		int "HWIFI MT7990 Option Type"
+		default 2 if TARGET_mediatek_filogic_hwifi_a73
 		default 1
 		depends on PACKAGE_kmod-mt_hwifi
 

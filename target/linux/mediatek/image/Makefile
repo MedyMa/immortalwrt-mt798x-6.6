@@ -13,6 +13,7 @@ loadaddr-$(CONFIG_TARGET_mediatek_mt7623) := 0x80008000
 loadaddr-$(CONFIG_TARGET_mediatek_mt7629) := 0x40008000
 loadaddr-$(CONFIG_TARGET_mediatek_filogic) := 0x48000000
 loadaddr-$(CONFIG_TARGET_mediatek_filogic_a73) := 0x48000000
+loadaddr-$(CONFIG_TARGET_mediatek_filogic_hwifi_a73) := 0x48000000
 
 # default all platform image(fit) build
 define Device/Default
