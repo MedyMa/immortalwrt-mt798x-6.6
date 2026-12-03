@@ -1,0 +1,53 @@
+Subject: [PATCH] nvme-pci: avoid waiting for slot recovery during shutdown
+
+The PCI error callbacks and device shutdown take the same device lock.
+Remember the interval between a frozen-channel disable and slot reset.
+During final shutdown retire this already disabled controller and prevent
+a late slot reset from reenabling it. Keep orderly shutdown for live I/O.
+
+--- a/drivers/nvme/host/pci.c
++++ b/drivers/nvme/host/pci.c
+@@ -133,6 +133,7 @@
+ 	void __iomem *bar;
+ 	unsigned long bar_mapped_size;
+ 	struct mutex shutdown_lock;
++	bool awaiting_slot_reset;
+ 	bool subsystem;
+ 	u64 cmb_size;
+ 	bool cmb_use_sqes;
+@@ -3253,6 +3254,16 @@
+ {
+ 	struct nvme_dev *dev = pci_get_drvdata(pdev);
+ 
++	/*
++	 * error_detected() already disabled a frozen controller.  Waiting for
++	 * slot_reset() here would wait for our own PCI device lock.
++	 */
++	if (dev->awaiting_slot_reset) {
++		nvme_change_ctrl_state(&dev->ctrl, NVME_CTRL_DELETING);
++		nvme_dev_disable(dev, true);
++		return;
++	}
++
+ 	nvme_disable_prepare_reset(dev, true);
+ }
+ 
+@@ -3436,6 +3447,7 @@
+ 			return PCI_ERS_RESULT_DISCONNECT;
+ 		}
+ 		nvme_dev_disable(dev, false);
++		dev->awaiting_slot_reset = true;
+ 		return PCI_ERS_RESULT_NEED_RESET;
+ 	case pci_channel_io_perm_failure:
+ 		dev_warn(dev->ctrl.device,
+@@ -3448,6 +3460,10 @@
+ static pci_ers_result_t nvme_slot_reset(struct pci_dev *pdev)
+ {
+ 	struct nvme_dev *dev = pci_get_drvdata(pdev);
++
++	dev->awaiting_slot_reset = false;
++	if (nvme_state_terminal(&dev->ctrl))
++		return PCI_ERS_RESULT_DISCONNECT;
+ 
+ 	dev_info(dev->ctrl.device, "restart after slot reset\n");
+ 	pci_restore_state(pdev);
