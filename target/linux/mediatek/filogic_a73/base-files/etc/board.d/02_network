@@ -139,7 +139,11 @@ mediatek_setup_interfaces()
 		;;
 	bananapi,bpi-r4|\
 	bananapi,bpi-r4-poe)
-		ucidef_set_interfaces_lan_wan "lan1 lan2 lan3 eth1 eth2" "wan"
+		if [ -f /lib/upgrade/bpi-r4-sd-recovery ]; then
+			ucidef_set_interfaces_lan_wan "lan1 lan2 lan3" "eth2"
+		else
+			ucidef_set_interfaces_lan_wan "lan1 lan2 lan3 eth1 eth2" "wan"
+		fi
 		;;
 	smartrg,sdg-8733a)
 		ucidef_set_interfaces_lan_wan lan wan

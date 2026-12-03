@@ -27,6 +27,7 @@ else
 		$(PACKAGE_DIR_ALL)/libc_*_$(ARCH_PACKAGES).ipk $(PACKAGE_DIR_ALL)/kernel_*_$(ARCH_PACKAGES).ipk \
 		$(r4_recovery_packages)
 endif
+	touch "$(r4_recovery_root)/lib/upgrade/bpi-r4-sd-recovery"
 	$(call prepare_rootfs,$(r4_recovery_root))
 	$(INSTALL_BIN) $(GENERIC_PLATFORM_DIR)/other-files/init "$(r4_recovery_root)/init"
 	$(if $(SOURCE_DATE_EPOCH),touch -hcd "@$(SOURCE_DATE_EPOCH)" "$(r4_recovery_root)/init")
