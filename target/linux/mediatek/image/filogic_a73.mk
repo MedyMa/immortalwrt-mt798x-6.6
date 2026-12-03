@@ -69,11 +69,17 @@ define Device/arcadyan_mozart
 endef
 TARGET_DEVICES += arcadyan_mozart
 
+define Build/check-r4-recovery-size
+	@test "$$(stat -c %s "$@")" -le $$((44 * 1024 * 1024)) || { \
+		echo "BPI-R4 SD recovery FIT exceeds its 32 MiB GPT partition" >&2; exit 1; \
+	}
+endef
+
 define Device/bananapi_bpi-r4
   DEVICE_MODEL := BPi-R4
   DEVICE_DTS := mt7988a-bananapi-bpi-r4
   DEVICE_DTS_CONFIG := config-mt7988a-bananapi-bpi-r4
-  $(call Device/bananapi_bpi-r4-common)
+  $(call Device/bananapi_bpi-r4-common,$(CONFIG_TARGET_ROOTFS_INITRAMFS))
 endef
 TARGET_DEVICES += bananapi_bpi-r4
 
@@ -99,6 +105,9 @@ define Device/bananapi_bpi-r4-common
   ARTIFACT/sdcard.img.gz	:= mt798x-gpt sdmmc |\
 				   pad-to 17k | mt7988-bl2 sdmmc-comb |\
 				   pad-to 6656k | mt7988-bl31-uboot $$(DEVICE_NAME)-sdmmc |\
+				$(if $(1),\
+				   pad-to 12M | append-image-stage initramfs-recovery.itb | check-r4-recovery-size |\
+				) \
 				   pad-to 44M | mt7988-bl2 spim-nand-ubi-comb |\
 				   pad-to 45M | mt7988-bl31-uboot $$(DEVICE_NAME)-snand |\
 				   pad-to 51M | mt7988-bl2 emmc-comb |\

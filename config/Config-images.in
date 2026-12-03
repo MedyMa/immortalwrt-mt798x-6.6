@@ -71,6 +71,14 @@ menu "Target Images"
 			  This is useful for generating images with a dedicated
 			  ramdisk e.g. in U-Boot's uImage and uImage.FIT formats.
 
+		config TARGET_BPI_R4_SD_RECOVERY
+			bool "Minimal Banana Pi R4 SD recovery system"
+			depends on TARGET_mediatek_filogic_a73_DEVICE_bananapi_bpi-r4
+			depends on TARGET_ROOTFS_INITRAMFS_SEPARATE && EXTERNAL_CPIO = ""
+			help
+			  Use local base packages and the SD upgrade utilities for the
+			  recovery ramdisk. The production root filesystem is built separately.
+
 	comment "Root filesystem archives"
 
 	config TARGET_ROOTFS_CPIOGZ

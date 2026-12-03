@@ -17,4 +17,8 @@ DEFAULT_PACKAGES += \
 	kmod-ipt-nat6 kmod-ipt-nat \
 	kmod-ipt-physdev kmod-nf-ipvs kmod-veth kmod-wireguard 
 
+ifeq ($(TARGET_BUILD):$(CONFIG_TARGET_BPI_R4_SD_RECOVERY),1:y)
+  include $(PLATFORM_DIR)/image/bpi-r4-sd-recovery.mk
+endif
+
 $(eval $(call BuildTarget))
