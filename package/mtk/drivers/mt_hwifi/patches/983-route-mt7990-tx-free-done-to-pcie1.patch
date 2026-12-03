@@ -1,0 +1,43 @@
+Subject: [PATCH] hwifi: allow opting into PCIe1 MAC TX free IRQ routing on BE14
+
+RX ring 7 already has a native slave descriptor on the BPI-R4 BE14.
+Leave the existing selector writes intact unless pcie1_txfree_irq is set
+at module load. Only redirect ring 7 on the Jaguar dual-PCIe 6/2+5
+layout when TX free notifications come from the MAC. The WA path and
+the separate AN7581 mapping retain their original selectors.
+
+Link: https://github.com/padavanonly/immortalwrt-mt798x-6.6/pull/446
+
+--- a/wlan_hwifi/chips/mt7990/mt7990.c
++++ b/wlan_hwifi/chips/mt7990/mt7990.c
+@@ -62,6 +62,11 @@
+ module_param(rro_enable, bool, 0644);
+ MODULE_PARM_DESC(rro_enable, "RRO Enable");
+ 
++static bool pcie1_txfree_irq;
++module_param(pcie1_txfree_irq, bool, 0444);
++MODULE_PARM_DESC(pcie1_txfree_irq,
++		 "Route the MAC TX free ring IRQ to PCIe1 on BPI-R4 BE14 (default: off)");
++
+ #define MT7990_CHIP_ID 0x7990
+ 
+ /**
+@@ -191,10 +196,16 @@
+ 
+ 	/* Redirect interrupt to PCIE1 */
+ 	if (test_bit(HWIFI_FLAG_MULTI_BUS, &hw_dev->flags)) {
++		u32 rx_mask = WF_WFDMA_HOST_DMA0_HOST_RX_INT_PCIE_SEL_ADDR_RX_RING_3_MASK;
++
++		if (pcie1_txfree_irq && hw_dev->chip_opt == 2 &&
++		    hw_dev->txfreedone_path == TXFREEDONE_FROM_MAC &&
++		    of_machine_is_compatible("bananapi,bpi-r4"))
++			rx_mask |= WF_WFDMA_HOST_DMA0_HOST_RX_INT_PCIE_SEL_ADDR_RX_RING_7_MASK;
++
+ 		bus_set(trans, WF_WFDMA_HOST_DMA0_HOST_TX_INT_PCIE_SEL_ADDR,
+ 			WF_WFDMA_HOST_DMA0_HOST_TX_INT_PCIE_SEL_ADDR_TX_RING_21_MASK);
+-		bus_set(trans, WF_WFDMA_HOST_DMA0_HOST_RX_INT_PCIE_SEL_ADDR,
+-			WF_WFDMA_HOST_DMA0_HOST_RX_INT_PCIE_SEL_ADDR_RX_RING_3_MASK);
++		bus_set(trans, WF_WFDMA_HOST_DMA0_HOST_RX_INT_PCIE_SEL_ADDR, rx_mask);
+ 	}
+ 	if (chip_drv->chip_opt == MT7990_CHIP_OPT_AN7581) {
+ 		bus_set(trans, WF_WFDMA_HOST_DMA0_HOST_TX_INT_PCIE_SEL_ADDR,
