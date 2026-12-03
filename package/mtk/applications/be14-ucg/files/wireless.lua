@@ -4,6 +4,7 @@ local json, uci, ubus = require("cjson"), require("uci"), require("ubus")
 local l1, defs = require("l1dat_parser"), require("mtwifi_defs")
 local fs = require("nixio.fs")
 local discover_models = dofile("/usr/lib/be14-ucg/client_models.lua")
+local multi_user = dofile("/usr/lib/be14-ucg/multi_user.lua")
 local fields = {"ssid", "encryption", "key", "ieee80211w", "hidden", "isolate"}
 local bus = assert(ubus.connect())
 local req = json.decode(io.read("*a"))
@@ -67,10 +68,9 @@ local function group_reserved()
     return not ok or type(state) ~= "table" or type(state.groups) ~= "table" or next(state.groups) ~= nil
 end
 
-local function profile_group(dev, iface)
+local function profile_group(dev, iface, profile)
     local slot = iface and tonumber(iface:match("^" .. dev.ext_ifname .. "(%d+)$"))
     if not slot then return end
-    local profile = fs.readfile(dev.profile_path)
     local tokens = profile and ("\n" .. profile):match("\nMldGroup=([^\r\n]+)")
     return l1.token_get(tokens, slot + 1)
 end
@@ -242,6 +242,14 @@ local function snapshot()
                     live[v.section] = v
                 end
             end
+            local dat, mu_profile
+            local function radio_profile()
+                if dat == nil then dat = fs.readfile(dev.profile_path) or false end
+                return dat or nil
+            end
+            if req.op == "overview" and req.radio_details and next(live) then
+                mu_profile = multi_user.profile(radio_profile(), row.applied_htmode)
+            end
             local options, new, managed = {}, nil, {}
             if automatic or req.op == "overview" then
                 local spare
@@ -305,7 +313,7 @@ local function snapshot()
                         local applied_group = vif and vif.config and vif.config.mldgroup
                         if applied_group ~= nil then applied.mldgroup = tostring(applied_group) end
                         if c.be14_ucg_managed == "1" and iface then
-                            bindings[code].profile_group = profile_group(dev, iface)
+                            bindings[code].profile_group = profile_group(dev, iface, radio_profile())
                         end
                         local master = iface and fs.readlink("/sys/class/net/" .. iface .. "/master")
                         bindings[code].master = master and master:match("([^/]+)$")
@@ -318,6 +326,10 @@ local function snapshot()
                     local ap = {section=section, name=iface, radio=code, radio_name=row.name,
                         essid=observed, bssid=info.bssid:lower(), channel=info.channel,
                         tx_power=info.txpower or row.tx_power, up=true}
+                    if mu_profile then
+                        local index = tonumber(iface:match("^" .. dev.ext_ifname .. "(%d+)$"))
+                        if index then ap.multi_user = mu_profile(index + 1, observed) end
+                    end
                     local stations = req.stations ~= false and call("iwinfo", "assoclist", {device=iface}).results
                     if type(stations) == "table" then
                         if #stations > 0 and not hosts then hosts = identities() end
@@ -384,9 +396,12 @@ elseif req.op == "stage_direct" then
     -- Keep the new passphrase on stdin and on the local bus, out of process arguments.
     for _, ap in ipairs(req.aps) do
         assert(not cursor:get("wireless", ap.section), "direct AP section already exists")
+        local values = multi_user.new_ap(cursor, ap.device)
+        values.network, values.ssid = req.network, req.ssid
+        values.encryption, values.ieee80211w, values.key = "sae", "2", req.key
+        values.mldgroup, values.be14_direct = "0", req.id
         local added = assert(bus:call("uci", "add", {ubus_rpc_session=req.session, config="wireless",
-            type="wifi-iface", name=ap.section, values={mode="ap", device=ap.device, network=req.network,
-                ssid=req.ssid, encryption="sae", ieee80211w="2", key=req.key, mldgroup="0", be14_direct=req.id}}))
+            type="wifi-iface", name=ap.section, values=values}))
         assert(added.section == ap.section, "could not stage direct AP")
     end
     print("{}")
@@ -478,8 +493,9 @@ elseif req.op == "replace" or req.op == "release_stale_mlo" then
         else
             if automatic and c.create then
                 assert(cursor:set("wireless", c.section, "wifi-iface"))
-                assert(cursor:set("wireless", c.section, "mode", "ap"))
-                assert(cursor:set("wireless", c.section, "device", c.device))
+                for k, value in pairs(multi_user.new_ap(cursor, c.device)) do
+                    assert(cursor:set("wireless", c.section, k, value))
+                end
                 if not req.group_fields then assert(cursor:set("wireless", c.section, "mldgroup", "0")) end
             end
             for k in pairs(allowed) do

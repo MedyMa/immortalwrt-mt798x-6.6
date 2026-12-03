@@ -187,6 +187,37 @@ def map_utilization(sock, ap):
         return round(100 * data[6] / 255)
 
 
+def station_sightings(vaps):
+    return Counter((vap["radio"], sta["mac"]) for vap in vaps for sta in vap.get("sta_table", []))
+
+
+def associated_tx_retries(vaps):
+    """Sum the current associations only when every station has a valid driver sample."""
+    sightings = station_sightings(vaps)
+    totals = {}
+    if not sightings:
+        return totals
+    try:
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
+            for vap in vaps:
+                stations = vap.get("sta_table")
+                if not stations:
+                    continue
+                total = 0
+                for sta in stations:
+                    if sightings[vap["radio"], sta["mac"]] != 1:
+                        break
+                    count = station_counters(sock, vap["name"], sta["mac"]).get("tx_retries")
+                    if count is None:
+                        break
+                    total += count
+                else:
+                    totals[vap["name"]] = total
+    except OSError:
+        pass
+    return totals
+
+
 def add_radio_measurements(report, snapshot, surveys):
     rows = snapshot["radios"]
     countries = {row.get("country") for row in rows.values() if row.get("up")}
@@ -224,7 +255,7 @@ def add_radio_measurements(report, snapshot, surveys):
                     vap["freq"] = row["frequency"]
         # The WEXT station lookup is keyed by MAC within an adapter. During a
         # roam two BSSes can list the client in the same snapshot.
-        sightings = Counter((v["radio"], s["mac"]) for v in report["vap_table"] for s in v.get("sta_table", []))
+        sightings = station_sightings(report["vap_table"])
         for vap in report["vap_table"]:
             if sock is not None:
                 for key, value in bss_counters(sock, vap["name"]).items():

@@ -88,6 +88,21 @@ Survey data from ra0
             data.append(0)
             self.assertEqual(radio_stats.station_counters(None, "ra1", mac), {})
 
+    def test_retry_total_requires_all_current_stations_and_unique_sightings(self):
+        sta = [{"mac": mac} for mac in ("02:00:00:00:00:01", "02:00:00:00:00:02")]
+        aps = [dict(name="ra1", radio="ng", sta_table=sta), dict(name="ra0", radio="ng", sta_table=[])]
+        with patch.object(radio_stats, "station_counters", side_effect=[{"tx_retries": 0}, {"tx_retries": 3}]):
+            self.assertEqual(radio_stats.associated_tx_retries(aps), {"ra1": 3})
+        with patch.object(radio_stats, "station_counters", side_effect=[{"tx_retries": 3}, {}]):
+            self.assertEqual(radio_stats.associated_tx_retries(aps), {})
+        aps[0]["sta_table"] = [sta[0]]
+        with patch.object(radio_stats, "station_counters", return_value={"tx_retries": 0}):
+            self.assertEqual(radio_stats.associated_tx_retries(aps), {"ra1": 0})
+        aps[1]["sta_table"] = [sta[0]]
+        with patch.object(radio_stats, "station_counters") as sample:
+            self.assertEqual(radio_stats.associated_tx_retries(aps), {})
+            sample.assert_not_called()
+
     def test_wext_only_and_roaming_do_not_fabricate_split_airtime_or_retries(self):
         band = dict(radio="ng", ifname="ra0", frequency=2412, channel=1, up=True, country="US")
         aps = [dict(radio="ng", name=name, bssid="02:00:00:00:00:01", channel=1,

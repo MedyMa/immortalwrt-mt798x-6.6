@@ -2,7 +2,7 @@ include $(TOPDIR)/rules.mk
 
 PKG_NAME:=be14-ucg
 PKG_VERSION:=1.0
-PKG_RELEASE:=24
+PKG_RELEASE:=25
 PKG_LICENSE:=GPL-2.0-or-later
 
 include $(INCLUDE_DIR)/package.mk
@@ -26,7 +26,7 @@ define Package/be14-ucg/install
 	$(INSTALL_DIR) $(1)/usr/lib/be14-ucg $(1)/etc/config $(1)/etc/init.d $(1)/usr/bin $(1)/lib/upgrade/keep.d
 	$(INSTALL_DATA) ./files/*.py $(1)/usr/lib/be14-ucg/
 	chmod 0755 $(1)/usr/lib/be14-ucg/wired_host.py
-	$(INSTALL_DATA) ./files/client_models.lua $(1)/usr/lib/be14-ucg/
+	$(INSTALL_DATA) ./files/client_models.lua ./files/multi_user.lua $(1)/usr/lib/be14-ucg/
 	$(INSTALL_BIN) ./files/wireless.lua $(1)/usr/lib/be14-ucg/
 	$(INSTALL_BIN) ./files/syswrapper.sh $(1)/usr/bin/
 	$(INSTALL_BIN) ./files/be14-ucg-status $(1)/usr/bin/
