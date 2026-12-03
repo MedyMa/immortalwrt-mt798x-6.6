@@ -1,0 +1,300 @@
+Subject: [PATCH] PCI: mediatek-gen3: serialize soft power transitions with shutdown
+
+A soft-off port has no accessible controller registers. Exclude config
+transactions when gating it, balance failed link starts and avoid a
+second power-down on removal. Keep the existing endpoint reset delay
+for powered ports, and keep the vendor forced power-cycle behavior.
+
+--- a/drivers/pci/controller/pcie-mediatek-gen3.c
++++ b/drivers/pci/controller/pcie-mediatek-gen3.c
+@@ -201,6 +201,9 @@
+ 	struct mtk_msi_set msi_sets[PCIE_MSI_SET_NUM];
+ 	enum mtk_msi_group_type msi_group_type;
+ 	struct mutex lock;
++	struct mutex power_lock;
++	raw_spinlock_t cfg_lock;
++	bool shutting_down;
+ 	bool soft_off;
+ 	DECLARE_BITMAP(msi_irq_in_use, PCIE_MSI_IRQS_NUM);
+ };
+@@ -273,8 +276,11 @@
+ {
+ 	struct mtk_gen3_pcie *pcie = bus->sysdata;
+ 
+-	if (pcie->soft_off)
+-		return 0;
++	guard(raw_spinlock_irqsave)(&pcie->cfg_lock);
++	if (pcie->soft_off) {
++		*val = ~0U;
++		return PCIBIOS_DEVICE_NOT_FOUND;
++	}
+ 
+ 	mtk_pcie_config_tlp_header(bus, devfn, where, size);
+ 
+@@ -286,8 +292,9 @@
+ {
+ 	struct mtk_gen3_pcie *pcie = bus->sysdata;
+ 
++	guard(raw_spinlock_irqsave)(&pcie->cfg_lock);
+ 	if (pcie->soft_off)
+-		return 0;
++		return PCIBIOS_DEVICE_NOT_FOUND;
+ 
+ 	mtk_pcie_config_tlp_header(bus, devfn, where, size);
+ 
+@@ -1146,7 +1153,9 @@
+ 	reset_control_deassert(pcie->mac_reset);
+ 
+ 	pm_runtime_enable(dev);
+-	pm_runtime_get_sync(dev);
++	err = pm_runtime_resume_and_get(dev);
++	if (err)
++		goto err_pm;
+ 
+ 	err = clk_bulk_prepare_enable(pcie->num_clks, pcie->clks);
+ 	if (err) {
+@@ -1158,6 +1167,7 @@
+ 
+ err_clk_init:
+ 	pm_runtime_put_sync(dev);
++err_pm:
+ 	pm_runtime_disable(dev);
+ 	reset_control_assert(pcie->mac_reset);
+ 	phy_power_off(pcie->phy);
+@@ -1225,12 +1235,17 @@
+ 	struct mtk_gen3_pcie *pcie = platform_get_drvdata(pdev);
+ 	u32 val;
+ 
++	guard(mutex)(&pcie->power_lock);
++	pcie->shutting_down = true;
++	if (pcie->soft_off)
++		return;
++
+ 	val = readl_relaxed(pcie->base + PCIE_RST_CTRL_REG);
+-	val |= PCIE_PE_RSTB;           
++	val |= PCIE_PE_RSTB;
+ 	writel_relaxed(val, pcie->base + PCIE_RST_CTRL_REG);
+-
+ 	mdelay(100);
+ }
++
+ static int mtk_pcie_probe(struct platform_device *pdev)
+ {
+ 	struct device *dev = &pdev->dev;
+@@ -1250,6 +1265,8 @@
+ 		return -ENOMEM;
+ 
+ 	pcie = pci_host_bridge_priv(host);
++	mutex_init(&pcie->power_lock);
++	raw_spin_lock_init(&pcie->cfg_lock);
+ 
+ 	pcie->dev = dev;
+ 	platform_set_drvdata(pdev, pcie);
+@@ -1276,20 +1293,24 @@
+ 	struct mtk_gen3_pcie *pcie = platform_get_drvdata(pdev);
+ 	struct pci_host_bridge *host = pci_host_bridge_from_priv(pcie);
+ 
++	scoped_guard(mutex, &pcie->power_lock)
++		pcie->shutting_down = true;
++
+ 	pci_lock_rescan_remove();
+ 	pci_stop_root_bus(host->bus);
+ 	pci_remove_root_bus(host->bus);
+ 	pci_unlock_rescan_remove();
+ 
+ 	mtk_pcie_irq_teardown(pcie);
+-	mtk_pcie_power_down(pcie);
++	if (!pcie->soft_off)
++		mtk_pcie_power_down(pcie);
+ }
+ 
+ static void mtk_pcie_irq_save(struct mtk_gen3_pcie *pcie)
+ {
+ 	int i, n;
+ 
+-	raw_spin_lock(&pcie->irq_lock);
++	guard(raw_spinlock_irqsave)(&pcie->irq_lock);
+ 
+ 	pcie->saved_irq_state = readl_relaxed(pcie->base + PCIE_INT_ENABLE_REG);
+ 
+@@ -1300,15 +1321,13 @@
+ 			msi_set->saved_irq_state[n] = readl_relaxed(
+ 							msi_set->enable[n]);
+ 	}
+-
+-	raw_spin_unlock(&pcie->irq_lock);
+ }
+ 
+ static void mtk_pcie_irq_restore(struct mtk_gen3_pcie *pcie)
+ {
+ 	int i, n;
+ 
+-	raw_spin_lock(&pcie->irq_lock);
++	guard(raw_spinlock_irqsave)(&pcie->irq_lock);
+ 
+ 	writel_relaxed(pcie->saved_irq_state, pcie->base + PCIE_INT_ENABLE_REG);
+ 
+@@ -1319,8 +1338,6 @@
+ 			writel_relaxed(msi_set->saved_irq_state[n],
+ 				       msi_set->enable[n]);
+ 	}
+-
+-	raw_spin_unlock(&pcie->irq_lock);
+ }
+ 
+ static int mtk_pcie_turn_off_link(struct mtk_gen3_pcie *pcie)
+@@ -1338,91 +1355,72 @@
+ 				   50 * USEC_PER_MSEC);
+ }
+ 
+-int mtk_pcie_soft_off(struct pci_bus *bus)
+-{
++static void mtk_pcie_set_soft_off(struct mtk_gen3_pcie *pcie, bool off)
++{
++	guard(raw_spinlock_irqsave)(&pcie->cfg_lock);
++	WRITE_ONCE(pcie->soft_off, off);
++}
++
++static int mtk_pcie_soft_power(struct pci_bus *bus, bool on)
++{
++	struct mtk_gen3_pcie *pcie;
+ 	struct pci_host_bridge *host;
+-	struct mtk_gen3_pcie *pcie;
+-	struct pci_dev *dev;
++	struct pci_dev *dev __free(pci_dev_put) = NULL;
+ 	int ret;
+ 
+-	if (!bus) {
+-		pr_err("There is no bus, please check the host driver\n");
++	if (!bus)
+ 		return -ENODEV;
+-	}
+ 
+ 	pcie = bus->sysdata;
+-	if (pcie->soft_off) {
+-		dev_err(pcie->dev, "The soft_off is true, can't soft off\n");
++	guard(mutex)(&pcie->power_lock);
++	if (pcie->shutting_down)
++		return -ESHUTDOWN;
++	if (on != pcie->soft_off)
+ 		return -EPERM;
+-	}
+ 
+ 	host = pci_host_bridge_from_priv(pcie);
+ 	dev = pci_get_slot(host->bus, 0);
+-	if (!dev) {
+-		dev_err(pcie->dev, "Failed to get device from bus\n");
++	if (!dev)
+ 		return -ENODEV;
+-	}
+-
+-	/* Trigger link to L2 state */
+-	ret = mtk_pcie_turn_off_link(pcie);
+-
+-	pci_save_state(dev);
+-	pci_dev_put(dev);
+-	mtk_pcie_irq_save(pcie);
+-	pcie->soft_off = true;
+-	mtk_pcie_power_down(pcie);
+-
+-	dev_info(pcie->dev, "mtk pcie soft off done\n");
+-
+-	return ret;
+-}
+-EXPORT_SYMBOL(mtk_pcie_soft_off);
+-
+-int mtk_pcie_soft_on(struct pci_bus *bus)
+-{
+-	struct pci_host_bridge *host;
+-	struct mtk_gen3_pcie *pcie;
+-	struct pci_dev *dev;
+-	int ret;
+-
+-	if (!bus) {
+-		pr_err("There is no bus, please check the host driver\n");
+-		return -ENODEV;
+-	}
+-
+-	pcie = bus->sysdata;
+-	if (!pcie->soft_off) {
+-		dev_err(pcie->dev, "The soft_off is false, can't soft on\n");
+-		return -EPERM;
+-	}
+-
+-	host = pci_host_bridge_from_priv(pcie);
+-	dev = pci_get_slot(host->bus, 0);
+-	if (!dev) {
+-		dev_err(pcie->dev, "Failed to get device from bus\n");
+-		return -ENODEV;
++
++	if (!on) {
++		ret = pci_save_state(dev);
++		if (ret)
++			return ret;
++
++		/* A failed endpoint may still need a forced power cycle. */
++		ret = mtk_pcie_turn_off_link(pcie);
++		mtk_pcie_irq_save(pcie);
++		mtk_pcie_set_soft_off(pcie, true);
++		mtk_pcie_power_down(pcie);
++		return ret;
+ 	}
+ 
+ 	ret = mtk_pcie_power_up(pcie);
+-	if (ret) {
+-		dev_err(pcie->dev, "Failed to power up RC\n");
++	if (ret)
+ 		return ret;
+-	}
+ 
+ 	ret = mtk_pcie_startup_port(pcie);
+ 	if (ret) {
+-		dev_err(pcie->dev, "Failed to detect EP\n");
++		mtk_pcie_power_down(pcie);
+ 		return ret;
+ 	}
+ 
+-	pcie->soft_off = false;
+ 	mtk_pcie_irq_restore(pcie);
++	mtk_pcie_set_soft_off(pcie, false);
+ 	pci_restore_state(dev);
+-	pci_dev_put(dev);
+-
+-	dev_info(pcie->dev, "mtk pcie soft on done\n");
+-
+-	return ret;
++	return 0;
++}
++
++int mtk_pcie_soft_off(struct pci_bus *bus)
++{
++	return mtk_pcie_soft_power(bus, false);
++}
++EXPORT_SYMBOL(mtk_pcie_soft_off);
++
++int mtk_pcie_soft_on(struct pci_bus *bus)
++{
++	return mtk_pcie_soft_power(bus, true);
+ }
+ EXPORT_SYMBOL(mtk_pcie_soft_on);
+ 
+@@ -1431,6 +1429,9 @@
+ 	struct mtk_gen3_pcie *pcie = dev_get_drvdata(dev);
+ 	int err;
+ 	u32 val;
++
++	if (READ_ONCE(pcie->soft_off))
++		return 0;
+ 
+ 	/* Trigger link to L2 state */
+ 	err = mtk_pcie_turn_off_link(pcie);
+@@ -1456,6 +1457,9 @@
+ {
+ 	struct mtk_gen3_pcie *pcie = dev_get_drvdata(dev);
+ 	int err;
++
++	if (READ_ONCE(pcie->soft_off))
++		return 0;
+ 
+ 	err = mtk_pcie_power_up(pcie);
+ 	if (err)
