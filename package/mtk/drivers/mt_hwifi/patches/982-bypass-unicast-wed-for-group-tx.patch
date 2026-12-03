@@ -1,0 +1,19 @@
+Subject: [PATCH] hwifi: exclude group transmissions from WED unicast TX
+
+Adapt the BMC TX exclusion from upstream PR 446 at the point where the
+bus flags are built. MT7990 shares the normal token pool for group frames.
+Use the group station or an explicit BMC resource to keep both shared and
+dedicated tokens out of the unicast WED hook. PCI DMA still sends the frame.
+
+--- a/wlan_hwifi/mac_ops_connac.c
++++ b/wlan_hwifi/mac_ops_connac.c
+@@ -171,6 +171,9 @@
+ 	mt_rcu_read_lock();
+ 	mtk_hw_write_txd(dev, txq->sta, tk_entry, txq->tx_pkt_info);
+ 	ret = mtk_hw_write_txp(dev, tk_entry, txq->tx_pkt_info);
++	if (tx_blk->TxResourceType == TX_BMC_RESOURCE ||
++	    txq->sta->sta_type == MTK_STA_TYPE_GROUP)
++		set_bit(BUS_TX_SW, &tx_bus_info->flags);
+ 	mt_rcu_read_unlock();
+ 
+ 	if (ret) {
