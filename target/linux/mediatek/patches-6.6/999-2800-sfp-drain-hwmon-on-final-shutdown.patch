@@ -1,0 +1,17 @@
+Subject: [PATCH] net: sfp: drain diagnostics on final shutdown
+
+An EEPROM probe may already be running when stopping is set. Drain it
+after the state workers that schedule it and before the I2C adapter shuts
+down. Use the existing idempotent hwmon cleanup, including its no-hwmon
+stub. Regular module hotplug remains independent.
+
+--- a/drivers/net/phy/sfp.c
++++ b/drivers/net/phy/sfp.c
+@@ -3788,6 +3788,7 @@
+ 	}
+ 
+ 	sfp_stop_works(sfp);
++	sfp_hwmon_exit(sfp);
+ }
+ 
+ static struct platform_driver sfp_driver = {
