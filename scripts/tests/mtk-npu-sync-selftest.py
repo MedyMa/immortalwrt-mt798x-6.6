@@ -76,7 +76,20 @@ program += '\nreturn 0;}\n'
 programs = [('mac-filter-errors', program)]
 flow = (base/'npu-flow/tnl-offload.c').read_text()
 pptp = (base/'protocol/tunnel/pptp/pptp.c').read_text()
-if 'static int pptp_tnl_flow_param_setup' in pptp:
+seq = (base/'protocol/tunnel/pptp/pptp_seq.c').read_text()
+if 'static int pptp_flow_session_prepare(' in seq:
+    for source, name, callback in [(flow, 'flow_prepare', 'tnl_flow_param_setup'),
+                                   ((base/'tnl_offload.c').read_text(), 'mtk_npu_tnl_offload', 'tnl_session_prepare')]:
+        caller = function(source, name)
+        assert re.search(r'ret\s*=\s*\w+->'+callback+r'\([^;]+;\s*if\s*\(ret\)\s*return ret;', caller)
+    allocation = seq[seq.index('static struct pptp_seq *pptp_seq_create('):]
+    allocation = allocation[:allocation.index('\n}')]
+    assert 'GFP_ATOMIC' in allocation and 'GFP_KERNEL' not in allocation
+    functions = [function(pptp, 'pptp_tnl_flow_param_setup'), function(seq, 'pptp_key_equal'),
+                 function(seq, 'pptp_wire_matches'), function(seq, 'pptp_flow_session_prepare')]
+    fixture = Path(__file__).with_name('mtk-npu-pptp-session-fixture.c').read_text()
+    programs.append(('pptp-flow-session', fixture.replace('/* @PRODUCTION_FUNCTIONS@ */', '\n'.join(functions))))
+elif 'static int pptp_tnl_flow_param_setup' in pptp:
     setup = function(pptp, 'pptp_tnl_flow_param_setup')
     caller = function(flow, 'mtk_npu_flow_tnl_offload')
     assert re.search(r'ret\s*=\s*tnl_type->tnl_flow_param_setup\([^;]+;\s*if\s*\(ret\)\s*return ret;', caller)
