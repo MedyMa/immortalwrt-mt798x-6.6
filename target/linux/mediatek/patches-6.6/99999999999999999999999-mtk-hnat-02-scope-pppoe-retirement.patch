@@ -1,0 +1,930 @@
+Subject: [PATCH] net: mediatek: scope PPE flow retirement to the PPPoE attachment
+
+Give each PPPoE channel attachment an identity independent of ifindex and
+the wire session ID. Carry it through bind and confirmation, and drain and
+invalidate affected slots on channel detach or PPP device shutdown. Reject
+stale and unattributable managed PPP candidates. Retain physical link
+cleanup and expose per-direction session and offload state in debugfs.
+
+--- a/drivers/net/ethernet/mediatek/mtk_hnat/hnat_account.c
++++ b/drivers/net/ethernet/mediatek/mtk_hnat/hnat_account.c
+@@ -11,6 +11,7 @@
+ #include <linux/ktime.h>
+ #include <linux/jiffies.h>
+ #include <linux/bitmap.h>
++#include <net/hnat_pppoe.h>
+ #include <net/net_namespace.h>
+ #include <net/netns/generic.h>
+ #include <net/netfilter/nf_conntrack.h>
+@@ -57,6 +58,7 @@
+ 	struct nf_conn *ct;
+ 	struct net *net; /* borrowed from ct; ct reference pins its lifetime */
+ 	struct net_device *rx_dev, *tx_dev;
++	u64 rx_cookie, tx_cookie;
+ 	struct nf_conntrack_zone zone;
+ 	struct rcu_head rcu;
+ 	u64 generation;
+@@ -70,6 +72,7 @@
+ 	struct hnat_owner *owner;
+ 	struct hnat_accounting pending;
+ 	struct hnat_accounting pending_ct;
++	bool prepared;	/* includes a WHNAT prefill without a CT owner */
+ 	u64 generation;
+ };
+ struct hnat_account_ppe {
+@@ -88,6 +91,7 @@
+ 	u64 ct_written_bytes, ct_written_packets;
+ 	u64 poll_scanned, poll_reads, poll_errors;
+ 	u64 final_reads, final_errors;
++	u64 pppoe_retired, pppoe_unknown, pppoe_rejected;
+ };
+ struct hnat_account_ctx {
+ 	struct mtk_hnat *h;
+@@ -174,6 +178,55 @@
+ 	rcu_read_unlock();
+ }
+ 
++
++static bool pppoe_dev_current(const struct net_device *dev, u64 cookie)
++{
++	return !cookie || (dev && netif_running(dev) && hnat_pppoe_active(cookie) &&
++			   hnat_pppoe_cookie(dev) == cookie);
++}
++
++static bool pppoe_owner_current(const struct hnat_owner *owner)
++{
++	return pppoe_dev_current(owner->rx_dev, owner->rx_cookie) &&
++	       pppoe_dev_current(owner->tx_dev, owner->tx_cookie);
++}
++
++static bool pppoe_can_publish(const struct hnat_owner *owner, struct sk_buff *skb,
++			      const struct net_device *out, u64 rx, u64 tx)
++{
++	struct net_device *in;
++	bool eligible;
++
++	if (hnat_pppoe_cookie(out) != tx)
++		return false;
++	if (owner)
++		return hnat_pppoe_cookie(owner->rx_dev) == rx &&
++		       hnat_pppoe_cookie(owner->tx_dev) == tx && pppoe_owner_current(owner);
++
++	/* Unowned PPP flows cannot safely survive a re-dial. Also catch a
++	 * failed ingress-tag allocation when no conntrack owner was allocated.
++	 */
++	if (rx || tx)
++		return false;
++	if (!skb || !skb->skb_iif || !skb->dev)
++		return true;
++	rcu_read_lock();
++	in = dev_get_by_index_rcu(dev_net(skb->dev), skb->skb_iif);
++	eligible = !hnat_pppoe_cookie(in);
++	rcu_read_unlock();
++	return eligible;
++}
++
++static bool vif_accountable(const struct net_device *dev, u64 cookie)
++{
++	u64 current_cookie;
++
++	if (!dev || READ_ONCE(dev->reg_state) != NETREG_REGISTERED)
++		return false;
++	current_cookie = hnat_pppoe_cookie(dev);
++	return !cookie || current_cookie == cookie || current_cookie == HNAT_PPPOE_DETACHED;
++}
++
+ /* Called with BH disabled under the PPE lock. PPP/VLAN callbacks only update
+  * per-CPU counters. Fan out the validated PPE delta here, never read MIB again
+  * or consume the independent conntrack/rule ledgers for interface statistics.
+@@ -190,11 +243,9 @@
+ 
+ 	if (!delta->bytes && !delta->packets)
+ 		return;
+-	if (owner->rx_dev &&
+-	    READ_ONCE(owner->rx_dev->reg_state) == NETREG_REGISTERED)
++	if (vif_accountable(owner->rx_dev, owner->rx_cookie))
+ 		owner->rx_dev->netdev_ops->ndo_flow_offload_stats64_add(owner->rx_dev, &rx);
+-	if (owner->tx_dev &&
+-	    READ_ONCE(owner->tx_dev->reg_state) == NETREG_REGISTERED)
++	if (vif_accountable(owner->tx_dev, owner->tx_cookie))
+ 		owner->tx_dev->netdev_ops->ndo_flow_offload_stats64_add(owner->tx_dev, &tx);
+ }
+ 
+@@ -275,14 +326,24 @@
+ 	p = &h->account->ppe[ppe];
+ 	spin_lock_bh(&p->lock);
+ 	owner = p->slots[slot].owner;
+-	if (p->paused || p->clearing || !owner || owner->prefill || owner->generation != generation ||
++	if (p->paused || p->clearing || !owner || owner->generation != generation ||
+ 	    owner->dir != key->direction || nf_ct_get_id(owner->ct) != key->ct_id ||
+ 	    owner->net->ns.inum != key->netns || owner->zone.id != key->zone ||
+ 	    owner->zone.dir != key->zone_dir || owner->zone.flags != key->zone_flags ||
+ 	    !nf_ct_tuple_equal(&owner->ct->tuplehash[IP_CT_DIR_ORIGINAL].tuple, &key->tuple) ||
+-	    !owner_live(h, ppe, slot))
++	    (!owner_live(h, ppe, slot) || !pppoe_owner_current(owner)))
+ 		goto out;
+ 	entry = &h->foe_table_cpu[ppe][slot];
++	sample->rx_cookie = owner->rx_cookie;
++	sample->tx_cookie = owner->tx_cookie;
++	if (owner->rx_cookie)
++		sample->rx_ifindex = owner->rx_dev->ifindex;
++	if (owner->tx_cookie)
++		sample->tx_ifindex = owner->tx_dev->ifindex;
++	if (owner->prefill) {
++		sample->prefill = true;
++		goto out;
++	}
+ 	sample->valid = true;
+ 	sample->available = owner->diag_sampled_ms != 0;
+ 	sample->bytes = owner->diag_bytes;
+@@ -532,7 +593,7 @@
+ 			 bool prefill, bool confirm, u64 expected_generation,
+ 			 bool *accepted, struct nf_conn *saved_ct,
+ 			 enum ip_conntrack_info saved_info, bool require_owner,
+-			 const struct net_device *out)
++			 const struct net_device *out, u64 tx_cookie)
+ {
+ 	struct hnat_account_ppe *p;
+ 	struct hnat_slot *s;
+@@ -541,6 +602,7 @@
+ 	struct hnat_accounting d;
+ 	enum ip_conntrack_info info = saved_info;
+ 	struct nf_conn *ct = skb ? nf_ct_get(skb, &info) : saved_ct;
++	u64 rx_cookie = hnat_pppoe_ingress(skb);
+ 	struct foe_entry *foe;
+ 	int err;
+ 
+@@ -565,6 +627,8 @@
+ 			o->prefill = prefill;
+ 			o->seen = jiffies;
+ 			owner_get_vifs(o, skb, out);
++			o->rx_cookie = rx_cookie;
++			o->tx_cookie = tx_cookie;
+ 		}
+ 	}
+ 	spin_lock_bh(&p->lock);
+@@ -572,6 +636,18 @@
+ 		call_rcu(&o->rcu, owner_free);
+ 		o = NULL;
+ 	}
++	/* Bind only to the session observed on ingress or during route lookup.
++	 * A recycled PPP unit, a missing RX tag or an unowned PPP publication
++	 * must stay on the software path. Confirm also checks its saved owner.
++	 */
++	if ((!confirm && !pppoe_can_publish(o, skb, out, rx_cookie, tx_cookie)) ||
++	    (confirm && s->owner && !pppoe_owner_current(s->owner))) {
++		if (o)
++			call_rcu(&o->rcu, owner_free);
++		p->pppoe_rejected++;
++		spin_unlock_bh(&p->lock);
++		return true;
++	}
+ 	if (p->paused || p->clearing) {
+ 		if (o)
+ 			call_rcu(&o->rcu, owner_free);
+@@ -649,6 +725,12 @@
+ 			call_rcu(&o->rcu, owner_free);
+ 			o = NULL;
+ 		}
++		/* PPPoE retirement requires an owner with a clean MIB baseline. */
++		if (err && (rx_cookie || tx_cookie)) {
++			p->pppoe_rejected++;
++			spin_unlock_bh(&p->lock);
++			return true;
++		}
+ 		if ((prefill || entry->bfib1.state == BIND) &&
+ 		    !hnat_flow_entry_unbind_match(entry, foe)) {
+ 			if (o)
+@@ -689,6 +771,7 @@
+ 		if (!s->owner->prefill)
+ 			__set_bit(slot, p->poll_active);
+ 	}
++	s->prepared = prefill;
+ 	if (accepted)
+ 		*accepted = true;
+ 	hnat_diag_bind(ct, info, ppe, slot, s->generation, entry, prefill);
+@@ -701,16 +784,16 @@
+ 			 bool prefill, bool confirm, u64 generation, bool *accepted)
+ {
+ 	return account_commit(h, ppe, slot, skb, entry, prefill, confirm,
+-			      generation, accepted, NULL, 0, false, NULL);
++			      generation, accepted, NULL, 0, false, NULL, 0);
+ }
+ 
+ bool hnat_account_commit_vif(struct mtk_hnat *h, u32 ppe, u32 slot,
+ 			     struct sk_buff *skb, const struct foe_entry *entry,
+ 			     bool prefill, bool *accepted,
+-			     const struct net_device *out)
++			     const struct net_device *out, u64 tx_cookie)
+ {
+ 	return account_commit(h, ppe, slot, skb, entry, prefill, false,
+-			      0, accepted, NULL, 0, false, out);
++			      0, accepted, NULL, 0, false, out, tx_cookie);
+ }
+ 
+ bool hnat_account_tunnel_commit(struct mtk_hnat *h, u32 ppe, u32 slot,
+@@ -722,7 +805,7 @@
+ 	 * skb's conntrack association or account its bytes a second time.
+ 	 */
+ 	return account_commit(h, ppe, slot, NULL, entry, false, true,
+-			      generation, accepted, ct, ctinfo, true, NULL);
++			      generation, accepted, ct, ctinfo, true, NULL, 0);
+ }
+ 
+ bool hnat_account_publish_delta(struct mtk_hnat *h, u32 ppe, u32 slot,
+@@ -854,23 +937,13 @@
+ 	return true;
+ }
+ 
+-static bool account_clear(struct mtk_hnat *h, u32 ppe, u32 slot, bool erase,
+-			  bool conditional, u64 generation, bool stopping)
++static void account_clear_locked(struct mtk_hnat *h, u32 ppe, u32 slot,
++				 bool erase, bool stopping)
+ {
+-	struct hnat_account_ppe *p;
+-	if (!account_valid(h, ppe, slot))
+-		return false;
+-	p = &h->account->ppe[ppe];
+-	spin_lock_bh(&p->lock);
+-	/* A stale request is handled: never fall back to an unguarded clear. */
+-	if (conditional && p->slots[slot].generation != generation) {
+-		spin_unlock_bh(&p->lock);
+-		return true;
+-	}
+-	if (stopping && h->foe_table_cpu[ppe][slot].bfib1.state != BIND) {
+-		spin_unlock_bh(&p->lock);
+-		return true;
+-	}
++	struct hnat_account_ppe *p = &h->account->ppe[ppe];
++
++	lockdep_assert_held(&p->lock);
++	p->slots[slot].prepared = false;
+ 	drain_final_locked(h, ppe, slot);
+ 	retire_locked(p, &p->slots[slot]);
+ 	p->slots[slot].generation++;
+@@ -891,6 +964,26 @@
+ 		}
+ 	}
+ 	dma_wmb();
++}
++
++static bool account_clear(struct mtk_hnat *h, u32 ppe, u32 slot, bool erase,
++			  bool conditional, u64 generation, bool stopping)
++{
++	struct hnat_account_ppe *p;
++	if (!account_valid(h, ppe, slot))
++		return false;
++	p = &h->account->ppe[ppe];
++	spin_lock_bh(&p->lock);
++	/* A stale request is handled: never fall back to an unguarded clear. */
++	if (conditional && p->slots[slot].generation != generation) {
++		spin_unlock_bh(&p->lock);
++		return true;
++	}
++	if (stopping && h->foe_table_cpu[ppe][slot].bfib1.state != BIND) {
++		spin_unlock_bh(&p->lock);
++		return true;
++	}
++	account_clear_locked(h, ppe, slot, erase, stopping);
+ 	spin_unlock_bh(&p->lock);
+ 	return true;
+ }
+@@ -941,7 +1034,7 @@
+ 
+ 		spin_lock_bh(&p->lock);
+ 		needs_clear = h->foe_table_cpu[ppe][slot].bfib1.state == BIND ||
+-			      p->slots[slot].owner;
++			      p->slots[slot].owner || p->slots[slot].prepared;
+ 		/* Fence a parser that captured this unowned UNBIND slot before the
+ 		 * bulk clear. It may reach publication after clearing is released.
+ 		 */
+@@ -964,6 +1057,86 @@
+ 	return true;
+ }
+ 
++
++/* PPP channels may be replaced without bringing their net_device down. The
++ * cookie is unique for the attachment, even when the unit and SID are reused.
++ * The entry lock serializes publication/shadows; the per-PPE lock protects
++ * slot ownership as well as the final MIB drain.
++ */
++static bool pppoe_retire_slot(struct mtk_hnat *h, u32 ppe, u32 slot, u64 cookie)
++{
++	struct hnat_account_ppe *p = &h->account->ppe[ppe];
++	struct hnat_slot *s = &p->slots[slot];
++	struct foe_entry *entry = &h->foe_table_cpu[ppe][slot];
++	struct hnat_flow_entry *flow;
++	struct hlist_node *next;
++	struct hnat_owner *owner;
++	bool bound, unknown, retire;
++
++	spin_lock_bh(&h->entry_lock);
++	spin_lock_bh(&p->lock);
++	owner = s->owner;
++	bound = entry->bfib1.state == BIND;
++	unknown = !owner || (!owner->rx_cookie && !owner->tx_cookie &&
++			    owner->identity.bfib1.psn);
++	retire = (bound || s->prepared) &&
++		 (unknown || owner->rx_cookie == cookie || owner->tx_cookie == cookie);
++	if (retire) {
++		account_clear_locked(h, ppe, slot, false, false);
++		p->pppoe_retired++;
++		if (unknown)
++			p->pppoe_unknown++;
++	}
++	spin_unlock_bh(&p->lock);
++	if (retire && h->foe_flow[ppe]) {
++		spin_lock_bh(&h->flow_entry_lock);
++		hlist_for_each_entry_safe(flow, next, &h->foe_flow[ppe][slot / 4], list)
++			if (flow->hash == slot)
++				hnat_flow_entry_delete(flow);
++		spin_unlock_bh(&h->flow_entry_lock);
++	}
++	spin_unlock_bh(&h->entry_lock);
++	return retire && bound;
++}
++
++void hnat_account_retire_pppoe(u64 cookie)
++{
++	struct mtk_hnat *h;
++	bool dirty = false;
++	u32 ppe, slot;
++
++	if (!hnat_pppoe_active(cookie) || !hnat_external_callback_enter())
++		return;
++	h = hnat_priv;
++	if (hnat_account_enabled(h)) {
++		for (ppe = 0; ppe < h->account->ppe_num; ppe++) {
++			if (!account_valid(h, ppe, 0))
++				continue;
++			for (slot = 0; slot < h->account->slot_count; slot++) {
++				dirty |= pppoe_retire_slot(h, ppe, slot, cookie);
++				if (!(slot & 255))
++					cond_resched();
++			}
++		}
++		if (dirty)
++			hnat_cache_ebl(1);
++	}
++	hnat_external_callback_exit();
++}
++
++#ifdef CONFIG_NF_HNAT_PACKET_ACCOUNTING
++static bool pppoe_bind_candidate(const struct sk_buff *skb)
++{
++	return is_magic_tag_valid(skb) &&
++	       skb_hnat_reason(skb) == HIT_UNBIND_RATE_REACH;
++}
++
++static const struct hnat_pppoe_ops pppoe_ops = {
++	.candidate = pppoe_bind_candidate,
++	.retire = hnat_account_retire_pppoe,
++};
++#endif
++
+ bool hnat_account_clear_entry(struct mtk_hnat *h, struct foe_entry *entry)
+ {
+ 	u32 ppe;
+@@ -1272,6 +1445,12 @@
+ 		goto fail;
+ 	}
+ #ifdef CONFIG_NF_HNAT_PACKET_ACCOUNTING
++	err = hnat_pppoe_register(&pppoe_ops);
++	if (err) {
++		unregister_pernet_subsys(&account_net_ops);
++		h->account = NULL;
++		goto fail;
++	}
+ 	nf_hnat_packet_accounting_enable();
+ #endif
+ 	schedule_delayed_work(&ctx->gc, HZ);
+@@ -1297,6 +1476,9 @@
+ 	if (!h || !h->account)
+ 		return;
+ 	ctx = h->account;
++#ifdef CONFIG_NF_HNAT_PACKET_ACCOUNTING
++	hnat_pppoe_unregister(&pppoe_ops);
++#endif
+ 	WRITE_ONCE(ctx->stopping, true);
+ 	cancel_delayed_work_sync(&ctx->poll);
+ 	cancel_delayed_work_sync(&ctx->gc);
+@@ -1358,6 +1540,8 @@
+ 			   snap.ct_written_bytes, snap.ct_written_packets);
+ 		seq_printf(m, "ppe=%u final_reads=%llu final_errors=%llu\n",
+ 			   ppe, snap.final_reads, snap.final_errors);
++		seq_printf(m, "ppe=%u pppoe_retired=%llu pppoe_unclassified=%llu pppoe_rejected=%llu\n",
++			   ppe, snap.pppoe_retired, snap.pppoe_unknown, snap.pppoe_rejected);
+ 		seq_printf(m, "ppe=%u poll_active_owned_slots=%u poll_selection=owned_bitmap\n",
+ 			   ppe, active);
+ 	}
+--- a/drivers/net/ethernet/mediatek/mtk_hnat/hnat_account.h
++++ b/drivers/net/ethernet/mediatek/mtk_hnat/hnat_account.h
+@@ -29,7 +29,7 @@
+ bool hnat_account_commit_vif(struct mtk_hnat *h, u32 ppe, u32 slot,
+ 			     struct sk_buff *skb, const struct foe_entry *entry,
+ 			     bool prefill, bool *accepted,
+-			     const struct net_device *out);
++			     const struct net_device *out, u64 tx_cookie);
+ bool hnat_account_tunnel_commit(struct mtk_hnat *h, u32 ppe, u32 slot,
+ 			       struct nf_conn *ct, u8 ctinfo,
+ 			       const struct foe_entry *entry, u64 generation,
+@@ -42,6 +42,7 @@
+ /* True includes a stale token already handled without descriptor mutation. */
+ bool hnat_account_clear_if_generation(struct mtk_hnat *h, u32 ppe, u32 slot,
+ 				      bool erase, u64 generation);
++void hnat_account_retire_pppoe(u64 cookie);
+ bool hnat_account_clear_all_bindings(struct mtk_hnat *h, u32 ppe);
+ bool hnat_account_clear_snapshot(struct mtk_hnat *h, u32 ppe, u32 slot,
+ 				 struct foe_entry *entry, u64 *generation);
+--- a/drivers/net/ethernet/mediatek/mtk_hnat/hnat_diag.c
++++ b/drivers/net/ethernet/mediatek/mtk_hnat/hnat_diag.c
+@@ -368,6 +368,15 @@
+ 		if (row.npu_observed)
+ 			seq_printf(s, ",\"npu_reason\":\"%s\",\"npu_error\":%d",
+ 				   reasons[row.npu_reason], row.npu_error);
++		seq_printf(s, ",\"offload_state\":\"%s\"", sample.valid ? "bound" :
++			   sample.prefill ? "prefill" : row.linked ? "unverified" :
++			   row.reason == HNAT_DIAG_BIND_THRESHOLD ? "learning" : "software");
++		if (sample.rx_cookie)
++			seq_printf(s, ",\"pppoe_rx_ifindex\":%d,\"pppoe_rx_sid\":%u,\"pppoe_rx_epoch\":\"%llu\"",
++				   sample.rx_ifindex, (u16)sample.rx_cookie, sample.rx_cookie >> 16);
++		if (sample.tx_cookie)
++			seq_printf(s, ",\"pppoe_tx_ifindex\":%d,\"pppoe_tx_sid\":%u,\"pppoe_tx_epoch\":\"%llu\"",
++				   sample.tx_ifindex, (u16)sample.tx_cookie, sample.tx_cookie >> 16);
+ 		if (sample.available)
+ 			seq_printf(s, ",\"hardware_bytes\":\"%llu\",\"hardware_packets\":\"%llu\","
+ 				   "\"counter_sampled_ms\":\"%llu\"", sample.bytes, sample.packets,
+--- a/drivers/net/ethernet/mediatek/mtk_hnat/hnat_diag.h
++++ b/drivers/net/ethernet/mediatek/mtk_hnat/hnat_diag.h
+@@ -34,7 +34,9 @@
+ 
+ struct hnat_diag_sample {
+ 	u64 bytes, packets, sampled_ms;
+-	bool valid, available, npu_path;
++	u64 rx_cookie, tx_cookie;
++	int rx_ifindex, tx_ifindex;
++	bool valid, available, npu_path, prefill;
+ };
+ 
+ /* Host events only. path: 0 unspecified, 1 encapsulation, 2 decapsulation. */
+--- a/drivers/net/ethernet/mediatek/mtk_hnat/hnat_nf_hook.c
++++ b/drivers/net/ethernet/mediatek/mtk_hnat/hnat_nf_hook.c
+@@ -20,6 +20,7 @@
+ #include <linux/dsa/8021q.h>
+ #include <linux/if_bridge.h>
+ #include <net/arp.h>
++#include <net/hnat_pppoe.h>
+ #include <net/neighbour.h>
+ #include <net/netfilter/nf_conntrack_helper.h>
+ #include <net/netfilter/nf_flow_table.h>
+@@ -557,8 +558,15 @@
+ 		    !dev->netdev_ops->ndo_flow_offload_check)
+ 			break;
+ 
+-		foe_clear_all_bind_entries();
++		/* NETDEV_DOWN follows the TX/RX stop. PPP channel-only reconnects
++		 * notify separately and identify the exact retired attachment.
++		 */
++		if (!hnat_account_enabled(hnat_priv) || !hnat_pppoe_cookie(dev))
++			foe_clear_all_bind_entries();
++		break;
+ 
++	case NETDEV_DOWN:
++		hnat_account_retire_pppoe(hnat_pppoe_cookie(dev));
+ 		break;
+ 	case NETDEV_UNREGISTER:
+ 		hnat_flow_drop_dev(dev);
+@@ -3322,7 +3330,7 @@
+ 			entry.bfib1.state = BIND;
+ 			hnat_account_commit_vif(hnat_priv, skb_hnat_ppe(skb),
+ 					    skb_hnat_entry(skb), skb, &entry,
+-					    false, &accepted, vif);
++					    false, &accepted, vif, hw_path->pppoe_cookie);
+ 		}
+ 		return 0;
+ 	}
+@@ -3333,7 +3341,7 @@
+ 			return hnat_diag_skip(skb, HNAT_DIAG_ACCOUNT_OWNER);
+ 		account_handled = hnat_account_commit_vif(hnat_priv, skb_hnat_ppe(skb),
+ 						      skb_hnat_entry(skb), skb,
+-						      &entry, true, &accepted, vif);
++						      &entry, true, &accepted, vif, hw_path->pppoe_cookie);
+ 		if ((account_handled && !accepted) ||
+ 		    (!account_handled && hnat_priv->data->per_flow_accounting))
+ 			return hnat_diag_skip(skb, account_handled ? HNAT_DIAG_ACCOUNT_OWNER : HNAT_DIAG_ACCOUNT_UNAVAILABLE);
+@@ -3363,7 +3371,7 @@
+ 	entry.bfib1.state = BIND;
+ 	account_handled = hnat_account_commit_vif(hnat_priv, skb_hnat_ppe(skb),
+ 						      skb_hnat_entry(skb), skb,
+-						      &entry, false, &accepted, vif);
++						      &entry, false, &accepted, vif, hw_path->pppoe_cookie);
+ 	if (!account_handled) {
+ 		hnat_diag_note(skb, HNAT_DIAG_ACCOUNT_UNAVAILABLE, 0, 0, -1, 0, -1);
+ 		if (!hnat_priv->data->per_flow_accounting &&
+--- a/drivers/net/ppp/ppp_generic.c
++++ b/drivers/net/ppp/ppp_generic.c
+@@ -30,6 +30,7 @@
+ #include <linux/ppp_defs.h>
+ #include <linux/filter.h>
+ #include <linux/ppp-ioctl.h>
++#include <net/hnat_pppoe.h>
+ #include <linux/ppp_channel.h>
+ #include <linux/srcu.h>
+ #include <linux/ppp-comp.h>
+@@ -233,6 +234,9 @@
+ 	struct ppp_file	file;		/* stuff for read/write/poll */
+ 	struct list_head list;		/* link in all/new_channels list */
+ 	struct ppp_channel *chan;	/* public channel data structure */
++#ifdef CONFIG_NF_HNAT_PACKET_ACCOUNTING
++	u16 pppoe_sid;		/* immutable after channel registration */
++#endif
+ 	struct rw_semaphore chan_sem;	/* protects `chan' during chan ioctl */
+ 	spinlock_t	downl;		/* protects `chan', file.xq dequeue */
+ 	struct ppp	*ppp;		/* ppp unit we're connected to */
+@@ -327,7 +331,7 @@
+ static void ppp_receive_frame(struct ppp *ppp, struct sk_buff *skb,
+ 			      struct channel *pch);
+ static void ppp_receive_error(struct ppp *ppp);
+-static void ppp_receive_nonmp_frame(struct ppp *ppp, struct sk_buff *skb);
++static void ppp_receive_nonmp_frame(struct ppp *ppp, struct sk_buff *skb, u64 cookie);
+ static struct sk_buff *ppp_decompress_frame(struct ppp *ppp,
+ 					    struct sk_buff *skb);
+ #ifdef CONFIG_PPP_MULTILINK
+@@ -773,6 +777,33 @@
+ 	return 0;
+ }
+ 
++
++/* Both unit locks are held. Notify after unlocking, with the exact old
++ * cookie even if another attachment has already reused the same PPP unit.
++ */
++static u64 ppp_update_offload_session(struct ppp *ppp)
++{
++#ifdef CONFIG_NF_HNAT_PACKET_ACCOUNTING
++	struct channel *pch;
++	u64 old = atomic64_read(&ppp->dev->hnat_pppoe_cookie);
++	u64 next = !ppp->n_channels && old ? HNAT_PPPOE_DETACHED : 0;
++
++	list_for_each_entry(pch, &ppp->channels, clist) {
++		if (!pch->pppoe_sid)
++			continue;
++		if (ppp->n_channels == 1 && !(ppp->flags & SC_MULTILINK))
++			next = hnat_pppoe_new_cookie(pch->pppoe_sid);
++		else
++			next = HNAT_PPPOE_DETACHED;
++		break;
++	}
++	atomic64_set(&ppp->dev->hnat_pppoe_cookie, next);
++	return old;
++#else
++	return 0;
++#endif
++}
++
+ static long ppp_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
+ {
+ 	struct ppp_file *pf;
+@@ -782,6 +813,8 @@
+ 	struct ppp_idle64 idle64;
+ 	struct npioctl npi;
+ 	int unit, cflags;
++	u64 retired_cookie = 0;
++	bool multilink_changed;
+ 	struct slcompress *vj;
+ 	void __user *argp = (void __user *)arg;
+ 	int __user *p = argp;
+@@ -894,8 +927,12 @@
+ 		if (!(ppp->flags & SC_MULTILINK) && (val & SC_MULTILINK))
+ 			ppp->nextseq = 0;
+ #endif
++		multilink_changed = (ppp->flags ^ val) & SC_MULTILINK;
+ 		ppp->flags = val & SC_FLAG_BITS;
++		if (multilink_changed)
++			retired_cookie = ppp_update_offload_session(ppp);
+ 		ppp_unlock(ppp);
++		hnat_pppoe_disconnect(retired_cookie);
+ 		if (cflags & SC_CCP_OPEN)
+ 			ppp_ccp_closed(ppp);
+ 		err = 0;
+@@ -1831,6 +1868,10 @@
+ 	    !ppp_netdev_tunnel_offload_allowed(path->dev))
+ 		ret = -EOPNOTSUPP;
+ #endif
++#ifdef CONFIG_NF_HNAT_PACKET_ACCOUNTING
++	if (!ret && (path->flags & BIT(DEV_PATH_PPPOE)))
++		path->pppoe_cookie = hnat_pppoe_cookie(ppp->dev);
++#endif
+ 	spin_unlock(&pch->downl);
+ unlock:
+ 	ppp_xmit_unlock(ppp);
+@@ -2650,7 +2691,9 @@
+ 			ppp_receive_mp_frame(ppp, skb, pch);
+ 		else
+ #endif /* CONFIG_PPP_MULTILINK */
+-			ppp_receive_nonmp_frame(ppp, skb);
++			ppp_receive_nonmp_frame(ppp, skb,
++				rcu_access_pointer(pch->ppp) == ppp ?
++				hnat_pppoe_cookie(ppp->dev) : 0);
+ 	} else {
+ 		kfree_skb(skb);
+ 		ppp_receive_error(ppp);
+@@ -2666,7 +2709,7 @@
+ }
+ 
+ static void
+-ppp_receive_nonmp_frame(struct ppp *ppp, struct sk_buff *skb)
++ppp_receive_nonmp_frame(struct ppp *ppp, struct sk_buff *skb, u64 cookie)
+ {
+ 	struct sk_buff *ns;
+ 	int proto, len, npi;
+@@ -2797,6 +2840,9 @@
+ 			skb_reset_mac_header(skb);
+ 			skb_scrub_packet(skb, !net_eq(ppp->ppp_net,
+ 						      dev_net(ppp->dev)));
++#ifdef CONFIG_NF_HNAT_PACKET_ACCOUNTING
++			hnat_pppoe_receive(skb, cookie);
++#endif
+ 			netif_rx(skb);
+ 		}
+ 	}
+@@ -2961,7 +3007,7 @@
+ 	/* Pull completed packets off the queue and receive them. */
+ 	while ((skb = ppp_mp_reconstruct(ppp))) {
+ 		if (pskb_may_pull(skb, 2))
+-			ppp_receive_nonmp_frame(ppp, skb);
++			ppp_receive_nonmp_frame(ppp, skb, 0);
+ 		else {
+ 			++ppp->dev->stats.rx_length_errors;
+ 			kfree_skb(skb);
+@@ -3181,6 +3227,10 @@
+ 
+ 	pch->ppp = NULL;
+ 	pch->chan = chan;
++#ifdef CONFIG_NF_HNAT_PACKET_ACCOUNTING
++	if (chan->ops->pppoe_session_id)
++		pch->pppoe_sid = chan->ops->pppoe_session_id(chan);
++#endif
+ 	pch->chan_net = get_net_track(net, &pch->ns_tracker, GFP_KERNEL);
+ 	chan->ppp = pch;
+ 	init_ppp_file(&pch->file, CHANNEL);
+@@ -3768,6 +3818,7 @@
+ 	struct ppp_net *pn;
+ 	int ret = -ENXIO;
+ 	int hdrlen;
++	u64 retired_cookie = 0;
+ 
+ 	pn = ppp_pernet(pch->chan_net);
+ 
+@@ -3804,6 +3855,7 @@
+ 	if (!ppp->n_channels)
+ 		WRITE_ONCE(ppp->tunnel_offload_blocked, false);
+ 	++ppp->n_channels;
++	retired_cookie = ppp_update_offload_session(ppp);
+ 	pch->ppp = ppp;
+ 	refcount_inc(&ppp->file.refcnt);
+ 	ppp_unlock(ppp);
+@@ -3813,6 +3865,7 @@
+ 	write_unlock_bh(&pch->upl);
+  out:
+ 	mutex_unlock(&pn->all_ppp_mutex);
++	hnat_pppoe_disconnect(retired_cookie);
+ 	return ret;
+ }
+ 
+@@ -3823,6 +3876,7 @@
+ ppp_disconnect_channel(struct channel *pch)
+ {
+ 	struct ppp *ppp;
++	u64 retired_cookie;
+ 	int err = -EINVAL;
+ 
+ 	write_lock_bh(&pch->upl);
+@@ -3835,7 +3889,9 @@
+ 		list_del_rcu(&pch->clist);
+ 		if (--ppp->n_channels == 0)
+ 			wake_up_interruptible(&ppp->file.rwait);
++		retired_cookie = ppp_update_offload_session(ppp);
+ 		ppp_unlock(ppp);
++		hnat_pppoe_disconnect(retired_cookie);
+ 		synchronize_net();
+ 		if (refcount_dec_and_test(&ppp->file.refcnt))
+ 			ppp_destroy_interface(ppp);
+--- a/drivers/net/ppp/pppoe.c
++++ b/drivers/net/ppp/pppoe.c
+@@ -1034,7 +1034,19 @@
+ }
+ #endif /* CONFIG_NF_FLOW_TABLE */
+ 
++#ifdef CONFIG_NF_HNAT_PACKET_ACCOUNTING
++static u16 pppoe_session_id(const struct ppp_channel *chan)
++{
++	struct pppox_sock *po = pppox_sk(chan->private);
++
++	return ntohs(po->pppoe_pa.sid);
++}
++#endif
++
+ static const struct ppp_channel_ops pppoe_chan_ops = {
++#ifdef CONFIG_NF_HNAT_PACKET_ACCOUNTING
++	.pppoe_session_id = pppoe_session_id,
++#endif
+ 	.start_xmit = pppoe_xmit,
+ #if IS_ENABLED(CONFIG_NF_FLOW_TABLE)
+ 	.flow_offload_check = pppoe_flow_offload_check,
+--- a/include/linux/netdevice.h
++++ b/include/linux/netdevice.h
+@@ -2516,6 +2516,9 @@
+ 	struct rtnl_hw_stats64	*offload_xstats_l3;
+ 
+ 	struct devlink_port	*devlink_port;
++#ifdef CONFIG_NF_HNAT_PACKET_ACCOUNTING
++	atomic64_t hnat_pppoe_cookie;
++#endif
+ };
+ #define to_net_dev(d) container_of(d, struct net_device, dev)
+ 
+--- a/include/linux/ppp_channel.h
++++ b/include/linux/ppp_channel.h
+@@ -72,6 +72,9 @@
+ 	int	(*fill_forward_path)(struct net_device_path_ctx *,
+ 				     struct net_device_path *,
+ 				     const struct ppp_channel *);
++#ifdef CONFIG_NF_HNAT_PACKET_ACCOUNTING
++	u16 (*pppoe_session_id)(const struct ppp_channel *);
++#endif
+ };
+ 
+ struct ppp_channel {
+--- /dev/null
++++ b/include/net/hnat_pppoe.h
+@@ -0,0 +1,51 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++#ifndef _NET_HNAT_PPPOE_H
++#define _NET_HNAT_PPPOE_H
++
++#include <linux/if_arp.h>
++#include <linux/netdevice.h>
++#include <net/netfilter/nf_hnat_packet_accounting.h>
++
++/* A cookie identifies a single PPP channel attachment across all namespaces.
++ * Its low 16 bits retain the on-wire SID for diagnostics.
++ */
++#define HNAT_PPPOE_DETACHED U64_MAX
++
++static inline bool hnat_pppoe_active(u64 cookie)
++{
++	return cookie && cookie != HNAT_PPPOE_DETACHED;
++}
++
++struct hnat_pppoe_ops {
++	bool (*candidate)(const struct sk_buff *skb);
++	void (*retire)(u64 cookie);
++};
++
++#ifdef CONFIG_NF_HNAT_PACKET_ACCOUNTING
++u64 hnat_pppoe_new_cookie(u16 sid);
++int hnat_pppoe_register(const struct hnat_pppoe_ops *ops);
++void hnat_pppoe_unregister(const struct hnat_pppoe_ops *ops);
++void hnat_pppoe_disconnect(u64 cookie);
++void hnat_pppoe_receive(struct sk_buff *skb, u64 cookie);
++
++static inline u64 hnat_pppoe_cookie(const struct net_device *dev)
++{
++	return dev && dev->type == ARPHRD_PPP ?
++		atomic64_read(&dev->hnat_pppoe_cookie) : 0;
++}
++
++static inline u64 hnat_pppoe_ingress(const struct sk_buff *skb)
++{
++	const struct nf_hnat_packet_accounting *tag;
++
++	if (!skb || skb->hnat_accounting_state)
++		return 0;
++	tag = skb_ext_find(skb, SKB_EXT_HNAT_ACCOUNTING);
++	return tag ? tag->pppoe_cookie : 0;
++}
++#else
++static inline u64 hnat_pppoe_cookie(const struct net_device *dev) { return 0; }
++static inline u64 hnat_pppoe_ingress(const struct sk_buff *skb) { return 0; }
++static inline void hnat_pppoe_disconnect(u64 cookie) { }
++#endif
++#endif
+--- a/include/net/netfilter/nf_flow_table.h
++++ b/include/net/netfilter/nf_flow_table.h
+@@ -226,6 +226,7 @@
+ 	u16 pppoe_sid;
+ 	u16 dsa_port;
+ 	u32 skb_hash;
++	u64 pppoe_cookie;	/* PPP attachment observed during path resolution */
+ };
+ 
+ #define NF_FLOW_TIMEOUT (30 * HZ)
+--- a/include/net/netfilter/nf_hnat_packet_accounting.h
++++ b/include/net/netfilter/nf_hnat_packet_accounting.h
+@@ -7,6 +7,7 @@
+ 	u64 bytes;
+ 	u64 packets;
+ 	unsigned long nfct;
++	u64 pppoe_cookie;	/* only carried by bind candidates on PPP ingress */
+ };
+ 
+ #ifdef CONFIG_NF_HNAT_PACKET_ACCOUNTING
+@@ -51,6 +52,7 @@
+ 		nf_hnat_packet_accounting_finish_zero(skb);
+ 		return false;
+ 	}
++	acct->pppoe_cookie = 0;
+ 	acct->bytes = 0;
+ 	acct->packets = 0;
+ 	acct->nfct = skb_get_nfct(skb);
+--- a/net/netfilter/Makefile
++++ b/net/netfilter/Makefile
+@@ -9,7 +9,7 @@
+ nf_conntrack-$(subst m,y,$(CONFIG_IPV6)) += nf_conntrack_proto_icmpv6.o
+ nf_conntrack-$(CONFIG_NF_CONNTRACK_TIMEOUT) += nf_conntrack_timeout.o
+ nf_conntrack-$(CONFIG_NF_CONNTRACK_TIMESTAMP) += nf_conntrack_timestamp.o
+-nf_conntrack-$(CONFIG_NF_HNAT_PACKET_ACCOUNTING) += nf_conntrack_traffic.o
++nf_conntrack-$(CONFIG_NF_HNAT_PACKET_ACCOUNTING) += nf_conntrack_traffic.o nf_hnat_pppoe.o
+ nf_conntrack-$(CONFIG_NF_CONNTRACK_EVENTS) += nf_conntrack_ecache.o
+ nf_conntrack-$(CONFIG_NF_CONNTRACK_LABELS) += nf_conntrack_labels.o
+ nf_conntrack-$(CONFIG_NF_CONNTRACK_OVS) += nf_conntrack_ovs.o
+--- /dev/null
++++ b/net/netfilter/nf_hnat_pppoe.c
+@@ -0,0 +1,77 @@
++// SPDX-License-Identifier: GPL-2.0-only
++#include <linux/export.h>
++#include <linux/srcu.h>
++#include <net/hnat_pppoe.h>
++
++/* PPP and HNAT load independently. Retire may sleep, while receive runs
++ * under the PPP receive lock. Unregister waits for both classes of reader.
++ */
++static DEFINE_MUTEX(pppoe_ops_lock);
++DEFINE_STATIC_SRCU(pppoe_srcu);
++static const struct hnat_pppoe_ops __rcu *pppoe_ops;
++static atomic64_t pppoe_generation = ATOMIC64_INIT(0);
++
++u64 hnat_pppoe_new_cookie(u16 sid)
++{
++	return ((u64)atomic64_inc_return(&pppoe_generation) << 16) | sid;
++}
++EXPORT_SYMBOL_GPL(hnat_pppoe_new_cookie);
++
++int hnat_pppoe_register(const struct hnat_pppoe_ops *ops)
++{
++	int ret = 0;
++
++	mutex_lock(&pppoe_ops_lock);
++	if (rcu_access_pointer(pppoe_ops))
++		ret = -EBUSY;
++	else
++		rcu_assign_pointer(pppoe_ops, ops);
++	mutex_unlock(&pppoe_ops_lock);
++	return ret;
++}
++EXPORT_SYMBOL_GPL(hnat_pppoe_register);
++
++void hnat_pppoe_unregister(const struct hnat_pppoe_ops *ops)
++{
++	mutex_lock(&pppoe_ops_lock);
++	if (rcu_access_pointer(pppoe_ops) == ops) {
++		RCU_INIT_POINTER(pppoe_ops, NULL);
++		synchronize_rcu();
++		synchronize_srcu(&pppoe_srcu);
++	}
++	mutex_unlock(&pppoe_ops_lock);
++}
++EXPORT_SYMBOL_GPL(hnat_pppoe_unregister);
++
++void hnat_pppoe_disconnect(u64 cookie)
++{
++	const struct hnat_pppoe_ops *ops;
++	int idx;
++
++	if (!hnat_pppoe_active(cookie))
++		return;
++	idx = srcu_read_lock(&pppoe_srcu);
++	ops = srcu_dereference(pppoe_ops, &pppoe_srcu);
++	if (ops)
++		ops->retire(cookie);
++	srcu_read_unlock(&pppoe_srcu, idx);
++}
++EXPORT_SYMBOL_GPL(hnat_pppoe_disconnect);
++
++void hnat_pppoe_receive(struct sk_buff *skb, u64 cookie)
++{
++	const struct hnat_pppoe_ops *ops;
++	struct nf_hnat_packet_accounting *tag;
++
++	if (!hnat_pppoe_active(cookie) || skb->hnat_accounting_state)
++		return;
++	rcu_read_lock();
++	ops = rcu_dereference(pppoe_ops);
++	if (ops && ops->candidate(skb)) {
++		tag = skb_ext_add(skb, SKB_EXT_HNAT_ACCOUNTING);
++		if (tag)
++			tag->pppoe_cookie = cookie;
++	}
++	rcu_read_unlock();
++}
++EXPORT_SYMBOL_GPL(hnat_pppoe_receive);
