@@ -373,6 +373,7 @@ static INT Show_Rate_Report_Proc(RTMP_ADAPTER *pAd, RTMP_STRING *arg);
 #endif
 
 INT Show_StaCount_Proc(RTMP_ADAPTER *pAd, RTMP_STRING *arg);
+static INT show_rx_drop_info(RTMP_ADAPTER *pAd, RTMP_STRING *arg);
 INT Show_Sat_Proc(RTMP_ADAPTER *pAd, RTMP_STRING *arg);
 static INT show_apcfg_info(RTMP_ADAPTER *pAd, RTMP_STRING *arg);
 
@@ -2705,6 +2706,7 @@ struct PRIVATE_SHOW_PROC RTMP_PRIVATE_AP_SHOW_SUPPORT_PROC[] = {
 	{"bainfo",				Show_BaTable_Proc},
 	{"channelset",				Show_ChannelSet_Proc},
 #endif /* DOT11_N_SUPPORT */
+	{"rx_drop_info",			show_rx_drop_info},
 	{"stat",				Show_Sat_Proc},
 #ifdef RTMP_MAC_PCI
 #ifdef DBG_DIAGNOSE
@@ -16726,6 +16728,25 @@ INT andlink_send_inf_stat_event(RTMP_ADAPTER *pAd, INT apidx)
 
 }
 #endif/*ANDLINK_FEATURE_SUPPORT*/
+
+static INT show_rx_drop_info(RTMP_ADAPTER *pAd, RTMP_STRING *arg)
+{
+	POS_COOKIE obj = (POS_COOKIE)pAd->OS_Cookie;
+	struct wifi_dev *wdev = get_wdev_by_ioctl_idx_and_iftype(pAd, obj->ioctl_if,
+								 obj->ioctl_if_type);
+	BSS_STRUCT *mbss;
+
+	if (!wdev || wdev->wdev_type != WDEV_TYPE_AP || !wdev->if_dev)
+		return FALSE;
+	mbss = READ_ONCE(wdev->func_dev);
+	if (!mbss)
+		return FALSE;
+	MTWF_PRINT("%s: rx_null_handled=%lu rx_dropped=%lu rx_errors=%lu\n",
+		   RtmpOsGetNetDevName(wdev->if_dev),
+		   (unsigned long)atomic_long_read(&mbss->rx_null_handled),
+		   READ_ONCE(mbss->RxDropCount), READ_ONCE(mbss->RxErrorCount));
+	return TRUE;
+}
 
 INT Show_Sat_Proc(RTMP_ADAPTER *pAd, RTMP_STRING *arg)
 {

@@ -5286,6 +5286,7 @@ static VOID reset_txrx_stat_cnt(RTMP_ADAPTER *pAd)
 	pAd->ApCfg.MBSSID[apidx].ReceivedByteCount = 0;
 	pAd->ApCfg.MBSSID[apidx].RxErrorCount = 0;
 	pAd->ApCfg.MBSSID[apidx].RxDropCount = 0;
+	atomic_long_set(&pAd->ApCfg.MBSSID[apidx].rx_null_handled, 0);
 	pAd->ApCfg.MBSSID[apidx].TxErrorCount = 0;
 	pAd->ApCfg.MBSSID[apidx].TxDropCount = 0;
 	pAd->ApCfg.MBSSID[apidx].ucPktsTx = 0;
