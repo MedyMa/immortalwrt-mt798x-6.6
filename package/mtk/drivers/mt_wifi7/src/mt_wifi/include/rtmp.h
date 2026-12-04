@@ -3237,6 +3237,7 @@ struct PRECFG_CTRL PreCfgCtrl;
 	BOOLEAN reconfig_state_init;
 	UINT32 reconfig_state_bitmap_bypass;
 #endif
+	atomic_long_t rx_null_handled;
 } BSS_STRUCT;
 
 typedef struct _CHANNEL_SWITCH {

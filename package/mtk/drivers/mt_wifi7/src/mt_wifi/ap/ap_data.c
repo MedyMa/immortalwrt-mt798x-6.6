@@ -4309,6 +4309,41 @@ INT ap_rx_pkt_foward(RTMP_ADAPTER *pAd, struct wifi_dev *wdev, PNDIS_PACKET pPac
 	return to_os;
 }
 
+/* An accepted Null/QoS Null has no MSDU to indicate to the network stack.
+ * TRUE transfers packet ownership here, just like a successful data indication.
+ */
+static BOOLEAN ap_rx_consume_null(RTMP_ADAPTER *pAd, MAC_TABLE_ENTRY *entry,
+		struct _RX_BLK *rx_blk, UINT16 empty_size)
+{
+	FRAME_CONTROL *fc = (FRAME_CONTROL *)rx_blk->FC;
+	struct _RXINFO_STRUC *info = rx_blk->pRxInfo;
+	BSS_STRUCT *mbss = READ_ONCE(entry->pMbss);
+
+	if (fc->Type != FC_TYPE_DATA ||
+	    (fc->SubType != SUBTYPE_DATA_NULL && fc->SubType != SUBTYPE_QOS_NULL) ||
+	    !IS_ENTRY_CLIENT(entry) || entry->Sst != SST_ASSOC || !mbss ||
+	    !info->U2M || !fc->ToDs || fc->FrDs || fc->MoreFrag || rx_blk->FN ||
+	    (fc->Order && fc->SubType != SUBTYPE_QOS_NULL) ||
+	    rx_blk->DataSize != empty_size || !rx_blk->pRxPacket)
+		return FALSE;
+
+	if (info->Crc || info->CipherErr || info->FRAG || rx_blk->ErrFlags ||
+	    rx_blk->DeAmsduFail || rx_blk->AmsduState ||
+	    (rx_blk->Flags & (fRX_AMSDU | fRX_CM | fRX_CLM |
+			      fRX_ICV_ERR | fRX_TKIP_MIC_ERR)))
+		return FALSE;
+
+	atomic_long_inc(&mbss->rx_null_handled);
+#ifdef TXRX_STAT_SUPPORT
+	if (fc->SubType == SUBTYPE_QOS_NULL)
+		INC_COUNTER64(pAd->WlanCounters.RxQosNullCnt);
+	else
+		INC_COUNTER64(pAd->WlanCounters.RxDataNullCnt);
+#endif
+	RELEASE_NDIS_PACKET(pAd, rx_blk->pRxPacket, NDIS_STATUS_SUCCESS);
+	return TRUE;
+}
+
 INT ap_ieee_802_3_data_rx(RTMP_ADAPTER *pAd, struct wifi_dev *wdev, struct _RX_BLK *pRxBlk, MAC_TABLE_ENTRY *pEntry)
 {
 	struct _RXINFO_STRUC *pRxInfo = pRxBlk->pRxInfo;
@@ -4511,19 +4546,10 @@ INT ap_ieee_802_3_data_rx(RTMP_ADAPTER *pAd, struct wifi_dev *wdev, struct _RX_B
 			"invalid amsdu frame drop it!\n");
 		return FALSE;
 	}
-	/* Drop NULL, CF-ACK(no data), CF-POLL(no data), and CF-ACK+CF-POLL(no data) data frame */
+	/* Consume valid station Null frames and reject other no-data subtypes. */
 	if (((FRAME_CONTROL *)pRxBlk->FC)->SubType & 0x04) { /* bit 2 : no DATA */
 		MTWF_DBG(pAd, DBG_CAT_RX, CATRX_802_3D, DBG_LVL_DEBUG, "Null/QosNull frame!\n");
-#ifdef TXRX_STAT_SUPPORT
-		if (pEntry && pFmeCtrl->Type == FC_TYPE_DATA) {
-			if (pFmeCtrl->SubType == SUBTYPE_DATA_NULL)
-				INC_COUNTER64(pAd->WlanCounters.RxDataNullCnt);
-			else if (pFmeCtrl->SubType == SUBTYPE_QOS_NULL)
-				INC_COUNTER64(pAd->WlanCounters.RxQosNullCnt);
-		}
-#endif /* TXRX_STAT_SUPPORT */
-
-		return FALSE;
+		return ap_rx_consume_null(pAd, pEntry, pRxBlk, LENGTH_802_3);
 	}
 
 	if ((pRxBlk->FN == 0) && (pFmeCtrl->MoreFrag != 0)) {
@@ -4611,7 +4637,9 @@ INT ap_ieee_802_11_data_rx(RTMP_ADAPTER *pAd, struct wifi_dev *wdev, struct _RX_
 	INT hdr_len = LENGTH_802_11;
 	COUNTER_RALINK *pCounter = &pAd->RalinkCounters;
 	UCHAR *pData;
-	BOOLEAN drop_err = TRUE;
+	/* Ordinary data requires a payload byte after the complete header. */
+	UINT8 min_payload = (pFmeCtrl->SubType == SUBTYPE_DATA_NULL ||
+			     pFmeCtrl->SubType == SUBTYPE_QOS_NULL) ? 0 : 1;
 #if defined(SOFT_ENCRYPT) || defined(SW_CONNECT_SUPPORT)
 	PCIPHER_KEY pPairwiseKey = NULL;
 #ifdef SW_CONNECT_SUPPORT
@@ -4656,21 +4684,15 @@ INT ap_ieee_802_11_data_rx(RTMP_ADAPTER *pAd, struct wifi_dev *wdev, struct _RX_
 
 	pData = pRxBlk->FC;
 	/* 1. skip 802.11 HEADER */
-	if (pRxBlk->DataSize > hdr_len) {
-		pData += hdr_len;
-		pRxBlk->DataSize -= hdr_len;
-	} else {
-#ifdef TXRX_STAT_SUPPORT
-		if (pFmeCtrl->SubType & 0x04)
-			INC_COUNTER64(pAd->WlanCounters.RxDataNullCnt);
-		else
-			tr_cnt->rx_invalid_small_pkt_drop++;
-#endif /* TXRX_STAT_SUPPORT */
-		return FALSE;
-	}
+	if (pRxBlk->DataSize < hdr_len + min_payload)
+		goto short_header;
+	pData += hdr_len;
+	pRxBlk->DataSize -= hdr_len;
 
-	/* 2. QOS */
+	/* 2. QoS control */
 	if (pFmeCtrl->SubType & 0x08) {
+		if (pRxBlk->DataSize < 2 + min_payload)
+			goto short_header;
 		UserPriority = *(pData) & 0x0f;
 
 		if (!VALID_UCAST_ENTRY_WCID(pAd, pRxBlk->wcid) ||
@@ -4711,20 +4733,10 @@ INT ap_ieee_802_11_data_rx(RTMP_ADAPTER *pAd, struct wifi_dev *wdev, struct _RX_
 			pCounter->MPDUInReceivedAMPDUCount.u.LowPart++;
 		}
 
-		/* skip QOS contorl field */
+		/* Skip the QoS control field. */
 		RX_BLK_SET_FLAG(pRxBlk, fRX_QOS);
-		if (pRxBlk->DataSize > 2) {
-			pData += 2;
-			pRxBlk->DataSize -= 2;
-		} else {
-#ifdef TXRX_STAT_SUPPORT
-			if (pFmeCtrl->SubType & 0x04)
-				INC_COUNTER64(pAd->WlanCounters.RxQosNullCnt);
-			else
-				tr_cnt->rx_invalid_small_pkt_drop++;
-#endif /* TXRX_STAT_SUPPORT */
-			return FALSE;
-		}
+		pData += 2;
+		pRxBlk->DataSize -= 2;
 	}
 
 	pRxBlk->UserPriority = UserPriority;
@@ -4767,28 +4779,16 @@ INT ap_ieee_802_11_data_rx(RTMP_ADAPTER *pAd, struct wifi_dev *wdev, struct _RX_
 	/* 3. Order bit: A-Ralink or HTC+ */
 	if (pFmeCtrl->Order) {
 		/* skip HTC control field */
-		if (pRxBlk->DataSize > 4) {
-			pData += 4;
-			pRxBlk->DataSize -= 4;
-		} else {
-#ifdef TXRX_STAT_SUPPORT
-			if (pFmeCtrl->SubType & 0x04)
-				INC_COUNTER64(pAd->WlanCounters.RxQosNullCnt);
-			else
-				tr_cnt->rx_invalid_small_pkt_drop++;
-#endif /* TXRX_STAT_SUPPORT */
-			return FALSE;
-		}
+		if (pRxBlk->DataSize < 4 + min_payload)
+			goto short_header;
+		pData += 4;
+		pRxBlk->DataSize -= 4;
 	}
 
-	/* Drop NULL, CF-ACK(no data), CF-POLL(no data), and CF-ACK+CF-POLL(no data) data frame */
+	/* Consume valid station Null frames and reject other no-data subtypes. */
 	if (pFmeCtrl->SubType & 0x04) { /* bit 2 : no DATA */
 		MTWF_DBG(pAd, DBG_CAT_RX, CATRX_802_11D, DBG_LVL_DEBUG, "Null/QosNull frame!\n");
-		drop_err = FALSE;
-#ifdef TXRX_STAT_SUPPORT
-		INC_COUNTER64(pAd->WlanCounters.RxDataNullCnt);
-#endif /* TXRX_STAT_SUPPORT */
-		return FALSE;
+		return ap_rx_consume_null(pAd, pEntry, pRxBlk, 0);
 	}
 
 	/* 4. skip HW padding */
@@ -5046,6 +5046,12 @@ INT ap_ieee_802_11_data_rx(RTMP_ADAPTER *pAd, struct wifi_dev *wdev, struct _RX_
 	ops->detect_wmm_traffic(pAd, wdev, pRxBlk->UserPriority, FLAG_IS_INPUT);
 
 	return TRUE;
+
+short_header:
+#ifdef TXRX_STAT_SUPPORT
+	tr_cnt->rx_invalid_small_pkt_drop++;
+#endif
+	return FALSE;
 }
 
 BOOLEAN ap_rx_mgmt_drop(
