@@ -257,7 +257,50 @@ def group_links(requested, expected, snapshot, wlan_id):
         expected[b]["mlo_status"] = status
 
 
-def plan(rows, snapshot, wlan_id, allow_withdraw=False, minute=None):
+def personal_security(row):
+    raw = row.get("security")
+    mode = {"wpapsk": "psk2", "wpa2-psk": "psk2", "wpa3-sae": "sae",
+            "wpa2-wpa3": "sae-mixed"}.get(raw, raw)
+    if (row.get("wpa_enc") not in (None, "", "auto", "ccmp")
+            or row.get("wpa3_enhanced_192") in TRUE
+            or row.get("pmf_cipher") not in (None, "", "auto", "aes-128-cmac")):
+        raise ValueError("unsupported WLAN cipher policy")
+    if raw == "wpapsk" and flag(row.get("wpa3_support", False)) == "1":
+        mode = "sae-mixed" if flag(row.get("wpa3_transition", False)) == "1" else "sae"
+    elif raw == "wpapsk" and (row.get("wpa3_transition") in TRUE or row.get("wpa_mode") == "wpa1"):
+        raise ValueError("unsupported WPA mode")
+    if row.get("wpa_psk_radius") not in (None, "", "disabled") or row.get("sae_psk_vlan_required") in TRUE:
+        raise ValueError("external or VLAN-specific credentials")
+    key = row.get("x_passphrase")
+    entries = row.get("sae_psk", [])
+    if entries:
+        if not isinstance(entries, list) or len(entries) != 1 or not isinstance(entries[0], dict):
+            raise ValueError("multiple SAE credentials")
+        entry = entries[0]
+        if (mode not in ("sae", "sae-mixed") or entry.get("id") or entry.get("vlan") not in (None, 0, "0")
+                or str(entry.get("mac", "")).lower() != "ff:ff:ff:ff:ff:ff"
+                or not entry.get("psk") or key not in (None, entry["psk"])
+                or entry.keys() - {"psk", "mac", "id", "vlan"}):
+            raise ValueError("per-station SAE credentials")
+        key = entry["psk"]
+    pmf = row.get("pmf")
+    if row.get("pmf_mode"):
+        named = {"disabled": "0", "optional": "1", "required": "2"}.get(row["pmf_mode"])
+        if named is None or (pmf is not None and str(pmf) != named):
+            raise ValueError("ambiguous WLAN PMF policy")
+        pmf = named
+    if mode in ("sae", "sae-mixed", "psk2", "owe"):
+        if mode != "owe" and (not isinstance(key, str) or re.search(r"[\x00-\x1f\x7f]", key) or not (
+                8 <= len(key.encode()) <= 63 or (mode == "psk2" and re.fullmatch(r"[0-9a-fA-F]{64}", key)))):
+            raise ValueError("invalid WLAN passphrase")
+        pmf = str(pmf if pmf is not None else {"sae": 2, "owe": 2, "sae-mixed": 1, "psk2": 0}[mode])
+        if (pmf not in ("0", "1", "2") or (mode in ("sae", "owe") and pmf != "2")
+                or (mode == "sae-mixed" and pmf == "0")):
+            raise ValueError("invalid WLAN PMF policy")
+    return mode, key, pmf
+
+
+def plan(rows, snapshot, wlan_id, allow_withdraw=False, minute=None, closing_only=False):
     if not isinstance(rows, list):
         raise ValueError("invalid VAP table")
     changes, expected, restricted, requested = {}, {}, set(), {}
@@ -282,9 +325,13 @@ def plan(rows, snapshot, wlan_id, allow_withdraw=False, minute=None):
         ssid = row.get("essid")
         if not isinstance(ssid, str) or not 1 <= len(ssid.encode()) <= 32 or re.search(r"[\x00-\x1f\x7f]", ssid):
             raise ValueError("invalid WLAN SSID")
-        mode = {"wpapsk": "psk2", "wpa2-psk": "psk2", "wpa3-sae": "sae",
-                "wpa2-wpa3": "sae-mixed"}.get(row.get("security"), row.get("security"))
         try:
+            mode, key, pmf = personal_security(row)
+            isolate = row.get("isolate")
+            if row.get("l2_isolation") is not None:
+                if isolate is not None and flag(isolate) != flag(row["l2_isolation"]):
+                    raise ValueError("conflicting WLAN isolation settings")
+                isolate = row["l2_isolation"]
             windows = schedule.normalize(row)
             advanced = policy.options(row, code)
             if automatic:
@@ -313,7 +360,6 @@ def plan(rows, snapshot, wlan_id, allow_withdraw=False, minute=None):
                 or any(row.get(k) not in (None, "", -1, "-1", 0, "0") for k in ("qos_rate_max_down", "qos_rate_max_up"))
                 or row.get("usergroup_id") not in (None, "", "default")
                 or bool(row.get("private_preshared_keys") or row.get("private_presharedkeys"))
-                or row.get("sae_psk_vlan_required") in TRUE
                 or any(row.get(k) not in (None, 0, "0", "") for k in ("vlan", "vlan_id"))
                 or (mode is not None and (mode not in ("psk2", "sae", "sae-mixed", "owe")
                                           or (code == "6e" and mode not in ("sae", "owe"))))
@@ -325,7 +371,13 @@ def plan(rows, snapshot, wlan_id, allow_withdraw=False, minute=None):
             raise ValueError("unsupported WLAN network policy")
         local_minute = schedule.site_minute(row.get("timezone")) if windows and row.get("timezone") else minute
         paused = allow_withdraw and schedule.blocked(windows, local_minute)
-        if automatic and (not (binding.get("eligible") or (paused and binding.get("managed_secondary"))) or ssid in snapshot.get("other_ssids", {})
+        if paused:
+            scheduled.add(code)
+            continue
+        if closing_only:
+            expected[code] = dict(section=binding["section"], device=binding["device"], skipped=True)
+            continue
+        if automatic and (not binding.get("eligible") or ssid in snapshot.get("other_ssids", {})
                           or row.get("security") is None):
             raise ValueError("automatic WLAN requires an available secondary AP, distinct SSID and explicit security")
         after = {k: binding[k] for k in fields if binding.get(k) is not None}
@@ -354,30 +406,19 @@ def plan(rows, snapshot, wlan_id, allow_withdraw=False, minute=None):
             if mode == "owe":
                 after.pop("key", None)
             else:
-                key = row.get("x_passphrase")
-                if not isinstance(key, str) or re.search(r"[\x00-\x1f\x7f]", key) or not (
-                        8 <= len(key.encode()) <= 63 or (mode == "psk2" and re.fullmatch(r"[0-9a-fA-F]{64}", key))):
-                    raise ValueError("invalid WLAN passphrase")
                 after["key"] = key
-            pmf = row.get("pmf")
-            after["ieee80211w"] = str(pmf if pmf is not None else {"sae": 2, "owe": 2, "sae-mixed": 1, "psk2": 0}[mode])
-            if after["ieee80211w"] not in ("0", "1", "2") or (mode in ("sae", "owe") and after["ieee80211w"] != "2") or (mode == "sae-mixed" and after["ieee80211w"] == "0"):
-                raise ValueError("invalid WLAN PMF policy")
-        for wire, local in (("hide_ssid", "hidden"), ("isolate", "isolate")):
-            if row.get(wire) is not None:
-                after[local] = flag(row[wire])
+            after["ieee80211w"] = pmf
+        for local, value in (("hidden", row.get("hide_ssid")), ("isolate", isolate)):
+            if value is not None:
+                after[local] = flag(value)
             elif automatic:
                 after[local] = "0"
-        if paused:
-            requested.pop(code, None)
-            scheduled.add(code)
-            continue
         expected[code] = dict(section=binding["section"], device=binding["device"], settings=after)
         if "beacon_ap_name" in advanced and advanced["beacon_ap_name"] is None:
             expected[code]["verify_beacon_off"] = True
         if "macfilter" in advanced and advanced["macfilter"] is None:
             expected[code]["verify_acl_off"] = True
-    if all(b in expected for b in ("ng", "na")) and steering.get("ng") == "1":
+    if all(expected.get(b, {}).get("settings") for b in ("ng", "na")) and steering.get("ng") == "1":
         low, high = (expected[b]["settings"] for b in ("ng", "na"))
         if (all(low.get(k) == high.get(k) for k in ("ssid", "key", "encryption", "ieee80211w", "macfilter", "maclist"))
                 and steering.get("na") != "0"):
@@ -393,12 +434,31 @@ def plan(rows, snapshot, wlan_id, allow_withdraw=False, minute=None):
                 expected[code]["scheduled"] = True
             if code in restricted:
                 expected[code]["restricted"] = True
+    if closing_only:
+        # Keep a remaining pair intact, but never reload a single orphaned MLO link.
+        withdrawing = any(t.get("inactive") and snapshot["bindings"][b].get("be14_ucg_mlo") == wlan_id
+                          for b, t in expected.items())
+        remaining = [b for b, t in expected.items() if t.get("skipped")
+                     and snapshot["bindings"][b].get("be14_ucg_mlo") == wlan_id
+                     and snapshot["bindings"][b].get("mldgroup") == "1"
+                     and snapshot["bindings"][b].get("disabled") != "1"]
+        if withdrawing and len(remaining) == 1:
+            band = remaining[0]
+            binding = snapshot["bindings"][band]
+            if not binding.get("managed_secondary"):
+                raise ValueError("cannot ungroup a locally owned AP")
+            expected[band] = dict(section=binding["section"], device=binding["device"], ungroup_only=True)
     if set(expected) != set(snapshot["bindings"]):
         raise ValueError("controller has not provisioned every bound band")
     for code, target in expected.items():
+        if target.get("skipped"):
+            continue
         binding = snapshot["bindings"][code]
         before = {k: binding[k] for k in fields if binding.get(k) is not None}
-        if target.get("inactive"):
+        if target.get("ungroup_only"):
+            after = dict(before, mldgroup="0")
+            after.pop("be14_ucg_mlo")
+        elif target.get("inactive"):
             if binding.get("be14_ucg_managed") != "1":
                 continue
             after = dict(before, disabled="1")

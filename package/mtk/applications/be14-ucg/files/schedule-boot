@@ -2,25 +2,59 @@
 START=18
 
 park_scheduled_ap() {
-	local section="$1" managed scheduled disabled mode
-	config_get managed "$section" be14_ucg_managed
-	config_get scheduled "$section" be14_ucg_scheduled
+	local section="$1" device disabled mode managed scheduled network direct mlo group owner
+	config_get device "$section" device
 	config_get mode "$section" mode
 	config_get_bool disabled "$section" disabled 0
-	[ "$managed:$scheduled:$mode:$disabled" = "1:1:ap:0" ] || return 0
-	uci -q -P "$savedir" set "wireless.$section.disabled=1" || { result=1; return 1; }
+	[ -n "$device" ] && [ "$mode" = ap ] || return 0
+	case " $seen_devices " in
+		*" $device "*) ;;
+		*) [ "$disabled" = 1 ] || seen_devices="$seen_devices $device"; return 0 ;;
+	esac
+	case " $selected " in *" $section "*) ;; *) return 0 ;; esac
+	config_get managed "$section" be14_ucg_managed
+	config_get scheduled "$section" be14_ucg_scheduled
+	config_get network "$section" network
+	config_get direct "$section" be14_direct
+	config_get_bool mlo "$section" mlo 0
+	[ "$managed:$scheduled:$network:$mlo" = "1:1:$uplink:0" ] && [ -z "$direct" ] || return 0
+	config_get group "$section" mldgroup
+	config_get owner "$section" be14_ucg_mlo
+	case "$group:$owner" in
+		"1:$wlan_id")
+			uci -q -P "$savedir" set "wireless.$section.mldgroup=0" &&
+				uci -q -P "$savedir" delete "wireless.$section.be14_ucg_mlo" || { result=1; return 0; } ;;
+		0:|:) if [ "$disabled" = 1 ]; then
+				printf '%s\n' "$section" >> "$savedir/parked" || result=1
+				return 0
+			fi ;;
+		*) return 0 ;;
+	esac
+	uci -q -P "$savedir" set "wireless.$section.disabled=1" || { result=1; return 0; }
 	changed=1
+	printf '%s\n' "$section" >> "$savedir/parked" || result=1
 }
 
 boot() {
-	local savedir changed=0 result=0
+	local savedir result=0 changed=0 seen_devices='' enabled automatic wlan_id selected uplink
+	config_load be14_ucg || return 1
+	config_get_bool enabled main enabled 0
+	config_get_bool automatic main auto_provision 0
+	config_get wlan_id main wlan_id
+	config_get selected main section
+	config_get uplink main provision_network
+	[ -n "$uplink" ] || config_get uplink main management_network
+	[ "$enabled:$automatic" = 1:1 ] && [ -n "$wlan_id" ] && [ -n "$selected" ] && [ -n "$uplink" ] || return 0
+	config_load wireless || return 1
 	savedir="$(mktemp -d /tmp/be14-schedule.XXXXXX)" || return 1
-	config_load wireless
 	config_foreach park_scheduled_ap wifi-iface
-	if [ "$result" = 0 ] && [ "$changed" != 0 ]; then
-		uci -q -P "$savedir" commit wireless || result=1
+	if [ "$result" = 0 ] && [ -s "$savedir/parked" ]; then
+		mv "$savedir/parked" /var/run/be14-ucg-schedule-parked || result=1
+		if [ "$result:$changed" = 0:1 ]; then
+			uci -q -P "$savedir" commit wireless || result=1
+		fi
 	fi
-	rm -f "$savedir/wireless"
+	rm -f "$savedir/wireless" "$savedir/parked"
 	rmdir "$savedir"
 	return "$result"
 }

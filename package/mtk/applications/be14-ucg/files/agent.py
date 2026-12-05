@@ -33,6 +33,7 @@ MODEL = "E7"
 DEFAULT_VERSION = "8.8.14.20179"
 LAST_INFORM = Path("/var/run/be14-ucg.last-inform")
 LAST_FAILURE = Path("/var/run/be14-ucg.last-failure")
+PARKED = Path("/var/run/be14-ucg-schedule-parked")
 BOOT_ID = Path("/proc/sys/kernel/random/boot_id")
 
 SYSTEM_STATS = SystemStats()
@@ -176,7 +177,10 @@ def set_pairing(state, key, mac):
         # A new pairing at the same URL and MAC still needs its own successful reply.
         LAST_INFORM.unlink(missing_ok=True)
         LAST_FAILURE.unlink(missing_ok=True)
-        state.pop("schedule", None)
+        # WLAN revisions, rollback data and scheduled credentials belong to the old pairing.
+        url, gcm = state["url"], state.get("gcm", False)
+        state.clear()
+        state.update(url=url, gcm=gcm, cfgversion="0")
     state["key"] = key
     if unicast(mac):
         state["adopted_mac"] = mac
@@ -271,6 +275,11 @@ def active(bindings, expected):
             return False
         if target.get("skipped"):
             continue
+        if target.get("ungroup_only"):
+            if (live.get("be14_ucg_mlo") or live.get("mldgroup") != "0"
+                    or (live.get("observed") and live.get("profile_group") != "0")):
+                return False
+            continue
         if target.get("inactive"):
             if live.get("observed") or live.get("be14_ucg_mlo") or not (live.get("missing") or live.get("disabled") == "1"):
                 return False
@@ -355,7 +364,7 @@ def finish_pending(state, read=None, reload=None, wait=time.sleep):
     def replace(updates, rollback=False):
         read("replace", stations=False, wlan_id=pending["wlan_id"], changes=updates, automatic=bool(pending.get("automatic")),
              network=pending.get("network"), group_fields=pending.get("group_fields", False),
-             policy_fields=pending.get("policy_fields", False), rollback=rollback)
+             policy_fields=pending.get("policy_fields", False), closing_only=bool(pending.get("closing_only")), rollback=rollback)
     snap = read("snapshot", stations=False)
     if not still_bound(snap):
         return
@@ -363,7 +372,8 @@ def finish_pending(state, read=None, reload=None, wait=time.sleep):
 
     def rollback():
         # A failed update on another band must not re-enable a withdrawn or restricted SSID.
-        reversible = {c: ch for c, ch in changes.items() if not pending["expected"][c].get("inactive")}
+        reversible = {c: ch for c, ch in changes.items() if not pending["expected"][c].get("inactive")
+                      and not pending["expected"][c].get("ungroup_only")}
         # Do not reopen an existing dedicated AP with a superseded admission list.
         held = [c for c, ch in reversible.items() if pending.get("automatic") and pending.get("policy_fields")
                 and ch["after"].get("macfilter") in ("allow", "deny")
@@ -422,13 +432,34 @@ def finish_pending(state, read=None, reload=None, wait=time.sleep):
                 minute = schedule.site_minute(row["timezone"]) if row.get("timezone") else schedule.current_minute()
                 return schedule.blocked(windows, minute)
 
-            if any(newly_closed(row) for row in cache["rows"]):
-                # A blackout took effect during CAC, during rollback, or while power was off.
-                # Supersede the old transaction without reopening any withdrawn interface.
-                del state["pending"]
-                state.pop("applied_binding", None)
-                save(state)
-                provision(cache["rows"], state, snap, cache["version"], closing_only=not controller_bridge(snap))
+            # Boot may have parked the scheduled BSS between the UCI write and radio
+            # confirmation. Only accept that precise edit to a controller-owned link.
+            parked = set()
+            if pending.get("started_boot") != BOOT_ID.read_text().strip():
+                try:
+                    parked = set(PARKED.read_text().splitlines())
+                except FileNotFoundError:
+                    pass
+
+            def boot_parked(binding, change, side):
+                original = change[side]
+                if (change["section"] not in parked or original.get("be14_ucg_managed") != "1"
+                        or original.get("be14_ucg_scheduled") != "1" or original.get("disabled") == "1"):
+                    return False
+                after = dict(original, disabled="1")
+                if after.pop("be14_ucg_mlo", None):
+                    after["mldgroup"] = "0"
+                return matches(binding, dict(change, **{side: after}), side)
+
+            was_parked = any(boot_parked(bindings[c], ch, side) for c, ch in changes.items()
+                             for side in ("before", "after"))
+            # A change in the clock or a reboot must not adopt a concurrent local edit.
+            consistent = any(all(matches(bindings[c], ch, side) or boot_parked(bindings[c], ch, side)
+                                 for c, ch in changes.items()) for side in ("before", "after"))
+            if consistent and (was_parked or any(newly_closed(row) for row in cache["rows"])):
+                # Plan the withdrawal before superseding its persisted predecessor.
+                # A fresh full revision can reopen eligible links once the clock and bridge settle.
+                provision(cache["rows"], state, snap, cache["version"], closing_only=True, supersede=True)
                 return
     if pending.get("rollback"):
         rollback()
@@ -444,7 +475,8 @@ def finish_pending(state, read=None, reload=None, wait=time.sleep):
             save(state)
             return
         if pending.get("automatic") and (snap.get("missing_selection") or
-                (any(ch["after"].get("disabled") != "1" for ch in changes.values()) and not controller_bridge(snap))):
+                (not pending.get("closing_only") and any(ch["after"].get("disabled") != "1" for ch in changes.values())
+                 and not controller_bridge(snap))):
             raise ValueError("controller uplink unavailable")
         replace(changes)
     elif not all(matches(bindings[c], ch, "after") for c, ch in changes.items()):
@@ -543,25 +575,36 @@ def handle(msg, state, snap, authenticated=False):
             raise ValueError("WLAN provisioning requires GCM or verified HTTPS")
         if not valid_wlan_id(wlan_id):
             raise ValueError("invalid WLAN ID")
-        if snap.get("automatic") and (snap.get("missing_selection") or not controller_bridge(snap)):
-            raise ValueError("selected secondary AP or controller bridge unavailable")
+        if snap.get("automatic") and snap.get("missing_selection"):
+            raise ValueError("selected secondary AP unavailable")
         automatic = bool(snap.get("automatic"))
         rows = sys_vaps(msg["system_cfg"], wlan_id, automatic) if "system_cfg" in msg else msg["vap_table"]
     else:
         rows = []
-    return provision(rows, state, snap, version, received=True)
+    return provision(rows, state, snap, version, received=True,
+                     closing_only=bool(wlan_id and snap.get("automatic") and not controller_bridge(snap)))
 
 
-def provision(rows, state, snap, version, received=False, closing_only=False):
-    wlan_id = snap["wlan_id"]
+def policy_plan(rows, snap, closing_only):
+    automatic = bool(snap.get("automatic"))
     minute = schedule.current_minute()
-    changes, expected = plan(rows, snap, wlan_id, allow_withdraw=bool(snap.get("automatic")), minute=minute)
-    if closing_only:
-        for band, target in list(expected.items()):
-            if target.get("inactive"):
-                continue
-            changes.pop(band, None)
-            expected[band] = dict(section=target["section"], device=target["device"], skipped=True)
+    try:
+        changes, expected = plan(rows, snap, snap["wlan_id"], allow_withdraw=automatic, minute=minute,
+                                 closing_only=closing_only)
+    except ValueError:
+        if not automatic or closing_only:
+            raise
+        # A busy radio can defer an opening, but another band's withdrawal is already due.
+        changes, expected = plan(rows, snap, snap["wlan_id"], allow_withdraw=True, minute=minute, closing_only=True)
+        if not changes and not any(t.get("inactive") and snap["bindings"][b].get("observed") for b, t in expected.items()):
+            raise
+        closing_only = True
+    return changes, expected, closing_only
+
+
+def provision(rows, state, snap, version, received=False, closing_only=False, supersede=False):
+    wlan_id = snap["wlan_id"]
+    changes, expected, closing_only = policy_plan(rows, snap, closing_only)
     if received:
         selected = [r for r in rows if str(r.get("id", "")) == wlan_id and
                     (r.get("radio") or BANDS.get(r.get("radio_name"))) in snap["bindings"]]
@@ -578,7 +621,11 @@ def provision(rows, state, snap, version, received=False, closing_only=False):
             save(state)
     if not changes:
         if closing_only:
-            return 5
+            if supersede:
+                state.pop("pending", None)
+            previous = state.pop("applied_binding", None)
+            if supersede or previous is not None:
+                save(state)
         if expected and not active(snap["bindings"], expected):
             still_on = sorted(b for b, t in expected.items() if t.get("inactive") and snap["bindings"][b].get("observed"))
             if still_on:
@@ -588,6 +635,8 @@ def provision(rows, state, snap, version, received=False, closing_only=False):
                     save(state)
                     reload_wifi()
             raise ValueError("WLAN live settings differ, revision withheld")
+        if closing_only:
+            return 5
         confirm_revision(state, version, snap, expected)
         return 5
     failed_acl = state.get("failed_acl")
@@ -602,7 +651,7 @@ def provision(rows, state, snap, version, received=False, closing_only=False):
         return 10
     state["pending"] = dict(changes=changes, expected=expected, version=version, wlan_id=wlan_id,
                             automatic=bool(snap.get("automatic")), group_fields=bool(snap.get("automatic")), policy_fields=True,
-                            closing_only=closing_only, network=provision_network(snap))
+                            closing_only=closing_only, network=provision_network(snap), started_boot=BOOT_ID.read_text().strip())
     save(state)
     finish_pending(state)
     return 1
@@ -632,8 +681,8 @@ def tick():
             and cache.get("binding") == binding_signature(snap)[:4]
             and not snap.get("missing_selection")):
         try:
-            changes, _ = plan(cache["rows"], snap, snap["wlan_id"], allow_withdraw=True, minute=schedule.current_minute())
-            if changes:
+            changes, targets, _ = policy_plan(cache["rows"], snap, not controller_bridge(snap))
+            if changes or any(t.get("inactive") and snap["bindings"][b].get("observed") for b, t in targets.items()):
                 with locked():
                     if state_for(snap["url"]) != state:
                         return 1

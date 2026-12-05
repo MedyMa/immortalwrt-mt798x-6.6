@@ -44,6 +44,13 @@ if previous and req.applied_url == config.inform_url and previous[1] == config.w
     end
 end
 
+local function same_option(a, b)
+    if type(a) ~= "table" or type(b) ~= "table" then return a == b end
+    if #a ~= #b then return false end
+    for i, v in ipairs(a) do if v ~= b[i] then return false end end
+    return true
+end
+
 local function selected()
     local selected = {}
     local names = config.section or {}
@@ -536,7 +543,17 @@ elseif req.op == "replace" or req.op == "release_stale_mlo" then
                     and change.after.mldgroup == "1" and change.after.be14_ucg_managed == "1",
                     "MLO group unavailable")
             end
-            if req.rollback or change.after.disabled == "1" then
+            -- Detaching the last owned MLO link during a withdrawal is safe with the uplink down.
+            if req.closing_only and change.after.disabled ~= "1" then
+                assert(change.before.be14_ucg_mlo == state.wlan_id and change.before.mldgroup == "1"
+                    and not change.after.be14_ucg_mlo and change.after.mldgroup == "0" and not change.create
+                    and not change.remove, "expected withdrawal of an owned MLO link")
+                for field in pairs(allowed) do
+                    assert(field == "mldgroup" or field == "be14_ucg_mlo" or
+                        same_option(change.before[field], change.after[field]), "unexpected change during MLO withdrawal")
+                end
+            end
+            if req.rollback or change.after.disabled == "1" or req.closing_only then
                 assert(current.managed_secondary, "AP ownership changed")
             else
                 assert(state.upstream_bridge and current.eligible and change.after.network == state.provision_network
@@ -549,12 +566,8 @@ elseif req.op == "replace" or req.op == "release_stale_mlo" then
         for k in pairs(allowed) do
             local now = cursor:get("wireless", current.section, k)
             local was = change.before[k]
-            if type(now) == "table" and type(was) == "table" then
-                assert(#now == #was and (k == "maclist" or #now == 1), "AP list changed locally")
-                for i, value in ipairs(now) do assert(value == was[i], "AP list changed locally") end
-            else
-                assert((now or false) == (was or false), "AP changed locally")
-            end
+            assert((type(now) ~= "table" or k == "maclist" or #now == 1) and same_option(now, was),
+                "AP changed locally")
         end
         for k in pairs(change.after) do assert(allowed[k], "unsupported AP setting") end
     end
