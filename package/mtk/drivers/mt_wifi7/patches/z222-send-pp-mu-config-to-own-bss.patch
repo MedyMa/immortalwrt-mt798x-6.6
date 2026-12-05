@@ -1,0 +1,87 @@
+Subject: [PATCH] wifi7: address the PP MU command to the opened BSS
+
+PP MU settings are per BSS. Use the opening VAP for the configuration and
+pass its firmware BSS index in the command. Keep reporting MCU errors.
+
+--- a/mt_wifi/include/pp_cmd.h
++++ b/mt_wifi/include/pp_cmd.h
+@@ -111,7 +111,7 @@
+ INT set_pp_on_off_ctrl(IN PRTMP_ADAPTER pAd, UINT8 band_idx, UINT8 enable);
+ INT set_pp_mu_ctrl_proc(IN PRTMP_ADAPTER pAd, IN RTMP_STRING *arg);
+ INT change_pp_cap_proc(IN PRTMP_ADAPTER pAd, IN RTMP_STRING *arg);
+-INT pp_mu_ctrl_init(IN PRTMP_ADAPTER pAd);
++INT pp_mu_ctrl_init(IN PRTMP_ADAPTER pAd, struct wifi_dev *wdev);
+ NDIS_STATUS pp_black_list_init(IN PRTMP_ADAPTER pAd);
+ #endif
+ NDIS_STATUS pp_cmd_cap_ctrl(IN PRTMP_ADAPTER pAd, IN P_PP_CMD_T pp_cmd_cap);
+--- a/mt_wifi/ap/ap.c
++++ b/mt_wifi/ap/ap.c
+@@ -9511,7 +9511,7 @@
+ #ifdef CFG_SUPPORT_FALCON_PP
+ #ifdef DOT11_EHT_BE
+ 	pp_black_list_init(pAd);
+-	pp_mu_ctrl_init(pAd);
++	pp_mu_ctrl_init(pAd, wdev);
+ #endif
+ #endif
+ 
+--- a/mt_wifi/hw_ctrl/pp_cmd.c
++++ b/mt_wifi/hw_ctrl/pp_cmd.c
+@@ -257,10 +257,9 @@
+ 	return status;
+ }
+ 
+-INT pp_mu_ctrl_init(IN PRTMP_ADAPTER pAd)
++INT pp_mu_ctrl_init(IN PRTMP_ADAPTER pAd, struct wifi_dev *wdev)
+ {
+ 	INT status = NDIS_STATUS_FAILURE;
+-	UINT8 band_idx = 0;
+ 	UINT8 bitmap = 0;
+ 	UINT8 value = 0;
+ 	UINT8 i = 0;
+@@ -269,7 +268,6 @@
+ 	UCHAR pp_dl_mu_mimo = 0;
+ 	UCHAR pp_ul_mu_mimo = 0;
+ 	BOOLEAN valid = FALSE;
+-	struct wifi_dev *wdev = NULL;
+ 	PP_CMD_T pp_cmd_cap;
+ 	struct CMD_PP_MU_CTRL_T mu_ctrl;
+ #ifdef WIFI_UNIFIED_COMMAND
+@@ -277,7 +275,6 @@
+ #endif /* WIFI_UNIFIED_COMMAND */
+ 
+ 	MTWF_DBG(pAd, DBG_CAT_CFG, CATCFG_PP, DBG_LVL_INFO, "%s:: -->\n", __func__);
+-	wdev = pAd->wdev_list[0];
+ 	if (!wdev)
+ 		return NDIS_STATUS_FAILURE;
+ 
+@@ -318,18 +315,9 @@
+ 	if (valid == FALSE)
+ 		return NDIS_STATUS_FAILURE;
+ 
+-	band_idx = HcGetBandByWdev(wdev);
+-	if (band_idx >= PP_BL_BAND_MAX_NUM) {
+-		MTWF_DBG(pAd, DBG_CAT_CFG, CATCFG_PP, DBG_LVL_ERROR,
+-			"band_idx(%d) is out of range!\n", band_idx);
+-		return NDIS_STATUS_FAILURE;
+-	}
+-
+-	MTWF_DBG(pAd, DBG_CAT_CFG, CATCFG_PP, DBG_LVL_WARN, "%s:: bitmap(%d),value=(%d)\n", __func__, bitmap, value);
+-
+ 	os_zero_mem(&pp_cmd_cap, sizeof(PP_CMD_T));
+ 	pp_cmd_cap.cmd_sub_id = PP_CMD_SET_PP_MU_CTRL;
+-	mu_ctrl.ucBssIdx = band_idx;
++	mu_ctrl.ucBssIdx = wdev->bss_info_argument.ucBssIndex;
+ 	mu_ctrl.PpMuBitmap = bitmap;
+ 	mu_ctrl.value = value;
+ #ifdef WIFI_UNIFIED_COMMAND
+@@ -342,7 +330,8 @@
+ 	if (status == NDIS_STATUS_SUCCESS)
+ 		MTWF_DBG(pAd, DBG_CAT_CFG, CATCFG_PP, DBG_LVL_WARN, "%s:: init success!\n", __func__);
+ 	else
+-		MTWF_DBG(pAd, DBG_CAT_CFG, CATCFG_PP, DBG_LVL_ERROR, "%s:: init failed!\n", __func__);
++		MTWF_DBG(pAd, DBG_CAT_CFG, CATCFG_PP, DBG_LVL_ERROR,
++			 "PP MU update for BSS %u failed: 0x%x\n", mu_ctrl.ucBssIdx, status);
+ 
+ 	return status;
+ }
