@@ -1,0 +1,92 @@
+Subject: [PATCH] wifi7: find the Basic Multi-Link element in SAE authentication
+
+Walk the optional elements following Commit and Confirm for an MLO AP and
+retain the same peer identity check at Confirm. Consume a matched password
+identifier before parsing subsequent elements.
+
+--- a/mt_wifi/common/security/wpa3/sae.c
++++ b/mt_wifi/common/security/wpa3/sae.c
+@@ -1912,6 +1912,7 @@
+ 	}
+ 
+ 	pSaeIns->peer_pwd_id = *pos + 3;
++	*pos += 2 + (*pos)[1];
+ 
+ 	hex_dump_with_cat_and_lvl("peer pwd id", pSaeIns->peer_pwd_id,
+ 		pSaeIns->peer_pwd_id_len, DBG_CAT_SEC, CATSEC_SAE, DBG_LVL_INFO);
+@@ -1921,15 +1922,15 @@
+ 		struct pwd_id_list *list = NULL;
+ 
+ 		DlListForEach(list, &pSaeIns->pwd_id_list_head->list, struct pwd_id_list, list) {
+-			if (RTMPEqualMemory(list->pwd_id, pSaeIns->peer_pwd_id, pSaeIns->peer_pwd_id_len)) {
++			if (strnlen((char *)list->pwd_id, sizeof(list->pwd_id)) == pSaeIns->peer_pwd_id_len &&
++			    pSaeIns->peer_pwd_id_len &&
++			    RTMPEqualMemory(list->pwd_id, pSaeIns->peer_pwd_id, pSaeIns->peer_pwd_id_len)) {
+ 				pSaeIns->psk = list->pwd;
+ 				pSaeIns->pwd_id_ptr = list;
+ 				return MLME_SUCCESS;
+ 			}
+ 		}
+ 	}
+-
+-	*pos = *pos + 2 + (*pos)[1];
+ 
+ 	MTWF_DBG(NULL, DBG_CAT_SEC, CATSEC_SAE, DBG_LVL_INFO, "pwd id search fail\n");
+ 
+@@ -1988,6 +1989,27 @@
+ }
+ 
+ #ifdef DOT11_EHT_BE
++/* Authentication frames may carry other optional IEs before the Basic MLE. */
++static USHORT sae_find_basic_mle(UCHAR *pos, UCHAR *end, UCHAR **mle)
++{
++	*mle = NULL;
++	while (pos < end) {
++		if (end - pos < 2 || end - pos - 2 < pos[1])
++			return MLME_UNSPECIFY_FAIL;
++		if (is_sae_mlo_element(pos, end, NULL)) {
++			/* Extension ID, two control octets, then Common Info including its length. */
++			if (*mle || pos[1] < 4 + MAC_ADDR_LEN ||
++			    GET_DOT11BE_ML_CTRL_TYPE(pos[3]) != ML_CTRL_TYPE_BASIC ||
++			    pos[5] < 1 + MAC_ADDR_LEN || pos[5] > pos[1] - 3 ||
++			    (pos[6] & 1) || MAC_ADDR_EQUAL(pos + 6, ZERO_MAC_ADDR))
++				return MLME_UNSPECIFY_FAIL;
++			*mle = pos;
++		}
++		pos += 2 + pos[1];
++	}
++	return MLME_SUCCESS;
++}
++
+ USHORT sae_parse_mlo_ie(
+ 	IN SAE_INSTANCE *pSaeIns,
+ 	IN UCHAR **pos,
+@@ -1999,6 +2021,15 @@
+ 	struct ml_ie_info *ml_info = NULL;
+ 	USHORT status_code = MLME_SUCCESS;
+ 
++	if (wdev && wdev->wdev_type == WDEV_TYPE_AP && !wdev->ap_mlo_disable) {
++		UCHAR *mle;
++
++		status_code = sae_find_basic_mle(*pos, end, &mle);
++		if (status_code != MLME_SUCCESS)
++			return status_code;
++		if (mle)
++			*pos = mle;
++	}
+ 	if (!is_sae_mlo_element(*pos, end, &len)) {
+ 		if (verify && pSaeIns->is_mlo_connect)
+ 			return MLME_UNSPECIFY_FAIL;
+@@ -2016,6 +2047,12 @@
+ 	}
+ 	NdisZeroMemory(ml_info, sizeof(struct ml_ie_info));
+ 	eht_parse_multi_link_ie(wdev, *pos, NULL, ml_info);
++	if (wdev && wdev->wdev_type == WDEV_TYPE_AP &&
++	    (wdev->ap_mlo_disable || MAC_ADDR_EQUAL(ml_info->mld_addr, ZERO_MAC_ADDR) ||
++	     MAC_ADDR_EQUAL(wdev->bss_info_argument.mld_info.mld_addr, ZERO_MAC_ADDR))) {
++		status_code = MLME_UNSPECIFY_FAIL;
++		goto end;
++	}
+ 
+ 	if (verify) {
+ 		if (RTMPEqualMemory(pSaeIns->mld_peer_mac, ml_info->mld_addr, MAC_ADDR_LEN)) {

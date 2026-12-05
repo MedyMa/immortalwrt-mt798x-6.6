@@ -1,0 +1,32 @@
+Subject: [PATCH] wifi7: use the owning BSS for SAE and scope retry timeouts
+
+Derive the H2E password element with the SSID owned by the AP whose key
+is in use. Expiring a passive AP exchange must only release its SAE
+instance. Only the station state machine waits for an auth timeout.
+
+--- a/mt_wifi/common/security/wpa3/sae.c
++++ b/mt_wifi/common/security/wpa3/sae.c
+@@ -823,7 +823,7 @@
+ 
+ 	wdev = wdev_search_by_address(pAd, pSaeIns->own_mac);
+ 	if (sae_check_big_sync(pSaeIns)) /* ellis */ {
+-		if (wdev)
++		if (wdev && wdev->wdev_type != WDEV_TYPE_AP)
+ 			MlmeEnqueueWithWdev(pAd, AUTH_FSM, AUTH_FSM_AUTH_TIMEOUT, 0, NULL, 0, wdev, FALSE, NULL);
+ 		return;
+ 	}
+--- a/mt_wifi/ap/ap_sec.c
++++ b/mt_wifi/ap/ap_sec.c
+@@ -412,11 +412,8 @@
+ 	}
+ 
+ 	if (IS_AKM_SAE(pSecConfig->AKMMap)) {
+-		BSS_STRUCT *pMbss = NULL;
++		BSS_STRUCT *pMbss = wdev->func_dev;
+ 		struct __SAE_CFG *sae_cfg = PD_GET_SAE_CFG_PTR(pAd->physical_dev);
+-
+-		if ((wdev->func_idx >= 0) && (wdev->func_idx < MAX_BEACON_NUM))
+-			pMbss = &pAd->ApCfg.MBSSID[wdev->func_idx];
+ 
+ 		if (!pMbss)
+ 			MTWF_DBG(pAd, DBG_CAT_AP, CATAP_SEC, DBG_LVL_ERROR,
