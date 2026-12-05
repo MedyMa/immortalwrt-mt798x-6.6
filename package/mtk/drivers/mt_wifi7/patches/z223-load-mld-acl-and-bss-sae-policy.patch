@@ -1,0 +1,185 @@
+Subject: [PATCH] wifi7: load MLD ACL and per-BSS SAE thresholds from profiles
+
+--- a/mt_wifi/profiles/ap_profile.c
++++ b/mt_wifi/profiles/ap_profile.c
+@@ -68,6 +68,9 @@
+ 				mbss->AccessControlList.Policy);
+ 		}
+ 
++#ifdef DOT11_EHT_BE
++		mbss->AccessControlList.mlo_policy = mbss->AccessControlList.Policy;
++#endif
+ 		/* AccessControlListX*/
+ 		ret = snprintf(tok_str, sizeof(tok_str), "AccessControlList%d", idx);
+ 		if (os_snprintf_error(sizeof(tok_str), ret)) {
+--- a/mt_wifi/include/common/security/sae_cmm.h
++++ b/mt_wifi/include/common/security/sae_cmm.h
+@@ -309,6 +309,8 @@
+ };
+ 
+ struct sae_capability {
++	UCHAR anti_clogging; /* zero uses the adapter default */
++	UCHAR sync_limit;
+ 	UCHAR gen_pwe_method; /* 0: mixed, 1: hunting-and-pecking only, 2: hash-to-element only */
+ 	UCHAR pwd_id_only;
+ 	UCHAR sae_pk_en; /* 0:disable, 1:capable, 2:required */
+@@ -352,7 +354,9 @@
+ 	UCHAR pmk[LEN_PMK];
+ 	SAE_BN *peer_commit_scalar;
+ 	USHORT group;
+-	INT8 sync;
++	UINT16 sync;
++	UCHAR sync_limit;
++	UCHAR anti_clogging;
+ 	UCHAR kck[MAX_SAE_KCK_LEN];
+ 	UCHAR kek[MAX_SAE_KCK_LEN];
+ 	UCHAR kck_kek_len; /* Both of kck and kek have the same len */
+--- a/mt_wifi/profiles/sec_profile.c
++++ b/mt_wifi/profiles/sec_profile.c
+@@ -290,6 +290,35 @@
+ 	str[j] = '\0';
+ }
+ 
++#ifdef CONFIG_AP_SUPPORT
++static void read_ap_sae_limits(PRTMP_ADAPTER pAd, RTMP_STRING *tmpbuf, RTMP_STRING *buffer)
++{
++	const char * const keys[] = {"SaeAntiClogging", "SaeSync"};
++	int field, idx;
++	RTMP_STRING *token;
++	long value;
++	struct sae_capability *cap;
++
++	for (field = 0; field < 2; field++) {
++		token = NULL;
++		if (RTMPGetKeyParameter((RTMP_STRING *)keys[field], tmpbuf, MAX_PARAMETER_LEN, buffer, TRUE))
++			token = rstrtok(tmpbuf, ";");
++		for (idx = 0; idx < pAd->ApCfg.BssidNum; idx++) {
++			cap = &pAd->ApCfg.MBSSID[PF_TO_BSS_IDX(pAd, idx)].wdev.SecConfig.sae_cap;
++			value = token ? os_str_tol(token, 0, 10) : 0;
++			if (value < 0 || value > 255)
++				value = 0;
++			if (field == 0)
++				cap->anti_clogging = value;
++			else
++				cap->sync_limit = value;
++			if (token)
++				token = rstrtok(NULL, ";");
++		}
++	}
++}
++#endif
++
+ static VOID read_sae_parma_from_file(
+ 	IN PRTMP_ADAPTER pAd,
+ 	IN RTMP_STRING *tmpbuf,
+@@ -299,6 +328,11 @@
+ 	struct _SECURITY_CONFIG *sec_cfg = NULL;
+ 	RTMP_STRING *macptr;
+ 
++#ifdef CONFIG_AP_SUPPORT
++	IF_DEV_CONFIG_OPMODE_ON_AP(pAd) {
++		read_ap_sae_limits(pAd, tmpbuf, pBuffer);
++	}
++#endif
+ 	if (RTMPGetKeyParameter("PweMethod", tmpbuf, MAX_PARAMETER_LEN, pBuffer, TRUE)) {
+ #ifdef CONFIG_AP_SUPPORT
+ 		IF_DEV_CONFIG_OPMODE_ON_AP(pAd) {
+--- a/mt_wifi/common/security/wpa3/sae.c
++++ b/mt_wifi/common/security/wpa3/sae.c
+@@ -698,6 +698,14 @@
+ 		"timer valid = %d\n", pSaeIns->sae_retry_timer.Valid);
+ 	pSaeIns->pParentSaeCfg = pSaeCfg;
+ 	pSaeIns->wdev = wdev;
++	pSaeIns->sync_limit = DOT11RSNASAESYNC;
++#ifdef CONFIG_AP_SUPPORT
++	if (wdev && wdev->wdev_type == WDEV_TYPE_AP) {
++		pSaeIns->anti_clogging = wdev->SecConfig.sae_cap.anti_clogging;
++		if (wdev->SecConfig.sae_cap.sync_limit)
++			pSaeIns->sync_limit = wdev->SecConfig.sae_cap.sync_limit;
++	}
++#endif
+ 	pSaeIns->psk = psk;
+ 	pSaeIns->pwd_id_list_head = pwd_id_list_head;
+ 	pSaeIns->is_pwd_id_only = is_pwd_id_only;
+@@ -746,16 +754,19 @@
+ 
+ 
+ 
+-UCHAR sae_using_anti_clogging(
+-	IN SAE_CFG *pSaeCfg)
++static UCHAR sae_using_anti_clogging(
++	IN SAE_CFG *pSaeCfg, IN SAE_INSTANCE *instance)
+ {
+ 	UINT32 i;
+ 	UINT32 ins_cnt = 0;
+ 	UINT32 open = 0;
++	UINT32 local_open = 0;
++	UINT32 limit = instance->anti_clogging;
+ 
+ 	MTWF_DBG(NULL, DBG_CAT_SEC, CATSEC_SAE, DBG_LVL_DEBUG, "\n");
+ 
+-	if (pSaeCfg->total_ins < pSaeCfg->sae_anti_clogging_threshold)
++	if (pSaeCfg->total_ins < pSaeCfg->sae_anti_clogging_threshold &&
++	    (!limit || pSaeCfg->total_ins < limit))
+ 		return FALSE;
+ 
+ 	NdisAcquireSpinLock(&pSaeCfg->sae_cfg_lock);
+@@ -767,10 +778,13 @@
+ 		ins_cnt++;
+ 
+ 		if ((pSaeCfg->sae_ins[i].state == SAE_COMMITTED)
+-			|| (pSaeCfg->sae_ins[i].state == SAE_CONFIRMED))
++			|| (pSaeCfg->sae_ins[i].state == SAE_CONFIRMED)) {
+ 			open++;
+-
+-		if (open >= pSaeCfg->sae_anti_clogging_threshold) {
++			if (pSaeCfg->sae_ins[i].wdev == instance->wdev)
++				local_open++;
++		}
++
++		if (open >= pSaeCfg->sae_anti_clogging_threshold || (limit && local_open >= limit)) {
+ 			NdisReleaseSpinLock(&pSaeCfg->sae_cfg_lock);
+ 			return TRUE;
+ 		}
+@@ -1183,7 +1197,7 @@
+ 			break;
+ 		}
+ 
+-		if (!token && sae_using_anti_clogging(pSaeCfg)) {
++		if (!token && sae_using_anti_clogging(pSaeCfg, pSaeIns)) {
+ 			sae_build_token_req(pAd, pSaeIns, data, &data_len);
+ 			res = MLME_ANTI_CLOGGING_TOKEN_REQ;
+ 			break;
+@@ -1451,7 +1465,7 @@
+ {
+ 	MTWF_DBG(NULL, DBG_CAT_SEC, CATSEC_SAE, DBG_LVL_DEBUG, "\n");
+ 
+-	if (pSaeIns->sync > DOT11RSNASAESYNC) {
++	if (pSaeIns->sync > pSaeIns->sync_limit) {
+ 		delete_sae_instance(pSaeIns);
+ 		return TRUE;
+ 	}
+--- a/mt_wifi/include/common/security/sae.h
++++ b/mt_wifi/include/common/security/sae.h
+@@ -85,9 +85,6 @@
+ /* partial */
+ VOID sae_clear_data(
+ 	IN SAE_INSTANCE *pSaeIns);
+-
+-UCHAR sae_using_anti_clogging(
+-	IN SAE_CFG * pSaeCfg);
+ 
+ 
+ VOID sae_set_retransmit_timer(
+--- a/mt_wifi/os/linux/rt_main_dev.c
++++ b/mt_wifi/os/linux/rt_main_dev.c
+@@ -43,6 +43,9 @@
+ #else
+ module_param(mac, charp, 0);
+ module_param(mode, charp, 0);
++static const unsigned int bss_policy = 1;
++module_param(bss_policy, uint, 0444);
++MODULE_PARM_DESC(bss_policy, "Per-BSS SAE and profile MLD access control version");
+ #endif
+ MODULE_PARM_DESC(mac, "rt_wifi: wireless mac addr");
+ MODULE_PARM_DESC(mode, "rt_wifi: wireless operation mode");

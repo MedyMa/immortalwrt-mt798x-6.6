@@ -58,6 +58,9 @@ mtwifi_defs.vif_cfgs = {
     ["IgmpSnEnable"] = "0",
     ["RRMEnable"] = "1",
     ["WNMEnable"] = "0",
+    ["SaeAntiClogging"] = "0",
+    ["SaeSync"] = "0",
+    ["Prefer5GHz"] = "0",
     ["VHT_BW_SIGNAL"] = "0",
     ["VHT_LDPC"] = "1",
     ["VHT_SGI"] = "1",
@@ -78,6 +81,7 @@ mtwifi_defs.vif_cfgs = {
 }
 
 mtwifi_defs.vif_cfgs_idx = {
+    ["BeaconApName"] = "",
     ["WPAPSK"] = "12345678",
     ["SSID"] = "",
     ["RADIUS_Key"] = "",

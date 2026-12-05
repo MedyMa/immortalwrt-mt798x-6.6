@@ -22,9 +22,9 @@ drv_mtwifi_init_device_config() {
 
 drv_mtwifi_init_iface_config() {
 	config_add_string 'ssid:string' macfilter macfile bssid kicklow assocthres 'macaddr:macaddr'
-	config_add_string auth_server auth_secret ownip
-	config_add_int auth_port
-	config_add_boolean mlo wmm hidden isolate ieee80211k bss_transition mac_repeater
+	config_add_string auth_server auth_secret ownip beacon_ap_name
+	config_add_int auth_port sae_anti_clogging sae_sync
+	config_add_boolean prefer_5ghz mlo wmm hidden isolate ieee80211k bss_transition mac_repeater
 	config_add_int mldgroup
 	config_add_int wpa_group_rekey frag rts dtim_period ieee80211w
 	config_add_array 'maclist:list(macaddr)'

@@ -6,6 +6,8 @@ local fs = require("nixio.fs")
 local discover_models = dofile("/usr/lib/be14-ucg/client_models.lua")
 local multi_user = dofile("/usr/lib/be14-ucg/multi_user.lua")
 local fields = {"ssid", "encryption", "key", "ieee80211w", "hidden", "isolate"}
+local policy_fields = {"bss_transition", "uapsd", "dtim_period", "wpa_group_rekey", "macfilter", "maclist",
+    "macfile", "sae_anti_clogging", "sae_sync", "beacon_ap_name", "prefer_5ghz"}
 local bus = assert(ubus.connect())
 local req = json.decode(io.read("*a"))
 local cursor = uci.cursor(nil, arg[1])
@@ -79,6 +81,35 @@ local function profile_group(dev, iface, profile, ssid)
         if slot == 0 then return value end
         slot = slot - 1
     end
+end
+
+local function profile_policy(dev, iface, profile, ssid)
+    local slot = iface and tonumber(iface:match("^" .. dev.ext_ifname .. "(%d+)$"))
+    if not slot or not profile then return {} end
+    local text = "\n" .. profile
+    local function field(key) return text:match("\n" .. key .. "=([^\r\n]*)") end
+    if field("SSID" .. (slot + 1)) ~= ssid then return {} end
+    local function token(key)
+        local pos = 0
+        for v in ((field(key) or "") .. ";"):gmatch("([^;]*);") do
+            if pos == slot then return v end
+            pos = pos + 1
+        end
+    end
+    local actual = {bss_transition=token("WNMEnable"), dtim_period=token("DtimPeriod"),
+        sae_anti_clogging=token("SaeAntiClogging"), sae_sync=token("SaeSync"),
+        prefer_5ghz=token("Prefer5GHz"), beacon_ap_name=field("BeaconApName" .. (slot + 1))}
+    if field("UAPSDCapable") then actual.uapsd = token("UAPSDCapable")
+    else actual.uapsd = token("APSDCapable") end
+    local method = token("RekeyMethod")
+    actual.wpa_group_rekey = method == "DISABLE" and "0" or method == "TIME" and token("RekeyInterval") or nil
+    actual.macfilter = ({["0"]="disable", ["1"]="allow", ["2"]="deny"})[field("AccessPolicy" .. slot)]
+    local list = field("AccessControlList" .. slot)
+    if list and list ~= "" then
+        actual.maclist = {}
+        for addr in list:gmatch("[^;]+") do actual.maclist[#actual.maclist + 1] = addr:lower() end
+    end
+    return actual
 end
 
 local function dbm(value)
@@ -298,15 +329,22 @@ local function snapshot()
                         "bind an enabled independent test AP with mldgroup 0")
                     assert(not bindings[code], "multiple AP bindings on one band")
                     local applied = {}
-                    for _, k in ipairs(fields) do
-                        local value = vif and vif.config and vif.config[k]
-                        if value ~= nil then
-                            applied[k] = value == true and "1" or value == false and "0" or tostring(value)
+                    local binding = {section=section, observed=observed, applied=applied, device=name}
+                    for _, names in ipairs({fields, policy_fields}) do
+                        for _, k in ipairs(names) do
+                            binding[k] = c[k]
+                            local value = vif and vif.config and vif.config[k]
+                            if type(value) == "table" then
+                                if #value > 0 then applied[k] = value end
+                            elseif value ~= nil then
+                                applied[k] = value == true and "1" or value == false and "0" or tostring(value)
+                            end
                         end
                     end
-                    bindings[code] = {section=section, ssid=c.ssid, observed=observed, applied=applied,
-                        encryption=c.encryption, ieee80211w=c.ieee80211w, key=c.key, isolate=c.isolate,
-                        hidden=c.hidden, device=name}
+                    if req.stations == false and (req.op == "snapshot" or req.op == "replace") then
+                        binding.profile_policy = profile_policy(dev, iface, radio_profile(), c.ssid)
+                    end
+                    bindings[code] = binding
                     if automatic then
                         bindings[code].eligible = options[section] ~= nil
                         bindings[code].managed_secondary = managed[section] == true
@@ -315,6 +353,7 @@ local function snapshot()
                         bindings[code].network = c.network
                         bindings[code].mldgroup = c.mldgroup
                         bindings[code].be14_ucg_mlo = c.be14_ucg_mlo
+                        bindings[code].be14_ucg_scheduled = c.be14_ucg_scheduled
                         bindings[code].mlo_capable = eht and not defs.disabled(c.wds) and not defs.disabled(c.mwds)
                             and not defs.disabled(c.mac_repeater)
                         local applied_group = vif and vif.config and vif.config.mldgroup
@@ -408,6 +447,7 @@ local function snapshot()
         management_device=mgmt_dev, ip=addr and addr.address, url=config.inform_url, wlan_id=config.wlan_id or "",
         firmware_version=config.firmware_version, candidates=candidates, sshd_port=tonumber(config.sshd_port or 22),
         automatic=automatic, slots=slots, direct_radios=req.direct and direct_radios or nil,
+        driver_policy=fs.stat("/sys/module/mt_wifi/parameters/bss_policy") ~= nil,
         mlo_busy=mlo_busy, stale_mlo=next(stale_mlo) and stale_mlo or nil,
         other_ssids=other_ssids, missing_selection=next(owned) ~= nil,
         management_network=mgmt_net, provision_network=net, provision_device=dev, provision_mac=device_mac(dev),
@@ -480,6 +520,10 @@ elseif req.op == "replace" or req.op == "release_stale_mlo" then
     end
     local allowed = {}
     for _, k in ipairs(fields) do allowed[k] = true end
+    if req.policy_fields then
+        for _, k in ipairs(policy_fields) do allowed[k] = true end
+        if automatic then allowed.be14_ucg_scheduled = true end
+    end
     if automatic then allowed.disabled = true; allowed.be14_ucg_managed = true; allowed.network = true end
     -- Saved transactions from older versions did not snapshot the group fields.
     if automatic and req.group_fields then allowed.mldgroup = true; allowed.be14_ucg_mlo = true end
@@ -506,7 +550,8 @@ elseif req.op == "replace" or req.op == "release_stale_mlo" then
             local now = cursor:get("wireless", current.section, k)
             local was = change.before[k]
             if type(now) == "table" and type(was) == "table" then
-                assert(#now == 1 and #was == 1 and now[1] == was[1], "AP network changed locally")
+                assert(#now == #was and (k == "maclist" or #now == 1), "AP list changed locally")
+                for i, value in ipairs(now) do assert(value == was[i], "AP list changed locally") end
             else
                 assert((now or false) == (was or false), "AP changed locally")
             end

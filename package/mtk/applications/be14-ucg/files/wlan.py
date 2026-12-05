@@ -1,23 +1,17 @@
 """Translate the locally bound UniFi WLAN to BE14 AP interfaces."""
 import re
 
+import wlan_policy as policy
+import wlan_schedule as schedule
+from wlan_policy import TRUE, FALSE, flag
+
 BANDS = {"wifi0": "ng", "wifi1": "na", "wifi2": "6e"}
 FIELDS = ("ssid", "encryption", "key", "ieee80211w", "hidden", "isolate")
-AUTO_FIELDS = FIELDS + ("disabled", "be14_ucg_managed", "network", "mldgroup", "be14_ucg_mlo")
-TRUE = (True, 1, "1", "enabled", "true")
-FALSE = (False, 0, "0", "disabled", "false")
+AUTO_FIELDS = FIELDS + ("disabled", "be14_ucg_managed", "network", "mldgroup", "be14_ucg_mlo", "be14_ucg_scheduled")
 
 
 def provision_network(snapshot):
     return snapshot.get("provision_network", snapshot.get("management_network"))
-
-
-def flag(value):
-    if value in TRUE:
-        return "1"
-    if value in FALSE:
-        return "0"
-    raise ValueError("invalid WLAN boolean")
 
 
 def flat(text):
@@ -109,11 +103,15 @@ def sys_vaps(text, wlan_id, automatic=False):
     auths = groups(values, "aaa")
     masters = {m.get("devname") for m in groups(values, "mlo").values()
                if m.get("mode") == "master" and m.get("status", "enabled") in TRUE}
-    filtered = {a.get("devname") for a in groups(values, "macacl").values()
-                if a.get("devname") and a.get("status") not in FALSE and a.get("acl.status") not in FALSE
-                and values.get("macacl.status") not in FALSE}
+    macacls = groups(values, "macacl")
+    if values.get("macacl.status") in FALSE:
+        macacls = {}
+    qos = groups({k[4:]: v for k, v in values.items() if k.startswith("qos.vap.")}, "vap").values()
+    vifs = groups(values, "wireless")
+    vif_names = {v.get("devname") for v in vifs.values()}
     rows = []
-    for i, vif in groups(values, "wireless").items():
+    steering = groups(values, "bandsteering").values()
+    for i, vif in vifs.items():
         if vif.get("id") != wlan_id:
             continue
         if automatic and vif.get("status") == "disabled":
@@ -125,16 +123,62 @@ def sys_vaps(text, wlan_id, automatic=False):
         if len(matches) > 1 or (dev and auth.get("devname", dev) != dev) or auth.get("ssid", vif.get("ssid")) != vif.get("ssid"):
             raise ValueError("ambiguous WLAN authenticator")
         row = dict(id=wlan_id, radio=BANDS.get(vif.get("parent")), essid=vif.get("ssid"))
-        if (vif.get("usage", "user") != "user" or vif.get("status") == "disabled" or dev in filtered or
-                vif.get("is_guest") in TRUE or auth.get("is_guest") in TRUE or
-                vif.get("schedule_enabled") in TRUE or auth.get("radius.macacl.status") in TRUE or
-                (vif.get("mac_acl.status") in TRUE and (vif.get("mac_acl.policy") == "allow" or
-                 any(re.fullmatch(r"mac_acl\.\d+\.mac", k) for k in vif))) or
-                auth.get("wpa.psk_file.status") in TRUE or vif.get("vlan", "0") not in ("", "0") or
-                any(v.get("devname") == dev and v.get("id", "0") != "0" for v in groups(values, "vlan").values()) or
-                (auth.get("br.devname", "br0") != "br0")):
-            if not automatic:
+        try:
+            acl = policy.wire_acl(vif, "mac_acl.")
+            named = []
+            for index, entry in macacls.items():
+                if entry.get("status") in FALSE or entry.get("acl.status") in FALSE:
+                    continue
+                owner = entry.get("devname") or entry.get("acl")
+                if owner is None:
+                    # Do not silently drop enforcement when this table has no interface selector.
+                    raise ValueError("unscoped MAC filter")
+                if owner == dev or (owner == str(index) and vif.get("macacl") == owner):
+                    named.append(entry)
+                elif owner not in vif_names and entry.get("acl.policy") in ("allow", "deny"):
+                    raise ValueError("unknown MAC filter selector")
+            if len(named) > 1:
+                raise ValueError("conflicting WLAN MAC filters")
+            if named:
+                separate = policy.wire_acl(named[0], "acl.")
+                if (not separate or (policy.acl_settings(acl).get("macfilter") and
+                                     policy.acl_settings(acl) != policy.acl_settings(separate))):
+                    raise ValueError("unresolved WLAN MAC filter")
+                acl = separate
+            row.update(acl)
+            if flag(vif.get("schedule_enabled", False)) == "1":
+                entries = []
+                for key, value in vif.items():
+                    if not key.startswith("schedule_") or key in ("schedule_enabled", "schedule_invert"):
+                        continue
+                    match = re.fullmatch(r"schedule_([a-z]+)(?:\.[0-9]+)?", key)
+                    if not match:
+                        raise ValueError("unknown WLAN schedule selector")
+                    entries.append(match[1] + "|" + value)
+                row.update(schedule_enabled=True, schedule=entries, schedule_reversed=vif.get("schedule_invert", False))
+            key = auth.get("wpa.psk")
+            sae_keys = {k: v for k, v in auth.items() if k.startswith("sae.psk.")}
+            if sae_keys:
+                default = sae_keys.get("sae.psk.1.psk")
+                if (not default or (key is not None and key != default)
+                        or sae_keys.get("sae.psk.1.mac", "").lower() != "ff:ff:ff:ff:ff:ff"
+                        or set(sae_keys) - {"sae.psk.1.psk", "sae.psk.1.mac"}):
+                    raise ValueError("per-station SAE credentials")
+                key = default
+            if (vif.get("usage", "user") != "user" or vif.get("status") == "disabled" or
+                    vif.get("is_guest") in TRUE or auth.get("is_guest") in TRUE or
+                    auth.get("radius.macacl.status") in TRUE or auth.get("radius.das.status") in TRUE or
+                    auth.get("radius.dad.status") in TRUE or auth.get("wpa.psk_file.status") in TRUE or
+                    auth.get("wpa.psk_file") not in (None, "", "0", "disabled") or any(k.startswith("wpa.psk_file.") and
+                        k != "wpa.psk_file.status" and auth.get("wpa.psk_file.status") not in FALSE for k in auth) or
+                    vif.get("vlan", "0") not in ("", "0") or auth.get("br.devname", "br0") != "br0" or
+                    any(v.get("devname") == dev and v.get("id", "0") != "0" for v in groups(values, "vlan").values()) or
+                    (values.get("qos.status") in TRUE and any(q.get("devname") == dev and
+                        any(k.endswith(".maxspeed") and v not in ("", "0", "-1") for k, v in q.items()) for q in qos))):
                 raise ValueError("unsupported WLAN network policy")
+        except ValueError:
+            if not automatic:
+                raise
             rows.append(dict(row, restricted=True))
             continue
         mgmt = {token for k, v in auth.items() if re.fullmatch(r"wpa\.key\.\d+\.mgmt", k) for token in v.split()}
@@ -153,9 +197,24 @@ def sys_vaps(text, wlan_id, automatic=False):
             if vif["mld"] not in masters:
                 raise ValueError("unknown controller MLD")
             row["mld"] = vif["mld"]
-        rows.append(dict(row, security=security, x_passphrase=auth.get("wpa.psk"),
+        prefer = vif.get("no2ghz_oui")
+        if (values.get("bandsteering.status") in TRUE and values.get("bandsteering.mode") == "prefer_5g" and
+                any(pair.get("status", "enabled") in TRUE and dev in (pair.get("vap.1.devname"), pair.get("vap.2.devname"))
+                    for pair in steering)):
+            prefer = True
+        rows.append(dict(row, security=security, x_passphrase=key, no2ghz_oui=prefer,
+                         advertise_device_name_in_beacon=vif.get("advertise_ap_name"),
+                         timezone=values.get("system.timezone"),
+                         bss_transition=auth.get("bss_transition"), uapsd_enabled=vif.get("uapsd"),
+                         dtim_period=vif.get("dtim_period"), group_rekey=auth.get("wpa.group_rekey"),
+                         sae_anti_clogging=auth.get("sae.anti_clogging"), sae_sync=auth.get("sae.sync"),
                          hide_ssid=vif.get("hide_ssid"), isolate=vif.get("l2_isolation"),
                          pmf=auth.get("pmf.mode")))
+    legacy_low = any(r.get("radio") == "ng" and r.get("no2ghz_oui") in TRUE for r in rows)
+    if legacy_low:
+        for r in rows:
+            if r.get("radio") == "na":
+                r["no2ghz_oui"] = True
     return rows
 
 
@@ -187,7 +246,8 @@ def group_links(requested, expected, snapshot, wlan_id):
         status = "links"
     elif (len({requested[b] for b in members}) != 1 or
           any(s["encryption"] not in ("sae", "owe") or s["ieee80211w"] != "2" for s in settings) or
-          len({tuple(s.get(k) for k in FIELDS) for s in settings}) != 1):
+          any(any(s.get(k) != settings[0].get(k) for k in FIELDS + ("macfilter", "maclist", "macfile"))
+              for s in settings[1:])):
         status = "policy"
     else:
         status = "configured"
@@ -197,12 +257,13 @@ def group_links(requested, expected, snapshot, wlan_id):
         expected[b]["mlo_status"] = status
 
 
-def plan(rows, snapshot, wlan_id, allow_withdraw=False):
+def plan(rows, snapshot, wlan_id, allow_withdraw=False, minute=None):
     if not isinstance(rows, list):
         raise ValueError("invalid VAP table")
     changes, expected, restricted, requested = {}, {}, set(), {}
+    scheduled, steering = set(), {}
     automatic = snapshot.get("automatic", False)
-    fields = AUTO_FIELDS if automatic else FIELDS
+    fields = (AUTO_FIELDS if automatic else FIELDS) + policy.FIELDS
     for row in rows:
         if not isinstance(row, dict):
             raise ValueError("invalid VAP entry")
@@ -216,43 +277,78 @@ def plan(rows, snapshot, wlan_id, allow_withdraw=False):
         binding = snapshot["bindings"].get(code)
         if not binding:
             continue
-        if code in expected or code in restricted:
+        if code in expected or code in restricted or code in scheduled:
             raise ValueError("duplicate WLAN for band")
         ssid = row.get("essid")
         if not isinstance(ssid, str) or not 1 <= len(ssid.encode()) <= 32 or re.search(r"[\x00-\x1f\x7f]", ssid):
             raise ValueError("invalid WLAN SSID")
         mode = {"wpapsk": "psk2", "wpa2-psk": "psk2", "wpa3-sae": "sae",
                 "wpa2-wpa3": "sae-mixed"}.get(row.get("security"), row.get("security"))
-        if (row.get("restricted") is True or row.get("usage", "user") != "user" or row.get("status") == "disabled"
+        try:
+            windows = schedule.normalize(row)
+            advanced = policy.options(row, code)
+            if automatic:
+                # The selected dedicated AP follows this complete controller revision.
+                # Remove options that were withdrawn, including a previous allow list.
+                for field in policy.FIELDS:
+                    if binding.get("be14_ucg_managed") == "1" and field in binding and field not in advanced:
+                        advanced[field] = None
+            prefer = row.get("band_steering_enabled", row.get("no2ghz_oui"))
+            if prefer is not None:
+                steering[code] = flag(prefer)
+                advanced["prefer_5ghz"] = "0"
+            if snapshot.get("driver_policy") is False and (advanced.get("sae_sync") or advanced.get("sae_anti_clogging")
+                    or advanced.get("beacon_ap_name") or steering.get(code) == "1" or (advanced.get("macfilter") and mld_name(row))):
+                advanced = None
+            if windows and not automatic:
+                advanced = None
+        except ValueError:
+            advanced = None
+        if (advanced is None or row.get("restricted") is True or row.get("usage", "user") != "user" or row.get("status") == "disabled"
                 or any(flag(row.get(k, False)) == "1" for k in (
-                    "guest_policy", "is_guest", "vlan_enabled", "dynamic_vlan", "mac_filter_enabled",
-                    "schedule_enabled", "wlan_schedule_enabled", "radius_mac_auth_enabled", "radius_macacl_enabled",
-                    "private_preshared_keys_enabled", "private_presharedkeys_enabled"))
+                    "guest_policy", "is_guest", "vlan_enabled", "dynamic_vlan", "wifi_rate_limit_enabled",
+                    "radius_mac_auth_enabled", "radius_macacl_enabled",
+                    "private_preshared_keys_enabled", "private_presharedkeys_enabled", "radius_das_enabled", "radius_das",
+                    "radius_dac_enabled", "radius_das_dac_enabled"))
+                or any(row.get(k) not in (None, "", -1, "-1", 0, "0") for k in ("qos_rate_max_down", "qos_rate_max_up"))
+                or row.get("usergroup_id") not in (None, "", "default")
                 or bool(row.get("private_preshared_keys") or row.get("private_presharedkeys"))
+                or row.get("sae_psk_vlan_required") in TRUE
                 or any(row.get(k) not in (None, 0, "0", "") for k in ("vlan", "vlan_id"))
                 or (mode is not None and (mode not in ("psk2", "sae", "sae-mixed", "owe")
                                           or (code == "6e" and mode not in ("sae", "owe"))))
                 or flag(row.get("enabled", True)) == "0"):
-            if allow_withdraw and (binding.get("missing") or
+            if allow_withdraw and (binding.get("missing") or binding.get("disabled") == "1" or
                                    (binding.get("managed_secondary") and binding.get("be14_ucg_managed") == "1")):
                 restricted.add(code)
                 continue
             raise ValueError("unsupported WLAN network policy")
-        if automatic and (not binding.get("eligible") or ssid in snapshot.get("other_ssids", {})
+        local_minute = schedule.site_minute(row.get("timezone")) if windows and row.get("timezone") else minute
+        paused = allow_withdraw and schedule.blocked(windows, local_minute)
+        if automatic and (not (binding.get("eligible") or (paused and binding.get("managed_secondary"))) or ssid in snapshot.get("other_ssids", {})
                           or row.get("security") is None):
             raise ValueError("automatic WLAN requires an available secondary AP, distinct SSID and explicit security")
         after = {k: binding[k] for k in fields if binding.get(k) is not None}
+        for name, value in advanced.items():
+            if value is None:
+                after.pop(name, None)
+            else:
+                after[name] = value
         after["ssid"] = ssid
         if automatic:
             after.pop("disabled", None)
             after["be14_ucg_managed"] = "1"
+            if windows:
+                after["be14_ucg_scheduled"] = "1"
+            else:
+                after.pop("be14_ucg_scheduled", None)
             after["network"] = provision_network(snapshot)
             previous_group = after.pop("be14_ucg_mlo", None)
             if binding.get("missing") or previous_group:
                 after["mldgroup"] = "0"
             name = mld_name(row)
             if name:
-                requested[code] = name
+                requested[code] = (name, tuple(map(tuple, windows)))
         if mode is not None:
             after["encryption"] = mode
             if mode == "owe":
@@ -272,7 +368,20 @@ def plan(rows, snapshot, wlan_id, allow_withdraw=False):
                 after[local] = flag(row[wire])
             elif automatic:
                 after[local] = "0"
+        if paused:
+            requested.pop(code, None)
+            scheduled.add(code)
+            continue
         expected[code] = dict(section=binding["section"], device=binding["device"], settings=after)
+        if "beacon_ap_name" in advanced and advanced["beacon_ap_name"] is None:
+            expected[code]["verify_beacon_off"] = True
+        if "macfilter" in advanced and advanced["macfilter"] is None:
+            expected[code]["verify_acl_off"] = True
+    if all(b in expected for b in ("ng", "na")) and steering.get("ng") == "1":
+        low, high = (expected[b]["settings"] for b in ("ng", "na"))
+        if (all(low.get(k) == high.get(k) for k in ("ssid", "key", "encryption", "ieee80211w", "macfilter", "maclist"))
+                and steering.get("na") != "0"):
+            low["prefer_5ghz"] = high["prefer_5ghz"] = "1"
     group_links(requested, expected, snapshot, wlan_id)
     if allow_withdraw:
         for code in snapshot["bindings"].keys() - expected.keys():
@@ -280,6 +389,8 @@ def plan(rows, snapshot, wlan_id, allow_withdraw=False):
             if not (b.get("missing") or b.get("disabled") == "1" or b.get("managed_secondary")):
                 raise ValueError("cannot withdraw a locally owned AP")
             expected[code] = dict(section=b["section"], device=b["device"], inactive=True)
+            if code in scheduled:
+                expected[code]["scheduled"] = True
             if code in restricted:
                 expected[code]["restricted"] = True
     if set(expected) != set(snapshot["bindings"]):
@@ -291,6 +402,10 @@ def plan(rows, snapshot, wlan_id, allow_withdraw=False):
             if binding.get("be14_ucg_managed") != "1":
                 continue
             after = dict(before, disabled="1")
+            if target.get("scheduled"):
+                after["be14_ucg_scheduled"] = "1"
+            else:
+                after.pop("be14_ucg_scheduled", None)
             if after.pop("be14_ucg_mlo", None):
                 after["mldgroup"] = "0"
         else:

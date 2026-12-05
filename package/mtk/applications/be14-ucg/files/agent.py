@@ -22,7 +22,9 @@ from system_stats import SystemStats
 from telemetry import wireless_report
 from wired import NET, controller_bridge, management_addresses, read, unicast, uplink_report
 from wired_host import host_mac, status as wired_host_status
-from wlan import automatic_choices, flat, plan, provision_network, report_wlans, sys_vaps, valid_wlan_id
+import wlan_policy as policy
+import wlan_schedule as schedule
+from wlan import BANDS, TRUE, automatic_choices, flat, plan, provision_network, report_wlans, sys_vaps, valid_wlan_id
 
 STATE = Path("/etc/be14-ucg/state.json")
 LOCK = "/var/run/be14-ucg.lock"
@@ -174,6 +176,7 @@ def set_pairing(state, key, mac):
         # A new pairing at the same URL and MAC still needs its own successful reply.
         LAST_INFORM.unlink(missing_ok=True)
         LAST_FAILURE.unlink(missing_ok=True)
+        state.pop("schedule", None)
     state["key"] = key
     if unicast(mac):
         state["adopted_mac"] = mac
@@ -210,6 +213,7 @@ def binding_signature(snapshot):
     if snapshot.get("automatic") and "mlo_busy" in snapshot:
         # Re-request the WLAN after an upgrade, radio mode change or release of the one hardware group.
         signature.append([snapshot["mlo_busy"], sorted(b for b, v in snapshot["bindings"].items() if v.get("mlo_capable"))])
+    signature.append(["wlan-policy-1", snapshot.get("driver_policy")])
     return signature
 
 
@@ -222,11 +226,15 @@ def report(snapshot, state):
                hostname=socket.gethostname(), serial=mac.replace(":", "").upper(), mac=mac,
                ip=snapshot["ip"], inform_url=state["url"], x_authkey=state["key"],
                default=not adopted, _default_key=not adopted, state=4 if adopted else 1,
-               fw_caps=3, support_wifi6e="6e" in snapshot["radios"],
+               fw_caps=3 | 4096 | 0x400000,  # multiple schedule windows and inverted windows
+               support_wifi6e="6e" in snapshot["radios"],
                sshd_port=snapshot["sshd_port"], cfgversion=state["cfgversion"],
                uptime=int(float(Path("/proc/uptime").read_text().split()[0])), time=int(time.time()))
+    if snapshot.get("driver_policy"):
+        msg["wifi_caps"] = 131072  # WPA3
+        msg["wifi_caps2"] = 64  # AP name in beacon
     if sum(str(r.get("applied_htmode", "")).startswith("EHT") for r in snapshot["radios"].values()) >= 2:
-        msg["wifi_caps2"] = 1  # AP MLO capability
+        msg["wifi_caps2"] = msg.get("wifi_caps2", 0) | 1  # AP MLO capability
     if adopted:
         msg.update(SYSTEM_STATS.report(msg["uptime"]))
         msg.update(management_addresses(snapshot))
@@ -261,19 +269,37 @@ def active(bindings, expected):
         live = bindings[band]
         if live.get("section") != target["section"] or live.get("device") != target["device"]:
             return False
+        if target.get("skipped"):
+            continue
         if target.get("inactive"):
             if live.get("observed") or live.get("be14_ucg_mlo") or not (live.get("missing") or live.get("disabled") == "1"):
                 return False
             continue
         settings = target["settings"]
         applied = live.get("applied", {})
+        if "profile_policy" in live:
+            actual = live["profile_policy"]
+            for key in policy.FIELDS:
+                if key in ("macfilter", "maclist", "macfile"):
+                    continue
+                if key in settings and actual.get(key) != settings[key]:
+                    return False
+            if settings.get("macfilter") in ("allow", "deny") and actual.get("macfilter") != settings["macfilter"]:
+                return False
+            if settings.get("macfilter") in ("allow", "deny") and not settings.get("macfile"):
+                if sorted(actual.get("maclist") or []) != sorted(v.lower() for v in (settings.get("maclist") or [])):
+                    return False
+            if target.get("verify_beacon_off") and actual.get("beacon_ap_name"):
+                return False
+            if target.get("verify_acl_off") and actual.get("macfilter") != "disable":
+                return False
         if (live.get("observed") != settings["ssid"] or
                 (settings.get("be14_ucg_managed") == "1" and not live.get("bridge_attached")) or
                 (settings.get("be14_ucg_mlo") and live.get("profile_group") != "1") or
                 (target.get("verify_ungrouped") and live.get("profile_group") != "0") or
                 any(live.get(k) != v for k, v in settings.items()) or
                 any(applied.get(k, "0" if k == "mldgroup" else None) != v for k, v in settings.items()
-                    if k not in ("be14_ucg_managed", "be14_ucg_mlo", "network"))):
+                    if k not in ("be14_ucg_managed", "be14_ucg_mlo", "be14_ucg_scheduled", "network"))):
             return False
     return True
 
@@ -281,13 +307,18 @@ def active(bindings, expected):
 def confirm_revision(state, version, snapshot, expected):
     confirmed = dict(cfgversion=version, applied_binding=binding_signature(snapshot),
                      inactive_bands=sorted(b for b, target in expected.items() if target.get("inactive")),
+                     scheduled_bands=sorted(b for b, target in expected.items() if target.get("scheduled")),
                      restricted_bands=sorted(b for b, target in expected.items() if target.get("restricted")),
                      mlo_status=next((t["mlo_status"] for t in expected.values() if "mlo_status" in t), None),
                      mlo_bands=sorted(b for b, t in expected.items() if t.get("settings", {}).get("be14_ucg_mlo")))
+    if "pending" in state and not state["pending"].get("policy_fields"):
+        confirmed["applied_binding"] = confirmed["applied_binding"][:-1]
     if "pending" in state and snapshot.get("automatic") and not state["pending"].get("group_fields"):
         # An older transaction never received the controller's MLO membership.
         # Ask for the current WLAN again after finishing that transaction.
         confirmed["applied_binding"] = confirmed["applied_binding"][:4]
+    if state.get("failed_acl") and state["failed_acl"][:2] != [version, binding_signature(snapshot)]:
+        state.pop("failed_acl")
     if any(k in state for k in ("pending", "withdrawal_reload", "failed_mlo")) or any(
             state.get(key) != value for key, value in confirmed.items()):
         state.update(confirmed)
@@ -323,7 +354,8 @@ def finish_pending(state, read=None, reload=None, wait=time.sleep):
                 and all(binding.get(k) == change[which].get(k) for k in change["before"].keys() | change["after"].keys()))
     def replace(updates, rollback=False):
         read("replace", stations=False, wlan_id=pending["wlan_id"], changes=updates, automatic=bool(pending.get("automatic")),
-             network=pending.get("network"), group_fields=pending.get("group_fields", False), rollback=rollback)
+             network=pending.get("network"), group_fields=pending.get("group_fields", False),
+             policy_fields=pending.get("policy_fields", False), rollback=rollback)
     snap = read("snapshot", stations=False)
     if not still_bound(snap):
         return
@@ -332,13 +364,23 @@ def finish_pending(state, read=None, reload=None, wait=time.sleep):
     def rollback():
         # A failed update on another band must not re-enable a withdrawn or restricted SSID.
         reversible = {c: ch for c, ch in changes.items() if not pending["expected"][c].get("inactive")}
+        # Do not reopen an existing dedicated AP with a superseded admission list.
+        held = [c for c, ch in reversible.items() if pending.get("automatic") and pending.get("policy_fields")
+                and ch["after"].get("macfilter") in ("allow", "deny")
+                and any(ch["after"].get(k) != ch["before"].get(k) for k in ("macfilter", "maclist", "macfile"))]
+        for c in held:
+            ch = reversible[c]
+            if ch["before"].get("be14_ucg_managed") == "1" and not ch.get("create"):
+                paused = dict(ch["after"], disabled="1", mldgroup="0")
+                paused.pop("be14_ucg_mlo", None)
+                reversible[c] = dict(ch, before=paused)
         if reversible:
             fresh = read("snapshot", stations=False)
             if not still_bound(fresh):
                 return
             current = fresh["bindings"]
-            previous_links = [band for band, t in pending["expected"].items() if not t.get("inactive")
-                              and changes.get(band, {}).get("before", t["settings"]).get("be14_ucg_mlo")]
+            previous_links = [band for band, t in pending["expected"].items() if t.get("settings")
+                              and reversible.get(band, {}).get("before", t["settings"]).get("be14_ucg_mlo")]
             if (len(previous_links) < 2 or fresh.get("mlo_busy") or fresh.get("stale_mlo")
                     or any(not current[b].get("mlo_capable") for b in previous_links)):
                 for band in previous_links:
@@ -359,11 +401,35 @@ def finish_pending(state, read=None, reload=None, wait=time.sleep):
                 reload()
         if any(ch["after"].get("be14_ucg_mlo") for ch in changes.values()):
             state["failed_mlo"] = [pending["version"], binding_signature(snap)]
-        if len(reversible) != len(changes):
+        if held:
+            state["failed_acl"] = [pending["version"], binding_signature(snap), sorted(held)]
+        if len(reversible) != len(changes) or held:
             state.pop("applied_binding", None)
         del state["pending"]
         save(state)
 
+    if pending.get("policy_fields") and pending.get("automatic") and state.get("schedule"):
+        cache = state["schedule"]
+        if cache.get("binding") == binding_signature(snap)[:4]:
+            def newly_closed(row):
+                band = row.get("radio") or BANDS.get(row.get("radio_name"))
+                if not pending["expected"].get(band, {}).get("settings"):
+                    return False
+                try:
+                    windows = schedule.normalize(row)
+                except ValueError:
+                    return True
+                minute = schedule.site_minute(row["timezone"]) if row.get("timezone") else schedule.current_minute()
+                return schedule.blocked(windows, minute)
+
+            if any(newly_closed(row) for row in cache["rows"]):
+                # A blackout took effect during CAC, during rollback, or while power was off.
+                # Supersede the old transaction without reopening any withdrawn interface.
+                del state["pending"]
+                state.pop("applied_binding", None)
+                save(state)
+                provision(cache["rows"], state, snap, cache["version"], closing_only=not controller_bridge(snap))
+                return
     if pending.get("rollback"):
         rollback()
         return
@@ -377,7 +443,8 @@ def finish_pending(state, read=None, reload=None, wait=time.sleep):
             state.pop("applied_binding", None)
             save(state)
             return
-        if pending.get("automatic") and (snap.get("missing_selection") or not controller_bridge(snap)):
+        if pending.get("automatic") and (snap.get("missing_selection") or
+                (any(ch["after"].get("disabled") != "1" for ch in changes.values()) and not controller_bridge(snap))):
             raise ValueError("controller uplink unavailable")
         replace(changes)
     elif not all(matches(bindings[c], ch, "after") for c, ch in changes.items()):
@@ -396,6 +463,11 @@ def finish_pending(state, read=None, reload=None, wait=time.sleep):
                 return
             bindings = fresh["bindings"]
             if active(bindings, pending["expected"]):
+                if pending.get("closing_only"):
+                    state.pop("applied_binding", None)
+                    del state["pending"]
+                    save(state)
+                    return
                 confirm_revision(state, pending["version"], fresh, pending["expected"])
                 return
             if attempt + 1 < attempts:
@@ -475,10 +547,38 @@ def handle(msg, state, snap, authenticated=False):
             raise ValueError("selected secondary AP or controller bridge unavailable")
         automatic = bool(snap.get("automatic"))
         rows = sys_vaps(msg["system_cfg"], wlan_id, automatic) if "system_cfg" in msg else msg["vap_table"]
-        changes, expected = plan(rows, snap, wlan_id, allow_withdraw=automatic)
     else:
-        changes, expected = {}, {}
+        rows = []
+    return provision(rows, state, snap, version, received=True)
+
+
+def provision(rows, state, snap, version, received=False, closing_only=False):
+    wlan_id = snap["wlan_id"]
+    minute = schedule.current_minute()
+    changes, expected = plan(rows, snap, wlan_id, allow_withdraw=bool(snap.get("automatic")), minute=minute)
+    if closing_only:
+        for band, target in list(expected.items()):
+            if target.get("inactive"):
+                continue
+            changes.pop(band, None)
+            expected[band] = dict(section=target["section"], device=target["device"], skipped=True)
+    if received:
+        selected = [r for r in rows if str(r.get("id", "")) == wlan_id and
+                    (r.get("radio") or BANDS.get(r.get("radio_name"))) in snap["bindings"]]
+        timed = any(r.get("schedule_enabled", r.get("wlan_schedule_enabled")) in TRUE and
+                    not r.get("restricted") for r in selected)
+        if snap.get("automatic") and timed:
+            # Cache only the selected WLAN from this authenticated reply. The existing
+            # adoption state is private and is replaced atomically across power loss.
+            cache = dict(rows=selected, version=version, binding=binding_signature(snap)[:4])
+            if state.get("schedule") != cache:
+                state["schedule"] = cache
+                save(state)
+        elif state.pop("schedule", None) is not None:
+            save(state)
     if not changes:
+        if closing_only:
+            return 5
         if expected and not active(snap["bindings"], expected):
             still_on = sorted(b for b, t in expected.items() if t.get("inactive") and snap["bindings"][b].get("observed"))
             if still_on:
@@ -490,14 +590,19 @@ def handle(msg, state, snap, authenticated=False):
             raise ValueError("WLAN live settings differ, revision withheld")
         confirm_revision(state, version, snap, expected)
         return 5
+    failed_acl = state.get("failed_acl")
+    if (failed_acl and failed_acl[:2] == [version, binding_signature(snap)]
+            and any(b in changes and not expected[b].get("inactive") for b in failed_acl[2])
+            and not any(expected[b].get("inactive") for b in changes)):
+        return 10
     if (state.get("failed_mlo") == [version, binding_signature(snap)]
             and any(ch["after"].get("be14_ucg_mlo") for ch in changes.values())
             and not any(expected[b].get("inactive") for b in changes)):
         # A rolled-back group must not restart every radio on each new inform.
         return 10
     state["pending"] = dict(changes=changes, expected=expected, version=version, wlan_id=wlan_id,
-                            automatic=bool(snap.get("automatic")), group_fields=bool(snap.get("automatic")),
-                            network=provision_network(snap))
+                            automatic=bool(snap.get("automatic")), group_fields=bool(snap.get("automatic")), policy_fields=True,
+                            closing_only=closing_only, network=provision_network(snap))
     save(state)
     finish_pending(state)
     return 1
@@ -522,6 +627,26 @@ def tick():
                     print("Pending WLAN revision could not be confirmed", file=sys.stderr, flush=True)
         snap = local("snapshot")
         state = state_for(snap["url"])
+    cache = state.get("schedule")
+    if ("pending" not in state and cache and state["key"] != FACTORY_KEY and snap.get("automatic")
+            and cache.get("binding") == binding_signature(snap)[:4]
+            and not snap.get("missing_selection")):
+        try:
+            changes, _ = plan(cache["rows"], snap, snap["wlan_id"], allow_withdraw=True, minute=schedule.current_minute())
+            if changes:
+                with locked():
+                    if state_for(snap["url"]) != state:
+                        return 1
+                    fresh = local("snapshot", stations=False)
+                    if (fresh["url"] != state["url"] or fresh.get("missing_selection")
+                            or cache["binding"] != binding_signature(fresh)[:4]):
+                        return 1
+                    provision(cache["rows"], state, fresh, cache["version"], closing_only=not controller_bridge(fresh))
+                snap = local("snapshot")
+                state = state_for(snap["url"])
+        except (ValueError, OSError, subprocess.SubprocessError):
+            # A local edit or an unavailable BSS must still allow new controller replies.
+            print("Scheduled WLAN update deferred", file=sys.stderr, flush=True)
     if state["key"] != FACTORY_KEY and not state.get("adopted_mac"):
         # Upgrade using the last acknowledged sender even if the UCG is currently down.
         receipt = inform_receipt(state["url"])
@@ -584,7 +709,8 @@ def tick():
         if "pending" in state:
             return 10
         protected = bool(int.from_bytes(reply[14:16], "big") & 8) or endpoint(state["url"]).scheme == "https"
-        return handle(msg, state, snap, protected)
+        interval = handle(msg, state, snap, protected)
+        return min(interval, 5) if state.get("schedule") else interval
 
 
 def main():

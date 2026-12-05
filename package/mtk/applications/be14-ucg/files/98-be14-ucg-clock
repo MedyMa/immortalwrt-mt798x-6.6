@@ -1,0 +1,8 @@
+#!/bin/sh
+case "$ACTION" in
+	step|stratum|periodic)
+		case "$stratum" in
+			[1-9]|1[0-5]) touch /var/run/be14-ucg-clock ;;
+		esac
+		;;
+esac

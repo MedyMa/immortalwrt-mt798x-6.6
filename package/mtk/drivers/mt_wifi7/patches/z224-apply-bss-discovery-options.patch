@@ -1,0 +1,208 @@
+Subject: [PATCH] wifi7: support per-BSS AP name beacons and 5 GHz discovery preference
+
+--- a/mt_wifi/include/rtmp.h
++++ b/mt_wifi/include/rtmp.h
+@@ -2944,6 +2944,9 @@
+ 	CHAR Ssid[MAX_LEN_OF_SSID+1];
+ 	UCHAR SsidLen;
+ 	BOOLEAN bHideSsid;
++	UCHAR beacon_ap_name[32];
++	UCHAR beacon_ap_name_len;
++	BOOLEAN prefer_5ghz;
+ 
+ 	UINT32 ShortSSID;
+ 
+--- a/mt_wifi/profiles/ap_profile.c
++++ b/mt_wifi/profiles/ap_profile.c
+@@ -413,6 +413,38 @@
+ }
+ 
+ 
++void read_ap_discovery_policy(RTMP_ADAPTER *ad, RTMP_STRING *tmpbuf, RTMP_STRING *buffer)
++{
++	int i, j;
++	char key[32], *token;
++	size_t len;
++	BSS_STRUCT *bss;
++
++	for (i = 0; i < ad->ApCfg.BssidNum; i++) {
++		bss = &ad->ApCfg.MBSSID[PF_TO_BSS_IDX(ad, i)];
++		bss->prefer_5ghz = FALSE;
++		bss->beacon_ap_name_len = 0;
++		snprintf(key, sizeof(key), "BeaconApName%d", i + 1);
++		if (!RTMPGetKeyParameter(key, tmpbuf, 68, buffer, TRUE))
++			continue;
++		len = strlen(tmpbuf);
++		if (!len || (len & 1) || len > 2 * sizeof(bss->beacon_ap_name))
++			continue;
++		for (j = 0; j < len; j++)
++			if (!isxdigit(tmpbuf[j]))
++				break;
++		if (j == len) {
++			AtoH(tmpbuf, bss->beacon_ap_name, len / 2);
++			bss->beacon_ap_name_len = len / 2;
++		}
++	}
++	if (RTMPGetKeyParameter("Prefer5GHz", tmpbuf, MAX_PARAMETER_LEN, buffer, TRUE)) {
++		for (i = 0, token = rstrtok(tmpbuf, ";"); token && i < ad->ApCfg.BssidNum;
++		     i++, token = rstrtok(NULL, ";"))
++			ad->ApCfg.MBSSID[PF_TO_BSS_IDX(ad, i)].prefer_5ghz = !strcmp(token, "1");
++	}
++}
++
+ void rtmp_read_ap_wmm_parms_from_file(
+ 	RTMP_ADAPTER *pAd, RTMP_STRING *tmpbuf, RTMP_STRING *buffer)
+ {
+--- a/mt_wifi/include/mt_profile.h
++++ b/mt_wifi/include/mt_profile.h
+@@ -103,6 +103,7 @@
+ #ifdef CONFIG_AP_SUPPORT
+ void rtmp_read_acl_parms_from_file(
+ 	RTMP_ADAPTER *pAd, RTMP_STRING *tmpbuf, RTMP_STRING *buffer);
++void read_ap_discovery_policy(RTMP_ADAPTER *ad, RTMP_STRING *tmpbuf, RTMP_STRING *buffer);
+ void rtmp_read_ap_wmm_parms_from_file(
+ 	RTMP_ADAPTER *pAd, RTMP_STRING *tmpbuf, RTMP_STRING *buffer);
+ #ifdef VOW_SUPPORT
+--- a/mt_wifi/profiles/cmm_profile.c
++++ b/mt_wifi/profiles/cmm_profile.c
+@@ -6889,6 +6889,7 @@
+ #endif /* DPP_SUPPORT */
+ #ifdef CONFIG_AP_SUPPORT
+ 		IF_DEV_CONFIG_OPMODE_ON_AP(pAd) {
++			read_ap_discovery_policy(pAd, tmpbuf, pBuffer);
+ 			/*Access Control List*/
+ 			rtmp_read_acl_parms_from_file(pAd, tmpbuf, pBuffer);
+ #ifdef APCLI_SUPPORT
+--- a/mt_wifi/common/bcn.c
++++ b/mt_wifi/common/bcn.c
+@@ -1178,6 +1178,44 @@
+ 	*pFrameLen = FrameLen;
+ }
+ 
++#ifdef CONFIG_AP_SUPPORT
++static ULONG append_beacon_ap_name(RTMP_ADAPTER *ad, BSS_STRUCT *bss, UCHAR *frame, ULONG used)
++{
++	static const UCHAR oui_type[] = {0x00, 0x15, 0x6d, 0x01};
++	struct _RTMP_CHIP_CAP *cap;
++	ULONG limit, reserve = 0;
++	UCHAR *ie;
++	UCHAR len = bss->beacon_ap_name_len;
++
++	if (!len || len > sizeof(bss->beacon_ap_name))
++		return 0;
++	cap = hc_get_chip_cap(ad->hdev_ctrl);
++#ifdef BCN_V2_SUPPORT
++	limit = bss->wdev.func_idx < cap->max_v2_bcn_num ?
++		min_t(ULONG, 1520, MAX_BEACONV2_LENGTH) : min_t(ULONG, 512, MAX_BEACON_LENGTH);
++#else
++	limit = min_t(ULONG, 1500, MAX_BEACON_LENGTH); /* MT7990 firmware limit */
++#endif
++#ifdef BCN_PROTECTION_SUPPORT
++	reserve = LEN_PMF_MMIE + 2;
++#endif
++#ifdef IGMP_TVM_SUPPORT
++	if (IS_IGMP_TVM_MODE_EN(bss->wdev.IsTVModeEnable))
++		reserve += IGMP_TVM_IE_LENGTH + 2;
++#endif
++	/* The frame header and the trailing management MIC must still fit. */
++	if (limit < cap->tx_hw_hdr_len + reserve + 6 + len ||
++	    used > limit - cap->tx_hw_hdr_len - reserve - 6 - len)
++		return 0;
++	ie = frame + used;
++	ie[0] = IE_VENDOR_SPECIFIC;
++	ie[1] = sizeof(oui_type) + len;
++	memcpy(ie + 2, oui_type, sizeof(oui_type));
++	memcpy(ie + 2 + sizeof(oui_type), bss->beacon_ap_name, len);
++	return 2 + sizeof(oui_type) + len;
++}
++#endif
++
+ VOID ComposeBcnPktTail(RTMP_ADAPTER *pAd, struct wifi_dev *wdev, ULONG *pFrameLen,
+ 	UCHAR *pBeaconFrame, BOOLEAN bcn)
+ {
+@@ -1452,6 +1490,10 @@
+ 
+ 
+ 
++#ifdef CONFIG_AP_SUPPORT
++	if (bcn)
++		FrameLen += append_beacon_ap_name(pAd, pMbss, pBeaconFrame, FrameLen);
++#endif
+ #ifdef BCN_PROTECTION_SUPPORT
+ 	FrameLen +=  build_bcn_mmie(&wdev->SecConfig.bcn_prot_cfg,
+ 	(UCHAR *)pBeaconFrame + FrameLen);/*mmie should be the last of the beacon*/
+--- a/mt_wifi/common/fsm/ap_mgmt_sync.c
++++ b/mt_wifi/common/fsm/ap_mgmt_sync.c
+@@ -572,6 +572,63 @@
+ 	return TRUE;
+ }
+ 
++/* Only defer one low-band discovery reply after hearing the same station on
++ * a usable 5 GHz BSS. Never reject authentication, association or roaming. */
++struct bss_probe_hint {
++	UCHAR peer[MAC_ADDR_LEN];
++	UCHAR ssid[MAX_LEN_OF_SSID];
++	UCHAR ssid_len;
++	BOOLEAN deferred;
++	unsigned long expires;
++};
++
++static DEFINE_SPINLOCK(bss_probe_lock);
++static struct bss_probe_hint bss_probe_hints[64];
++
++static BOOLEAN defer_low_band_probe(RTMP_ADAPTER *ad, BSS_STRUCT *bss,
++				    PEER_PROBE_REQ_PARAM *probe, MLME_QUEUE_ELEM *elem)
++{
++	struct bss_probe_hint *hint;
++	unsigned long now = jiffies;
++	BOOLEAN same, defer = FALSE;
++	UCHAR band;
++	int i;
++
++	if (!bss->prefer_5ghz || !bss->SsidLen || bss->SsidLen > MAX_LEN_OF_SSID ||
++	    !bss->wdev.bAllowBeaconing || (probe->Addr2[0] & 1))
++		return FALSE;
++	band = wlan_config_get_ch_band(&bss->wdev);
++	if (band == CMD_CH_BAND_5G) {
++		for (i = 0; i < ARRAY_SIZE(elem->rssi_info.raw_rssi); i++) {
++			if (elem->rssi_info.raw_rssi[i]) {
++				s8 dbm = (s8)ConvertToRssi(ad, &elem->rssi_info, i);
++
++				if (dbm < 0 && dbm >= -70)
++					break;
++			}
++		}
++		if (i == ARRAY_SIZE(elem->rssi_info.raw_rssi))
++			return FALSE;
++	} else if (band != CMD_CH_BAND_24G)
++		return FALSE;
++	hint = &bss_probe_hints[(probe->Addr2[4] ^ probe->Addr2[5]) % ARRAY_SIZE(bss_probe_hints)];
++	spin_lock_bh(&bss_probe_lock);
++	same = hint->ssid_len == bss->SsidLen && time_before(now, hint->expires) &&
++		MAC_ADDR_EQUAL(hint->peer, probe->Addr2) && !memcmp(hint->ssid, bss->Ssid, bss->SsidLen);
++	if (band == CMD_CH_BAND_5G && !same) {
++		COPY_MAC_ADDR(hint->peer, probe->Addr2);
++		memcpy(hint->ssid, bss->Ssid, bss->SsidLen);
++		hint->ssid_len = bss->SsidLen;
++		hint->deferred = FALSE;
++		hint->expires = now + 2 * HZ;
++	} else if (band == CMD_CH_BAND_24G && same && !hint->deferred) {
++		hint->deferred = TRUE;
++		defer = TRUE;
++	}
++	spin_unlock_bh(&bss_probe_lock);
++	return defer;
++}
++
+ static BOOLEAN ap_probe_response_allowed(struct _RTMP_ADAPTER *pAd,
+ 		struct wifi_dev *wdev, struct _PEER_PROBE_REQ_PARAM *ProbeReqParam, MLME_QUEUE_ELEM *Elem)
+ {
+@@ -736,6 +793,8 @@
+ 		}
+ 	}
+ 
++	if (isNeedRsp && defer_low_band_probe(pAd, mbss, ProbeReqParam, Elem))
++		isNeedRsp = FALSE;
+ 	return isNeedRsp;
+ }
+ 

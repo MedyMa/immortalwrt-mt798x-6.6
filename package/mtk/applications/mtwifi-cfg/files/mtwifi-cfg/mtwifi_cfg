@@ -1215,6 +1215,17 @@ function mtwifi_cfg_setup(argv)
             set_dat(dats, apidx, "HT_AMSDU", v.config.amsdu)
             set_dat(dats, apidx, "HT_AutoBA", v.config.autoba)
             set_dat(dats, apidx, "APSDCapable", v.config.uapsd)
+            if dats.UAPSDCapable then
+                dats.UAPSDCapable = dats.APSDCapable
+            end
+            set_dat(dats, apidx, "SaeAntiClogging", v.config.sae_anti_clogging)
+            set_dat(dats, apidx, "SaeSync", v.config.sae_sync)
+            set_dat(dats, apidx, "Prefer5GHz", v.config.prefer_5ghz)
+            local beacon_name = v.config.beacon_ap_name
+            if type(beacon_name) == "string" and #beacon_name <= 64 and #beacon_name % 2 == 0
+                    and beacon_name:match("^%x+$") then
+                set_idx_dat(dats, apidx, "BeaconApName", beacon_name)
+            end
             set_dat(dats, apidx, "RTSThreshold", v.config.rts)
             set_dat(dats, apidx, "FragThreshold",v.config.frag)
             set_dat(dats, apidx, "DtimPeriod",v.config.dtim_period)
@@ -1254,7 +1265,9 @@ function mtwifi_cfg_setup(argv)
             pwe_methods[apidx] = (cfg.config.band == "6g" or sae_mld) and "2" or
                 (saved == "1" or saved == "2") and saved or "0"
 
-            if not (authmode == "OPEN" or authmode == "OWE") then
+            if tonumber(v.config.wpa_group_rekey) == 0 then
+                set_dat(dats, apidx, "RekeyMethod", "DISABLE")
+            elseif authmode ~= "OPEN" and (authmode ~= "OWE" or v.config.wpa_group_rekey ~= nil) then
                 set_dat(dats, apidx, "RekeyMethod", "TIME")
             end
 

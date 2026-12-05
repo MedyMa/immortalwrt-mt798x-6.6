@@ -1,0 +1,26 @@
+#!/bin/sh /etc/rc.common
+START=18
+
+park_scheduled_ap() {
+	local section="$1" managed scheduled disabled mode
+	config_get managed "$section" be14_ucg_managed
+	config_get scheduled "$section" be14_ucg_scheduled
+	config_get mode "$section" mode
+	config_get_bool disabled "$section" disabled 0
+	[ "$managed:$scheduled:$mode:$disabled" = "1:1:ap:0" ] || return 0
+	uci -q -P "$savedir" set "wireless.$section.disabled=1" || { result=1; return 1; }
+	changed=1
+}
+
+boot() {
+	local savedir changed=0 result=0
+	savedir="$(mktemp -d /tmp/be14-schedule.XXXXXX)" || return 1
+	config_load wireless
+	config_foreach park_scheduled_ap wifi-iface
+	if [ "$result" = 0 ] && [ "$changed" != 0 ]; then
+		uci -q -P "$savedir" commit wireless || result=1
+	fi
+	rm -f "$savedir/wireless"
+	rmdir "$savedir"
+	return "$result"
+}
