@@ -288,9 +288,11 @@ def confirm_revision(state, version, snapshot, expected):
         # An older transaction never received the controller's MLO membership.
         # Ask for the current WLAN again after finishing that transaction.
         confirmed["applied_binding"] = confirmed["applied_binding"][:4]
-    if "pending" in state or any(state.get(key) != value for key, value in confirmed.items()):
+    if any(k in state for k in ("pending", "withdrawal_reload", "failed_mlo")) or any(
+            state.get(key) != value for key, value in confirmed.items()):
         state.update(confirmed)
-        state.pop("pending", None)
+        for key in ("pending", "withdrawal_reload", "failed_mlo"):
+            state.pop(key, None)
         save(state)
 
 
@@ -350,7 +352,13 @@ def finish_pending(state, read=None, reload=None, wait=time.sleep):
                 replace(reverse, rollback=True)
             elif not all(matches(current.get(c, {}), ch, "before") for c, ch in reversible.items()):
                 raise ValueError("local edit prevents automatic rollback")
-            reload()
+            if not mlo_reload or not pending.get("rollback_reload"):
+                if mlo_reload:
+                    pending["rollback_reload"] = True
+                    save(state)
+                reload()
+        if any(ch["after"].get("be14_ucg_mlo") for ch in changes.values()):
+            state["failed_mlo"] = [pending["version"], binding_signature(snap)]
         if len(reversible) != len(changes):
             state.pop("applied_binding", None)
         del state["pending"]
@@ -376,11 +384,11 @@ def finish_pending(state, read=None, reload=None, wait=time.sleep):
         raise ValueError("concurrent local WLAN edit, pending revision withheld")
     try:
         if changes and "mlo_reload_at" not in pending:
-            reload()
             if mlo_reload:
                 pending.update(mlo_reload_at=int(time.time()), mlo_boot=BOOT_ID.read_text().strip(),
                                mlo_uptime=int(time.monotonic()))
                 save(state)
+            reload()
         attempts = 1 if mlo_reload else 21
         for attempt in range(attempts):
             fresh = read("snapshot", stations=False)
@@ -472,11 +480,21 @@ def handle(msg, state, snap, authenticated=False):
         changes, expected = {}, {}
     if not changes:
         if expected and not active(snap["bindings"], expected):
-            if any(t.get("inactive") and snap["bindings"][b].get("observed") for b, t in expected.items()):
-                reload_wifi()
+            still_on = sorted(b for b, t in expected.items() if t.get("inactive") and snap["bindings"][b].get("observed"))
+            if still_on:
+                request = [version, binding_signature(snap), still_on]
+                if state.get("withdrawal_reload") != request:
+                    state["withdrawal_reload"] = request
+                    save(state)
+                    reload_wifi()
             raise ValueError("WLAN live settings differ, revision withheld")
         confirm_revision(state, version, snap, expected)
         return 5
+    if (state.get("failed_mlo") == [version, binding_signature(snap)]
+            and any(ch["after"].get("be14_ucg_mlo") for ch in changes.values())
+            and not any(expected[b].get("inactive") for b in changes)):
+        # A rolled-back group must not restart every radio on each new inform.
+        return 10
     state["pending"] = dict(changes=changes, expected=expected, version=version, wlan_id=wlan_id,
                             automatic=bool(snap.get("automatic")), group_fields=bool(snap.get("automatic")),
                             network=provision_network(snap))

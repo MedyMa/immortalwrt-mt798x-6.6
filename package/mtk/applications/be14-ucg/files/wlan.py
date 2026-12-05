@@ -224,13 +224,17 @@ def plan(rows, snapshot, wlan_id, allow_withdraw=False):
         mode = {"wpapsk": "psk2", "wpa2-psk": "psk2", "wpa3-sae": "sae",
                 "wpa2-wpa3": "sae-mixed"}.get(row.get("security"), row.get("security"))
         if (row.get("restricted") is True or row.get("usage", "user") != "user" or row.get("status") == "disabled"
-                or any(flag(row.get(k, False)) == "1" for k in ("guest_policy", "is_guest", "vlan_enabled", "dynamic_vlan",
-                                                                 "mac_filter_enabled", "schedule_enabled", "radius_mac_auth_enabled"))
+                or any(flag(row.get(k, False)) == "1" for k in (
+                    "guest_policy", "is_guest", "vlan_enabled", "dynamic_vlan", "mac_filter_enabled",
+                    "schedule_enabled", "wlan_schedule_enabled", "radius_mac_auth_enabled", "radius_macacl_enabled",
+                    "private_preshared_keys_enabled", "private_presharedkeys_enabled"))
+                or bool(row.get("private_preshared_keys") or row.get("private_presharedkeys"))
                 or any(row.get(k) not in (None, 0, "0", "") for k in ("vlan", "vlan_id"))
                 or (mode is not None and (mode not in ("psk2", "sae", "sae-mixed", "owe")
                                           or (code == "6e" and mode not in ("sae", "owe"))))
                 or flag(row.get("enabled", True)) == "0"):
-            if allow_withdraw and binding.get("managed_secondary") and binding.get("be14_ucg_managed") == "1":
+            if allow_withdraw and (binding.get("missing") or
+                                   (binding.get("managed_secondary") and binding.get("be14_ucg_managed") == "1")):
                 restricted.add(code)
                 continue
             raise ValueError("unsupported WLAN network policy")

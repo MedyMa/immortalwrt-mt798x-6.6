@@ -533,7 +533,7 @@ msgid "Spatial reuse"
 msgstr "空间复用"
 
 msgid "Use the same password on all selected radios, apply the security changes, then save the MLO group."
-msgstr "所选射频的密码不同。请将密码改为一致，应用无线安全设置，再保存 MLO 分组。"
+msgstr "所选射频的密码不同。请从下方进入无线安全设置，将密码改为一致，保存并应用后再创建 MLO 分组。"
 
 msgid "Enter a valid Wi-Fi password on each selected radio."
 msgstr "请在所选射频的无线安全设置中填写有效密码。"

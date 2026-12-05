@@ -464,15 +464,29 @@ function mtwifi_down(devname, cfg)
     if not dev then return reset_vifs, false end
 
     local ok = stop_dot1x(dev)
-    for _,vif in ipairs(string.split(utils.read_pipe("ls /sys/class/net"), "\n")) do
-        if (vif_status(vif) == "up" and vif_in_dev(vif, dev)) then
-            nixio.syslog("info", "mtwifi-cfg: down vif: "..vif)
-            if not ifdown(vif) then ok = false end
-            if cfg and devname ~= cfg.device then
-                reset_vifs[#reset_vifs+1] = vif
-            end
+    local active = {}
+    for _, vif in ipairs(string.split(utils.read_pipe("ls /sys/class/net"), "\n")) do
+        if vif_in_dev(vif, dev) and vif_status(vif) == "up" then
+            active[#active + 1] = vif
         end
     end
+    -- Restore in primary-first order. Close secondary BSS and station devices
+    -- before their primary interface tears down shared driver resources.
+    table.sort(active, function(a, b)
+        if a == dev.main_ifname or b == dev.main_ifname then return a ~= b and a == dev.main_ifname end
+        return a < b
+    end)
+    for i = #active, 1, -1 do
+        local vif = active[i]
+        if vif == dev.main_ifname and not ok then break end
+        nixio.syslog("info", "mtwifi-cfg: down vif: "..vif)
+        if ifdown(vif) then
+            table.insert(reset_vifs, 1, vif)
+        else
+            ok = false
+        end
+    end
+    if not cfg or devname == cfg.device then return {}, ok end
     return reset_vifs, ok
 end
 
