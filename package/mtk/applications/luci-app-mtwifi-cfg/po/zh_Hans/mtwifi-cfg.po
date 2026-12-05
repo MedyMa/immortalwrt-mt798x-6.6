@@ -531,3 +531,33 @@ msgstr "请输入 1 至 63 的 BSS 颜色编号，或输入 255 让驱动自动�
 
 msgid "Spatial reuse"
 msgstr "空间复用"
+
+msgid "Use the same password on all selected radios, apply the security changes, then save the MLO group."
+msgstr "所选射频的密码不同。请将密码改为一致，应用无线安全设置，再保存 MLO 分组。"
+
+msgid "Enter a valid Wi-Fi password on each selected radio."
+msgstr "请在所选射频的无线安全设置中填写有效密码。"
+
+msgid "For MLO, use WPA3 Personal (SAE) with required management frame protection on every password-protected link."
+msgstr "当前是 WPA2/WPA3 混合模式。请将各射频改为 WPA3 个人版（SAE），并将管理帧保护设为必需，再保存 MLO。"
+
+msgid "Use the same encryption, cipher and management frame protection on every selected radio."
+msgstr "请为所选射频设置相同的加密模式、加密算法和管理帧保护。"
+
+msgid "Use the same network on all selected radios."
+msgstr "请将所选射频绑定到同一个网络。"
+
+msgid "Edit wireless security"
+msgstr "修改无线安全设置"
+
+msgid "For a controller-managed Wi-Fi, edit the password and security mode in UniFi Network → Settings → WiFi."
+msgstr "控制器下发的 Wi-Fi，请在 UniFi Network → 设置 → WiFi 中修改密码或加密模式。"
+
+msgid "Save and apply the wireless security changes before creating or editing the MLO group."
+msgstr "请先保存并应用无线安全设置，再创建或修改 MLO 分组。"
+
+msgid "Use WPA3 Personal (SAE) or Enhanced Open (OWE) on all selected radios."
+msgstr "请为所选射频统一使用 WPA3 个人版（SAE）或增强型开放网络（OWE）。"
+
+msgid "Set management frame protection to Required on each MLO link."
+msgstr "请在每个 MLO 接口的无线安全设置中将管理帧保护设为“必需”。"

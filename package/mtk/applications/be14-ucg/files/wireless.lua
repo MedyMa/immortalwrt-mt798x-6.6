@@ -68,11 +68,17 @@ local function group_reserved()
     return not ok or type(state) ~= "table" or type(state.groups) ~= "table" or next(state.groups) ~= nil
 end
 
-local function profile_group(dev, iface, profile)
+local function profile_group(dev, iface, profile, ssid)
     local slot = iface and tonumber(iface:match("^" .. dev.ext_ifname .. "(%d+)$"))
-    if not slot then return end
-    local tokens = profile and ("\n" .. profile):match("\nMldGroup=([^\r\n]+)")
-    return l1.token_get(tokens, slot + 1)
+    if not slot or not profile then return end
+    local text = "\n" .. profile
+    if ssid and text:match("\nSSID" .. (slot + 1) .. "=([^\r\n]*)") ~= ssid then return end
+    local tokens = text:match("\nMldGroup=([^\r\n]+)")
+    if not tokens then return end
+    for value in (tokens .. ";"):gmatch("([^;]*);") do
+        if slot == 0 then return value end
+        slot = slot - 1
+    end
 end
 
 local function dbm(value)
@@ -218,6 +224,7 @@ local function snapshot()
     local status = call("network.wireless", "status")
     local radios, aps, bindings, candidates = {}, {}, {}, {}
     local slots, other_ssids, direct_radios = {}, {}, {}
+    local mlo_members = {}
     local hosts
     local owned = selected()
     local stale_mlo = {}
@@ -326,6 +333,15 @@ local function snapshot()
                     local ap = {section=section, name=iface, radio=code, radio_name=row.name,
                         essid=observed, bssid=info.bssid:lower(), channel=info.channel,
                         tx_power=info.txpower or row.tx_power, up=true}
+                    if req.op == "overview" and req.radio_details and eht and not radio.pending and
+                        not radio.setup_failed and not radio.retry_setup_failed and vif.config and
+                        observed == c.ssid and observed == vif.config.ssid then
+                        local applied = vif.config.mldgroup
+                        if applied == nil and defs.disabled(vif.config.mlo) then applied = 1 end
+                        if tostring(applied) == "1" and profile_group(dev, iface, radio_profile(), observed) == "1" then
+                            mlo_members[#mlo_members+1] = ap
+                        end
+                    end
                     if mu_profile then
                         local index = tonumber(iface:match("^" .. dev.ext_ifname .. "(%d+)$"))
                         if index then ap.multi_user = mu_profile(index + 1, observed) end
@@ -345,6 +361,16 @@ local function snapshot()
                 bindings[code] = {section=new, device=name, missing=true, eligible=options[new] ~= nil, mlo_capable=eht}
                 owned[new] = nil
             end
+        end
+    end
+    if #mlo_members >= 2 then
+        local bands, valid = {}, true
+        for _, ap in ipairs(mlo_members) do
+            if bands[ap.radio] or ap.essid ~= mlo_members[1].essid then valid = false end
+            bands[ap.radio] = true
+        end
+        if valid then
+            for _, ap in ipairs(mlo_members) do ap.mlo_enabled = true end
         end
     end
     assert(radios.ng and radios.na and radios["6e"], "BE14 tri-band L1 profile required")

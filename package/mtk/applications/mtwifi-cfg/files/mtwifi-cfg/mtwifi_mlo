@@ -429,7 +429,7 @@ local function security_signature(iface)
 		if auth == "sae" and cipher == "" and (iface.gcmp256 == nil or disabled(iface.gcmp256)) then
 			pairwise = "ccmp+gcmp256"
 		end
-		local values = { auth, pairwise, tostring(iface.key or ""), "2",
+		local values = { auth, pairwise, "2",
 			scalar(iface.sae_pwe) or "2", scalar(iface.mobility_domain) or "" }
 		for _, key in ipairs({ "sae_ext_key", "ieee80211r" }) do
 			local value = iface[key]
@@ -437,16 +437,33 @@ local function security_signature(iface)
 			values[#values + 1] = disabled(value) and "1" or "0"
 		end
 		values[#values + 1] = disabled(iface.ft_over_ds) and "1" or "0"
-		return table.concat(values, "\0")
+		local key = auth == "sae" and iface.key or ""
+		if auth == "sae" and (type(iface.key) ~= "string" or #key == 0 or #key > 63 or key:find("%c")) then
+			return nil, nil, "invalid_password"
+		end
+		return table.concat(values, "\0"), key
 	end
-	local security = defs.security(iface)
-	if not security or (security.auth ~= "WPA3PSK" and security.auth ~= "OWE") then return nil end
-	return table.concat(defs.security_signature(security), "\0")
+	local security, err = defs.security(iface)
+	if not security then
+		if err == "INVALID_PASSPHRASE" then return nil, nil, "invalid_password" end
+		if err == "WPA3_REQUIRES_PMF" or err == "SAE_TRANSITION_REQUIRES_PMF" or err == "INVALID_PMF" then
+			return nil, nil, "pmf_required"
+		end
+		return nil, nil, "unsupported_security"
+	end
+	if security.auth ~= "WPA3PSK" and security.auth ~= "OWE" and security.auth ~= "WPA2PSKWPA3PSK" then
+		return nil, nil, "unsupported_security"
+	end
+	-- Transition mode advertises optional PMF in the vendor driver. Read its key
+	-- for the comparison, but never silently change security or create such a group.
+	return table.concat({ security.auth, security.cipher, tostring(security.pmf) }, "\0"), security.key,
+		security.auth == "WPA2PSKWPA3PSK" and "transition_security" or nil
 end
 
 local function selected_aps(c, selected, allow_owned, state)
 	if type(selected) ~= "table" or #selected < 2 or #selected > 3 then return nil, "member_count" end
-	local unique, devices, members, signature, common_network = {}, {}, {}, nil, nil
+	local unique, devices, members = {}, {}, {}
+	local signature, password, common_network, policy
 	state = state or load_state()
 	if not state then return nil, "state_corrupt" end
 	local owned_sections = {}
@@ -473,13 +490,16 @@ local function selected_aps(c, selected, allow_owned, state)
 		local group, valid = group_value(iface.mldgroup, iface.mlo)
 		if not valid or (group and group > 0 and not (allow_owned and owned_sections[section])) then return nil, "already_grouped" end
 		if owned_sections[section] and not allow_owned then return nil, "already_grouped" end
-		local sig = security_signature(iface)
-		if not sig then return nil, "unsupported_security" end
-		if signature and signature ~= sig then return nil, "security_mismatch" end
-		signature = sig
+		local sig, key, reason = security_signature(iface)
+		if not sig then return nil, reason or "unsupported_security" end
+		if password and key ~= "" and password ~= key then return nil, "password_mismatch" end
+		if key ~= "" then password = key end
+		if signature and signature ~= sig then policy = "security_mismatch" end
+		signature, policy = sig, policy or reason
 		members[#members + 1] = { section = section, device = device, band = band_name(c, device, htmode),
 			ssid = scalar(iface.ssid) or "", identity = identity }
 	end
+	if policy then return nil, policy end
 	return members
 end
 local function build_status()
@@ -564,10 +584,7 @@ local function preview(payload, c, state)
 	end
 	local members, err = selected_aps(c, payload.members, allow_owned, state)
 	if not members then
-		local messages = { member_count = "select_two_or_three", invalid_member = "invalid_member", unsupported_member = "unsupported_member",
-			duplicate_radio = "duplicate_radio", already_grouped = "already_grouped", security_mismatch = "security_mismatch",
-			unsupported_security = "unsupported_security", network_mismatch = "network_mismatch", state_corrupt = "state_corrupt" }
-		return { ok = false, code = err, message = messages[err] or "invalid_request" }
+		return { ok = false, code = err, message = err }
 	end
 	if type(payload.ssid) ~= "string" or #payload.ssid < 1 or #payload.ssid > 32 or payload.ssid:find("[%z\r\n]") then
 		return { ok = false, code = "invalid_ssid", message = "invalid_ssid" }
@@ -577,13 +594,26 @@ local function preview(payload, c, state)
 	return { ok = true, members = members, ssid = payload.ssid, revision = revision,
 		security_matches = true, max_groups = MAX_MANAGED_GROUP }
 end
+local function group_security_matches(c, record)
+	local signature, password
+	for _, member in ipairs(record.members) do
+		local iface = c:get_all("wireless", member.section)
+		if not iface then return false end
+		local sig, key, policy = security_signature(iface)
+		if not sig or policy or (signature and (sig ~= signature or key ~= password)) then return false end
+		signature, password = sig, key
+	end
+	return signature ~= nil
+end
+
 local function persist_and_reload(state, record)
 	record.phase, record.action = "applying", "apply"
 	record.started_at = record.started_at or os.time()
 	record.reload_attempts = record.reload_attempts or 0
 	if not save_state(state) then return false, "state_write_failed" end
 	local c = cursor()
-	if not all_identities_match(c, record.members) or not all_match(c, record.members, record.precondition) then return false, "conflict" end
+	if not all_identities_match(c, record.members) or not all_match(c, record.members, record.precondition) or
+		not group_security_matches(c, record) then return false, "conflict" end
 	for _, member in ipairs(record.members) do
 		if not write_fields(c, member.section, record.expected[member.section]) then return false, "uci_write_failed" end
 	end
@@ -633,18 +663,6 @@ local function restore_snapshots(state, record, snapshots, allowed_current, relo
 	end
 	return true, "pending"
 end
-local function group_security_matches(c, record)
-	local signature
-	for _, member in ipairs(record.members or {}) do
-		local iface = c:get_all("wireless", member.section)
-		if not iface then return false end
-		local current = security_signature(iface)
-		if not current or (signature and signature ~= current) then return false end
-		signature = current
-	end
-	return signature ~= nil
-end
-
 local function pending_records(state)
 	local pending = {}
 	for index, record in ipairs(state.groups or {}) do
@@ -720,7 +738,8 @@ local function poll_operation(state, id)
 		if not save_state(state) then return { ok = false, code = "state_write_failed", message = "state_write_failed" } end
 	end
 	local current = cursor()
-	if not target or not all_identities_match(current, record.members) or not all_match(current, record.members, target) then
+	if not target or not all_identities_match(current, record.members) or not all_match(current, record.members, target) or
+		(not restoring and not group_security_matches(current, record)) then
 		record.phase = "recovery_conflict"; save_state(state)
 		return { ok = false, code = "conflict", message = "external_change_detected", pending = true, id = id }
 	end
@@ -791,7 +810,8 @@ local function control(action, payload)
 					mldgroup = { present = true, value = tostring(id) }, mlo = { present = true, value = "1" } }
 			end
 			local fresh = preview(payload, cursor(), state)
-			if not fresh.ok or fresh.revision ~= plan.revision or not all_match(cursor(), record.members, record.precondition) then
+			if not fresh.ok then return fresh end
+			if fresh.revision ~= plan.revision or not all_match(cursor(), record.members, record.precondition) then
 				return { ok = false, code = "stale_preview", message = "stale_preview" }
 			end
 			state.groups[#state.groups + 1] = record

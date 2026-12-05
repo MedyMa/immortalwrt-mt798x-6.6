@@ -127,6 +127,38 @@ run({op="stage_direct",network="wan",ssid="Direct",key="a passphrase",id="direct
     aps={{section="direct1",device="r1"},{section="direct2",device="r2"}}})
 assert(staged.direct1.mumimo_ul=="1" and staged.direct1.mldgroup=="0" and staged.direct1.network=="wan")
 assert(staged.direct2.mumimo_ul==nil and staged.direct2.mumimo_dl==nil and staged.direct2.encryption=="sae")
+
+-- Only live links of the same applied MLD are marked on the radio tab.
+local function badges()
+    local result = {}
+    for _, ap in ipairs(run({op="overview", radio_details=true}).aps) do result[ap.name] = ap.mlo_enabled end
+    return result
+end
+for i, radio in ipairs({"r1", "r3"}) do
+    local home = radios[radio].interfaces[1]
+    sections[home.section].ssid = "Multi=link"
+    home.config = {ssid="Multi=link", mldgroup=1}
+end
+local previous_read = package.loaded["nixio.fs"].readfile
+package.loaded["nixio.fs"].readfile = function(path)
+    if path == "r1.dat" or path == "r3.dat" then return "SSID1=Multi=link\nSSID2=Other\nMldGroup=1;0\n" end
+    return previous_read(path)
+end
+local marked = badges()
+assert(marked.ra0 and marked.rax0 and not marked.rai0)
+radios.r3.pending = true
+assert(not badges().ra0)
+radios.r3.pending = false
+radios.r3.interfaces[1].config.ssid = "previous"
+assert(not badges().rax0)
+radios.r3.interfaces[1].config.ssid = "Multi=link"
+package.loaded["nixio.fs"].readfile = function(path)
+    if path == "r3.dat" then return "SSID1=Multi=link\nMldGroup=;1\n" end
+    if path == "r1.dat" then return "SSID1=Multi=link\nMldGroup=1\n" end
+    return previous_read(path)
+end
+assert(not badges().ra0)
+
 sections.r1.htmode="VHT80"
 assert(mu.new_ap(cursor,"r1").mumimo_dl==nil)
 print("Multi-user profile and provisioning checks passed.")

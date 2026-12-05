@@ -41,8 +41,14 @@ function mlo_error_text(code) {
 		unsupported_member: _('MLO is only available for supported vendor EHT access points'),
 		duplicate_radio: _('Select no more than one access point per radio'),
 		already_grouped: _('An access point already belongs to another MLO group'),
-		security_mismatch: _('Security settings do not match'),
-		unsupported_security: _('This security mode cannot be checked safely'),
+		password_mismatch: _('Use the same password on all selected radios, apply the security changes, then save the MLO group.'),
+		pmf_required: _('Set management frame protection to Required on each MLO link.'),
+		invalid_password: _('Enter a valid Wi-Fi password on each selected radio.'),
+		transition_security: _('For MLO, use WPA3 Personal (SAE) with required management frame protection on every password-protected link.'),
+		security_mismatch: _('Use the same encryption, cipher and management frame protection on every selected radio.'),
+		unsupported_security: _('Use WPA3 Personal (SAE) or Enhanced Open (OWE) on all selected radios.'),
+		unsaved_security: _('Save and apply the wireless security changes before creating or editing the MLO group.'),
+		network_mismatch: _('Use the same network on all selected radios.'),
 		invalid_ssid: _('Enter a valid wireless name'),
 		no_group_id: _('No MLO group number is available'),
 		group_limit: _('No MLO group is available; close an existing group first.'),
@@ -200,11 +206,6 @@ function mlo_pending_wireless_changes() {
 	return false;
 }
 
-function mlo_same_payload(a, b) {
-	return !!a && !!b && a.ssid == b.ssid && a.revision == b.revision &&
-		JSON.stringify((a.members || []).slice().sort()) == JSON.stringify((b.members || []).slice().sort());
-}
-
 function mlo_request_fingerprint(payload) {
 	return JSON.stringify({
 		group_id: payload.group_id == null ? null : Number(payload.group_id),
@@ -270,6 +271,21 @@ function mlo_summary_item(cells, single) {
 		cells.map(function(value) { return E('span', {}, value); }));
 }
 
+function mlo_security_help(code, members) {
+	if (['password_mismatch', 'invalid_password', 'pmf_required', 'transition_security', 'security_mismatch', 'unsupported_security', 'unsaved_security'].indexOf(code) < 0)
+		return E('span', {});
+	var links = members.map(function(id) {
+		var dev = uci.get('wireless', id, 'device');
+		var band = uci.get('wireless', dev, 'band') || dev;
+		var label = ({ '2g': '2.4 GHz', '5g': '5 GHz', '6g': '6 GHz' })[band] || band;
+		return E('a', { href: L.url('admin', 'network', 'wireless') + '?mlo_security=' + encodeURIComponent(id),
+			target: '_blank', rel: 'noopener' }, [ label + ' · ' + (uci.get('wireless', id, 'ssid') || id) ]);
+	});
+	var managed = members.some(function(id) { return uci.get('wireless', id, 'be14_ucg_managed') == '1'; });
+	return E('div', {}, [E('span', {}, _('Edit wireless security')), E('div', { 'class': 'mlo-inline-actions' }, links),
+		managed ? E('p', {}, _('For a controller-managed Wi-Fi, edit the password and security mode in UniFi Network → Settings → WiFi.')) : null]);
+}
+
 function mlo_render_group_editor(state, section_id, group) {
 	var inventory = mlo_normalize_list(state.status && state.status.inventory);
 	var editing = !!group;
@@ -296,7 +312,7 @@ function mlo_render_group_editor(state, section_id, group) {
 			by_device[current.device] = true;
 		}
 		candidates.forEach(function(item) {
-			if (selected.length < 3 && !by_device[item.device]) {
+			if (current && item.ssid == current.ssid && selected.length < 3 && !by_device[item.device]) {
 				selected.push(item.section);
 				by_device[item.device] = true;
 			}
@@ -319,14 +335,14 @@ function mlo_render_group_editor(state, section_id, group) {
 		E('p', { 'class': 'cbi-value-description mlo-inline-note' }, _('This driver supports one MLO group; close it before creating another.')) : null;
 
 	var ssid = E('input', { 'type': 'text', 'class': 'cbi-input-text mlo-inline-ssid', 'maxlength': '32', 'autocomplete': 'off' });
-	var preferred = candidates.filter(function(item) { return item.band == '5G'; })[0] || candidates[0];
+	var preferred = candidates.find(function(item) { return item.section == section_id; });
 	ssid.value = editing ? group.members[0].ssid :
 		(state.operation == 'create' && state.payload ? state.payload.ssid : (preferred ? preferred.ssid : ''));
 	var ssid_help = E('p', { 'class': 'cbi-value-description mlo-inline-note' }, _('The selected access points will use this name.'));
 	var password = E('span', { 'class': 'mlo-inline-note' }, _('Keep existing password'));
 	var summary = E('div', { 'class': 'mlo-summary-list mlo-change-summary' });
-	var message = E('p', { 'class': 'mlo-inline-message' }, _('Review the changes again after changing the selection or wireless name.'));
-	var preview_button = E('button', { 'class': 'cbi-button cbi-button-action' }, _('Review changes'));
+	var message = E('div', { 'class': 'mlo-inline-message', 'role': 'status' }, _('Review the changes again after changing the selection or wireless name.'));
+	var preview_button = E('button', { type: 'button', 'class': 'cbi-button cbi-button-action' }, _('Review changes'));
 	var stage_text = E('p', { 'class': 'cbi-value-description mlo-inline-note' }, _('Save this interface, then choose Save & Apply.'));
 	var preview_generation = 0, active_preview_key = null;
 	var current_request = function() {
@@ -353,24 +369,24 @@ function mlo_render_group_editor(state, section_id, group) {
 	};
 	inputs.forEach(function(input) { input.addEventListener('change', invalidate); });
 	ssid.addEventListener('input', invalidate);
-	preview_button.addEventListener('click', function() {
+	var review = async function() {
 		var chosen = inputs.filter(function(input) { return input.checked; }).map(function(input) { return input.value; });
 		if (chosen.length < 2 || chosen.length > 3) {
 			message.textContent = _('Select two or three access points.');
-			return;
+			return false;
 		}
 		var devices = {};
 		for (var i = 0; i < chosen.length; i++) {
 			var item = candidates.filter(function(candidate) { return candidate.section == chosen[i]; })[0];
 			if (!item || devices[item.device]) {
 				message.textContent = _('Select one access point per radio.');
-				return;
+				return false;
 			}
 			devices[item.device] = true;
 		}
 		if (chosen.indexOf(section_id) < 0) {
 			message.textContent = _('Include the access point currently being edited.');
-			return;
+			return false;
 		}
 		var payload = { members: chosen.slice(), ssid: String(ssid.value) };
 		if (editing) payload.group_id = Number(group.id);
@@ -378,13 +394,19 @@ function mlo_render_group_editor(state, section_id, group) {
 		var generation = ++preview_generation;
 		active_preview_key = fingerprint;
 		preview_button.disabled = true;
-		mlo_rpc('/usr/sbin/mtwifi-mlo-status', 'preview', JSON.parse(JSON.stringify(payload))).then(function(result) {
-			if (generation != preview_generation || active_preview_key != fingerprint) return;
-			if (mlo_request_fingerprint(current_request()) != fingerprint) { invalidate(); return; }
+		state.operation = state.payload = state.preview = null;
+		state.editor.previewed = false;
+		if (mlo_pending_action && mlo_pending_action.owner == section_id) mlo_pending_action = null;
+		state.refreshRows();
+		try {
+			if (state.securityDirty()) throw { code: 'unsaved_security' };
+			var result = await mlo_rpc('/usr/sbin/mtwifi-mlo-status', 'preview', payload);
+			if (generation != preview_generation || active_preview_key != fingerprint) return false;
+			if (mlo_request_fingerprint(current_request()) != fingerprint) { invalidate(); return false; }
 			if (!result || typeof result.revision != 'string' || !Array.isArray(result.members)) {
 				message.textContent = mlo_error_text('invalid_response');
 				preview_button.disabled = false;
-				return;
+				return false;
 			}
 			while (summary.firstChild) summary.removeChild(summary.firstChild);
 			summary.appendChild(mlo_summary_item([ _('Frequency'), _('Current name'), _('New name') ], false));
@@ -405,15 +427,21 @@ function mlo_render_group_editor(state, section_id, group) {
 				mlo_pending_action = null;
 			preview_button.style.display = 'none';
 			state.refreshRows();
-		}).catch(function(error) {
-			if (generation != preview_generation || active_preview_key != fingerprint) return;
-			if (mlo_request_fingerprint(current_request()) != fingerprint) { invalidate(); return; }
+			return true;
+		} catch (error) {
+			if (generation != preview_generation || active_preview_key != fingerprint) return false;
+			if (mlo_request_fingerprint(current_request()) != fingerprint) { invalidate(); return false; }
 			message.textContent = mlo_error_text(error.code);
+			message.appendChild(mlo_security_help(error.code, chosen));
+			preview_button.style.display = '';
 			preview_button.disabled = false;
-		});
-	});
+			return false;
+		}
+	};
+	preview_button.addEventListener('click', review);
 
 	return {
+		review: review,
 		members: E('div', {}, [ list, member_help, capacity_help ]),
 		ssid: E('div', {}, [ ssid, ssid_help ]),
 		password: password,
@@ -580,16 +608,26 @@ function add_mlo_interface_option(section, section_id, radioNet) {
 			return mlo_pending_action.action == 'close' ? '0' : '1';
 		return state.group ? '1' : '0';
 	};
-	option.validate = function(id, value) {
-		value = option.formvalue(id);
+	option.forcewrite = true;
+	state.securityDirty = function() {
+		return ['encryption', 'cipher', '_wpa_key', 'ieee80211w'].some(function(name) {
+			var field = section.children.find(function(f) { return f.option == name; });
+			if (!field || !field.isActive(section_id)) return false;
+			var was = field.cfgvalue(section_id), now = field.formvalue(section_id);
+			return now != null && String(now) != String(was == null ? field.default || '' : was);
+		});
+	};
+	option.validate = function() {
+		return mlo_pending_action && mlo_pending_action.owner != section_id ?
+			_('Finish the other MLO change before starting another one.') : true;
+	};
+	option.parse = async function(id) {
 		if (mlo_pending_action && mlo_pending_action.owner != id)
-			return _('Finish the other MLO change before starting another one.');
-		if (!state.group && String(value) == '1' &&
-		    (state.operation != 'create' || !state.payload || !state.preview || !mlo_same_payload(state.payload, state.preview)))
-			return _('Review the MLO changes before saving this interface.');
-		if (state.group && String(value) == '1' && state.operation == 'edit' && !state.payload)
-			return _('Review the MLO changes before saving this interface.');
-		return true;
+			throw new TypeError(_('Finish the other MLO change before starting another one.'));
+		if (this.isActive(id) && this.formvalue(id) == '1' && (!state.group || state.editing)) {
+			if (!await state.getEditor().review()) throw new TypeError(_('MLO was not applied'));
+		}
+		return form.Flag.prototype.parse.call(this, id);
 	};
 	option.write = function(id, value) {
 		mlo_stage_action(state, id, value);
@@ -653,9 +691,10 @@ function add_mlo_interface_option(section, section_id, radioNet) {
 	});
 }
 
-function mlo_show_save_error(error) {
+function mlo_show_save_error(error, members) {
 	ui.showModal(_('MLO was not applied'), [
 		E('p', {}, mlo_error_text(error && error.code)),
+		mlo_security_help(error && error.code, members || []),
 		E('div', { 'class': 'button-row' }, E('button', { 'class': 'btn cbi-button', 'click': ui.hideModal }, _('Close')))
 	]);
 }
@@ -4056,6 +4095,17 @@ return view.extend({
 		};
 
 		return m.render().then(L.bind(function(m, nodes) {
+			var target = new URLSearchParams(location.search).get('mlo_security');
+			if (target && /^[\w]+$/.test(target) && uci.get('wireless', target, '.type') == 'wifi-iface') {
+				requestAnimationFrame(function() {
+					m.children[0].renderMoreOptionsModal(target).then(function() {
+						var tab = document.querySelector('#modal_overlay li[data-tab="encryption"] a');
+						if (tab) tab.click();
+						var field = document.getElementById('widget.cbid.wireless.' + target + '._wpa_key');
+						if (field) field.focus();
+					}).catch(function(e) { ui.addNotification(null, E('p', {}, e.message)); });
+				});
+			}
 			poll.add(L.bind(function() {
 				var section_ids = m.children[0].cfgsections(),
 				    tasks = [
@@ -4165,7 +4215,7 @@ return view.extend({
 			window.location.reload();
 		}).catch(function(error) {
 			mlo_pending_action = null;
-			mlo_show_save_error(error);
+			mlo_show_save_error(error, pending.payload.members);
 		});
 	},
 	handleReset: function(ev) {

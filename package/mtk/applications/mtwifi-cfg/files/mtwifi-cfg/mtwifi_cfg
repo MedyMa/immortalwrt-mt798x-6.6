@@ -1144,6 +1144,10 @@ function mtwifi_cfg_setup(argv)
 
     -- setup vif cfgs
     local eap_bridges, ownip = {}, nil
+    local previous_pwe, pwe_methods = {}, {}
+    for token in ((dats.PweMethod or "") .. ";"):gmatch("([^;]*);") do
+        previous_pwe[#previous_pwe + 1] = token
+    end
     local apidx = 1
     for _, v in ipairs(ordered_vifs(cfg)) do
         if v.config.mode == "ap" then
@@ -1229,10 +1233,12 @@ function mtwifi_cfg_setup(argv)
             set_dat(dats, apidx, "PMFMFPC", security.pmf > 0 and 1 or 0)
             set_dat(dats, apidx, "PMFMFPR", security.pmf == 2 and 1 or 0)
 
-            if cfg.config.band == "6g" then
-                -- SAE hash-to-element and PMF are required on 6 GHz.
-                set_dat(dats, apidx, "PweMethod", 2)
-            end
+            -- Write a PWE token for every BSS. A newly added secondary AP may
+            -- have no template slot. All SAE links of an MLD must support H2E.
+            local sae_mld = effective_group and effective_group > 0 and authmode == "WPA3PSK"
+            local saved = previous_pwe[apidx]
+            pwe_methods[apidx] = (cfg.config.band == "6g" or sae_mld) and "2" or
+                (saved == "1" or saved == "2") and saved or "0"
 
             if not (authmode == "OPEN" or authmode == "OWE") then
                 set_dat(dats, apidx, "RekeyMethod", "TIME")
@@ -1241,6 +1247,7 @@ function mtwifi_cfg_setup(argv)
             apidx = apidx + 1
         end
     end
+    dats.PweMethod = table.concat(pwe_methods, ";")
 
     if ownip then
         local names = {}
