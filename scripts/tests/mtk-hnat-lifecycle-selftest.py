@@ -14,10 +14,13 @@ import tempfile
 
 p = argparse.ArgumentParser(description=__doc__)
 p.add_argument('--source-tree', type=Path, default=Path(__file__).resolve().parents[2])
+p.add_argument('--attribution-kernel', type=Path, help='test attribution in a prepared 6.6 or 6.12 kernel')
 p.add_argument('--output', type=Path)
 a = p.parse_args()
 root = a.source_tree.resolve()
 base = root/'target/linux/mediatek/files-6.6/drivers/net/ethernet/mediatek/mtk_hnat'
+if a.attribution_kernel:
+    base = a.attribution_kernel.resolve()/'drivers/net/ethernet/mediatek/mtk_hnat'
 account = (base/'hnat_account.c').read_text()
 hook = (base/'hnat_nf_hook.c').read_text()
 header = (base/'hnat.h').read_text()
@@ -27,9 +30,6 @@ npu_base = root/'package/mtk/drivers/mtk_npu/src'
 npu_event_path = npu_base/'npu-nf_hnat/net-event.c'
 npu_core_path = npu_base/'tnl_offload.c'
 npu_hook_path = npu_base/'npu-nf_hnat/tnl-offload.c'
-npu_event = npu_event_path.read_text()
-npu_core = npu_core_path.read_text()
-npu_hook = npu_hook_path.read_text()
 
 def function(source, name):
     match = re.search(r'(?m)^(?:static )?(?:inline )?(?:bool|int|void|u64)\s+'+name+r'\(', source)
@@ -48,33 +48,51 @@ def structure(source, name):
 
 types = '\n'.join(structure(account,n) for n in ['hnat_owner','hnat_slot','hnat_account_ppe','hnat_account_ctx'])
 types += '\n'+structure(header,'hnat_flow_entry')
-names = ['hnat_account_enabled','account_valid','account_identity','owner_free',
-         'flush_ct_locked','retire_locked','owner_matches','owner_live','drain_locked',
-         'drain_final_locked','hnat_account_generation_snapshot','hnat_account_clear_snapshot',
-         'account_commit','hnat_account_commit','account_clear','hnat_account_clear',
-         'hnat_account_clear_if_generation','hnat_account_pause','hnat_account_reset_table',
-         'hnat_account_resume','hnat_account_tunnel_invalidate']
-names.append('hnat_account_invalidate')
-functions = '\n'.join(function(account,n) for n in names)
-functions += '\n'+'\n'.join(function(hook,n) for n in ['hnat_flow_entry_free_rcu',
-    'hnat_flow_entry_delete','hnat_flow_entry_clear','hnat_flow_entry_store'])
-if 'bool hnat_account_clear_all_bindings(' in account:
-    functions += '\n'+function(account,'hnat_account_clear_all_bindings')
-functions += '\n'+function(hook,'foe_clear_all_bind_entries_body')
+if a.attribution_kernel:
+    names = ['account_valid', 'account_identity', 'owner_free', 'flush_ct_locked',
+             'record_unattributed', 'retire_locked', 'retire_stale_locked', 'owner_matches',
+             'owner_live', 'drain_locked', 'drain_final_locked', 'retire_dying_locked', 'account_commit',
+             'hnat_account_commit', 'hnat_account_abort_prefill', 'account_clear_locked']
+    functions = '\n'.join(function(account, name) for name in names)
+else:
+    names = ['hnat_account_enabled','account_valid','account_identity','owner_free',
+             'flush_ct_locked','retire_locked','owner_matches','owner_live','drain_locked',
+             'drain_final_locked','hnat_account_generation_snapshot','hnat_account_clear_snapshot',
+             'account_commit','hnat_account_commit','account_clear','hnat_account_clear',
+             'hnat_account_clear_if_generation','hnat_account_pause','hnat_account_reset_table',
+             'hnat_account_resume','hnat_account_tunnel_invalidate']
+    names.append('hnat_account_invalidate')
+    functions = '\n'.join(function(account,n) for n in names)
+    functions += '\n'+'\n'.join(function(hook,n) for n in ['hnat_flow_entry_free_rcu',
+        'hnat_flow_entry_delete','hnat_flow_entry_clear','hnat_flow_entry_store'])
+    if 'bool hnat_account_clear_all_bindings(' in account:
+        functions += '\n'+function(account,'hnat_account_clear_all_bindings')
+    functions += '\n'+function(hook,'foe_clear_all_bind_entries_body')
 fixture = Path(__file__).with_name('mtk-hnat-lifecycle-fixture.c').read_text()
 code = fixture.replace('/* @PRODUCTION_TYPES@ */',types).replace('/* @PRODUCTION_FUNCTIONS@ */',functions)
 if 'bool clearing;' in account:
     code = '#define TEST_HAS_CLEARING 1\n'+code
+
+if a.attribution_kernel:
+    code = '#define TEST_ATTRIBUTION 1\n' + code
 
 with tempfile.TemporaryDirectory(prefix='hnat-lifecycle-') as temp:
     c = Path(temp)/'test.c'; binary = Path(temp)/'test'
     c.write_text(code)
     subprocess.run(['cc','-std=gnu11','-O1','-g','-Wall','-Werror','-Wno-unused-function',
                     '-Wno-unused-variable','-Wno-sign-compare','-fsanitize=address,undefined',
-                    '-fno-omit-frame-pointer','-I'+str(base),str(c),'-o',str(binary)],check=True)
+                    '-fno-omit-frame-pointer','-I'+str(base), '-I'+str(Path(__file__).parent.resolve()),str(c),'-o',str(binary)],check=True)
     result = subprocess.run([str(binary)],capture_output=True,text=True)
     print(result.stdout,end='')
     if result.stderr: print(result.stderr,end='')
+    if a.attribution_kernel:
+        if a.output:
+            a.output.write_text(json.dumps(dict(hardware_test=False, exit_code=result.returncode,
+                                                output=result.stdout, stderr=result.stderr)) + '\n')
+        raise SystemExit(result.returncode)
+    npu_event = npu_event_path.read_text()
+    npu_core = npu_core_path.read_text()
+    npu_hook = npu_hook_path.read_text()
     static_checks = []
 
     going_down = function(hook, 'nf_hnat_netdevice_event')

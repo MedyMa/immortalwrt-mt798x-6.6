@@ -1,0 +1,313 @@
+Subject: [PATCH] net: mediatek: preserve PPE owners across stale publication attempts
+
+Validate candidates before retiring the previous epoch. Fence prefill aborts,
+collect the last attributable sample on live netns exit, and distinguish
+hardware reads and unattributed deltas in the passive accounting report.
+
+--- a/drivers/net/ethernet/mediatek/mtk_hnat/hnat_account.c
++++ b/drivers/net/ethernet/mediatek/mtk_hnat/hnat_account.c
+@@ -87,6 +87,8 @@
+ 	bool quarantined;
+ 	u64 reads, read_error, unknown_loss, untracked, mismatch;
+ 	u64 retired, no_acct, discarded_bytes, discarded_packets;
++	struct hnat_accounting mib_read, unowned, prefill, no_ct;
++	u64 stale_owner;
+ 	u64 retire_rule_bytes, retire_rule_packets;
+ 	u64 ct_written_bytes, ct_written_packets;
+ 	u64 poll_scanned, poll_reads, poll_errors;
+@@ -267,19 +269,30 @@
+ 	return true;
+ }
+ 
++/* Keep measured hardware traffic visible even when its CT cannot be proven. */
++static void record_unattributed(struct hnat_account_ppe *p,
++				struct hnat_accounting *reason,
++				const struct hnat_accounting *delta)
++{
++	reason->bytes += delta->bytes;
++	reason->packets += delta->packets;
++	p->discarded_bytes += delta->bytes;
++	p->discarded_packets += delta->packets;
++}
++
+ /* Never execute conntrack destruction recursively under accounting/entry locks. */
+ static void retire_locked(struct hnat_account_ppe *p, struct hnat_slot *s)
+ {
+ 	struct hnat_accounting d = hnat_ledger_take(&s->pending);
+ 
++	s->prepared = false;
+ 	__clear_bit(s - p->slots, p->poll_active);
+ 	/* These bytes have already passed identity validation. Retire them to
+ 	 * their pinned old CT, but never synthesize shared diff / a rule path.
+ 	 */
+ 	if (!flush_ct_locked(p, s)) {
+ 		struct hnat_accounting unaccounted = hnat_ledger_take(&s->pending_ct);
+-		p->discarded_bytes += unaccounted.bytes;
+-		p->discarded_packets += unaccounted.packets;
++		record_unattributed(p, &p->no_ct, &unaccounted);
+ 	}
+ 	p->retire_rule_bytes += d.bytes;
+ 	p->retire_rule_packets += d.packets;
+@@ -288,6 +301,16 @@
+ 		s->owner = NULL;
+ 		p->retired++;
+ 	}
++}
++
++/* Hardware can age or reuse a slot independently of the publisher lock. */
++static void retire_stale_locked(struct hnat_account_ppe *p, struct hnat_slot *s)
++{
++	p->mismatch++;
++	p->stale_owner++;
++	if (!s->owner->prefill)
++		p->unknown_loss++;
++	retire_locked(p, s);
+ }
+ 
+ static bool owner_matches(struct mtk_hnat *h, u32 ppe, u32 slot)
+@@ -379,10 +402,8 @@
+ 		p->quarantined = false;
+ 		return -EAGAIN;
+ 	}
+-	if (s->owner && !owner_matches(h, ppe, slot)) {
+-		p->mismatch++;
+-		retire_locked(p, s);
+-	}
++	if (s->owner && !owner_matches(h, ppe, slot))
++		retire_stale_locked(p, s);
+ 	writel(slot | BIT(16), base + PPE_MIB_SER_CR);
+ 	err = readx_poll_timeout_atomic(readl, base + PPE_MIB_SER_CR,
+ 				       val, !(val & BIT_MIB_BUSY), 20, 1000);
+@@ -403,10 +424,8 @@
+ 		delta->bytes = r0 + ((u64)(r1 & 0xffff) << 32);
+ 		delta->packets = (r1 >> 16) + ((u64)(r2 & 0xffffff) << 16);
+ 	}
+-	if (s->owner && !owner_matches(h, ppe, slot)) {
+-		p->mismatch++;
+-		retire_locked(p, s);
+-	}
++	if (s->owner && !owner_matches(h, ppe, slot))
++		retire_stale_locked(p, s);
+ 	hnat_ledger_add(&h->acct[ppe][slot], &s->pending, delta,
+ 			s->owner && !s->owner->prefill);
+ 	if (s->owner && !s->owner->prefill) {
+@@ -423,10 +442,10 @@
+ 		if (!flush_ct_locked(p, s))
+ 			p->no_acct++;
+ 	}
+-	if (!s->owner || s->owner->prefill) {
+-		p->discarded_bytes += delta->bytes;
+-		p->discarded_packets += delta->packets;
+-	}
++	p->mib_read.bytes += delta->bytes;
++	p->mib_read.packets += delta->packets;
++	if (!s->owner || s->owner->prefill)
++		record_unattributed(p, s->owner ? &p->prefill : &p->unowned, delta);
+ 	p->reads++;
+ 	return 0;
+ }
+@@ -466,10 +485,11 @@
+ 		dma_wmb();
+ 		invalidated = true;
+ 	}
++	/* A stale owner found during the final read already counted its tail. */
++	if (s->owner && !s->owner->prefill)
++		p->unknown_loss++;
+ 	retire_locked(p, s);
+ 	s->generation++;
+-	/* An in-flight PPE packet can finish after the final read. */
+-	p->unknown_loss++;
+ 	return invalidated;
+ }
+ 
+@@ -654,7 +674,7 @@
+ 		spin_unlock_bh(&p->lock);
+ 		return true; /* handled: block publication during reset/stop */
+ 	}
+-	if (confirm && s->generation != expected_generation) {
++	if (confirm && (s->generation != expected_generation || !s->prepared)) {
+ 		p->mismatch++;
+ 		spin_unlock_bh(&p->lock);
+ 		return true; /* handled: stale software epoch must not publish */
+@@ -686,9 +706,11 @@
+ 			      nf_ct_zone(ct)->dir != confirm_owner->zone.dir ||
+ 			      nf_ct_zone(ct)->flags != confirm_owner->zone.flags)))) ||
+ 		    !hnat_flow_entry_unbind_match(entry, foe)) {
+-			p->mismatch++;
+-			if (confirm_owner)
+-				retire_locked(p, s);
++			/* A different skb/CT may have lost the race to this valid prefill. */
++			if (confirm_owner && !owner_matches(h, ppe, slot))
++				retire_stale_locked(p, s);
++			else
++				p->mismatch++;
+ 			p->untracked++;
+ 			spin_unlock_bh(&p->lock);
+ 			return true; /* handled: do not fall through to direct FOE write */
+@@ -700,9 +722,10 @@
+ 		    (confirm_owner &&
+ 		     (!owner_live(h, ppe, slot) || !confirm_owner->prefill)) ||
+ 		    !hnat_flow_entry_unbind_match(entry, foe)) {
+-			p->mismatch++;
+-			if (s->owner)
+-				retire_locked(p, s);
++			if (s->owner && !owner_matches(h, ppe, slot))
++				retire_stale_locked(p, s);
++			else
++				p->mismatch++;
+ 			p->untracked++;
+ 			spin_unlock_bh(&p->lock);
+ 			return true; /* drain may retire/change the owner; refuse publication */
+@@ -714,10 +737,19 @@
+ 			p->untracked++;
+ 		}
+ 	} else {
++		/* Reject a stale candidate before touching the incumbent or its MIB.
++		 * Recheck below after SER, since the hardware ages slots independently.
++		 */
++		if (!hnat_flow_entry_unbind_match(entry, foe)) {
++			if (o)
++				call_rcu(&o->rcu, owner_free);
++			p->mismatch++;
++			p->untracked++;
++			spin_unlock_bh(&p->lock);
++			return true;
++		}
+ 		retire_locked(p, s);
+-		/* Clear old hardware residue BEFORE installing a new owner. If the
+- * read cannot complete, this entire epoch stays untracked, never guessed.
+- */
++		/* Clear the previous epoch before installing the new owner. */
+ 		err = drain_locked(h, ppe, slot, &d);
+ 		memset(&h->acct[ppe][slot], 0, sizeof(h->acct[ppe][slot]));
+ 		s->generation++;
+@@ -878,17 +910,20 @@
+ #endif
+ }
+ 
+-void hnat_account_invalidate(struct mtk_hnat *h, u32 ppe, u32 slot)
++void hnat_account_abort_prefill(struct mtk_hnat *h, u32 ppe, u32 slot, u64 generation)
+ {
+ 	struct hnat_account_ppe *p;
++	struct hnat_slot *s;
++
+ 	if (!account_valid(h, ppe, slot))
+ 		return;
+ 	p = &h->account->ppe[ppe];
++	s = &p->slots[slot];
+ 	spin_lock_bh(&p->lock);
+-	retire_locked(p, &p->slots[slot]);
+-	p->slots[slot].generation++;
+-	/* No retirement MIB read: hardware tail remains explicitly uncertain. */
+-	p->unknown_loss++;
++	if (s->prepared && s->generation == generation) {
++		retire_locked(p, s);
++		s->generation++;
++	}
+ 	spin_unlock_bh(&p->lock);
+ }
+ 
+@@ -941,13 +976,17 @@
+ 				 bool erase, bool stopping)
+ {
+ 	struct hnat_account_ppe *p = &h->account->ppe[ppe];
++	struct hnat_slot *s = &p->slots[slot];
++	bool had_owner = s->owner && !s->owner->prefill;
++	bool had_binding = h->foe_table_cpu[ppe][slot].bfib1.state == BIND ||
++			   had_owner;
+ 
+ 	lockdep_assert_held(&p->lock);
+-	p->slots[slot].prepared = false;
+ 	drain_final_locked(h, ppe, slot);
+-	retire_locked(p, &p->slots[slot]);
+-	p->slots[slot].generation++;
+-	p->unknown_loss++;
++	if (had_binding && (!had_owner || s->owner))
++		p->unknown_loss++;
++	retire_locked(p, s);
++	s->generation++;
+ 	if (erase)
+ 		memset(&h->foe_table_cpu[ppe][slot], 0, sizeof(struct foe_entry));
+ 	else {
+@@ -1246,8 +1285,7 @@
+ 			if (o && nf_ct_is_dying(o->ct)) {
+ 				clear_cache = retire_dying_locked(h, ppe, slot);
+ 			} else if (o && !owner_matches(h, ppe, slot)) {
+-				p->unknown_loss++;
+-				retire_locked(p, &p->slots[slot]);
++				retire_stale_locked(p, &p->slots[slot]);
+ 			}
+ 			spin_unlock_bh(&p->lock);
+ 			if (clear_cache)
+@@ -1344,9 +1382,7 @@
+ 			if (nf_ct_is_dying(s->owner->ct)) {
+ 				clear_cache = retire_dying_locked(h, ppe, slot);
+ 			} else if (!owner_matches(h, ppe, slot)) {
+-				p->mismatch++;
+-				p->unknown_loss++;
+-				retire_locked(p, s);
++				retire_stale_locked(p, s);
+ 			} else {
+ 				err = drain_locked(h, ppe, slot, &d);
+ 				if (!err) {
+@@ -1383,7 +1419,12 @@
+ 			spin_lock_bh(&p->lock);
+ 			o = p->slots[slot].owner;
+ 			if (o && o->net == net) {
+-				p->unknown_loss++;
++				if (!o->prefill) {
++					if (!p->paused && !READ_ONCE(h->account->stopping))
++						drain_final_locked(h, ppe, slot);
++					if (p->slots[slot].owner)
++						p->unknown_loss++;
++				}
+ 				retire_locked(p, &p->slots[slot]);
+ 			}
+ 			spin_unlock_bh(&p->lock);
+@@ -1534,6 +1575,12 @@
+ 			   snap.mismatch, snap.retired, snap.no_acct,
+ 			   snap.discarded_bytes, snap.discarded_packets,
+ 			   snap.retire_rule_bytes, snap.retire_rule_packets);
++		seq_printf(m, "ppe=%u mib_read_bytes=%llu mib_read_packets=%llu stale_owner_events=%llu\n",
++			   ppe, snap.mib_read.bytes, snap.mib_read.packets, snap.stale_owner);
++		seq_printf(m, "ppe=%u unowned_bytes=%llu unowned_packets=%llu prefill_bytes=%llu prefill_packets=%llu no_ct_bytes=%llu no_ct_packets=%llu\n",
++			   ppe, snap.unowned.bytes, snap.unowned.packets,
++			   snap.prefill.bytes, snap.prefill.packets,
++			   snap.no_ct.bytes, snap.no_ct.packets);
+ 		seq_printf(m, "ppe=%u poll_scanned=%llu poll_reads=%llu poll_errors=%llu poll_lock_skips=%llu ct_written_bytes=%llu ct_written_packets=%llu\n",
+ 			   ppe, snap.poll_scanned, snap.poll_reads, snap.poll_errors,
+ 			   (unsigned long long)atomic64_read(&h->account->poll_lock_skips[ppe]),
+--- a/drivers/net/ethernet/mediatek/mtk_hnat/hnat_account.h
++++ b/drivers/net/ethernet/mediatek/mtk_hnat/hnat_account.h
+@@ -34,7 +34,7 @@
+ 			       struct nf_conn *ct, u8 ctinfo,
+ 			       const struct foe_entry *entry, u64 generation,
+ 			       bool *accepted);
+-void hnat_account_invalidate(struct mtk_hnat *h, u32 ppe, u32 slot);
++void hnat_account_abort_prefill(struct mtk_hnat *h, u32 ppe, u32 slot, u64 generation);
+ /* Caller holds entry_lock; preserves the validated pending CT delta. */
+ bool hnat_account_tunnel_invalidate(struct mtk_hnat *h, u32 ppe, u32 slot);
+ bool hnat_account_stop_entry(struct mtk_hnat *h, u32 ppe, u32 slot);
+--- a/drivers/net/ethernet/mediatek/mtk_hnat/hnat_nf_hook.c
++++ b/drivers/net/ethernet/mediatek/mtk_hnat/hnat_nf_hook.c
+@@ -3350,8 +3350,7 @@
+ 						     skb_hnat_ppe(skb),
+ 						     skb_hnat_entry(skb),
+ 						     &account_generation)) {
+-			hnat_account_invalidate(hnat_priv, skb_hnat_ppe(skb),
+-						skb_hnat_entry(skb));
++			/* Pause/bulk retirement owns this epoch; no token was obtained. */
+ 			return hnat_diag_skip(skb, HNAT_DIAG_ACCOUNT_OWNER);
+ 		}
+ 		if (!hnat_flow_entry_store(&entry, skb_hnat_ppe(skb),
+@@ -3359,8 +3358,8 @@
+ 					   tunnel_prefill ? (struct net_device *)dev : NULL,
+ 					   ct, ctinfo)) {
+ 			if (account_handled)
+-				hnat_account_invalidate(hnat_priv, skb_hnat_ppe(skb),
+-							skb_hnat_entry(skb));
++				hnat_account_abort_prefill(hnat_priv, skb_hnat_ppe(skb),
++							   skb_hnat_entry(skb), account_generation);
+ 			return hnat_diag_skip(skb, HNAT_DIAG_REJECTED);
+ 		}
+ 		skb_hnat_filled(skb) = HNAT_INFO_FILLED;

@@ -147,6 +147,14 @@ static int model_poll(void *p,u32 *value){
 static void cr_set_field(void *p,int mask,int value){(void)p;(void)mask;(void)value;}
 static void hnat_cache_ebl(int enable){assert(enable==1);cache_flushes++;}
 static void mod_timer(int *p,unsigned long expiry){*p=(int)expiry;}
+#ifdef TEST_ATTRIBUTION
+/* This fixture exercises non-PPP ownership. PPP/VLAN callbacks have their own tests. */
+#define hnat_pppoe_ingress(skb) 0ULL
+#define pppoe_can_publish(owner, skb, out, rx, tx) true
+#define pppoe_owner_current(owner) true
+#define owner_get_vifs(owner, skb, out) ((void)0)
+#define owner_update_vifs(owner, delta) ((void)0)
+#endif
 /* @PRODUCTION_FUNCTIONS@ */
 static struct mtk_hnat h;
 static struct mtk_hnat_data soc;
@@ -176,6 +184,9 @@ static bool bind(unsigned int slot,unsigned int conn,bool prefill){
  bool handled=hnat_account_commit(&h,0,slot,&skb,&e,prefill,false,0,&accepted);assert(handled&&accepted);return accepted;
 }
 static bool confirm(unsigned int slot,unsigned int conn,u64 generation){struct foe_entry e=prepared(conn+1);struct sk_buff skb={&ct[conn],IP_CT_ESTABLISHED};bool accepted=false;bool handled=hnat_account_commit(&h,0,slot,&skb,&e,false,true,generation,&accepted);assert(handled);return accepted;}
+#ifdef TEST_ATTRIBUTION
+#include "mtk-hnat-attribution-cases.h"
+#else
 static void add_shadow(unsigned int slot,unsigned int conn){struct hnat_flow_entry *f=calloc(1,sizeof(*f));owner_allocs++;f->hash=slot;f->ppe_index=0;f->tunnel_ct=&ct[conn];f->tunnel_dev=&tunnel_dev;nf_conntrack_get(&ct[conn].ct_general);tunnel_dev.refs++;hlist_add_head(&f->list,&shadows[0][slot/4]);}
 static void clean(void){unlock_hook=NULL;for(int i=0;i<3;i++){hnat_account_pause(&h,i);hnat_flow_entry_clear(i);}flush_rcu();for(int i=0;i<4;i++)assert(ct[i].ct_general.refs==1);assert(tunnel_dev.refs==1&&!lock_depth);}
 static void during_clear_confirm(void){
@@ -245,3 +256,4 @@ int main(void){
  printf("{\"checks\":%d,\"failures\":%d,\"hardware_test\":false}\n",checks,failures);
  return failures?1:0;
 }
+#endif
