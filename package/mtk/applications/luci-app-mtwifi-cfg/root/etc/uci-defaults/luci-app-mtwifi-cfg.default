@@ -1,5 +1,13 @@
 #!/bin/sh
 
+# apk upgrades replace files but can retain the 0700 directories from an older package.
+for dir in /etc /etc/uci-defaults /usr /usr/share /usr/share/luci-app-mtwifi-cfg \
+	/usr/share/rpcd /usr/share/rpcd/acl.d /lib /lib/apk /lib/apk/packages; do
+	if [ -d "$dir" ] && [ ! -L "$dir" ] && [ "$(stat -c %a "$dir")" = 700 ]; then
+		chmod 0755 "$dir" || exit 1
+	fi
+done
+
 if [ -d /www/luci-static/resources/view/network ]; then
 	mv -f /usr/share/luci-app-mtwifi-cfg/wireless-mtk.js /www/luci-static/resources/view/network/wireless.js
 fi
