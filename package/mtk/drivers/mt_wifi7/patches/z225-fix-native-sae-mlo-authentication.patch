@@ -1,0 +1,450 @@
+Preserve the per-BSS SAE policy across group setup. Use the negotiated
+AP MLD identity in Commit, Confirm and anti-clogging replies, and observe
+management TX failures before advancing authentication state.
+
+--- a/mt_wifi/common/security/wpa3/sae.c
++++ b/mt_wifi/common/security/wpa3/sae.c
+@@ -727,6 +727,10 @@
+ 	IN SAE_INSTANCE *pSaeIns)
+ {
+ 	BOOLEAN Cancelled;
++	UCHAR sync_limit = pSaeIns->sync_limit;
++	UCHAR anti_clogging = pSaeIns->anti_clogging;
++	UCHAR pwd_id_only = pSaeIns->is_pwd_id_only;
++
+ 	MTWF_DBG(NULL, DBG_CAT_SEC, CATSEC_SAE, DBG_LVL_DEBUG, "\n");
+ 
+ 	if (pSaeIns->group_op)
+@@ -747,6 +751,10 @@
+ 	SAE_BN_FREE(&pSaeIns->own_commit_scalar);
+ 	SET_NOTHING_STATE(pSaeIns);
+ 	NdisZeroMemory(pSaeIns, offsetof(SAE_INSTANCE, valid));
++	/* Reset group-specific state, retaining the policy set by sae_ins_init(). */
++	pSaeIns->sync_limit = sync_limit;
++	pSaeIns->anti_clogging = anti_clogging;
++	pSaeIns->is_pwd_id_only = pwd_id_only;
+ 	RTMPCancelTimer(&pSaeIns->sae_retry_timer, &Cancelled);
+ 	/* RTMPReleaseTimer(&pSaeIns->sae_retry_timer, &Cancelled); */
+ }
+@@ -959,6 +967,35 @@
+ 	return FALSE;
+ }
+ 
++static BOOLEAN sae_append_ap_mle(SAE_INSTANCE *ins, UCHAR *buf, UINT32 capacity, UINT32 *len)
++{
++#ifdef DOT11_EHT_BE
++	struct wifi_dev *wdev = ins->wdev;
++	const UCHAR header[] = {
++		IE_WLAN_EXTENSION, 4 + MAC_ADDR_LEN, EID_EXT_EHT_MULTI_LINK,
++		ML_CTRL_TYPE_BASIC, 0, 1 + MAC_ADDR_LEN
++	};
++
++	if (!ins->is_mlo_connect)
++		return TRUE;
++	if (!wdev)
++		return FALSE;
++	if (wdev->wdev_type != WDEV_TYPE_AP)
++		return TRUE;
++	if (wdev->ap_mlo_disable || (ins->mld_own_mac[0] & 1) ||
++	    MAC_ADDR_EQUAL(ins->mld_own_mac, ZERO_MAC_ADDR) ||
++	    !MAC_ADDR_EQUAL(ins->mld_own_mac, wdev->bss_info_argument.mld_info.mld_addr) ||
++	    *len > capacity || capacity - *len < sizeof(header) + MAC_ADDR_LEN)
++		return FALSE;
++
++	/* Authentication carries only the Basic control and the MLD address. */
++	NdisMoveMemory(buf + *len, header, sizeof(header));
++	COPY_MAC_ADDR(buf + *len + sizeof(header), ins->mld_own_mac);
++	*len += sizeof(header) + MAC_ADDR_LEN;
++#endif
++	return TRUE;
++}
++
+ UCHAR sae_handle_auth(
+ 	IN RTMP_ADAPTER *pAd,
+ 	IN SAE_CFG *pSaeCfg,
+@@ -1055,6 +1092,8 @@
+ 		}
+ 
+ 		if (!sae_check_commit_status_code_by_cap(auth_status, sae_cap)) {
++			if (pSaeIns && (pSaeIns->state == SAE_COMMITTED || pSaeIns->state == SAE_CONFIRMED))
++				sae_set_retransmit_timer(pSaeIns);
+ 			res = MLME_UNSPECIFY_FAIL;
+ 			break;
+ 		}
+@@ -1147,6 +1186,7 @@
+ 			if (!pt_list) {
+ 				MTWF_DBG(pAd, DBG_CAT_SEC, CATSEC_SAE, DBG_LVL_ERROR,
+ 						" pt list should not be null\n");
++				res = MLME_UNSPECIFY_FAIL;
+ 				delete_sae_instance(pSaeIns);
+ 				pSaeIns = NULL;
+ 				break;
+@@ -1161,6 +1201,7 @@
+ 				if (pSaeIns->pt == NULL) {
+ 					MTWF_DBG(pAd, DBG_CAT_SEC, CATSEC_SAE, DBG_LVL_ERROR,
+ 						"pt not found\n");
++					res = MLME_UNSPECIFY_FAIL;
+ 					delete_sae_instance(pSaeIns);
+ 					pSaeIns = NULL;
+ 					break;
+@@ -1199,7 +1240,19 @@
+ 
+ 		if (!token && sae_using_anti_clogging(pSaeCfg, pSaeIns)) {
+ 			sae_build_token_req(pAd, pSaeIns, data, &data_len);
+-			res = MLME_ANTI_CLOGGING_TOKEN_REQ;
++			if (sae_append_ap_mle(pSaeIns, data, sizeof(data), &data_len)) {
++				res = MLME_ANTI_CLOGGING_TOKEN_REQ;
++			} else {
++				res = MLME_UNSPECIFY_FAIL;
++				data_len = 0;
++			}
++			/* The token is checked with the shared key on the next Commit. */
++			if (pSaeIns->state == SAE_NOTHING && !pSaeIns->rejected_group) {
++				delete_sae_instance(pSaeIns);
++				pSaeIns = NULL;
++			} else if (pSaeIns->state == SAE_COMMITTED || pSaeIns->state == SAE_CONFIRMED) {
++				sae_set_retransmit_timer(pSaeIns);
++			}
+ 			break;
+ 		}
+ 
+@@ -1207,8 +1260,13 @@
+ 			pSaeIns->sae_pk_ptr = sae_pk;
+ 
+ 		res = sae_sm_step(pAd, pSaeIns, auth_seq);
+-		MTWF_DBG(NULL, DBG_CAT_SEC, CATSEC_SAE, DBG_LVL_DEBUG,
+-			"SAE_COMMIT_SEQ, res(sae_sm_step) = %d\n", res);
++		if (res != MLME_SUCCESS && pSaeIns->state == SAE_NOTHING) {
++			delete_sae_instance(pSaeIns);
++			pSaeIns = NULL;
++		} else if (res != MLME_SUCCESS &&
++			   (pSaeIns->state == SAE_COMMITTED || pSaeIns->state == SAE_CONFIRMED)) {
++			sae_set_retransmit_timer(pSaeIns);
++		}
+ 		break;
+ 
+ 	case SAE_CONFIRM_SEQ:
+@@ -1252,6 +1310,9 @@
+ 		}
+ 
+ 		res = sae_sm_step(pAd, pSaeIns, auth_seq);
++		if (res != MLME_SUCCESS &&
++		    (pSaeIns->state == SAE_COMMITTED || pSaeIns->state == SAE_CONFIRMED))
++			sae_set_retransmit_timer(pSaeIns);
+ 		MTWF_DBG(NULL, DBG_CAT_SEC, CATSEC_SAE, DBG_LVL_INFO,
+ 			"SAE_CONFIRM_SEQ, res(sae_sm_step) = %d\n", res);
+ 		break;
+@@ -1266,11 +1327,15 @@
+ 		break;
+ 	}
+ 
+-	if (res != MLME_SUCCESS
+-		&& res != SAE_SILENTLY_DISCARDED)
++	if (res != MLME_SUCCESS && res != SAE_SILENTLY_DISCARDED) {
++		if (wdev->wdev_type == WDEV_TYPE_AP)
++			pr_info_ratelimited("mt_wifi: SAE bss=%pM reply seq=%u status=%u\n",
++					    Fr->Hdr.Addr1, auth_seq, res);
+ 		sae_send_auth(pAd, Fr->Hdr.Addr1, Fr->Hdr.Addr2, Fr->Hdr.Addr3, AUTH_MODE_SAE, auth_seq, res, data, data_len);
++	}
+ 
+-	if (pSaeIns && pSaeIns->state == SAE_ACCEPTED) {
++	if (auth_seq == SAE_CONFIRM_SEQ && res == MLME_SUCCESS &&
++	    pSaeIns && pSaeIns->state == SAE_ACCEPTED) {
+ 		store_time_log_by_tag(LOG_TIME_SAE, &pSaeIns->sae_tl);
+ 		SAE_LOG_TIME_DUMP();
+ 		ecc_point_dump_time();
+@@ -1280,6 +1345,7 @@
+ 		}
+ 		if (mlo_ie && pSaeIns->is_mlo_connect) {
+ 			*mlo_ie = pSaeIns->mlo_ie_ptr;
++			pSaeIns->mlo_ie_ptr = NULL;
+ 			delete_existed_mlo_sae_instance(pSaeCfg, pSaeIns);
+ 		}
+ 
+@@ -1354,6 +1420,15 @@
+ 		SET_CONFIRMED_STATE(pSaeIns);
+ 		pSaeIns->sync = 0;
+ 		sae_set_retransmit_timer(pSaeIns);
++#ifdef DOT11_EHT_BE
++		{
++			struct wifi_dev *wdev = pSaeIns->wdev;
++
++			if (wdev && wdev->wdev_type == WDEV_TYPE_AP && !wdev->ap_mlo_disable)
++				pr_info_ratelimited("mt_wifi: SAE bss=%pM group=%u mlo=%u waiting for peer Confirm\n",
++						    pSaeIns->bssid, pSaeIns->group, pSaeIns->is_mlo_connect);
++		}
++#endif
+ 		break;
+ 
+ 	case F(SAE_COMMITTED, SAE_COMMIT_SEQ):
+@@ -1466,6 +1541,9 @@
+ 	MTWF_DBG(NULL, DBG_CAT_SEC, CATSEC_SAE, DBG_LVL_DEBUG, "\n");
+ 
+ 	if (pSaeIns->sync > pSaeIns->sync_limit) {
++		if (pSaeIns->state == SAE_CONFIRMED && pSaeIns->is_mlo_connect)
++			pr_info_ratelimited("mt_wifi: SAE bss=%pM peer Confirm retry limit=%u reached\n",
++					    pSaeIns->bssid, pSaeIns->sync_limit);
+ 		delete_sae_instance(pSaeIns);
+ 		return TRUE;
+ 	}
+@@ -1640,6 +1718,8 @@
+ 	UCHAR *end = msg + msg_len;
+ 	MTWF_DBG(NULL, DBG_CAT_SEC, CATSEC_SAE, DBG_LVL_DEBUG, "\n");
+ 	/* Check Finite Cyclic Group */
++	if (msg_len < (UINT32)(pos - msg) + sizeof(sae_group))
++		return MLME_UNSPECIFY_FAIL;
+ 	NdisMoveMemory(&sae_group, pos, 2); /* ellis bigendian */
+ 	sae_group = cpu2le16(sae_group);
+ 	res = sae_group_allowed(pSaeIns, pSaeCfg->support_group, sae_group);
+@@ -2324,7 +2404,7 @@
+ 	return res;
+ }
+ 
+-VOID sae_send_auth(
++BOOLEAN sae_send_auth(
+ 	IN RTMP_ADAPTER *pAd,
+ 	IN UCHAR *own_mac,
+ 	IN UCHAR *peer_mac,
+@@ -2346,7 +2426,7 @@
+ 	NStatus = MlmeAllocateMemory(pAd, &pOutBuffer);
+ 
+ 	if (NStatus != NDIS_STATUS_SUCCESS)
+-		return;
++		goto failed;
+ 
+ 	MgtMacHeaderInitExt(pAd, &AuthHdr, SUBTYPE_AUTH, 0, peer_mac,
+ 					 own_mac,
+@@ -2359,10 +2439,16 @@
+ 					  2,			&status_code,
+ 					  buf_len,		buf,
+ 					  END_OF_ARGS);
+-	MiniportMMRequest(pAd, 0, pOutBuffer, FrameLen, NULL);
++	NStatus = MiniportMMRequest(pAd, 0, pOutBuffer, FrameLen, NULL);
+ 	MlmeFreeMemory(pOutBuffer);
++	if (NStatus == NDIS_STATUS_SUCCESS)
++		return TRUE;
++failed:
++	pr_info_ratelimited("mt_wifi: SAE bss=%pM TX failed seq=%u status=%u error=%d\n",
++			    bssid, seq, status_code, (int)NStatus);
++	return FALSE;
+ }
+-struct common_ies cmm_ies = {0};
++
+ UCHAR sae_send_auth_commit(
+ 	IN RTMP_ADAPTER *pAd,
+ 	IN SAE_INSTANCE *pSaeIns)
+@@ -2370,6 +2456,7 @@
+ 	UCHAR *buf = NULL;
+ 	UCHAR *pos;
+ 	UINT32 len;
++	BOOLEAN sent = FALSE;
+ 	USHORT status_code = MLME_SUCCESS;
+ #ifdef CFG_BIG_ENDIAN
+ 	USHORT sae_group = 0;
+@@ -2452,14 +2539,10 @@
+ 		pos += pSaeIns->anti_clogging_token_len;
+ 	}
+ 
+-#ifdef DOT11_EHT_BE
+-	if (pSaeIns->is_mlo_connect) {
+-		UCHAR *tmp = pos;
+-
+-		pos += eht_add_auth_rsp_ies(pSaeIns->wdev, pos, 0, &cmm_ies);
+-		hex_dump_with_cat_and_lvl("mlo ie", tmp, (UINT)(pos - tmp), DBG_CAT_SEC, CATSEC_SAE, DBG_LVL_INFO);
+-	}
+-#endif
++	len = pos - buf;
++	if (!sae_append_ap_mle(pSaeIns, buf, SAE_COMMIT_MAX_LEN, &len))
++		goto out;
++	pos = buf + len;
+ 
+ send_msg:
+ 	if (pSaeIns->connect_type == SAE_CONNECTION_TYPE_H2E)
+@@ -2470,17 +2553,18 @@
+ 		(SAE_PK_CFG_TAKE_H2E_AS_SAEPK | SAE_PK_CFG_SEND_H2E_STATUS_CODE)) ?
+ 		MLME_SAE_HASH_TO_ELEMENT : MLME_SAE_PUBLIC_KEY;
+ 
+-	sae_send_auth(pAd, pSaeIns->own_mac, pSaeIns->peer_mac, pSaeIns->bssid,
+-				  AUTH_MODE_SAE, SAE_COMMIT_SEQ, status_code, buf, pos - buf);
++	sent = sae_send_auth(pAd, pSaeIns->own_mac, pSaeIns->peer_mac, pSaeIns->bssid,
++			     AUTH_MODE_SAE, SAE_COMMIT_SEQ, status_code, buf, pos - buf);
+ 
+-	if (pSaeIns->anti_clogging_token) {
++	if (sent && pSaeIns->anti_clogging_token) {
+ 		os_free_mem(pSaeIns->anti_clogging_token);
+ 		pSaeIns->anti_clogging_token = NULL;
+ 		pSaeIns->anti_clogging_token_len = 0;
+ 	}
+ 
++out:
+ 	os_free_mem(buf);
+-	return TRUE;
++	return sent;
+ }
+ 
+ UCHAR sae_send_auth_confirm(
+@@ -2490,6 +2574,9 @@
+ 	UCHAR *buf = NULL;
+ 	UCHAR *pos;
+ 	UCHAR confirm[MAX_SAE_KCK_LEN] = {0};
++	UINT32 len;
++	BOOLEAN sent = FALSE;
++
+ 	MTWF_DBG(pAd, DBG_CAT_SEC, CATSEC_SAE, DBG_LVL_DEBUG, "\n");
+ 	os_alloc_mem(pAd, &buf, SAE_CONFIRM_MAX_LEN);
+ 	if (buf == NULL)
+@@ -2524,19 +2611,12 @@
+ 			pos += sae_pk_build_sae_pk_element(pSaeIns, pos);
+ 	}
+ 
+-#ifdef DOT11_EHT_BE
+-	if (pSaeIns->is_mlo_connect) {
+-		UCHAR *tmp = pos;
+-
+-		pos += eht_add_auth_rsp_ies(pSaeIns->wdev, pos, 0, &cmm_ies);
+-		hex_dump_with_cat_and_lvl("mlo ie(conferm)", tmp, (UINT)(pos - tmp), DBG_CAT_SEC, CATSEC_SAE, DBG_LVL_INFO);
+-	}
+-#endif
+-
+-	sae_send_auth(pAd, pSaeIns->own_mac, pSaeIns->peer_mac, pSaeIns->bssid,
+-				  AUTH_MODE_SAE, SAE_CONFIRM_SEQ, MLME_SUCCESS, buf, pos - buf);
++	len = pos - buf;
++	if (sae_append_ap_mle(pSaeIns, buf, SAE_CONFIRM_MAX_LEN, &len))
++		sent = sae_send_auth(pAd, pSaeIns->own_mac, pSaeIns->peer_mac, pSaeIns->bssid,
++				     AUTH_MODE_SAE, SAE_CONFIRM_SEQ, MLME_SUCCESS, buf, len);
+ 	os_free_mem(buf);
+-	return TRUE;
++	return sent;
+ }
+ 
+ USHORT sae_parse_confirm(
+@@ -2691,15 +2771,15 @@
+ 		UINT32 i;
+ 
+ 		if (wpa3_test_ctrl == 5) {
+-			for (i = 0; allowed_groups[i] > 0; i++)
++			for (i = 0; i < MAX_SIZE_OF_ALLOWED_GROUP && allowed_groups[i]; i++)
+ 				allowed_groups[i] = fixed_group_id;
+ 		}
+ 
+-		for (i = 0; allowed_groups[i] > 0; i++)
++		for (i = 0; i < MAX_SIZE_OF_ALLOWED_GROUP && allowed_groups[i]; i++)
+ 			if (allowed_groups[i] == group)
+ 				break;
+ 
+-		if (allowed_groups[i] != group) {
++		if (i == MAX_SIZE_OF_ALLOWED_GROUP || !allowed_groups[i]) {
+ 			MTWF_DBG(NULL, DBG_CAT_SEC, CATSEC_SAE, DBG_LVL_ERROR,
+ 					"unsupport group id = %d\n", group);
+ 			return MLME_FINITE_CYCLIC_GROUP_NOT_SUPPORTED;
+@@ -2995,7 +3075,7 @@
+ 	tmp = *pt_list;
+ 	tmp2 = *pt_list;
+ 
+-	for (i = 0; allowed_groups[i] > 0; i++) {
++	for (i = 0; i < MAX_SIZE_OF_ALLOWED_GROUP && allowed_groups[i]; i++) {
+ 		if (tmp2 == NULL) {
+ 			os_alloc_mem(NULL, (UCHAR **)&tmp2, sizeof(struct sae_pt));
+ 			if (tmp2 == NULL)
+@@ -3014,7 +3094,7 @@
+ 		struct pwd_id_list *list = NULL;
+ 
+ 		DlListForEach(list, &pwd_id_list_head->list, struct pwd_id_list, list) {
+-			for (i = 0; allowed_groups[i] > 0; i++) {
++			for (i = 0; i < MAX_SIZE_OF_ALLOWED_GROUP && allowed_groups[i]; i++) {
+ 				if (tmp2 == NULL) {
+ 					os_alloc_mem(NULL, (UCHAR **)&tmp2, sizeof(struct sae_pt));
+ 					if (tmp2 == NULL)
+--- a/mt_wifi/include/common/security/sae.h
++++ b/mt_wifi/include/common/security/sae.h
+@@ -250,7 +250,7 @@
+ 	IN UCHAR *k);
+ 
+ 
+-VOID sae_send_auth(
++BOOLEAN sae_send_auth(
+ 	IN RTMP_ADAPTER * pAd,
+ 	IN UCHAR *own_mac,
+ 	IN UCHAR *peer_mac,
+--- a/mt_wifi/common/fsm/ap_mgmt_auth.c
++++ b/mt_wifi/common/fsm/ap_mgmt_auth.c
+@@ -40,6 +40,10 @@
+ {
+ 	PFRAME_802_11 Fr = (PFRAME_802_11)Msg;
+ 
++	/* The authentication algorithm, transaction and status are always present. */
++	if (MsgLen < LENGTH_802_11 + 6)
++		return FALSE;
++
+ 	COPY_MAC_ADDR(auth_info->addr1,  &Fr->Hdr.Addr1);		/* BSSID */
+ 	COPY_MAC_ADDR(auth_info->addr2,  &Fr->Hdr.Addr2);		/* SA */
+ 	/* TODO: shiang-usw, how about the endian issue here?? */
+@@ -522,7 +526,8 @@
+ 	PUCHAR            pOutBuffer = NULL;
+ 	NDIS_STATUS       NStatus;
+ 	USHORT Alg = pAuth_info->auth_alg;
+-	USHORT Seq = pAuth_info->auth_seq + 1;
++	/* SAE replies use the same transaction number as the peer. */
++	USHORT Seq = Alg == AUTH_MODE_SAE ? pAuth_info->auth_seq : pAuth_info->auth_seq + 1;
+ 
+ 	NStatus = MlmeAllocateMemory(pAd, &pOutBuffer);
+ 
+@@ -621,10 +626,15 @@
+ 		MAC2STR(pAuth_info->addr2), pAuth_info->auth_alg, pAuth_info->auth_seq, pAuth_info->auth_status);
+ 
+ 	apidx = get_apidx_by_addr(pAd, pAuth_info->addr1);
++	if (apidx >= pAd->ApCfg.BssidNum || apidx >= MAX_MBSSID_NUM(pAd)) {
++		if (pAuth_info->auth_alg == AUTH_MODE_SAE)
++			pr_info_ratelimited("mt_wifi: SAE BSS %pM is unavailable\n", pAuth_info->addr1);
++		os_free_mem(pAuth_info);
++		return;
++	}
+ 	pMbss = &pAd->ApCfg.MBSSID[apidx];
+ 	wdev = &pMbss->wdev;
+ 
+-
+ 	if (pAd->ApCfg.BANClass3Data == TRUE) {
+ 		MTWF_DBG(NULL, DBG_CAT_MLME, CATMLME_AUTH, DBG_LVL_INFO,
+ 			"Disallow new Association\n");
+@@ -647,18 +657,6 @@
+ 		goto auth_failure;
+ 	}
+ 
+-	if (apidx >= pAd->ApCfg.BssidNum) {
+-		MTWF_DBG(NULL, DBG_CAT_MLME, CATMLME_AUTH, DBG_LVL_INFO,
+-			"AUTH - Bssid not found\n");
+-#ifdef WAPP_SUPPORT
+-		wapp_auth_fail = BSSID_NOT_FOUND;
+-#endif /* WAPP_SUPPORT */
+-#ifdef CUSTOMISED_MGMT_TRANS_SUPPORT
+-		FailConnReason = MTK_NL80211_VENDOR_CONN_FAIL_BSSID_NOT_FOUND;
+-#endif
+-		goto auth_failure;
+-	}
+-
+ 	if (!OPSTATUS_TEST_FLAG_WDEV(wdev, fOP_AP_STATUS_MEDIA_STATE_CONNECTED) ||
+ 		(WDEV_BSS_STATE(wdev) <= BSS_ACTIVE)) {
+ 		MTWF_DBG(pAd, DBG_CAT_MLME, CATMLME_AUTH, DBG_LVL_ERROR,
+@@ -1310,6 +1308,12 @@
+ 
+ 				mld_sta_idx = eht_build_multi_link_conn_req(wdev, SUBTYPE_AUTH, mlo_ie,
+ 					NULL, NULL, pAuth_info->addr2, mld_addr, 0);
++				if (mld_sta_idx == MLD_STA_NONE) {
++					pr_info_ratelimited("mt_wifi: SAE bss=%pM MLO peer setup failed\n",
++							    pAuth_info->addr1);
++					os_free_mem(ml_info);
++					goto auth_failure;
++				}
+ 				is_mlo_connect = TRUE;
+ 				own_mac = pMbss->wdev.bss_info_argument.mld_info.mld_addr;
+ 				COPY_MAC_ADDR(peer_mac, ml_info->mld_addr);
+@@ -1576,6 +1580,9 @@
+ 	return;
+ auth_failure:
+ #ifdef WAPP_SUPPORT
++	if (pAuth_info->auth_alg == AUTH_MODE_SAE)
++		pr_info_ratelimited("mt_wifi: SAE bss=%pM rejected before handshake, reason=%u\n",
++				    pAuth_info->addr1, wapp_auth_fail);
+ #ifdef EM_PLUS_SUPPORT
+ 	status_code = REASON_QOS_LACK_BANDWIDTH;
+ #endif /* EM_PLUS_SUPPORT */
