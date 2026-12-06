@@ -15,6 +15,8 @@ config agent 'main'
 
 执行 `/etc/init.d/be14-ucg enable` 和 `/etc/init.d/be14-ucg restart`。在 UniFi Network 的设备列表中选择这台 R4 的 MAC 并采用。控制器如果要求通过 SSH 采用，请使用高级采用和 R4 已有的 SSH 管理凭据。自定义 SSH 端口可填入 `option sshd_port`。首次采用应在受信任的管理网络进行。更改控制器 IP 前需在维护窗口重新配对。采用密钥保存在 R4 的 `/etc/be14-ucg/state.json`，服务重启和保留配置升级都会沿用它。
 
+保留配置刷机或回退 UniFi Network 后，如果同一台 E7 连续收到 HTTP 400，请核对「网络拓扑」里的控制器地址，点击「重新采用」。控制器使用 HTTPS 且证书验证通过时，代理会自动重试。使用 HTTP 时，点击按钮会授权五分钟，也可以在 R4 的 SSH 会话中运行 `python3 -B /usr/lib/be14-ucg/agent.py recover-adoption`。如果 UCG 显示「待采用」，在原 E7 上点击「采用」。UCG 的 SSH 高级采用也可用于更换已被持续拒绝的密钥。代理在更换密钥前，将上一份配对记录保存到仅供 root 读取的 `/etc/be14-ucg/state.previous.json`。网络拓扑显示「已采用 · 在线」表示 R4 已收到使用设备密钥的应答。
+
 已按 U7 Pro 采用的 R4 可以在原设备记录上升级代理。UniFi Network 10.6.109 实测会更新射频和客户端数据，但保留首次采用时的型号。需要重建为 E7 时，可在维护窗口停止代理，在 UCG 移除旧设备，然后在 R4 本地备份并移开配对文件。再次启动代理后，按原来的管理 MAC 重新采用。UCG 会创建新的设备记录。
 
 ## 在 UniFi 查看 Wi-Fi 客户端

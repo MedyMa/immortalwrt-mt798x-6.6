@@ -94,16 +94,17 @@ def locked(blocking=True):
         yield
 
 
-def save(state):
-    STATE.parent.mkdir(mode=0o700, exist_ok=True)
-    fd, name = tempfile.mkstemp(dir=STATE.parent)
+def save(state, path=None):
+    path = STATE if path is None else path
+    path.parent.mkdir(mode=0o700, exist_ok=True)
+    fd, name = tempfile.mkstemp(dir=path.parent)
     try:
         with os.fdopen(fd, "w") as file:
             json.dump(state, file, ensure_ascii=True)
             file.flush()
             os.fsync(file.fileno())
-        os.replace(name, STATE)
-        directory = os.open(STATE.parent, os.O_DIRECTORY)
+        os.replace(name, path)
+        directory = os.open(path.parent, os.O_DIRECTORY)
         try:
             os.fsync(directory)
         finally:
@@ -151,6 +152,37 @@ def inform_receipt(url):
     return {}
 
 
+def rejected_pairing(url, mac):
+    failure = contact_record(LAST_FAILURE, url)
+    if not failure or failure[:2] != (mac, 400) or time.time() - failure[2] > 45:
+        return False
+    streak = contact_record(LAST_FAILURE.with_suffix(".rejections"), url)
+    if not streak or streak[:2] != (mac, 400):
+        return False
+    receipt = inform_receipt(url)
+    return (failure[2] - streak[2] >= 30
+            and (receipt.get("mac") != mac or receipt["last_inform"] <= streak[2]))
+
+
+def record_failure(state, mac, reason):
+    if state["key"] == FACTORY_KEY:
+        return
+    with locked():
+        if state_for(state["url"]) != state:
+            return
+        url = state["url"]
+        path = LAST_FAILURE.with_suffix(".rejections")
+        if reason == 400:
+            last = contact_record(LAST_FAILURE, url)
+            streak = contact_record(path, url)
+            if (not last or last[:2] != (mac, 400) or time.time() - last[2] > 45
+                    or not streak or streak[0] != mac):
+                record_contact(path, url, mac, 400)
+        else:
+            path.unlink(missing_ok=True)
+        record_contact(LAST_FAILURE, url, mac, reason)
+
+
 def inform_mac(snapshot, state, receipt):
     current = (snapshot.get("mac") or "").lower()
     identity = None
@@ -177,6 +209,7 @@ def set_pairing(state, key, mac):
         # A new pairing at the same URL and MAC still needs its own successful reply.
         LAST_INFORM.unlink(missing_ok=True)
         LAST_FAILURE.unlink(missing_ok=True)
+        LAST_FAILURE.with_suffix(".rejections").unlink(missing_ok=True)
         # WLAN revisions, rollback data and scheduled credentials belong to the old pairing.
         url, gcm = state["url"], state.get("gcm", False)
         state.clear()
@@ -186,6 +219,45 @@ def set_pairing(state, key, mac):
         state["adopted_mac"] = mac
     else:
         state.pop("adopted_mac", None)
+
+
+def backup_pairing(state):
+    previous = state.copy()
+    previous.pop("adoption_candidate", None)
+    previous.pop("adoption_window", None)
+    save(previous, STATE.with_name("state.previous.json"))
+
+
+def recovery_requested(state, mac):
+    # post() verifies the certificate and IP before accepting any HTTPS response.
+    if endpoint(state["url"]).scheme == "https":
+        return True
+    try:
+        boot, identity, deadline = state["adoption_window"]
+        return (boot == BOOT_ID.read_text().strip() and identity == mac
+                and type(deadline) is int and time.monotonic() < deadline)
+    except (KeyError, OSError, ValueError, TypeError):
+        return False
+
+
+def authorize_recovery(state, mac):
+    state["adoption_window"] = [BOOT_ID.read_text().strip(), mac, int(time.monotonic()) + 300]
+
+
+def recover_pairing(url, mac):
+    """Request fresh adoption for this rejected identity from a local admin session."""
+    with locked(blocking=False):
+        config = local("settings")
+        if config["url"] != url:
+            return {"error": "stale"}
+        state = state_for(url)
+        if (state["key"] == FACTORY_KEY or "pending" in state or not rejected_pairing(url, mac)
+                or inform_mac(config, state, inform_receipt(url)) != mac):
+            return {"error": "stale"}
+        if not recovery_requested(state, mac):
+            authorize_recovery(state, mac)
+            save(state)
+        return {"requested": True}
 
 
 class InformRejected(OSError):
@@ -527,16 +599,21 @@ def finish_pending(state, read=None, reload=None, wait=time.sleep):
     raise ValueError("WLAN did not become active, revision withheld")
 
 
+def adoption_offer(msg):
+    if msg.get("_type") == "cmd" and msg.get("cmd") in ("set-adopt", "adopt"):
+        return msg.get("key"), {}
+    mgmt = flat(msg.get("mgmt_cfg", "")) if msg.get("_type") == "setparam" else {}
+    return mgmt.get("authkey"), mgmt
+
+
 def handle(msg, state, snap, authenticated=False):
     typ = msg.get("_type")
     if typ == "noop":
         interval = msg.get("interval", 10)
         return max(3, min(60, interval)) if type(interval) == int else 10
-    mgmt = flat(msg.get("mgmt_cfg", "")) if typ == "setparam" else {}
-    adopt = typ == "cmd" and msg.get("cmd") in ("set-adopt", "adopt")
-    setting = msg.get("key") if adopt else mgmt.get("authkey")
-    if setting and (state["key"] == FACTORY_KEY or (adopt and authenticated)):
-        if adopt and msg.get("uri") and msg["uri"] != state["url"]:
+    setting, mgmt = adoption_offer(msg)
+    if setting and (state["key"] == FACTORY_KEY or (typ == "cmd" and authenticated)):
+        if typ == "cmd" and msg.get("uri") and msg["uri"] != state["url"]:
             raise ValueError("adoption URL differs from the configured controller")
         set_pairing(state, new_key(setting), snap["mac"].lower())
         state["gcm"] = state["gcm"] or mgmt.get("use_aes_gcm") in ("true", "1")
@@ -657,6 +734,61 @@ def provision(rows, state, snap, version, received=False, closing_only=False, su
     return 1
 
 
+def confirm_candidate(basic, wire_mac, candidate):
+    key, gcm, url = candidate["key"], candidate["gcm"], basic["inform_url"]
+    message = dict(basic, x_authkey=key, default=False, _default_key=False, state=4)
+    try:
+        reply = post(url, packet(message, wire_mac, key, gcm))
+    except InformRejected as exc:
+        if exc.args == (400,):
+            return None
+        raise
+    if reply is None:
+        return None
+    try:
+        response = unpack(reply, wire_mac, key, gcm)
+    except (ValueError, InvalidTag, zlib.error, RecursionError):
+        return None
+    protected = bool(int.from_bytes(reply[14:16], "big") & 8)
+    if not protected and endpoint(url).scheme != "https":
+        return None
+    replacement = dict(url=url, key=key, cfgversion="0", gcm=gcm or protected, adopted_mac=basic["mac"])
+    return replacement, reply, response
+
+
+def verify_replacement(snapshot, state, identity, wire_mac):
+    # Never include station or WLAN data until a per-device reply is verified.
+    url = state["url"]
+    basic = report(dict(snapshot, mac=identity), dict(url=url, key=FACTORY_KEY, gcm=False, cfgversion="0"))
+    cached = state.get("adoption_candidate")
+    if cached and cached.get("mac") == identity:
+        confirmed = confirm_candidate(basic, wire_mac, cached)
+        if confirmed is not None:
+            return confirmed
+    reply = post(url, packet(basic, wire_mac, FACTORY_KEY, False))
+    if reply is None:
+        return None
+    msg = unpack(reply, wire_mac, FACTORY_KEY)
+    setting, mgmt = adoption_offer(msg)
+    if not setting or (msg.get("uri") and msg["uri"] != url):
+        return None
+    candidate = dict(key=new_key(setting), mac=identity,
+                     gcm=bool(state.get("gcm")) or mgmt.get("use_aes_gcm") in ("true", "1"))
+    if candidate["key"] == state["key"] or candidate == cached:
+        return None
+    with locked():
+        if state_for(url) != state or not recovery_requested(state, identity) or not rejected_pairing(url, identity):
+            return None
+        config = local("settings")
+        if config["url"] != url or inform_mac(config, state, inform_receipt(url)) != identity:
+            return None
+        # A controller may issue this key only once. Keep it alongside the
+        # active pairing so a lost confirmation or daemon restart can resume.
+        state["adoption_candidate"] = candidate
+        save(state)
+    return confirm_candidate(basic, wire_mac, candidate)
+
+
 def tick():
     snap = local("snapshot")
     state = state_for(snap["url"])
@@ -709,32 +841,36 @@ def tick():
     mac = bytes.fromhex(payload["mac"].replace(":", ""))
     body = packet(payload, mac, state["key"], state["gcm"])
 
-    def failed(reason):
-        if state["key"] != FACTORY_KEY:
-            record_contact(LAST_FAILURE, state["url"], payload["mac"], reason)
-
+    replacement = None
     try:
         reply = post(state["url"], body)
     except InformRejected as exc:
-        failed(exc.args[0])
-        raise
+        record_failure(state, payload["mac"], exc.args[0])
+        if (exc.args != (400,) or not recovery_requested(state, payload["mac"]) or "pending" in state
+                or not rejected_pairing(state["url"], payload["mac"])):
+            raise
+        result = verify_replacement(snap, state, payload["mac"], mac)
+        if result is None:
+            return 10
+        replacement, reply, msg = result
     except (OSError, http.client.HTTPException):
-        failed("transport")
+        record_failure(state, payload["mac"], "transport")
         raise
     if reply is None:
-        failed(404)
+        record_failure(state, payload["mac"], 404)
         return 5 if state["key"] == FACTORY_KEY else 15
-    try:
-        msg = unpack(reply, mac, state["key"], state["gcm"])
-    except (ValueError, InvalidTag, zlib.error):
-        failed("reply")
-        raise
+    if replacement is None:
+        try:
+            msg = unpack(reply, mac, state["key"], state["gcm"])
+        except (ValueError, InvalidTag, zlib.error):
+            record_failure(state, payload["mac"], "reply")
+            raise
     with locked():
         # The controller can take several seconds to reply. Only apply it to
         # the adoption and AP selection that produced this inform.
         if state_for(snap["url"]) != state:
             return 1
-        if msg.get("_type") != "noop":
+        if msg.get("_type") != "noop" or replacement is not None:
             fresh = local("snapshot", stations=False)
             fields = ("url", "mac", "management_network", "provision_network", "provision_device",
                       "firmware_version", "wlan_id", "automatic", "missing_selection")
@@ -743,14 +879,23 @@ def tick():
                 return 1
             snap = fresh
         snap["mac"] = payload["mac"]
+        if replacement is not None:
+            if not recovery_requested(state, payload["mac"]) or not rejected_pairing(state["url"], payload["mac"]):
+                return 1
+            backup_pairing(state)
+            save(replacement)
+            state = replacement
         if state["key"] != FACTORY_KEY:
-            if not state.get("adopted_mac"):
+            if not state.get("adopted_mac") or "adoption_candidate" in state or "adoption_window" in state:
+                state.pop("adoption_candidate", None)
+                state.pop("adoption_window", None)
                 state["adopted_mac"] = payload["mac"]
                 save(state)
             # tmpfs only. A saved adoption can outlive a reachable controller.
             record_contact(LAST_INFORM, state["url"], payload["mac"], payload["version"])
             with contextlib.suppress(OSError):
                 LAST_FAILURE.unlink(missing_ok=True)
+                LAST_FAILURE.with_suffix(".rejections").unlink(missing_ok=True)
         # An authenticated GCM reply can itself negotiate the switch from CBC.
         if int.from_bytes(reply[14:16], "big") & 8 and state["key"] != FACTORY_KEY and not state["gcm"]:
             state["gcm"] = True
@@ -765,6 +910,16 @@ def tick():
 def main():
     os.umask(0o077)
     if len(sys.argv) != 1:
+        if sys.argv[1:] == ["recover-adoption"]:
+            try:
+                config = local("settings")
+                mac = inform_mac(config, state_for(config["url"]), inform_receipt(config["url"]))
+                result = recover_pairing(config["url"], mac)
+            except (AgentBusy, OSError, ValueError, KeyError, subprocess.SubprocessError):
+                print("Adoption recovery unavailable. Check the agent and controller settings.", file=sys.stderr)
+                return 1
+            print("Adoption recovery requested" if result.get("requested") else "No eligible rejected pairing")
+            return 0 if result.get("requested") else 1
         if len(sys.argv) != 4 or sys.argv[1] != "set-adopt":
             return 1
         with locked():
@@ -773,12 +928,22 @@ def main():
             if sys.argv[2] != state["url"]:
                 return 1
             key = new_key(sys.argv[3])
-            if state["key"] not in (FACTORY_KEY, key):
-                return 1
-            if state["key"] == FACTORY_KEY:
+            if state["key"] != key:
+                mac = (config.get("mac") or "").lower()
+                if state["key"] != FACTORY_KEY:
+                    mac = inform_mac(config, state, inform_receipt(state["url"]))
+                    if "pending" in state or not rejected_pairing(state["url"], mac):
+                        return 1
+                    candidate = dict(key=key, mac=mac, gcm=bool(state.get("gcm")))
+                    if recovery_requested(state, mac) and state.get("adoption_candidate") == candidate:
+                        return 0
+                    authorize_recovery(state, mac)
+                    state["adoption_candidate"] = candidate
+                    save(state)
+                    return 0
                 # SSH adoption can arrive while netifd is bringing the management bridge up.
                 # The first successful per-device inform then supplies the MAC.
-                set_pairing(state, key, (config.get("mac") or "").lower())
+                set_pairing(state, key, mac)
                 save(state)
         return 0
     while True:
