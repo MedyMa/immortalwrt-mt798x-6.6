@@ -1,0 +1,18 @@
+--- a/mt_wifi/common/security/wpa3/sae.c
++++ b/mt_wifi/common/security/wpa3/sae.c
+@@ -862,5 +862,14 @@
+ 		  * transmit it to the peer, and set the t0 (retransmission) timer
+ 		  */
+-		ret = sae_send_auth_confirm(pAd, pSaeIns);
++		ret = TRUE;
++#ifdef DOT11_EHT_BE
++		/* An AP MLD sends both messages on the first Commit. A peer
++		 * that missed our Commit needs the same scalar and element again.
++		 */
++		if (pSaeIns->is_mlo_connect && wdev && wdev->wdev_type == WDEV_TYPE_AP)
++			ret = sae_send_auth_commit(pAd, pSaeIns);
++#endif
++		if (ret)
++			ret = sae_send_auth_confirm(pAd, pSaeIns);
+ 		sae_set_retransmit_timer(pSaeIns);
+ 		break;
