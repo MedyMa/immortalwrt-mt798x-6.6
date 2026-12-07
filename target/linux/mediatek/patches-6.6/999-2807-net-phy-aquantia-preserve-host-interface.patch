@@ -1,0 +1,65 @@
+Subject: [PATCH] net: phy: aquantia: wait for a usable host interface
+
+On warm reboot an AQR113C copper SFP can already report line-side link
+while its host-interface status register still reads OFF. Publishing that
+state as link up can make the MT7988 MAC try to configure interface NA.
+
+The 6.6 backport already polls the register. Preserve the configured or
+last valid interface when the poll expires or the register is reserved.
+
+Leave the link down and skip the vendor rate read until a valid mode is
+available. Use the last sample to distinguish a normal OFF timeout from
+a real MDIO error. A later PHY status check can resolve the link at its
+negotiated speed.
+
+Link: https://github.com/torvalds/linux/commit/7e5b547cac7a56515b2838b496923e52ec4eeddd
+
+---
+
+diff --git a/drivers/net/phy/aquantia/aquantia_main.c b/drivers/net/phy/aquantia/aquantia_main.c
+--- a/drivers/net/phy/aquantia/aquantia_main.c
++++ b/drivers/net/phy/aquantia/aquantia_main.c
+@@ -480,21 +480,17 @@ static int aqr107_read_status(struct phy
+ 	if (!phydev->link || phydev->autoneg == AUTONEG_DISABLE)
+ 		return 0;
+ 
+-	/**
+-	 * The status register is not immediately correct on line side link up.
+-	 * Poll periodically until it reflects the correct ON state.
+-	 * Only return fail for read error, timeout defaults to OFF state.
++	/* The copper link can come up before the host interface leaves OFF.
++	 * A poll timeout leaves the last OFF sample in val. A failed MDIO
++	 * transaction, including a bus timeout, returns a negative sample.
+ 	 */
+-	ret = phy_read_mmd_poll_timeout(phydev, MDIO_MMD_PHYXS,
+-					MDIO_PHYXS_VEND_IF_STATUS, val,
+-					(FIELD_GET(MDIO_PHYXS_VEND_IF_STATUS_TYPE_MASK, val) !=
+-					MDIO_PHYXS_VEND_IF_STATUS_TYPE_OFF),
+-					AQR107_OP_IN_PROG_SLEEP,
+-					AQR107_OP_IN_PROG_TIMEOUT, false);
++	read_poll_timeout(phy_read_mmd, val, val < 0 ||
++			  FIELD_GET(MDIO_PHYXS_VEND_IF_STATUS_TYPE_MASK, val) !=
++			  MDIO_PHYXS_VEND_IF_STATUS_TYPE_OFF,
++			  AQR107_OP_IN_PROG_SLEEP, AQR107_OP_IN_PROG_TIMEOUT,
++			  false, phydev, MDIO_MMD_PHYXS, MDIO_PHYXS_VEND_IF_STATUS);
+ 	if (val < 0)
+ 		return val;
+-	if (ret && ret != -ETIMEDOUT)
+-		return ret;
+ 
+ 	switch (FIELD_GET(MDIO_PHYXS_VEND_IF_STATUS_TYPE_MASK, val)) {
+ 	case MDIO_PHYXS_VEND_IF_STATUS_TYPE_KR:
+@@ -523,9 +519,11 @@ static int aqr107_read_status(struct phy
+ 		break;
+ 	case MDIO_PHYXS_VEND_IF_STATUS_TYPE_OFF:
+ 	default:
++		/* Keep the last valid host interface until the next PHY poll. */
+ 		phydev->link = false;
+-		phydev->interface = PHY_INTERFACE_MODE_NA;
+-		break;
++		phydev->speed = SPEED_UNKNOWN;
++		phydev->duplex = DUPLEX_UNKNOWN;
++		return 0;
+ 	}
+ 
+ 	/* Read possibly downshifted rate from vendor register */
