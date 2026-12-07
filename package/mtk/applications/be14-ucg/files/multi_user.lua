@@ -21,6 +21,11 @@ end
 function M.profile(text, mode)
     local mimo, ofdma = prefix(mode)
     if not mimo or not text then return end
+    -- Older EHT profiles carry explicit PP overrides. New BE14 profiles use MU keys.
+    if mimo == "PpMuMimo" and not ("\n" .. text):find("\nPpMuMimo[DU]lEnable=")
+            and not ("\n" .. text):find("\nPpOfdma[DU]lEnable=") then
+        mimo, ofdma = "MuMimo", "MuOfdma"
+    end
     local values = {}
     for line in text:gmatch("[^\r\n]+") do
         local key, value = line:match("^([%w_]+)=(.*)$")

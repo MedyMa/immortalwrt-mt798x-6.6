@@ -52,7 +52,7 @@ end
 
 -- Publish a complete DAT on the same filesystem, including when the configured
 -- profile is a symlink. A failed datconf commit only affects the private copy.
-local function publish_profile(path, original, fields)
+local function publish_profile(path, original, fields, removed)
     local target = fs.realpath(path)
     if not target then return false end
     local temp = target .. ".mtwifi." .. nixio.getpid()
@@ -66,6 +66,7 @@ local function publish_profile(path, original, fields)
         local obj = datconf.openfile(temp)
         if obj then
             obj:merge(fields)
+            for _, key in ipairs(removed or {}) do obj:unset(key) end
             ok = obj:commit() == 0
             obj:close()
         else
@@ -139,7 +140,7 @@ end
 
 local function commit_profiles(changes)
     for path, entry in pairs(changes) do
-        local ok, renamed = publish_profile(path, entry.original, entry.fields)
+        local ok, renamed = publish_profile(path, entry.original, entry.fields, entry.removed)
         entry.written = renamed
         if not ok then
             restore_profiles(changes)
@@ -1114,8 +1115,14 @@ function mtwifi_cfg_setup(argv)
 
     -- MldGroup is intentionally excluded: an unset UI value preserves the
     -- profile token, while an explicit group is written in the AP loop below.
+    local be14 = dev.INDEX == "MT7990"
+    local removed_pp = {}
     for k,v in pairs(defs.vif_cfgs) do
-        if k ~= "MldGroup" then
+        if be14 and (k:match("^PpOfdma") or k:match("^PpMuMimo")) then
+            -- The BE14 firmware rejects PP MU overrides. Use normal MU controls.
+            dats[k] = nil
+            if dats_orig[k] ~= nil then table.insert(removed_pp, k) end
+        elseif k ~= "MldGroup" then
             dats[k] = ""
             for i = 1, bssid_num do
                 dats[k] = utils.token_set(dats[k], i, v)
@@ -1232,18 +1239,16 @@ function mtwifi_cfg_setup(argv)
             set_dat(dats, apidx, "WirelessMode", WirelessMode)
             set_dat(dats, apidx, "WNMEnable", v.config.bss_transition)
 
-            if is_be_mode(cfg) then
-                set_dat(dats, apidx, "PpMuMimoDlEnable", not v.config.mumimo_dl and 0 or 1)
-                set_dat(dats, apidx, "PpMuMimoUlEnable", not v.config.mumimo_ul and 0 or 1)
-                set_dat(dats, apidx, "PpOfdmaDlEnable", v.config.ofdma_dl)
-                set_dat(dats, apidx, "PpOfdmaUlEnable", v.config.ofdma_ul)
-                set_dat(dats, apidx, "HT_BAWinSize", 1024)
-            elseif is_ax_mode(cfg) then
-                set_dat(dats, apidx, "MuMimoDlEnable", not v.config.mumimo_dl and 0 or 1)
-                set_dat(dats, apidx, "MuMimoUlEnable", not v.config.mumimo_ul and 0 or 1)
-                set_dat(dats, apidx, "MuOfdmaDlEnable", v.config.ofdma_dl)
-                set_dat(dats, apidx, "MuOfdmaUlEnable", v.config.ofdma_ul)
-                set_dat(dats, apidx, "HT_BAWinSize", 256)
+            if is_be_mode(cfg) or is_ax_mode(cfg) then
+                local eht = is_be_mode(cfg)
+                local pp = eht and not be14
+                local mimo = pp and "PpMuMimo" or "MuMimo"
+                local ofdma = pp and "PpOfdma" or "MuOfdma"
+                set_dat(dats, apidx, mimo .. "DlEnable", v.config.mumimo_dl or 0)
+                set_dat(dats, apidx, mimo .. "UlEnable", v.config.mumimo_ul or 0)
+                set_dat(dats, apidx, ofdma .. "DlEnable", v.config.ofdma_dl)
+                set_dat(dats, apidx, ofdma .. "UlEnable", v.config.ofdma_ul)
+                set_dat(dats, apidx, "HT_BAWinSize", eht and 1024 or 256)
             else
                 set_dat(dats, apidx, "HT_BAWinSize", 64)
             end
@@ -1322,7 +1327,9 @@ function mtwifi_cfg_setup(argv)
             return false
         end
     end
-    if not stage_profile(changes, profile, dats) or not commit_profiles(changes) then return false end
+    if not stage_profile(changes, profile, dats) then return false end
+    changes[profile].removed = removed_pp
+    if not commit_profiles(changes) then return false end
     local is_dbdc = string.find(profile, "dbdc") ~= nil
     local function recover()
         local _, stopped = mtwifi_down(devname)
