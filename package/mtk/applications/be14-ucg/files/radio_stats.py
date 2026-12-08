@@ -4,6 +4,10 @@ from array import array
 from collections import Counter
 from contextlib import ExitStack
 import fcntl
+import json
+import os
+import stat
+import time
 import re
 import socket
 import struct
@@ -61,6 +65,7 @@ def channel_sample(ifname, frequency):
 class RadioSurveys:
     def __init__(self):
         self.previous = {}
+        self.retry_oid_at = {}
 
     def sample(self, band, row):
         ifname, freq = row.get("ifname"), row.get("frequency")
@@ -224,6 +229,47 @@ def associated_tx_retries(vaps):
     return totals
 
 
+_LUCI_RETRY_CACHE = "/var/run/luci-unifi-retries.json"
+_CACHE_LIMIT = 256 * 1024
+
+
+def _fill_cached_retries(pending, oid_at, cache_path=None):
+    """Reuse optional LuCI samples without starting iwpriv, reading kmsg or waiting on writers."""
+    try:
+        fd = os.open(cache_path or _LUCI_RETRY_CACHE, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        with os.fdopen(fd, "rb") as src:
+            info = os.fstat(fd)
+            if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid() or
+                    info.st_mode & 0o077 or info.st_size > _CACHE_LIMIT):
+                return
+            fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
+            buf = src.read(_CACHE_LIMIT + 1)
+        if len(buf) > _CACHE_LIMIT:
+            return
+        cache = json.loads(buf)
+    except (OSError, ValueError, RecursionError):
+        return
+    if not isinstance(cache, dict):
+        return
+    now = time.monotonic()
+    for band, ifname, sta in pending:
+        row = cache.get(band)
+        if not isinstance(row, dict) or type(row.get("time")) not in (int, float):
+            continue
+        when, mac = row["time"], sta["mac"]
+        uptime = sta.get("uptime")
+        if (not now - 60 < when <= now or type(uptime) is not int or uptime <= now - when or
+                when < oid_at.get((ifname, mac), 0)):
+            continue
+        members, values = row.get("members"), row.get("stations")
+        if not isinstance(members, dict) or members.get(mac) != ifname or not isinstance(values, dict):
+            continue
+        value = values.get(mac)
+        # The direct TR-181 field is UINT; do not switch its range on fallback.
+        if type(value) is int and 0 <= value <= 0xffffffff:
+            sta["tx_retries"] = value
+
+
 def add_radio_measurements(report, snapshot, surveys):
     rows = snapshot["radios"]
     countries = {row.get("country") for row in rows.values() if row.get("up")}
@@ -260,9 +306,14 @@ def add_radio_measurements(report, snapshot, surveys):
                 if row.get("frequency"):
                     vap["freq"] = row["frequency"]
         sightings = _address_sightings(report["vap_table"])
+        pending = []
         for vap in report["vap_table"]:
             if sock is not None:
                 for key, value in bss_counters(sock, vap["name"]).items():
+                    # LuCI and UCG share the net_device drop series. A private
+                    # BSS MIB can omit kernel-side drops; do not splice it in.
+                    if key in ("rx_dropped", "tx_dropped"):
+                        continue
                     # Keep the net_device traffic series continuous across upgrades.
                     if key in _PACKET_TYPES or key not in vap:
                         vap[key] = value
@@ -271,7 +322,19 @@ def add_radio_measurements(report, snapshot, surveys):
             for sta in stations:
                 if sta["mac"] in idle:
                     sta["idletime"] = idle[sta["mac"]]
-                if sock is not None and sightings[sta["mac"]] == 1:
-                    sta.update(station_counters(sock, vap["name"], sta["mac"]))
+                if sightings[sta["mac"]] == 1:
+                    key = (vap["name"], sta["mac"])
+                    counters = station_counters(sock, *key) if sock is not None else {}
+                    sta.update(counters)
+                    if "tx_retries" in counters:
+                        surveys.retry_oid_at[key] = time.monotonic()
+                    elif "tx_retries" not in sta:
+                        pending.append((vap["radio"], vap["name"], sta))
                 if sta.get("tx_nss"):
                     sta["nss"] = sta["tx_nss"]
+        # Association snapshots can briefly omit a still-connected link. Retain
+        # its newer OID fence until every older fallback sample has expired.
+        cutoff = time.monotonic() - 60
+        surveys.retry_oid_at = {key: value for key, value in surveys.retry_oid_at.items() if value > cutoff}
+        if pending:
+            _fill_cached_retries(pending, surveys.retry_oid_at)
