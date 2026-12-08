@@ -1,0 +1,108 @@
+Subject: [PATCH] mt_wifi7: expose a versioned per-BSS MLD identity snapshot
+
+--- a/mt_wifi/os/linux/ap_ioctl.c
++++ b/mt_wifi/os/linux/ap_ioctl.c
+@@ -1021,7 +1021,9 @@
+ #endif/*WSC_AP_SUPPORT*/
+ 	       /* modified by Red@Ralink, 2009/09/30 */
+         case RTPRIV_IOCTL_GET_MAC_TABLE_STRUCT:
+-               Status = RTMP_AP_IoctlHandle(pAd, wrq, CMD_RTPRIV_IOCTL_GET_MAC_TABLE_STRUCT, 0, NULL, 0);
++               wrq->u.data.flags = wrqin->u.data.flags;
++               Status = RTMP_AP_IoctlHandle(pAd, wrq, CMD_RTPRIV_IOCTL_GET_MAC_TABLE_STRUCT,
++                                           0, pIoctlConfig->wdev, 0);
+                break;
+                /* end of modification */
+ 
+--- a/mt_wifi/ap/ap_cfg.c
++++ b/mt_wifi/ap/ap_cfg.c
+@@ -24732,6 +24732,77 @@
+ 
+ #endif /* MT_MAC */
+ 
++#ifdef DOT11_EHT_BE
++/* Optional BE14 userspace query. Flags=0 retains the original iwinfo ABI.
++ * BML1 + (BSSID, associated link MAC, peer MLD MAC), all in wire byte order.
++ * Compare against the wdev of the queried netdev. Never dereference another
++ * entry's wdev or look up a peer through its IP. Copy only current AP entries; no log or L3 observations are used.
++ */
++#define BE14_MLD_MAP_FLAG 0x4d31
++#define BE14_MLD_ROW (3 * MAC_ADDR_LEN)
++#define BE14_MLD_MAX 544
++static INT be14_mld_link_map(PRTMP_ADAPTER ad, RTMP_IOCTL_INPUT_STRUCT *wrq,
++	struct wifi_dev *ap)
++{
++	UCHAR *buf = NULL;
++	UINT used = 4;
++	INT i, ret = NDIS_STATUS_SUCCESS;
++	UINT cap = 4 + BE14_MLD_ROW * BE14_MLD_MAX;
++
++	if (!ad || !ap || ap->wdev_type != WDEV_TYPE_AP || !ad->MacTab ||
++	    !ad->MacTab->Content || !ad->MacTabLock || !ad->physical_dev)
++		return RTMP_IO_EINVAL;
++	if (!wrq || !wrq->u.data.pointer)
++		return RTMP_IO_EFAULT;
++	if (wrq->u.data.length < cap)
++		return RTMP_IO_E2BIG;
++	os_alloc_mem(NULL, &buf, cap);
++	if (!buf)
++		return RTMP_IO_ENOMEM;
++	memcpy(buf, "BML1", 4);
++	NdisAcquireSpinLock(ad->MacTabLock);
++	mt_rcu_read_lock();
++	for (i = 1; VALID_UCAST_ENTRY_WCID(ad, i); i++) {
++		PMAC_TABLE_ENTRY entry = entry_get(ad, i);
++		struct mld_entry_t *mld;
++		INT link;
++
++		if (entry->wdev != ap || !IS_ENTRY_CLIENT(entry) || entry->Sst != SST_ASSOC ||
++		    !IS_ENTRY_MLO(entry))
++			continue;
++		/* The MLD publisher uses RCU, not MacTabLock. Use the
++		 * published peer record, never the in-place mlo.mld_addr.
++		 */
++		mld = rcu_dereference(entry->mld_entry);
++		if (!mld || !mld->valid)
++			continue;
++		for (link = 0; link < MLD_LINK_MAX; link++)
++			if (mld->link_entry[link] == entry)
++				break;
++		if (link == MLD_LINK_MAX)
++			continue;
++		if (used + BE14_MLD_ROW > cap) {
++			ret = RTMP_IO_E2BIG;
++			break;
++		}
++		COPY_MAC_ADDR(buf + used, ap->bssid);
++		COPY_MAC_ADDR(buf + used + MAC_ADDR_LEN, entry->Addr);
++		COPY_MAC_ADDR(buf + used + 2 * MAC_ADDR_LEN, mld->addr);
++		used += BE14_MLD_ROW;
++	}
++	mt_rcu_read_unlock();
++	NdisReleaseSpinLock(ad->MacTabLock);
++	if (ret == NDIS_STATUS_SUCCESS) {
++		if (copy_to_user(wrq->u.data.pointer, buf, used))
++			ret = RTMP_IO_EFAULT;
++		else
++			wrq->u.data.length = used;
++	}
++	os_free_mem(buf);
++	return ret;
++}
++#endif
++
+ /*
+ ========================================================================
+ Routine Description:
+@@ -24859,6 +24930,12 @@
+ 		break;
+ #endif /* DBG */
+         case CMD_RTPRIV_IOCTL_GET_MAC_TABLE_STRUCT:
++#ifdef DOT11_EHT_BE
++                if (wrq && wrq->u.data.flags == BE14_MLD_MAP_FLAG) {
++                        Status = be14_mld_link_map(pAd, wrq, pData);
++                        break;
++                }
++#endif
+                 Status = RTMPIoctlGetMacTableStaInfo(pAd, wrq);
+                 break;
+ 	case CMD_RTPRIV_IOCTL_AP_SIOCGIFHWADDR:

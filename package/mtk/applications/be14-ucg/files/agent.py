@@ -20,6 +20,7 @@ from inform import FACTORY_KEY, HEADER, LIMIT, packet, unpack
 from radio_stats import RadioSurveys
 from system_stats import SystemStats
 from telemetry import wireless_report
+from mlo_identity import normalize as normalize_mlo
 from wired import NET, controller_bridge, management_addresses, read, unicast, uplink_report
 from wired_host import host_mac, status as wired_host_status
 import wlan_policy as policy
@@ -314,7 +315,7 @@ def report(snapshot, state):
     if adopted:
         msg.update(SYSTEM_STATS.report(msg["uptime"]))
         msg.update(management_addresses(snapshot))
-        msg.update(wireless_report(snapshot, state.get("report_wlans", {}), RADIO_SURVEYS))
+        msg.update(normalize_mlo(wireless_report(snapshot, state.get("report_wlans", {}), RADIO_SURVEYS)))
         msg.update(uplink_report(snapshot))
         # An adopted U7 record may have acknowledged a WLAN configuration
         # that omitted 6 GHz. Request a fresh one with the E7 capabilities.

@@ -87,7 +87,7 @@ def radio_mode(row):
 
 
 def interface_counters(ifnames):
-    # /proc/net/dev and sysfs expose the same kernel net_device counters.
+    # Keep /proc/net/dev semantics on both read paths (RX drop includes missed).
     # Keep byte and packet totals as 64-bit counters for both BSS and Ethernet ports.
     counters = {}
     try:
@@ -113,13 +113,22 @@ def interface_counters(ifnames):
         fields = {f"{direction}_{field}": f"{direction}_{field}" for direction in ("rx", "tx")
                   for field in ("bytes", "packets", "errors", "dropped")}
         fields.update(rx_multicast="multicast", tx_collisions="collisions")
+        sample = {}
+        fields["rx_missed_errors"] = "rx_missed_errors"
         for key, filename in fields.items():
             try:
                 value = (stats / filename).read_text().strip()
             except OSError:
                 continue
             if value.isdecimal():
-                counters.setdefault(name, {})[key] = int(value)
+                sample[key] = int(value)
+        missed = sample.pop("rx_missed_errors", None)
+        if missed is None:
+            sample.pop("rx_dropped", None)
+        elif "rx_dropped" in sample:
+            sample["rx_dropped"] += missed
+        if sample:
+            counters[name] = sample
     return counters
 
 

@@ -191,9 +191,15 @@ def station_sightings(vaps):
     return Counter((vap["radio"], sta["mac"]) for vap in vaps for sta in vap.get("sta_table", []))
 
 
+def _address_sightings(vaps):
+    # The WEXT result echoes a MAC, not a verified link ID. Keep ambiguous
+    # samples out of every VAP, including when the duplicate is on another band.
+    return Counter(sta["mac"] for vap in vaps for sta in vap.get("sta_table", []))
+
+
 def associated_tx_retries(vaps):
     """Sum the current associations only when every station has a valid driver sample."""
-    sightings = station_sightings(vaps)
+    sightings = _address_sightings(vaps)
     totals = {}
     if not sightings:
         return totals
@@ -205,7 +211,7 @@ def associated_tx_retries(vaps):
                     continue
                 total = 0
                 for sta in stations:
-                    if sightings[vap["radio"], sta["mac"]] != 1:
+                    if sightings[sta["mac"]] != 1:
                         break
                     count = station_counters(sock, vap["name"], sta["mac"]).get("tx_retries")
                     if count is None:
@@ -253,9 +259,7 @@ def add_radio_measurements(report, snapshot, surveys):
                 vap.update(sample)
                 if row.get("frequency"):
                     vap["freq"] = row["frequency"]
-        # The WEXT station lookup is keyed by MAC within an adapter. During a
-        # roam two BSSes can list the client in the same snapshot.
-        sightings = station_sightings(report["vap_table"])
+        sightings = _address_sightings(report["vap_table"])
         for vap in report["vap_table"]:
             if sock is not None:
                 for key, value in bss_counters(sock, vap["name"]).items():
@@ -267,7 +271,7 @@ def add_radio_measurements(report, snapshot, surveys):
             for sta in stations:
                 if sta["mac"] in idle:
                     sta["idletime"] = idle[sta["mac"]]
-                if sock is not None and sightings[vap["radio"], sta["mac"]] == 1:
+                if sock is not None and sightings[sta["mac"]] == 1:
                     sta.update(station_counters(sock, vap["name"], sta["mac"]))
                 if sta.get("tx_nss"):
                     sta["nss"] = sta["tx_nss"]
