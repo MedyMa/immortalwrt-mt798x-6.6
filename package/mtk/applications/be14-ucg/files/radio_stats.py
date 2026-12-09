@@ -4,6 +4,7 @@ from array import array
 from collections import Counter
 from contextlib import ExitStack
 import fcntl
+import hashlib
 import json
 import os
 import stat
@@ -233,7 +234,66 @@ _LUCI_RETRY_CACHE = "/var/run/luci-unifi-retries.json"
 _CACHE_LIMIT = 256 * 1024
 
 
-def _fill_cached_retries(pending, oid_at, cache_path=None, min_time=0):
+def retry_associations(vaps, before, aps):
+    """Private telemetry keys from the existing pre-census; no extra driver calls.
+
+    A normal link generation cannot reappear in the same driver instance.
+    The regular finish() check still discards a row that changed during a poll.
+    Never infer continuity from only a MAC, association uptime, or an MLD.
+    """
+    keys = {}
+    networks = {(a["name"], a.get("bssid")): a.get("identity_network") for a in aps}
+    for v in vaps:
+        port = tuple(v.get(k) for k in ("name", "bssid", "essid", "radio"))
+        if port not in before:
+            continue
+        network, (idx, scope, cookie, records) = before[port]
+        if network != networks.get(port[:2]) or not idx or not cookie:
+            continue
+        for s in v.get("sta_table", ()):
+            mac = s["mac"]
+            role, owner, generation, ticket = records.get(mac, (0, None, 0, 0))
+            if role == 1 and owner == mac and generation and not ticket:
+                form = [port, v.get("id"), network, idx, scope, cookie, mac, generation]
+                keys[port[0], mac] = hashlib.sha256(json.dumps(form, separators=(",", ":")).encode()).hexdigest()
+    return keys
+
+
+def retry_sample(row, name, mac, uptime, now, floor, key=None, oid_at=0, fresh=False):
+    """A table lives <60s. A later OID can supersede it, never extend its TTL."""
+    if not isinstance(row, dict) or type(row.get("time")) not in (int, float):
+        return
+    when = row["time"]
+    if not now - 60 < when <= now:
+        return
+    age = now - when
+    members, values = row.get("members"), row.get("stations")
+    if not isinstance(members, dict) or members.get(mac) != name or not isinstance(values, dict):
+        return
+    marks = row.get("associations")
+    stamp = marks.get(mac) if isinstance(marks, dict) else None
+    same = key is not None and stamp == key
+    if key is not None and stamp is not None and not same:
+        return
+    if floor is not None and when < floor and not same:
+        return
+    if not fresh and (uptime <= age if type(uptime) is int else not same):
+        return
+    value = values.get(mac)
+    overrides = row.get("oid")
+    if same and overrides is not None and not isinstance(overrides, dict):
+        return
+    if same and isinstance(overrides, dict) and mac in overrides:
+        override = overrides[mac]
+        if (not isinstance(override, list) or len(override) != 2 or type(override[0]) not in (int, float)
+                or not when <= override[0] <= now):
+            return
+        when, value = override
+    if when >= oid_at and type(value) is int and value >= 0:
+        return value
+
+
+def _fill_cached_retries(pending, oid_at, cache_path=None, min_time=0, associations=None):
     """Reuse optional LuCI samples without starting iwpriv, reading kmsg or waiting on writers."""
     try:
         fd = os.open(cache_path or _LUCI_RETRY_CACHE, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
@@ -254,19 +314,12 @@ def _fill_cached_retries(pending, oid_at, cache_path=None, min_time=0):
     now = time.monotonic()
     for band, ifname, sta in pending:
         row = cache.get(band)
-        if not isinstance(row, dict) or type(row.get("time")) not in (int, float):
-            continue
-        when, mac = row["time"], sta["mac"]
-        uptime = sta.get("uptime")
-        if (not now - 60 < when <= now or type(uptime) is not int or uptime <= now - when or
-                when < max(min_time, oid_at.get((ifname, mac), 0))):
-            continue
-        members, values = row.get("members"), row.get("stations")
-        if not isinstance(members, dict) or members.get(mac) != ifname or not isinstance(values, dict):
-            continue
-        value = values.get(mac)
+        mac = sta["mac"]
+        key = (ifname, mac)
+        value = retry_sample(row, ifname, mac, sta.get("uptime"), now, min_time,
+                             (associations or {}).get(key), oid_at.get(key, 0))
         # The direct TR-181 field is UINT; do not switch its range on fallback.
-        if type(value) is int and 0 <= value <= 0xffffffff:
+        if value is not None and value <= 0xffffffff:
             sta["tx_retries"] = value
 
 
@@ -337,4 +390,6 @@ def add_radio_measurements(report, snapshot, surveys):
         cutoff = time.monotonic() - 60
         surveys.retry_oid_at = {key: value for key, value in surveys.retry_oid_at.items() if value > cutoff}
         if pending:
-            _fill_cached_retries(pending, surveys.retry_oid_at, min_time=snapshot.get("_be14_retry_after", 0))
+            associations = retry_associations(report["vap_table"], snapshot.get("_be14_before", {}), snapshot.get("aps", ()))
+            _fill_cached_retries(pending, surveys.retry_oid_at, min_time=snapshot.get("_be14_retry_after", 0),
+                                 associations=associations)
