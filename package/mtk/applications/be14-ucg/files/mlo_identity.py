@@ -369,12 +369,17 @@ class InformIdentity:
             report.pop("num_sta", None)
         elif "num_sta" in report:
             report["num_sta"] = len(set().union(*clients.values()))
-        for group in keys.values():
-            published = [r for r in group if r[0] not in bad]
-            if len({r[1].get("device_name") for r in published}) > 1:
-                for _, s, link, key, role, _, _ in published:
-                    s.pop("device_name", None)
-                    models.pop(key, None)
+        for key, group in keys.items():
+            names = models.get(key)
+            if not names:
+                continue
+            name = next(iter(names)) if len(names) == 1 else None
+            for i, station, *_ in group:
+                if i not in bad:
+                    if name is None:
+                        station.pop("device_name", None)
+                    else:
+                        station["device_name"] = name
         if "fingerprints" in report:
             report["fingerprints"]["hosts"] = [
                 {"mac": key, "custom": {"device_name": next(iter(ms)), "product_model": next(iter(ms))}}
