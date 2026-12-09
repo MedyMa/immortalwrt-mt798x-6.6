@@ -171,11 +171,9 @@ def wireless_report(snapshot, learned, surveys=None):
         entry = {k: ap[k] for k in ("name", "radio", "radio_name", "essid", "bssid",
                                     "channel", "up", "tx_power") if k in ap}
         entry["usage"] = "user"
-        bound = snapshot["bindings"].get(band, {})
-        if not snapshot.get("automatic") and bound.get("section") == ap["section"] and snapshot["wlan_id"]:
-            entry["id"] = snapshot["wlan_id"]
-        elif names[band, ssid] == 1:
-            # The radio can still be broadcasting the old WLAN while a new binding is pending.
+        # A provisioned WLAN ID is a requested configuration, not proof of
+        # which WLAN this interface is broadcasting during a transition.
+        if names[band, ssid] == 1:
             ident = learned.get(band, {}).get(ssid)
             if ident:
                 entry["id"] = ident

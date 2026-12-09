@@ -243,6 +243,24 @@ def retry_associations(vaps, before, aps):
     """
     keys = {}
     networks = {(a["name"], a.get("bssid")): a.get("identity_network") for a in aps}
+    # A changing/unknown cohort must not lend an older sample to a new MLO
+    # link. A member token includes the physical endpoint, not just the MLD.
+    cohorts = {}
+    complete = True
+    for v in vaps:
+        port = tuple(v.get(k) for k in ("name", "bssid", "essid", "radio"))
+        stations, prior = v.get("sta_table"), before.get(port)
+        if not isinstance(stations, list):
+            complete = False
+            continue
+        if (stations and not prior) or (prior and {s["mac"] for s in stations} != set(prior[1][3])):
+            complete = False
+        if prior:
+            net, (idx, scope, cookie, records) = prior
+            for link, (role, owner, gen, ticket) in records.items():
+                if role == 2:
+                    endpoint = [port, v.get("id"), net, idx, scope, cookie, link, gen, ticket]
+                    cohorts.setdefault(owner, []).append(endpoint)
     for v in vaps:
         port = tuple(v.get(k) for k in ("name", "bssid", "essid", "radio"))
         if port not in before:
@@ -256,6 +274,16 @@ def retry_associations(vaps, before, aps):
             if role == 1 and owner == mac and generation and not ticket:
                 form = [port, v.get("id"), network, idx, scope, cookie, mac, generation]
                 keys[port[0], mac] = hashlib.sha256(json.dumps(form, separators=(",", ":")).encode()).hexdigest()
+            elif role == 2 and owner and generation and ticket and network and scope and complete:
+                members = cohorts[owner]
+                if (len(members) > 3 or len({r[0][3] for r in members}) != len(members) or
+                        any(r[0][2] != port[2] or r[1] != v.get("id") or r[2] != network or
+                            r[4] != scope or r[5] != cookie or r[8] != ticket or not r[3] or not r[7]
+                            or networks.get(r[0][:2]) != network for r in members)):
+                    continue
+                members = sorted(members, key=lambda r: (r[0], r[6]))
+                form = [port, mac, owner, members]
+                keys[port[0], mac] = "mlo:" + hashlib.sha256(json.dumps(form, separators=(",", ":")).encode()).hexdigest()
     return keys
 
 
@@ -275,6 +303,12 @@ def retry_sample(row, name, mac, uptime, now, floor, key=None, oid_at=0, fresh=F
     same = key is not None and stamp == key
     if key is not None and stamp is not None and not same:
         return
+    # LuCI seals each table/link only after the originating strict post-census.
+    if isinstance(stamp, str) and stamp.startswith("mlo:"):
+        verified = row.get("mlo_verified")
+        same = same and isinstance(verified, dict) and verified.get(mac) is True
+        if not same and not fresh and (not floor or when < floor):
+            return
     if floor is not None and when < floor and not same:
         return
     if not fresh and (uptime <= age if type(uptime) is int else not same):

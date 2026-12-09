@@ -138,6 +138,21 @@ local function identities()
     return hosts
 end
 
+-- A per-direction rate sample, not a station capability or negotiated maximum.
+local phy_codes = {ht={4, "is_11n"}, vht={5, "is_11ac"}, he={6, "is_11ax"}, eht={7, "is_11be"}}
+local function sampled_phy(stats)
+    -- The driver decodes the mode independently of rate/MCS/NSS validity.
+    -- A missing bitrate must not erase a known mode, including at MCS 0.
+    local code
+    for field, mode in pairs(phy_codes) do
+        if stats[field] == true or stats[field] == 1 then
+            if code then return nil, true end
+            code = mode
+        end
+    end
+    return code
+end
+
 local function station_table(stations, hosts, ap)
     local rows, seen = {}, {}
     for _, sta in ipairs(stations) do
@@ -159,16 +174,15 @@ local function station_table(stations, hosts, ap)
                 row[dir .. "_packets"] = stats.packets
                 if stats.mcs then row[dir .. "_mcs"] = stats.mcs end
                 if stats.nss and stats.nss > 0 then row[dir .. "_nss"] = stats.nss end
-                local modern = false
-                for phy, flag in pairs({ht="is_11n", vht="is_11ac", he="is_11ax", eht="is_11be"}) do
-                    if stats[phy] == true or stats[phy] == 1 then
-                        row[flag], modern = true, true
-                    end
+                local mode, contradictory = sampled_phy(stats)
+                if mode then
+                    row[mode[2]] = true
+                    if req.op == "overview" then row[dir .. "_wifi"] = mode[1] end
                 end
                 -- rpcd emits zero without a PHY sample. Older WEXT tables
                 -- can also decode an empty rate word as legacy CCK 1 Mbit/s.
                 local rate = stats.rate
-                if type(rate) == "number" and rate > 0 and (ap.radio == "ng" or modern or rate ~= 1000) then
+                if not contradictory and type(rate) == "number" and rate > 0 and (ap.radio == "ng" or mode or rate ~= 1000) then
                     row[dir .. "_rate"] = rate
                 end
             end
@@ -260,9 +274,15 @@ end
 -- This classification is intentionally narrower than all supported WLANs. A
 -- configured enterprise/dynamic, ambiguous, or unapplied network is not a
 -- static cross-VAP identity domain. Never return keys or RADIUS attributes.
+local fixed_security = {
+    sae=true, ["sae+ccmp"]=true, ["sae+gcmp"]=true, ["sae+ccmp256"]=true, ["sae+gcmp256"]=true,
+    ["sae-mixed"]=true, ["sae-mixed+ccmp"]=true, psk2=true, ["psk2+ccmp"]=true, ["psk2+aes"]=true,
+    owe=true, ["owe+ccmp"]=true,
+}
 local function fixed_network(cfg, applied)
+    if type(cfg) ~= "table" or type(applied) ~= "table" or cfg.encryption ~= applied.encryption
+        or not fixed_security[cfg.encryption] then return end
     local function one(s)
-        if type(s) ~= "table" or not ({sae=true, psk2=true, owe=true, ["sae-mixed"]=true})[s.encryption] then return end
         for k, v in pairs(s) do
             if type(k) == "string" and (k:lower():find("vlan", 1, true) or k:lower():find("radius", 1, true)
                 or k == "auth_server" or k == "auth_servers" or k == "wpa_psk_file" or k == "wpa_psk_radius"
