@@ -2,7 +2,7 @@ include $(TOPDIR)/rules.mk
 
 PKG_NAME:=be14-ucg
 PKG_VERSION:=1.0
-PKG_RELEASE:=33
+PKG_RELEASE:=34
 PKG_LICENSE:=GPL-2.0-or-later
 
 include $(INCLUDE_DIR)/package.mk
@@ -12,7 +12,7 @@ define Package/be14-ucg
   CATEGORY:=Network
   TITLE:=UniFi inform client for the BPI-R4 BE14
   DEPENDS:=+ip-full +ip-bridge +kmod-macvlan +unshare +mtwifi-cfg +libubus-lua +rpcd +rpcd-mod-iwinfo +rpcd-mod-luci +umdns +python3-cryptography +python3-urllib +python3-openssl +python3-codecs
-  EXTRA_DEPENDS:=mtwifi-cfg (>=1-r31)
+  EXTRA_DEPENDS:=mtwifi-cfg (>=1-r31), be14-wext-identity-abi2
   PKGARCH:=all
 endef
 

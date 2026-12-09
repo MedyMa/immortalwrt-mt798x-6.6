@@ -257,6 +257,28 @@ local function address_services(net, iface, dev)
     return conflicts
 end
 
+-- This classification is intentionally narrower than all supported WLANs. A
+-- configured enterprise/dynamic, ambiguous, or unapplied network is not a
+-- static cross-VAP identity domain. Never return keys or RADIUS attributes.
+local function fixed_network(cfg, applied)
+    local function one(s)
+        if type(s) ~= "table" or not ({sae=true, psk2=true, owe=true, ["sae-mixed"]=true})[s.encryption] then return end
+        for k, v in pairs(s) do
+            if type(k) == "string" and (k:lower():find("vlan", 1, true) or k:lower():find("radius", 1, true)
+                or k == "auth_server" or k == "auth_servers" or k == "wpa_psk_file" or k == "wpa_psk_radius"
+                or k == "hostapd_options" or k == "hostapd_bss_options" or k == "psk_file" or k == "sae_password" or k == "sae_password_file" or k == "ppsk"
+                or k == "per_sta_vif" or k == "wds" or k == "mwds" or k == "mac_repeater") then
+                if v ~= "0" and v ~= 0 and v ~= false and v ~= "" then return end
+            end
+        end
+        local n = s.network
+        if type(n) == "table" and #n == 1 then n = n[1] end
+        if type(n) == "string" and n:match("^[%w_%-]+$") then return n end
+    end
+    local a, b = one(cfg), one(applied)
+    if a and a == b then return a end
+end
+
 local function snapshot()
     local profile = assert(l1.load_l1_profile(l1.L1_DAT_PATH))
     local status = call("network.wireless", "status")
@@ -379,6 +401,12 @@ local function snapshot()
                     local ap = {section=section, name=iface, radio=code, radio_name=row.name,
                         essid=observed, bssid=info.bssid:lower(), channel=info.channel,
                         tx_power=info.txpower or row.tx_power, up=true}
+                    if (req.op == "snapshot" or req.op == "overview") and req.stations ~= false and not radio.pending and not radio.setup_failed
+                        and not radio.retry_setup_failed and vif and vif.config
+                        and c.ssid == observed and vif.config.ssid == observed
+                        and profile_group(dev, iface, radio_profile(), observed) == "1" then
+                        ap.identity_network = fixed_network(c, vif.config)
+                    end
                     if req.op == "overview" and req.radio_details and eht and not radio.pending and
                         not radio.setup_failed and not radio.retry_setup_failed and vif.config and
                         observed == c.ssid and observed == vif.config.ssid then

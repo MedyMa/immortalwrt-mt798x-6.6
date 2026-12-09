@@ -1,0 +1,672 @@
+--- a/mt_wifi/common/a4_conn.c
++++ b/mt_wifi/common/a4_conn.c
+@@ -928,7 +928,18 @@
+ 		return NULL;
+ 	}
+ 	MacTableResetEntry(pAd, pA4Entry, TRUE);
++#ifdef DOT11_EHT_BE
++	/* Source and destination refer to different station lifetimes. */
++	atomic64_set(&pEntry->be14_assoc_stamp, 0);
++#endif
++#ifdef DOT11_EHT_BE
++	NdisMoveMemory(&pA4Entry->tr_entry, &pEntry->tr_entry, sizeof(pEntry->tr_entry));
++	NdisMoveMemory((UCHAR *)pA4Entry + offsetof(MAC_TABLE_ENTRY, EntryType),
++		(UCHAR *)pEntry + offsetof(MAC_TABLE_ENTRY, EntryType),
++		sizeof(MAC_TABLE_ENTRY) - offsetof(MAC_TABLE_ENTRY, EntryType));
++#else
+ 	NdisMoveMemory(pA4Entry, pEntry, sizeof(MAC_TABLE_ENTRY));
++#endif
+ 	pA4Entry->wcid = wcid;
+ 
+ 	pSecConfig = &pA4Entry->SecConfig;
+--- a/mt_wifi/common/fsm/ap_mgmt_assoc.c
++++ b/mt_wifi/common/fsm/ap_mgmt_assoc.c
+@@ -936,13 +936,98 @@
+ 	return TRUE;
+ }
+ 
+-BOOLEAN PeerAssocReqCmmSanity
+-(
+-	RTMP_ADAPTER *pAd,
+-	BOOLEAN isReassoc,
+-	VOID *Msg,
+-	INT MsgLen,
+-	IE_LISTS *ie_lists)
++struct be14_attempt;
++#ifdef DOT11_EHT_BE
++
++
++struct be14_attempt {
++	MAC_TABLE_ENTRY *entry;
++	u64 prior, pending;
++	UCHAR link[MAC_ADDR_LEN], bssid[MAC_ADDR_LEN], expected_owner[MAC_ADDR_LEN];
++};
++
++static void be14_observe_start(PRTMP_ADAPTER ad, MLME_QUEUE_ELEM *elem,
++	struct be14_attempt *t)
++{
++	HEADER_802_11 *hdr;
++	MAC_TABLE_ENTRY *e;
++	if (!elem || elem->MsgLen < LENGTH_802_11)
++		return;
++	hdr = (HEADER_802_11 *)elem->Msg;
++	COPY_MAC_ADDR(t->link, hdr->Addr2);
++	COPY_MAC_ADDR(t->bssid, hdr->Addr3);
++	NdisAcquireSpinLock(ad->MacTabLock);
++	e = MacTableLookup(ad, hdr->Addr2);
++	if (e && IS_ENTRY_CLIENT(e) && e->pAd == ad && e->wdev &&
++	    e->wdev->wdev_type == WDEV_TYPE_AP &&
++	    MAC_ADDR_EQUAL(e->wdev->bssid, hdr->Addr3) &&
++	    (MAC_ADDR_EQUAL(e->wdev->if_addr, hdr->Addr1) ||
++	     MAC_ADDR_EQUAL(e->wdev->bssid, hdr->Addr1))) {
++		t->entry = e;
++		t->prior = atomic64_read(&e->be14_assoc_stamp);
++
++	}
++	NdisReleaseSpinLock(ad->MacTabLock);
++}
++
++static void be14_start_verified(struct be14_attempt *t)
++{
++	u64 pending;
++	if (!t->entry || !t->prior)
++		return;
++	pending = be14_next_stamp();
++	if (pending && (u64)atomic64_cmpxchg(&t->entry->be14_assoc_stamp,
++	    t->prior, pending) == t->prior)
++		t->pending = pending;
++	else
++		be14_new_binding(t->entry); /* overlapping decisions: neither proves continuity */
++}
++
++static void be14_accept(PRTMP_ADAPTER ad, MAC_TABLE_ENTRY *e,
++	struct wifi_dev *wdev, const struct be14_attempt *t, bool air,
++	bool has_mle, u64 parent)
++{
++	struct mld_entry_t *m;
++	int i;
++	u64 role = 0;
++	if (!e || e != t->entry || !t->pending)
++		return;
++	NdisAcquireSpinLock(ad->MacTabLock);
++	if ((u64)atomic64_read(&e->be14_assoc_stamp) != t->pending ||
++	    !IS_ENTRY_CLIENT(e) || e->Sst != SST_ASSOC || !wdev ||
++	    e->pAd != ad || e->wdev != wdev ||
++	    !MAC_ADDR_EQUAL(e->Addr, t->link) ||
++	    !MAC_ADDR_EQUAL(wdev->bssid, t->bssid))
++		goto out;
++	mt_rcu_read_lock();
++	m = rcu_dereference(e->mld_entry);
++	if (air && !has_mle && !IS_ENTRY_MLO(e) && !m)
++		role = 1;
++	else if ((has_mle || !air) && (air || parent) &&
++		 IS_ENTRY_MLO(e) && m && m->valid &&
++		 m->mld_sta_idx < BMGR_MAX_MLD_STA_CNT &&
++		 !MAC_ADDR_EQUAL(t->expected_owner, ZERO_MAC_ADDR) &&
++		 MAC_ADDR_EQUAL(t->expected_owner, m->addr)) {
++		for (i = 0; i < MLD_LINK_MAX; i++)
++			if (m->link_entry[i] == e) {
++				e->be14_group_token = air ? t->pending : parent;
++				COPY_MAC_ADDR(e->be14_assoc_owner, m->addr);
++				role = 2;
++				break;
++			}
++	}
++	if (role && (u64)atomic64_cmpxchg(&e->be14_assoc_stamp,
++	    t->pending, t->pending | role) == t->pending && role == 2 && air)
++		be14_group_publish(m->mld_sta_idx, t->pending);
++	mt_rcu_read_unlock();
++out:
++	NdisReleaseSpinLock(ad->MacTabLock);
++}
++#endif
++
++static BOOLEAN be14_assoc_sanity(
++	RTMP_ADAPTER *pAd, BOOLEAN isReassoc, VOID *Msg, INT MsgLen,
++	IE_LISTS *ie_lists, struct be14_attempt *ticket)
+ {
+ 	CHAR *Ptr;
+ 	PFRAME_802_11	Fr = (PFRAME_802_11)Msg;
+@@ -988,6 +1073,12 @@
+ 	INT remain_ie_len = 0;
+ 
+ 	pEntry = MacTableLookup(pAd, &Fr->Hdr.Addr2[0]);
++#ifdef DOT11_EHT_BE
++	/* Public entry is used by an independently scheduled hostapd state
++	 * machine. Without a request ticket never borrow a WEXT verdict. */
++	if (!ticket && pEntry)
++		be14_new_binding(pEntry);
++#endif
+ 
+ #ifdef DOT11R_FT_SUPPORT
+ 	pFtCfg = &(pAd->ApCfg.MBSSID[apidx].wdev.FtCfg);
+@@ -995,6 +1086,14 @@
+ 	if (pFtCfg && pFtCfg->FtCapFlag.FtOverDs && !pEntry) {
+ 		pEntry = MacTableLookup(pAd, &pFtCfg->sta_mld_addr[0]);
+ 		if (pEntry) {
++#ifdef DOT11_EHT_BE
++			/* FT rewrites the lookup key in place: do not retain prior proof. */
++			u64 fresh = be14_new_binding(pEntry);
++			if (ticket && fresh && !ticket->entry) {
++				ticket->entry = pEntry;
++				ticket->prior = fresh;
++			}
++#endif
+ 			COPY_MAC_ADDR(pEntry->Addr, &Fr->Hdr.Addr2[0]);
+ 			pFtCfg->update_sta_mac = TRUE;
+ 			pEntry->Sst = SST_ASSOC;
+@@ -1644,6 +1743,18 @@
+ 
+ }
+ 
++BOOLEAN PeerAssocReqCmmSanity(RTMP_ADAPTER *pAd, BOOLEAN isReassoc,
++	VOID *msg, INT len, IE_LISTS *ies)
++{
++	return be14_assoc_sanity(pAd, isReassoc, msg, len, ies, NULL);
++}
++#ifdef DOT11_EHT_BE
++static VOID be14_non_setup_req(struct _MLME_QUEUE_ELEM *elem,
++	struct _MAC_TABLE_ENTRY *entry, UINT8 sst, USHORT status,
++	struct buffer_wrapper *rsp, struct common_ies *ies,
++	BOOLEAN reassoc, u64 ticket);
++#endif
++
+ static BOOLEAN rate_is_11b_only(struct legacy_rate *rate)
+ {
+ 	BOOLEAN only_11b = TRUE;
+@@ -1702,6 +1813,7 @@
+ 	}
+ }
+ #endif
++
+ static VOID ap_cmm_peer_assoc_req_action(
+ 	IN PRTMP_ADAPTER pAd,
+ 	IN MLME_QUEUE_ELEM *Elem,
+@@ -1776,6 +1888,8 @@
+ #endif /* WARP_512_SUPPORT */
+ 	BOOLEAN is_mlo_setup_link = (Elem && Elem->Others) ? FALSE : TRUE;
+ #ifdef DOT11_EHT_BE
++	struct be14_attempt be14_attempt = {0};
++	bool be14_conn_ok = false;
+ 	SST setup_link_Sst;
+ 	ULONG offset_ml_ie = 0;
+ 	UINT8 *ml_ie_buf = NULL;
+@@ -1851,13 +1965,20 @@
+ 	}
+ 
+ 	NdisZeroMemory(ie_list, sizeof(IE_LISTS));
++#ifdef DOT11_EHT_BE
++	be14_observe_start(pAd, Elem, &be14_attempt);
++	if (!be14_assoc_sanity(pAd, isReassoc, Elem->Msg, Elem->MsgLen, ie_list, &be14_attempt))
++		goto LabelOK;
++#else
+ 	if (!PeerAssocReqCmmSanity(pAd, isReassoc, Elem->Msg, Elem->MsgLen, ie_list))
+ 		goto LabelOK;
++#endif
+ 
+ #ifdef DOT11_EHT_BE
+ 	if (!PeerAssocReqMloCapSanity(pAd, isReassoc, Elem->Msg,
+ 			Elem->MsgLen, ie_list, is_mlo_setup_link))
+ 		goto LabelOK;
++	be14_start_verified(&be14_attempt);
+ #endif /* DOT11_EHT_BE */
+ 
+ 	if (isReassoc) {
+@@ -1922,7 +2043,9 @@
+ 
+ 			mld_sta_idx = eht_build_multi_link_conn_req(wdev, SUBTYPE_ASSOC_REQ,
+ 				ie_list->cmm_ies.ml_ie, &ie_list->cmm_ies.ml_frag_info,
+-				ie_list->cmm_ies.t2l_ie, ie_list->Addr2, NULL, 0);
++				ie_list->cmm_ies.t2l_ie, ie_list->Addr2, be14_attempt.expected_owner, 0);
++			if (is_mlo_setup_link && mld_sta_idx != MLD_STA_NONE)
++				be14_group_claim(mld_sta_idx, be14_attempt.pending);
+ 
+ 			if (mld_sta_idx == MLD_STA_NONE) {
+ 				MTWF_DBG(pAd, DBG_CAT_MLME, CATMLME_ASSOC, DBG_LVL_ERROR,
+@@ -3338,6 +3461,7 @@
+ 	/* EHT MLO non-setup link association */
+ 	if (Elem->Others) {
+ 		assoc_info = (struct eht_assoc_req_priv *)Elem->Others;
++		COPY_MAC_ADDR(be14_attempt.expected_owner, assoc_info->be14_parent_owner);
+ 		assoc_info->buf = pOutBuffer;
+ 		assoc_info->buf_len = FrameLen;
+ 		assoc_info->non_setup_link_status = StatusCode;
+@@ -3395,8 +3519,9 @@
+ 					setup_link_rsp.buf = pOutBuffer;
+ 					setup_link_rsp.buf_len = FrameLen;
+ 
+-					eht_ap_mlo_peer_non_setup_links_assoc_req(Elem, pEntry,
+-						setup_link_Sst, StatusCode, &setup_link_rsp, &ie_list->cmm_ies, isReassoc);
++					be14_non_setup_req(Elem, pEntry,
++						setup_link_Sst, StatusCode, &setup_link_rsp, &ie_list->cmm_ies,
++						isReassoc, be14_attempt.pending);
+ 
+ 					os_alloc_mem(pAd, (UCHAR **)&ml_ie_buf, MAX_LEN_OF_MLIE);
+ 					if (!ml_ie_buf) {
+@@ -3502,6 +3627,9 @@
+ 				"connect action fail!!\n");
+ 			goto assoc_check;
+ 		}
++#ifdef DOT11_EHT_BE
++		be14_conn_ok = true;
++#endif
+ 
+ #ifdef DOT11R_FT_SUPPORT
+ 		if ((pFtCfg != NULL) && (pFtCfg->FtCapFlag.Dot11rFtEnable)) {
+@@ -4025,6 +4153,15 @@
+ #endif
+ 
+ 
++#ifdef DOT11_EHT_BE
++	/* Fallthrough only. Every late error goto, including security/FT errors,
++	 * bypasses publication. A superseded association cannot commit. */
++	if (be14_conn_ok && StatusCode == MLME_SUCCESS)
++		be14_accept(pAd, pEntry, wdev, &be14_attempt, is_mlo_setup_link,
++			HAS_EHT_MLD_EXIST(ie_list->cmm_ies.ie_exists),
++			assoc_info ? assoc_info->be14_parent_ticket : 0);
++#endif
++
+ LabelOK:
+ #ifdef RT_CFG80211_SUPPORT
+ 
+@@ -4931,14 +5068,21 @@
+ 		3. (postprocess) convert non-setup link assoc rsp to STA Profile
+ 		4. delivery STA Profile to BSS manager and will be added into ML IE
+ */
+-VOID eht_ap_mlo_peer_non_setup_links_assoc_req(
++VOID eht_ap_mlo_peer_non_setup_links_assoc_req(struct _MLME_QUEUE_ELEM *elem,
++	struct _MAC_TABLE_ENTRY *entry, UINT8 sst, USHORT status,
++	struct buffer_wrapper *rsp, struct common_ies *ies, BOOLEAN reassoc)
++{
++	be14_non_setup_req(elem, entry, sst, status, rsp, ies, reassoc, 0);
++}
++
++static VOID be14_non_setup_req(
+ 	IN struct _MLME_QUEUE_ELEM *Elem,			/* setup link req */
+ 	IN struct _MAC_TABLE_ENTRY *pEntry,			/* setup link pEntry */
+ 	IN UINT8 setup_link_Sst,					/* setup link Sst */
+ 	IN USHORT setup_link_status_code,			/* setup link Status Code */
+ 	IN struct buffer_wrapper *setup_link_rsp,	/* setup link rsp */
+ 	IN struct common_ies *cmm_ies,				/* non-setup link STA Profile */
+-	IN BOOLEAN isReassoc)
++	IN BOOLEAN isReassoc, u64 be14_parent_ticket)
+ {
+ 	NDIS_STATUS status;
+ 	UINT8 i, non_setup_link_id, setup_link_id;
+@@ -5055,6 +5199,8 @@
+ 			assoc_info.buf_len = 0;
+ 			assoc_info.non_setup_link_status = MLME_UNSPECIFY_FAIL;
+ 			assoc_info.setup_link_success = (setup_link_status_code == MLME_SUCCESS) ? TRUE : FALSE;
++			COPY_MAC_ADDR(assoc_info.be14_parent_owner, ml_info->mld_addr);
++			assoc_info.be14_parent_ticket = be14_parent_ticket;
+ 			temp_elem->Others = &assoc_info;
+ 
+ 			/* non-setup link build association */
+--- a/mt_wifi/common/fsm/ap_mgmt_auth.c
++++ b/mt_wifi/common/fsm/ap_mgmt_auth.c
+@@ -1483,7 +1483,16 @@
+ #endif/* MBO_SUPPORT*/
+ 
+ 				pEntry->AuthState = AS_AUTHENTICATING;
++#ifdef DOT11_EHT_BE
++				/* Serialize revocation of both PENDING and accepted decisions
++				 * with be14_accept: this state transition is unconditional. */
++				NdisAcquireSpinLock(pAd->MacTabLock);
++				be14_new_binding(pEntry);
++#endif
+ 				pEntry->Sst = SST_NOT_AUTH; /* what if it already in SST_ASSOC ??????? */
++#ifdef DOT11_EHT_BE
++				NdisReleaseSpinLock(pAd->MacTabLock);
++#endif
+ 				/* log this STA in AuthRspAux machine, only one STA is stored. If two STAs using */
+ 				/* SHARED_KEY authentication mingled together, then the late comer will win. */
+ 				COPY_MAC_ADDR(&pAd->ApMlmeAux.Addr, pAuth_info->addr2);
+--- a/mt_wifi/common/mgmt/mgmt_entrytb.c
++++ b/mt_wifi/common/mgmt/mgmt_entrytb.c
+@@ -878,11 +878,71 @@
+ #endif /* CONFIG_STA_SUPPORT */
+ 
+ 
++#ifdef DOT11_EHT_BE
++static atomic64_t be14_generation = ATOMIC64_INIT(0);
++static atomic64_t be14_groups[BMGR_MAX_MLD_STA_CNT];
++bool be14_group_alive(unsigned int idx, u64 token)
++{
++	return idx < ARRAY_SIZE(be14_groups) && token &&
++		(u64)atomic64_read(&be14_groups[idx]) == (token | 1);
++}
++
++void be14_group_publish(unsigned int idx, u64 token)
++{
++	if (idx < ARRAY_SIZE(be14_groups) && token)
++		atomic64_cmpxchg(&be14_groups[idx], token, token | 1);
++}
++
++void be14_group_claim(unsigned int idx, u64 token)
++{
++	u64 old;
++	if (idx >= ARRAY_SIZE(be14_groups) || !token)
++		return;
++	do {
++		old = atomic64_read(&be14_groups[idx]);
++		if (token <= old)
++			return;
++	} while ((u64)atomic64_cmpxchg(&be14_groups[idx], old, token) != old);
++}
++
++u64 be14_next_stamp(void)
++{
++	u64 prev;
++	/* Never recycle an association generation within one driver instance.
++	 * The BML2 wire header carries an independent per-load cookie. */
++	do {
++		prev = atomic64_read(&be14_generation);
++		if (prev >= ((1ULL << 62) - 1))
++			return 0;
++	} while ((u64)atomic64_cmpxchg(&be14_generation, prev, prev + 1) != prev);
++	return (prev + 1) << 2;
++}
++
++/* MLD record writers hold the MLD writer lock, never acquire MacTabLock here.
++ * Retire any outstanding commit token as well. A deletion tombstone stays dead. */
++u64 be14_new_binding(MAC_TABLE_ENTRY *e)
++{
++	u64 prior, next;
++
++	do {
++		prior = atomic64_read(&e->be14_assoc_stamp);
++		if (!prior)
++			return 0;
++		next = be14_next_stamp();
++	} while ((u64)atomic64_cmpxchg(&e->be14_assoc_stamp, prior, next) != prior);
++	return next;
++}
++#endif
++
+ INT MacTableResetEntry(RTMP_ADAPTER *pAd, MAC_TABLE_ENTRY *pEntry, BOOLEAN clean)
+ {
+ 	BOOLEAN Cancelled;
+ 	struct _SECURITY_CONFIG *pSecConfig = &pEntry->SecConfig;
+ 	UINT8 i;
++#ifdef DOT11_EHT_BE
++	/* Held under MacTabLock during AP allocation: kill all former tokens. */
++	atomic64_set(&pEntry->be14_assoc_stamp, be14_next_stamp());
++#endif
+ 	MTWF_DBG(pAd, DBG_CAT_MLME, CATMLME_WTBL, DBG_LVL_DEBUG,
+ 		"(caller:%pS)======\n", OS_TRACE);
+ #ifndef RT_CFG80211_SUPPORT
+@@ -1595,6 +1655,10 @@
+ 		return FALSE;
+ 	}
+ 
++#ifdef DOT11_EHT_BE
++	/* Before MLD teardown can make the station look like a legacy peer. */
++	atomic64_set(&pEntry->be14_assoc_stamp, 0);
++#endif
+ #ifdef CONFIG_AP_SUPPORT
+ #ifdef DOT11_EHT_BE
+ 	if (!IS_ENTRY_NONE(pEntry)) {
+@@ -1693,6 +1757,10 @@
+ 		return FALSE;
+ #endif /* PRE_CFG_SUPPORT */
+ 
++#ifdef DOT11_EHT_BE
++	/* bss_mngr also calls this entry point directly. */
++	atomic64_set(&pEntry->be14_assoc_stamp, 0);
++#endif
+ 	/*disconnect first*/
+ 	mac_entry_disconn_act(pAd, pEntry);
+ 
+@@ -3858,8 +3926,19 @@
+ 
+ 	for (i = 0; i < MLD_LINK_MAX; i++) {
+ 		pEntry = (struct _MAC_TABLE_ENTRY *)mld_entry->link_entry[i];
+-		if (pEntry)
++		if (pEntry) {
++			u64 stamp = atomic64_read(&pEntry->be14_assoc_stamp);
++			/* Both pointers belong to this writer's RCU publication domain.
++			 * Ordinary gaining MLO, or true peer rebind, invalidates proof;
++			 * same-owner copy-on-write for another link does not. */
++			if ((stamp & 3) == 1 ||
++			    (rcu_access_pointer(pEntry->mld_entry) &&
++			     !MAC_ADDR_EQUAL(pEntry->be14_published_owner, ZERO_MAC_ADDR) &&
++			     !MAC_ADDR_EQUAL(pEntry->be14_published_owner, mld_entry->addr)))
++				be14_new_binding(pEntry);
++			COPY_MAC_ADDR(pEntry->be14_published_owner, mld_entry->addr);
+ 			rcu_assign_pointer(pEntry->mld_entry, mld_entry);
++		}
+ 	}
+ }
+ 
+@@ -3867,6 +3946,8 @@
+ {
+ 	if (!pEntry)
+ 		return;
++	be14_new_binding(pEntry);
++	NdisZeroMemory(pEntry->be14_published_owner, MAC_ADDR_LEN);
+ 	rcu_assign_pointer(pEntry->mld_entry, NULL);
+ }
+ 
+--- a/mt_wifi/include/common/mgmt/mgmt_entrytb.h
++++ b/mt_wifi/include/common/mgmt/mgmt_entrytb.h
+@@ -234,6 +234,13 @@
+ 
+ typedef struct _MAC_TABLE_ENTRY {
+ 	STA_TR_ENTRY tr_entry; /* Keep in first */
++#ifdef DOT11_EHT_BE
++	/* Telemetry only. Exclude these from the EntryType-onwards reset memset. */
++	atomic64_t be14_assoc_stamp;
++	u64 be14_group_token; /* MacTabLock; globally unique, never a WCID */
++	UCHAR be14_published_owner[MAC_ADDR_LEN]; /* MLD writer lock only */
++	UCHAR be14_assoc_owner[MAC_ADDR_LEN]; /* MacTabLock */
++#endif
+ 	UINT32 EntryType;
+ 	UINT32 EntryState;
+ 	UINT32 EntryDelState;
+--- a/mt_wifi/include/eht.h
++++ b/mt_wifi/include/eht.h
+@@ -223,7 +223,16 @@
+ };
+ 
+ /* For AP handle multi-link discovery & setup */
++struct _MAC_TABLE_ENTRY;
++u64 be14_next_stamp(void);
++bool be14_group_alive(unsigned int idx, u64 token);
++void be14_group_claim(unsigned int idx, u64 token);
++void be14_group_publish(unsigned int idx, u64 token);
++u64 be14_new_binding(struct _MAC_TABLE_ENTRY *e);
++
+ struct eht_assoc_req_priv {
++	UCHAR be14_parent_owner[MAC_ADDR_LEN];
++	u64 be14_parent_ticket; /* synchronous internal association context only */
+ 	BOOLEAN setup_link_success;		/* in */
+ 	ULONG buf_len;					/* out */
+ 	uint8_t *buf;					/* out */
+--- a/mt_wifi/ap/ap_cfg.c
++++ b/mt_wifi/ap/ap_cfg.c
+@@ -25,6 +25,9 @@
+ */
+ 
+ #include "rt_config.h"
++#ifdef DOT11_EHT_BE
++#include <linux/random.h>
++#endif
+ #include "mac_mt/fmac/mt_fmac.h"
+ 
+ #ifdef RLM_CAL_CACHE_SUPPORT
+@@ -24801,6 +24804,146 @@
+ 	os_free_mem(buf);
+ 	return ret;
+ }
++/* BML2 snapshots current evidence for every associated entry on this BSS.
++ * Header "BML2", LE64 module cookie, then (BSSID[6], link[6], owner[6], role[1], LE64 generation, LE64 group ticket).
++ * Never implicitly classify a row as ordinary when MLD lookup fails.
++ * The station's accepted-association ticket is independent of WCID reuse.
++ */
++#define BE14_ASSOC_FLAG 0x4d32
++#define BE14_ASSOC_ROW (3 * MAC_ADDR_LEN + 1 + 8 + 8)
++
++/* Module reload can reset admission counters while userspace survives. No
++ * per-station data are cached; the random cookie only discriminates loads.
++ * Obtain entropy lazily in sleepable process context, never under radio locks.
++ */
++static atomic64_t be14_load_cookie = ATOMIC64_INIT(0);
++static u64 be14_cookie(void)
++{
++	u64 v = (u64)atomic64_read(&be14_load_cookie);
++	u64 old;
++
++	if (v)
++		return v;
++	if (!rng_is_initialized())
++		return 0;
++	get_random_bytes(&v, sizeof(v));
++	if (!v)
++		return 0;
++	old = (u64)atomic64_cmpxchg(&be14_load_cookie, 0, v);
++	return old ? old : v;
++}
++
++static INT be14_assoc_snapshot(PRTMP_ADAPTER ad, RTMP_IOCTL_INPUT_STRUCT *wrq,
++	struct wifi_dev *ap)
++{
++	const UINT cap = 12 + BE14_MLD_MAX * BE14_ASSOC_ROW;
++	UINT used = 12;
++	u64 cookie;
++	INT i, ret = NDIS_STATUS_SUCCESS;
++	UCHAR *buf = NULL;
++
++	if (!ad || !ap || ap->wdev_type != WDEV_TYPE_AP || !ad->MacTab ||
++	    !ad->MacTab->Content || !ad->MacTabLock || !ad->physical_dev)
++		return RTMP_IO_EINVAL;
++	if (!wrq || !wrq->u.data.pointer)
++		return RTMP_IO_EFAULT;
++	if (wrq->u.data.length < cap)
++		return RTMP_IO_E2BIG;
++	cookie = be14_cookie();
++	if (!cookie)
++		return RTMP_IO_EAGAIN;
++	os_alloc_mem(NULL, &buf, cap);
++	if (!buf)
++		return RTMP_IO_ENOMEM;
++	memcpy(buf, "BML2", 4);
++	for (i = 0; i < 8; i++)
++		buf[4 + i] = (UCHAR)(cookie >> (8 * i));
++	NdisAcquireSpinLock(ad->MacTabLock);
++	mt_rcu_read_lock();
++	for (i = 1; VALID_UCAST_ENTRY_WCID(ad, i); i++) {
++		PMAC_TABLE_ENTRY e = entry_get(ad, i);
++		struct mld_entry_t *m;
++		u64 stamp, gen, ticket = 0;
++		UINT role, j;
++		UCHAR *row;
++
++		if (e->wdev != ap || !IS_ENTRY_CLIENT(e) || e->Sst != SST_ASSOC)
++			continue;
++		if (used + BE14_ASSOC_ROW > cap) {
++			ret = RTMP_IO_E2BIG;
++			break;
++		}
++		row = buf + used;
++		used += BE14_ASSOC_ROW;
++		memset(row, 0, BE14_ASSOC_ROW);
++		COPY_MAC_ADDR(row, ap->bssid);
++		COPY_MAC_ADDR(row + 6, e->Addr);
++		stamp = (u64)atomic64_read_acquire(&e->be14_assoc_stamp);
++		gen = stamp >> 2;
++		role = stamp & 3;
++		if (!gen || (role != 1 && role != 2))
++			continue;
++		m = rcu_dereference(e->mld_entry);
++		if (role == 1) {
++			if (m || READ_ONCE(e->mlo.mlo_en))
++				continue;
++			COPY_MAC_ADDR(row + 12, row + 6);
++		} else {
++			/* The wire format has no per-client VID. Do not join clients
++			 * across a VLAN context the caller cannot prove from the bridge. */
++#ifdef VLAN_SUPPORT
++			if (READ_ONCE(ad->CommonCfg.bEnableVlan) || READ_ONCE(ap->bVLAN_Tag))
++				continue;
++#endif
++#ifdef DYNAMIC_VLAN_SUPPORT
++			if (READ_ONCE(e->vlan_id))
++				continue;
++#endif
++			ticket = READ_ONCE(e->be14_group_token);
++			if (!m || !READ_ONCE(m->valid) || !READ_ONCE(e->mlo.mlo_en) ||
++			    !be14_group_alive(m->mld_sta_idx, ticket))
++				continue;
++			for (j = 0; j < MLD_LINK_MAX; j++)
++				if (m->link_entry[j] == e)
++					break;
++			if (j == MLD_LINK_MAX ||
++			    memcmp(e->be14_assoc_owner, m->addr, MAC_ADDR_LEN))
++				continue;
++			COPY_MAC_ADDR(row + 12, m->addr);
++		}
++		/* A transition can invalidate the ticket independently of MacTabLock.
++		 * Recheck after reading the immutable RCU record. Userspace brackets
++		 * station counters with two such snapshots at the same generation.
++		 */
++		smp_rmb();
++		if ((u64)atomic64_read(&e->be14_assoc_stamp) != stamp ||
++		    rcu_dereference(e->mld_entry) != m ||
++		    memcmp(row, ap->bssid, MAC_ADDR_LEN) ||
++		    memcmp(row + 6, e->Addr, MAC_ADDR_LEN) ||
++		    (role == 2 && READ_ONCE(e->be14_group_token) != ticket) ||
++		    (role == 2 && !be14_group_alive(m->mld_sta_idx, ticket))) {
++			memset(row + 12, 0, 6);
++			continue;
++		}
++		row[18] = role;
++		for (j = 0; j < 8; j++) {
++			row[19 + j] = (UCHAR)(gen >> (8 * j));
++			if (role == 2)
++				row[27 + j] = (UCHAR)(ticket >> (8 * j));
++		}
++	}
++	mt_rcu_read_unlock();
++	NdisReleaseSpinLock(ad->MacTabLock);
++	if (ret == NDIS_STATUS_SUCCESS) {
++		if (copy_to_user(wrq->u.data.pointer, buf, used))
++			ret = RTMP_IO_EFAULT;
++		else
++			wrq->u.data.length = used;
++	}
++	os_free_mem(buf);
++	return ret;
++}
++
+ #endif
+ 
+ /*
+@@ -24931,6 +25074,10 @@
+ #endif /* DBG */
+         case CMD_RTPRIV_IOCTL_GET_MAC_TABLE_STRUCT:
+ #ifdef DOT11_EHT_BE
++                if (wrq && wrq->u.data.flags == BE14_ASSOC_FLAG) {
++                        Status = be14_assoc_snapshot(pAd, wrq, pData);
++                        break;
++                }
+                 if (wrq && wrq->u.data.flags == BE14_MLD_MAP_FLAG) {
+                         Status = be14_mld_link_map(pAd, wrq, pData);
+                         break;
+--- a/mt_wifi/os/linux/rt_main_dev.c
++++ b/mt_wifi/os/linux/rt_main_dev.c
+@@ -46,6 +46,15 @@
+ static const unsigned int bss_policy = 1;
+ module_param(bss_policy, uint, 0444);
+ MODULE_PARM_DESC(bss_policy, "Per-BSS SAE and profile MLD access control version");
++#ifdef DOT11_EHT_BE
++/* Runtime capability, not a writable knob or an image/package version. */
++static unsigned int be14_identity_abi = 2;
++static const struct kernel_param_ops be14_identity_abi_ops = {
++	.get = param_get_uint,
++};
++module_param_cb(be14_identity_abi, &be14_identity_abi_ops, &be14_identity_abi, 0444);
++MODULE_PARM_DESC(be14_identity_abi, "Read-only associated-peer evidence format");
++#endif
+ #endif
+ MODULE_PARM_DESC(mac, "rt_wifi: wireless mac addr");
+ MODULE_PARM_DESC(mode, "rt_wifi: wireless operation mode");

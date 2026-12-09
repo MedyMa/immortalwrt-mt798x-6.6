@@ -233,7 +233,7 @@ _LUCI_RETRY_CACHE = "/var/run/luci-unifi-retries.json"
 _CACHE_LIMIT = 256 * 1024
 
 
-def _fill_cached_retries(pending, oid_at, cache_path=None):
+def _fill_cached_retries(pending, oid_at, cache_path=None, min_time=0):
     """Reuse optional LuCI samples without starting iwpriv, reading kmsg or waiting on writers."""
     try:
         fd = os.open(cache_path or _LUCI_RETRY_CACHE, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
@@ -259,7 +259,7 @@ def _fill_cached_retries(pending, oid_at, cache_path=None):
         when, mac = row["time"], sta["mac"]
         uptime = sta.get("uptime")
         if (not now - 60 < when <= now or type(uptime) is not int or uptime <= now - when or
-                when < oid_at.get((ifname, mac), 0)):
+                when < max(min_time, oid_at.get((ifname, mac), 0))):
             continue
         members, values = row.get("members"), row.get("stations")
         if not isinstance(members, dict) or members.get(mac) != ifname or not isinstance(values, dict):
@@ -337,4 +337,4 @@ def add_radio_measurements(report, snapshot, surveys):
         cutoff = time.monotonic() - 60
         surveys.retry_oid_at = {key: value for key, value in surveys.retry_oid_at.items() if value > cutoff}
         if pending:
-            _fill_cached_retries(pending, surveys.retry_oid_at)
+            _fill_cached_retries(pending, surveys.retry_oid_at, min_time=snapshot.get("_be14_retry_after", 0))

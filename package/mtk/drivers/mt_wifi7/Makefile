@@ -7,12 +7,16 @@ include $(TOPDIR)/rules.mk
 include $(INCLUDE_DIR)/kernel.mk
 
 PKG_NAME:=mt_wifi7
-PKG_RELEASE:=19
+PKG_RELEASE:=20
 P4REV:=
 PKG_VERSION:=TEST
 PKG_SOURCE_URL:=
 PKG_BUILD_DIR:=$(KERNEL_BUILD_DIR)/$(PKG_NAME)
 PKG_FILE_DEPENDS:=$(CURDIR)/src/ $(CURDIR)/patches/
+
+BE14_IDENTITY:=$(if $(filter y,$(CONFIG_MTK_WIFI7_CFG80211_SUPPORT)),,$(and $(filter y,$(CONFIG_MTK_WIFI7_OSAL_SUPPORT)),$(filter y,$(CONFIG_MTK_WIFI7_DOT11_EHT_BE))))
+PKG_PREPARED_DEPENDS+=CONFIG_MTK_WIFI7_CFG80211_SUPPORT CONFIG_MTK_WIFI7_OSAL_SUPPORT CONFIG_MTK_WIFI7_DOT11_EHT_BE
+PKG_FILE_DEPENDS+=$(CURDIR)/patches-wext-be14/
 
 PKG_KCONFIG:= \
 	AP_SUPPORT \
@@ -301,6 +305,17 @@ PKG_BUILD_PARALLEL:=1
 include $(INCLUDE_DIR)/package.mk
 
 
+ifeq ($(BE14_IDENTITY),y)
+  define Build/PatchBe14Identity
+	$(call PatchDir,$(PKG_BUILD_DIR),$(CURDIR)/patches-wext-be14,wext-be14/)
+  endef
+endif
+
+define Build/Prepare
+	$(call Build/Prepare/Default)
+	$(call Build/PatchBe14Identity)
+endef
+
 TAR_CMD=$(HOST_TAR) -C $(1)/ $(TAR_OPTIONS)
 
 BACKPORT_VERSION:=$(sort $(patsubst backports-%,%,$(notdir \
@@ -308,6 +323,9 @@ BACKPORT_VERSION:=$(sort $(patsubst backports-%,%,$(notdir \
 		$(KERNEL_BUILD_DIR)/mac80211-regular/backports-*))))
 
 define KernelPackage/mt_wifi7
+ifeq ($(BE14_IDENTITY),y)
+  PROVIDES:=be14-wext-identity-abi2
+endif
   CATEGORY:=MTK Properties
   TITLE:=MTK wifi7 AP driver
   DEPENDS:=blkid +MTK_WIFI7_CFG80211_SUPPORT:kmod-cfg80211 \

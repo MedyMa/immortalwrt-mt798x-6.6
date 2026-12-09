@@ -20,7 +20,7 @@ from inform import FACTORY_KEY, HEADER, LIMIT, packet, unpack
 from radio_stats import RadioSurveys
 from system_stats import SystemStats
 from telemetry import wireless_report
-from mlo_identity import normalize as normalize_mlo
+from mlo_identity import InformIdentity
 from wired import NET, controller_bridge, management_addresses, read, unicast, uplink_report
 from wired_host import host_mac, status as wired_host_status
 import wlan_policy as policy
@@ -39,6 +39,7 @@ BOOT_ID = Path("/proc/sys/kernel/random/boot_id")
 
 SYSTEM_STATS = SystemStats()
 RADIO_SURVEYS = RadioSurveys()
+INFORM_IDENTITY = InformIdentity()
 
 
 def firmware_version(value):
@@ -70,8 +71,15 @@ def local(op, **data):
                 data.update(applied_binding=state["applied_binding"], applied_url=state["url"])
         except (FileNotFoundError, ValueError, KeyError):
             pass
+    measure = op == "snapshot" and data.get("stations") is not False
+    before = INFORM_IDENTITY.before() if measure else None
+    start = time.monotonic() if measure else None
     with tempfile.TemporaryDirectory(prefix="be14-uci-") as private:
         snap = json.loads(run([BRIDGE, private], input=json.dumps(dict(op=op, **data)).encode()))
+    if measure:
+        INFORM_IDENTITY.remember(snap.get("aps", ()))
+        snap["_be14_before"] = before  # private metadata, not a wire field
+        snap["_be14_retry_after"] = start
     if snap.get("upstream_bridge") and snap.get("wired_host_enabled") and snap.get("provision_mac"):
         lease = wired_host_status()
         if (lease.get("state") == "leased" and lease.get("parent") == snap["provision_device"]
@@ -315,7 +323,10 @@ def report(snapshot, state):
     if adopted:
         msg.update(SYSTEM_STATS.report(msg["uptime"]))
         msg.update(management_addresses(snapshot))
-        msg.update(normalize_mlo(wireless_report(snapshot, state.get("report_wlans", {}), RADIO_SURVEYS)))
+        static_networks = {(a["name"], a["bssid"]): a["identity_network"] for a in snapshot.get("aps", ())
+                           if a.get("identity_network")}
+        msg.update(INFORM_IDENTITY.finish(wireless_report(snapshot, state.get("report_wlans", {}), RADIO_SURVEYS),
+                                          snapshot.get("_be14_before", {}), static_networks))
         msg.update(uplink_report(snapshot))
         # An adopted U7 record may have acknowledged a WLAN configuration
         # that omitted 6 GHz. Request a fresh one with the E7 capabilities.
