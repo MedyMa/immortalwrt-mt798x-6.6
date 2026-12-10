@@ -299,9 +299,52 @@ local function fixed_network(cfg, applied)
     if a and a == b then return a end
 end
 
+-- netifd status is observation, not configuration. A failed query, a
+-- missing radio, or an incomplete interface inventory is not a down radio
+-- or an empty association list.
+local function radio_inventory(status, name, prefix)
+    local raw = type(status) == "table" and status[name]
+    if type(raw) ~= "table" or type(raw.up) ~= "boolean" then return {}, {}, true end
+    local radio = {up=raw.up, config=type(raw.config) == "table" and raw.config or nil,
+        pending=raw.pending, setup_failed=raw.setup_failed, retry_setup_failed=raw.retry_setup_failed}
+    local uncertain = (raw.pending ~= nil and raw.pending ~= false) or (raw.setup_failed ~= nil and raw.setup_failed ~= false)
+        or (raw.retry_setup_failed ~= nil and raw.retry_setup_failed ~= false)
+    if not radio.up then return radio, {}, uncertain end
+    local live, blocked, names, list = {}, {}, {}, raw.interfaces
+    if type(list) ~= "table" then return radio, live, true end
+    local entries, last = 0, 0
+    for idx, vif in pairs(list) do
+        entries = entries + 1
+        if type(idx) == "number" and idx > last then last = idx end
+        if type(idx) ~= "number" or idx < 1 or idx % 1 ~= 0 or type(vif) ~= "table"
+                or type(vif.ifname) ~= "string" or vif.ifname == "" then
+            uncertain = true
+        elseif vif.ifname:match("^" .. prefix .. "%d+$") then
+            local section = vif.section
+            if type(section) ~= "string" or section == "" then
+                uncertain = true
+            elseif blocked[section] or live[section] or names[vif.ifname] then
+                uncertain = true
+                blocked[section], live[section] = true, nil
+                local other = names[vif.ifname]
+                if other then blocked[other], live[other] = true, nil end
+                names[vif.ifname] = section
+            elseif vif.config ~= nil and type(vif.config) ~= "table" then
+                uncertain = true
+                blocked[section] = true
+            else
+                live[section], names[vif.ifname] = vif, section
+            end
+        end
+    end
+    return radio, live, uncertain or entries ~= last
+end
+
 local function snapshot()
     local profile = assert(l1.load_l1_profile(l1.L1_DAT_PATH))
     local status = call("network.wireless", "status")
+    local measuring = (req.op == "overview" or req.op == "snapshot") and req.stations ~= false
+    local vap_inventory_incomplete = false
     local radios, aps, bindings, candidates = {}, {}, {}, {}
     local slots, other_ssids, direct_radios = {}, {}, {}
     local mlo_members = {}
@@ -314,21 +357,35 @@ local function snapshot()
         local code = codes[band]
         if dev.INDEX == "MT7990" and code then
             assert(not radios[code], "ambiguous BE14 radio")
-            local radio = status[name] or {}
-            local row = { name = radio_names[code], radio = code, up = radio.up == true,
+            local radio, live, incomplete, up
+            if measuring then
+                radio, live, incomplete = radio_inventory(status, name, dev.ext_ifname)
+                up = radio.up
+            else
+                -- Leave the configuration/provisioning snapshot contract unchanged.
+                radio, live = status[name] or {}, {}
+                up = radio.up == true
+                for _, vif in ipairs(radio.interfaces or {}) do
+                    if radio.up and vif.ifname and vif.ifname:match("^" .. dev.ext_ifname .. "%d+$") then
+                        live[vif.section] = vif
+                    end
+                end
+            end
+            local row = { name = radio_names[code], radio = code, up = up,
+                incomplete_associations = incomplete or nil,
                 ifname = dev.main_ifname, applied_htmode = (radio.config or {}).htmode }
+            -- Older LuCI consumers index up directly. Keep explicit null only
+            -- in the local overview, never label an unreadable radio down.
+            if req.op == "overview" and row.up == nil then row.up = json.null end
+            if type(row.applied_htmode) ~= "string" then row.applied_htmode = nil end
             local eht = (row.applied_htmode or ""):match("^EHT") ~= nil
             radios[code] = row
             local main = radio.up and call("iwinfo", "info", {device=dev.main_ifname}) or {}
             row.channel, row.tx_power = main.channel, main.txpower
             row.frequency, row.country = main.frequency, main.country
             row.live_htmode = main.htmode
-            local live = {}
-            for _, v in ipairs(radio.interfaces or {}) do
-                if radio.up and v.ifname and v.ifname:match("^" .. dev.ext_ifname .. "%d+$") then
-                    live[v.section] = v
-                end
-            end
+            local unseen = {}
+            for section in pairs(live) do unseen[section] = true end
             local dat, mu_profile
             local function radio_profile()
                 if dat == nil then dat = fs.readfile(dev.profile_path) or false end
@@ -361,6 +418,8 @@ local function snapshot()
                     candidates[#candidates+1] = {section=section, band=code}
                 end
                 local vif = live[section]
+                unseen[section] = nil
+                if measuring and radio.up and not vif and not defs.disabled(c.disabled) then row.incomplete_associations = true end
                 local iface = vif and vif.ifname
                 local info = iface and call("iwinfo", "info", {device=iface}) or {}
                 local observed = iface and info.ssid and info.ssid ~= "" and info.ssid or nil
@@ -450,6 +509,8 @@ local function snapshot()
                     row.incomplete_associations = true
                 end
             end)
+            if measuring and next(unseen) then row.incomplete_associations = true end
+            if measuring and row.incomplete_associations then vap_inventory_incomplete = true end
             if automatic and owned[new] and not cursor:get("wireless", new) then
                 assert(not bindings[code], "multiple AP bindings on one band")
                 bindings[code] = {section=new, device=name, missing=true, eligible=options[new] ~= nil, mlo_capable=eht}
@@ -499,6 +560,7 @@ local function snapshot()
         binding.bridge_attached = dev ~= nil and binding.master == dev
     end
     return {radios=radios, aps=aps, bindings=bindings, mac=device_mac(mgmt_dev),
+        vap_inventory_incomplete=vap_inventory_incomplete or nil,
         management_device=mgmt_dev, ip=addr and addr.address, url=config.inform_url, wlan_id=config.wlan_id or "",
         firmware_version=config.firmware_version, candidates=candidates, sshd_port=tonumber(config.sshd_port or 22),
         automatic=automatic, slots=slots, direct_radios=req.direct and direct_radios or nil,

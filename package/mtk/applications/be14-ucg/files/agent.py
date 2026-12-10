@@ -327,6 +327,12 @@ def report(snapshot, state):
                            if a.get("identity_network")}
         msg.update(INFORM_IDENTITY.finish(wireless_report(snapshot, state.get("report_wlans", {}), RADIO_SURVEYS),
                                           snapshot.get("_be14_before", {}), static_networks))
+        if snapshot.get("vap_inventory_incomplete"):
+            # A partial (or empty-on-error) VAP list is not an inventory.
+            # Keep verified radio measurements; never describe omitted APs
+            # to the controller as deleted or disconnected.
+            for field in ("vap_table", "fingerprints", "num_sta"):
+                msg.pop(field, None)
         msg.update(uplink_report(snapshot))
         # An adopted U7 record may have acknowledged a WLAN configuration
         # that omitted 6 GHz. Request a fresh one with the E7 capabilities.
