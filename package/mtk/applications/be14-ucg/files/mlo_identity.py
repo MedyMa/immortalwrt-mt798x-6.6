@@ -258,10 +258,10 @@ def _census(ports, query=_live_roles, scopes=network_scope):
 
 
 def _native_neighbors(before):
-    # Only a fresh neighbor on the exact native bridge can supply an MLD IP.
-    # A VLAN trunk or a host hint indexed by a link MAC cannot identify it.
+    # Managed BSSes can carry both MLDs and ordinary stations. Host hints
+    # are unscoped; accept L3 evidence only from their actual native bridge.
     bridges = {scope[0] for network, (_, scope, _, records) in before.values()
-               if network and scope and scope[1] is None and any(r[0] == 2 for r in records.values())}
+               if network and scope and scope[1] is None and records}
     if not bridges:
         return {}
     try:
@@ -461,27 +461,27 @@ class InformIdentity:
                         or len({r[5] for r in group}) != 1
                         or len({vaps[r[0]]["radio"] for r in group}) != len(group)))):
                 bad.update(idx | observed)
-        # A controller indexes station records by MAC. Publish one current
-        # row on the driver's setup BSS, regardless of inventory order or RSSI.
-        # LuCI keeps the individual verified links for its grouped client row.
+        # Network groups affiliated station rows by mld_mac. Require the whole
+        # driver group, with the same unique setup link in both snapshots.
         primary = {}
         if self.controller:
             bad.update(uncertain)
             for owner, group in keys.items():
                 if group[0][4] != 2:
                     continue
-                chosen = []
+                setup = []
                 for i, _, link, *_ in group:
                     p = _port(vaps[i])
                     prior, current = before[p][1][3], after[p][3]
                     if (getattr(prior, "link_counts", {}).get(link) != len(group)
-                            or getattr(current, "link_counts", {}).get(link) != len(group)):
-                        chosen = []
+                            or getattr(current, "link_counts", {}).get(link) != len(group)
+                            or (link in prior.setup) != (link in current.setup)):
+                        setup = []
                         break
-                    if link in getattr(prior, "setup", ()) and link in getattr(current, "setup", ()):
-                        chosen.append(i)
-                if len(chosen) == 1:
-                    primary[owner] = chosen[0]
+                    if link in current.setup:
+                        setup.append(i)
+                if len(setup) == 1:
+                    primary[owner] = setup[0]
                 else:
                     bad.update(r[0] for r in group)
             # Withholding a VAP also withholds every MLD touching that VAP.
@@ -496,7 +496,10 @@ class InformIdentity:
                                 bad.add(item[0])
                                 pending.append(item[0])
         self.incomplete_vaps = {vaps[i].get("name") for i in bad | uncertain}
-        models, clients = defaultdict(set), defaultdict(set)
+        configured = {h["mac"]: h["custom"]["product_model"]
+                      for h in report.get("fingerprints", {}).get("hosts", ())
+                      if h.get("custom", {}).get("product_model")}
+        models, manual, clients = defaultdict(set), defaultdict(set), defaultdict(set)
         for i, v in enumerate(vaps):
             if i in bad:
                 partial.add(v["radio"])
@@ -524,44 +527,46 @@ class InformIdentity:
                             s.pop(packets)
                         elif s.get(packets) and s.get(octets) == 0:
                             s.pop(octets)
-                s["mac"] = key
                 clients[v["radio"]].add(key)
-                if s.get("device_name"):
-                    models[key].add(s["device_name"])
+                if link in configured:
+                    manual[key].add(configured[link])
                 if role == 2:
                     self.mld_links.add((v["name"], link))
-                    # getHostHints() is keyed by link MAC only, not by the
-                    # association generation, bridge, or effective VLAN.
-                    for field in ("ip", "ipv6", "hostname"):
-                        s.pop(field, None)
+                    if self.controller:
+                        s.update(is_mlo=True, mld_mac=key)
+                    else:
+                        s["mac"] = key
+                    s.update(essid=v["essid"], bssid=v["bssid"])
+                if role == 2 or group[3]:
+                    hinted_ip = s.pop("ip", None)
+                    hinted_v6 = s.pop("ipv6", ())
                     scope = group[2]
-                    if scope[1] is None:
-                        ips = neighbors.get((scope[0], key, 4), ())
+                    ips = neighbors.get((scope[0], key, 4), ()) if scope and scope[1] is None else ()
+                    v6 = neighbors.get((scope[0], key, 6), ()) if scope and scope[1] is None else ()
+                    hints_match = hinted_ip in ips if hinted_ip else any(addr in v6 for addr in hinted_v6)
+                    if not hints_match:
+                        s.pop("device_name", None)  # Discovery used this link's unscoped host hints.
+                    if not hints_match or (role == 2 and link != key):
+                        s.pop("hostname", None)
+                    # A reachable MLD IP on the setup link lets Network select
+                    # that BSS when none of the affiliated MACs equals the MLD.
+                    if role != 2 or not self.controller or i == primary[key] or link == key:
                         if len(ips) == 1:
                             s["ip"] = next(iter(ips))
-                        v6 = neighbors.get((scope[0], key, 6), ())
                         if v6:
                             s["ipv6"] = sorted(v6)
-                    s.update(essid=v["essid"], bssid=v["bssid"])
-        if self.controller:
-            for owner, chosen in primary.items():
-                group = keys[owner]
-                target = next(r[1] for r in group if r[0] == chosen)
-                # Only add counters of distinct WCIDs from the same verified
-                # MLD session. Never substitute interface totals or missing 0s.
-                for field in _COUNTERS:
-                    if all(field in getattr(after[_port(vaps[i])][3], "metrics", {}).get(link, {})
-                           and field in sta for i, sta, link, *_ in group):
-                        target[field] = sum(r[1][field] for r in group)
-                    else:
-                        target.pop(field, None)
-            for i, v in enumerate(vaps):
-                if "sta_table" in v:
-                    v["sta_table"] = [s for s in v["sta_table"] if primary.get(s["mac"], i) == i]
-                    v["num_sta"] = len(v["sta_table"])
-            clients = defaultdict(set)
-            for v in vaps:
-                clients[v["radio"]].update(s["mac"] for s in v.get("sta_table", ()))
+                if s.get("device_name"):
+                    models[key].add(s["device_name"])
+                if self.controller and "ipv6" in s:
+                    s["ipv6_addresses"] = s.pop("ipv6")
+        # Network sums these fields across all affiliated rows. Withhold an
+        # incomplete counter from the wire so a partial sum cannot look exact.
+        for key in primary:
+            group = keys[key]
+            for field in _COUNTERS:
+                if any(field not in station for _, station, *_ in group):
+                    for _, station, *_ in group:
+                        station.pop(field, None)
         if counts is not None:
             # Keep only the driver-verified physical links per VAP. These
             # counts do not identify or merge clients and remain valid when
@@ -579,21 +584,27 @@ class InformIdentity:
             report.pop("num_sta", None)
         elif "num_sta" in report:
             report["num_sta"] = len(set().union(*clients.values()))
+        fingerprints = {}
         for key, group in keys.items():
-            names = models.get(key)
-            if not names:
-                continue
+            names = manual[key] or models[key]
             name = next(iter(names)) if len(names) == 1 else None
-            for i, station, *_ in group:
-                if i not in bad:
-                    if name is None:
-                        station.pop("device_name", None)
-                    else:
-                        station["device_name"] = name
-        if "fingerprints" in report:
+            for i, station, link, *_ in group:
+                if i in bad:
+                    continue
+                if name and (manual[key] or not self.controller):
+                    station["device_name"] = name
+                    if not self.controller:
+                        station["model_source"] = "manual" if manual[key] else "mdns"
+                else:
+                    station.pop("device_name", None)
+                if name and manual[key]:
+                    # Network looks up fingerprints by the affiliated MAC
+                    # before it groups links into a single client.
+                    fingerprints[link if self.controller else key] = name
+        if fingerprints:
             report["fingerprints"]["hosts"] = [
-                {"mac": key, "custom": {"device_name": next(iter(ms)), "product_model": next(iter(ms))}}
-                for key, ms in sorted(models.items()) if len(ms) == 1]
-            if not report["fingerprints"]["hosts"]:
-                report.pop("fingerprints")
+                {"mac": addr, "custom": {"device_name": name, "product_model": name}}
+                for addr, name in sorted(fingerprints.items())]
+        else:
+            report.pop("fingerprints", None)
         return report

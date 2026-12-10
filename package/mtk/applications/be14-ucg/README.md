@@ -23,6 +23,8 @@ config agent 'main'
 
 在 UniFi 的「设置 → WiFi」中，将与 R4 实际 SSID 同名的 WLAN 分配给这台 AP，并选择对应频段。例如，查看连接 `ImmortalWrt-5G` 的终端时，使用 5 GHz。UCG 下发配置后，代理按频段和完整 SSID 匹配 WLAN 编号，再通过 `iwinfo assoclist` 逐个 BSSID 上报关联终端。这个过程只读取 R4 的无线配置。页面可以显示终端 MAC、信号和速率。R4 能解析主机信息时还会上报 IP 和主机名。
 
+对于 MLO 终端，代理在每个实际关联的 BSSID 下发送链路 MAC、同一 MLD 地址及本链路的计数。UniFi Network 根据 MLD 合并客户端，射频关联数按频段统计。连接同一 SSID 的普通终端单独上报。LuCI 可以显示 DNS-SD 发现的设备型号，只有手动指定的型号作为自定义指纹发送给 UCG。主机名保留其独立来源。
+
 在 R4 执行 `be14-ucg-status` 可以核对匹配结果。每行显示本机 SSID、关联终端数和 WLAN 匹配状态。`no matching assignment` 表示已收到控制器的配置，但在该频段没有与本机 SSID 同名的可用 WLAN。把同名 WLAN 分配给这台 E7，保存后再次检查，状态应变为 `matched`。若显示 `awaiting controller WLAN settings`，代理还在等待已配对控制器的 WLAN 配置。
 
 代理上报每个活动 BSSID 的运行信道、可读取的运行带宽和无线接口累计收发字节。状态里的 `netifd` 显示已应用的带宽配置，`operating MHz` 显示驱动读数，`?` 表示暂时无法读取。UniFi 根据连续两次字节读数计算流量速率。对于 6 GHz，要在 UCG 看到该频段的终端，请把同名的 6 GHz WLAN 分配给这台 AP，并选择与 R4 一致的 WPA3 个人或增强开放式加密。

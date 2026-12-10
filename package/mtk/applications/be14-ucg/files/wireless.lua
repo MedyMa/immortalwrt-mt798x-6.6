@@ -140,6 +140,7 @@ end
 
 -- A per-direction rate sample, not a station capability or negotiated maximum.
 local phy_codes = {ht={4, "is_11n"}, vht={5, "is_11ac"}, he={6, "is_11ax"}, eht={7, "is_11be"}}
+local channel_width_code = {[20]=0, [40]=1, [80]=2, [160]=3, [320]=5}
 local function sampled_phy(stats)
     -- The driver decodes the mode independently of rate/MCS/NSS validity.
     -- A missing bitrate must not erase a known mode, including at MCS 0.
@@ -186,6 +187,13 @@ local function station_table(stations, hosts, ap)
                     row[dir .. "_rate"] = rate
                 end
             end
+            -- Network accepts one width and stream count per link. Only
+            -- publish a common value supported by both directional samples.
+            if row.rx_rate and row.tx_rate and sta.rx.mhz == sta.tx.mhz and
+                    (row.is_11n or row.is_11ac or row.is_11ax or row.is_11be) then
+                row.chwidth = channel_width_code[sta.rx.mhz]
+            end
+            if row.rx_rate and row.tx_rate and row.rx_nss == row.tx_nss then row.nss = row.rx_nss end
             rows[#rows+1] = row
         end
     end
