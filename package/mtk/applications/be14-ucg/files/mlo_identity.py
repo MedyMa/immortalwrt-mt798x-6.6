@@ -232,6 +232,8 @@ class InformIdentity:
         self.ports = {p: v.get("identity_network") for v in aps if v.get("sta_table") and (p := _port(v))}
 
     def finish(self, report, before, static_networks):
+        counts = {} if getattr(self, "track_vap_links", False) else None
+        self.vap_link_counts = counts
         vaps = report.get("vap_table", ())
         if runtime_abi() != 2:
             for table in ("vap_table", "radio_table", "radio_table_stats"):
@@ -326,6 +328,23 @@ class InformIdentity:
                 if len(known) > 1:
                     for key in known:
                         bad.update(r[0] for r in keys.get(key, ()))
+        # Optional LuCI-only count of physical associations, never UCG client
+        # identities. Two identical BML2 port reads bracket the iwinfo rows;
+        # role 0 is still a driver-confirmed SST_ASSOC entry on this exact AP.
+        # Cross-VAP owner uncertainty is immaterial to anonymous link counts.
+        if counts is not None:
+            for i, v in enumerate(vaps):
+                p, ss = _port(v), v.get("sta_table")
+                if p not in ports or p not in after or not isinstance(ss, list):
+                    continue
+                previous = before.get(p)
+                if previous is None or previous[1] != after[p]:
+                    if previous is not None or ss or after[p][3]:
+                        continue
+                observed = [s.get("mac") if isinstance(s, dict) else None for s in ss]
+                if (all(_unicast(mac) and mac not in bssids and raw.get(mac) == [i] for mac in observed)
+                        and len(set(observed)) == len(ss) and set(observed) == set(after[p][3])):
+                    counts[p[0]] = len(ss)
         for idx in raw.values():
             if len(idx) != 1:
                 bad.update(idx)
