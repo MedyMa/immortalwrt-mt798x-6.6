@@ -302,38 +302,67 @@ end
 -- netifd status is observation, not configuration. A failed query, a
 -- missing radio, or an incomplete interface inventory is not a down radio
 -- or an empty association list.
+local function iface_disabled(value)
+    -- netifd also accepts the common UCI spellings beyond mtwifi_defs' "1".
+    local text = type(value) == "string" and value:lower()
+    return defs.disabled(value) or text == "true" or text == "yes" or text == "on"
+end
+
+local function known_non_ap(mode)
+    return mode == "sta" or mode == "mesh" or mode == "adhoc" or mode == "monitor" or mode == "wds"
+end
+
 local function radio_inventory(status, name, prefix)
     local raw = type(status) == "table" and status[name]
     if type(raw) ~= "table" or type(raw.up) ~= "boolean" then return {}, {}, true end
     local radio = {up=raw.up, config=type(raw.config) == "table" and raw.config or nil,
-        pending=raw.pending, setup_failed=raw.setup_failed, retry_setup_failed=raw.retry_setup_failed}
+        pending=raw.pending, setup_failed=raw.setup_failed, retry_setup_failed=raw.retry_setup_failed,
+        teardown_failed=raw.teardown_failed}
     local uncertain = (raw.pending ~= nil and raw.pending ~= false) or (raw.setup_failed ~= nil and raw.setup_failed ~= false)
         or (raw.retry_setup_failed ~= nil and raw.retry_setup_failed ~= false)
-    if not radio.up then return radio, {}, uncertain end
+        or (raw.teardown_failed ~= nil and raw.teardown_failed ~= false)
+    if not radio.up then
+        -- netifd reports up=false even while cleanup or setup is unfinished.
+        if uncertain then radio.up = nil end
+        return radio, {}, uncertain
+    end
     local live, blocked, names, list = {}, {}, {}, raw.interfaces
     if type(list) ~= "table" then return radio, live, true end
     local entries, last = 0, 0
     for idx, vif in pairs(list) do
         entries = entries + 1
         if type(idx) == "number" and idx > last then last = idx end
-        if type(idx) ~= "number" or idx < 1 or idx % 1 ~= 0 or type(vif) ~= "table"
-                or type(vif.ifname) ~= "string" or vif.ifname == "" then
+        if type(idx) ~= "number" or idx < 1 or idx % 1 ~= 0 or type(vif) ~= "table" then
             uncertain = true
-        elseif vif.ifname:match("^" .. prefix .. "%d+$") then
-            local section = vif.section
-            if type(section) ~= "string" or section == "" then
+        else
+            local mode = type(vif.config) == "table" and vif.config.mode
+            if known_non_ap(mode) then
+                -- STA/mesh/etc. sections are outside the AP inventory whether
+                -- or not netifd assigned them an interface name.
+            elseif type(vif.ifname) ~= "string" or vif.ifname == "" then
+                -- An AP or unclassified section without an ifname may be a
+                -- missing BSS, so the association list is incomplete.
                 uncertain = true
-            elseif blocked[section] or live[section] or names[vif.ifname] then
-                uncertain = true
-                blocked[section], live[section] = true, nil
-                local other = names[vif.ifname]
-                if other then blocked[other], live[other] = true, nil end
-                names[vif.ifname] = section
-            elseif vif.config ~= nil and type(vif.config) ~= "table" then
-                uncertain = true
-                blocked[section] = true
+            elseif vif.ifname:match("^" .. prefix .. "%d+$") then
+                local section = vif.section
+                if type(section) ~= "string" or section == "" then
+                    uncertain = true
+                elseif blocked[section] or live[section] or names[vif.ifname] then
+                    uncertain = true
+                    blocked[section], live[section] = true, nil
+                    local other = names[vif.ifname]
+                    if other then blocked[other], live[other] = true, nil end
+                    names[vif.ifname] = section
+                elseif vif.config ~= nil and type(vif.config) ~= "table" then
+                    uncertain = true
+                    blocked[section] = true
+                else
+                    live[section], names[vif.ifname] = vif, section
+                end
             else
-                live[section], names[vif.ifname] = vif, section
+                -- A named but unexpected interface can still be an AP. Do
+                -- not silently treat it as an empty, complete AP inventory.
+                uncertain = true
             end
         end
     end
@@ -419,7 +448,7 @@ local function snapshot()
                 end
                 local vif = live[section]
                 unseen[section] = nil
-                if measuring and radio.up and not vif and not defs.disabled(c.disabled) then row.incomplete_associations = true end
+                if measuring and radio.up and not vif and not iface_disabled(c.disabled) then row.incomplete_associations = true end
                 local iface = vif and vif.ifname
                 local info = iface and call("iwinfo", "info", {device=iface}) or {}
                 local observed = iface and info.ssid and info.ssid ~= "" and info.ssid or nil

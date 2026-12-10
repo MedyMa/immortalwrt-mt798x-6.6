@@ -220,9 +220,10 @@ def _census(ports, query=_live_roles, scopes=network_scope):
 
 
 class InformIdentity:
-    def __init__(self, sample=None):
+    def __init__(self, sample=None, track_vap_links=False):
         self.ports = {}
         self.sample = sample or _census
+        self.track_vap_links = bool(track_vap_links)
 
     def before(self):
         return {p: (self.ports[p], v) for p, v in self.sample(self.ports).items()}
@@ -232,7 +233,7 @@ class InformIdentity:
         self.ports = {p: v.get("identity_network") for v in aps if v.get("sta_table") and (p := _port(v))}
 
     def finish(self, report, before, static_networks):
-        counts = {} if getattr(self, "track_vap_links", False) else None
+        counts = {} if self.track_vap_links else None
         self.vap_link_counts = counts
         vaps = report.get("vap_table", ())
         if runtime_abi() != 2:
@@ -333,6 +334,7 @@ class InformIdentity:
         # role 0 is still a driver-confirmed SST_ASSOC entry on this exact AP.
         # Cross-VAP owner uncertainty is immaterial to anonymous link counts.
         if counts is not None:
+            verified = {}
             for i, v in enumerate(vaps):
                 p, ss = _port(v), v.get("sta_table")
                 if p not in ports or p not in after or not isinstance(ss, list):
@@ -342,9 +344,22 @@ class InformIdentity:
                     if previous is not None or ss or after[p][3]:
                         continue
                 observed = [s.get("mac") if isinstance(s, dict) else None for s in ss]
-                if (all(_unicast(mac) and mac not in bssids and raw.get(mac) == [i] for mac in observed)
+                if (all(_unicast(mac) and mac not in bssids for mac in observed)
                         and len(set(observed)) == len(ss) and set(observed) == set(after[p][3])):
-                    counts[p[0]] = len(ss)
+                    verified[i] = (p[0], after[p][1], len(ss))
+            # A reused address need not suppress two independently observed
+            # physical counts in distinct bridge/PVID domains. Same-domain
+            # overlap or an unverified port remains ambiguous on both sides.
+            ambiguous = set()
+            for indexes in raw.values():
+                if len(indexes) > 1:
+                    domains = {verified[j][1] for j in indexes if j in verified}
+                    if (None in domains or len(domains) != len(indexes)
+                            or any(vid is not None and (br, None) in domains for br, vid in domains)):
+                        ambiguous.update(indexes)
+            for i, (iface, _, n) in verified.items():
+                if i not in ambiguous:
+                    counts[iface] = n
         for idx in raw.values():
             if len(idx) != 1:
                 bad.update(idx)
@@ -378,6 +393,13 @@ class InformIdentity:
                     # association generation, bridge, or effective VLAN.
                     for field in ("ip", "ipv6", "hostname"):
                         s.pop(field, None)
+        if counts is not None:
+            # Keep only the driver-verified physical links per VAP. These
+            # counts do not identify or merge clients and remain valid when
+            # an ambiguous identity forces the station rows to be omitted.
+            for v in vaps:
+                if v.get("name") in counts:
+                    v["num_sta"] = counts[v["name"]]
         for t in ("radio_table", "radio_table_stats"):
             for r in report.get(t, ()):
                 if r["radio"] in partial:

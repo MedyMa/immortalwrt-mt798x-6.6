@@ -19,7 +19,7 @@ from cryptography.exceptions import InvalidTag
 from inform import FACTORY_KEY, HEADER, LIMIT, packet, unpack
 from radio_stats import RadioSurveys
 from system_stats import SystemStats
-from telemetry import wireless_report
+from telemetry import parse_htmode, wireless_report
 from mlo_identity import InformIdentity
 from wired import NET, controller_bridge, management_addresses, read, unicast, uplink_report
 from wired_host import host_mac, status as wired_host_status
@@ -39,7 +39,7 @@ BOOT_ID = Path("/proc/sys/kernel/random/boot_id")
 
 SYSTEM_STATS = SystemStats()
 RADIO_SURVEYS = RadioSurveys()
-INFORM_IDENTITY = InformIdentity()
+INFORM_IDENTITY = InformIdentity(track_vap_links=True)
 
 
 def firmware_version(value):
@@ -317,9 +317,15 @@ def report(snapshot, state):
                uptime=int(float(Path("/proc/uptime").read_text().split()[0])), time=int(time.time()))
     if snapshot.get("driver_policy"):
         msg["wifi_caps"] = 131072  # WPA3
+    modes = [parse_htmode(snapshot["radios"].get(band, {}).get("applied_htmode"))[0]
+             for band in ("ng", "na", "6e")]
+    eht = modes.count("EHT")
+    if eht >= 2:
+        msg["wifi_caps2"] = (64 if snapshot.get("driver_policy") else 0) | 1
+    elif eht + modes.count(None) < 2 and snapshot.get("driver_policy"):
+        # Advertise this complete bitmap only when the missing bands cannot
+        # change the outcome. A partial status read must not clear the MLO bit.
         msg["wifi_caps2"] = 64  # AP name in beacon
-    if sum(str(r.get("applied_htmode", "")).startswith("EHT") for r in snapshot["radios"].values()) >= 2:
-        msg["wifi_caps2"] = msg.get("wifi_caps2", 0) | 1  # AP MLO capability
     if adopted:
         msg.update(SYSTEM_STATS.report(msg["uptime"]))
         msg.update(management_addresses(snapshot))

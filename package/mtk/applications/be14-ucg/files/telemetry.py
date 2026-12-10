@@ -150,9 +150,11 @@ def wireless_report(snapshot, learned, surveys=None):
         row = snapshot["radios"][band]
         mode, configured_width, widths[band] = radio_mode(row)
         radio = {k: row[k] for k in ("name", "radio", "channel", "tx_power", "up") if k in row}
-        radio["radio_caps2"] = RADIO_CAPS2_SAE | RADIO_CAPS2_OWE
-        if mode == "EHT":
-            radio["radio_caps2"] |= RADIO_CAPS2_MLO
+        if mode is not None:
+            # This is a complete bitmap; missing mode is not a negative MLO observation.
+            radio["radio_caps2"] = RADIO_CAPS2_SAE | RADIO_CAPS2_OWE
+            if mode == "EHT":
+                radio["radio_caps2"] |= RADIO_CAPS2_MLO
         if configured_width:
             radio["ht"] = str(configured_width)
         if mode:
