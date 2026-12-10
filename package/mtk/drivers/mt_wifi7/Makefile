@@ -7,7 +7,7 @@ include $(TOPDIR)/rules.mk
 include $(INCLUDE_DIR)/kernel.mk
 
 PKG_NAME:=mt_wifi7
-PKG_RELEASE:=21
+PKG_RELEASE:=22
 P4REV:=
 PKG_VERSION:=TEST
 PKG_SOURCE_URL:=
@@ -324,7 +324,7 @@ BACKPORT_VERSION:=$(sort $(patsubst backports-%,%,$(notdir \
 
 define KernelPackage/mt_wifi7
 ifeq ($(BE14_IDENTITY),y)
-  PROVIDES:=be14-wext-identity-abi2 be14-wext-identity-abi2-lifetime
+  PROVIDES:=be14-wext-identity-abi2 be14-wext-identity-abi2-lifetime be14-wext-link-stats-v1
 endif
   CATEGORY:=MTK Properties
   TITLE:=MTK wifi7 AP driver

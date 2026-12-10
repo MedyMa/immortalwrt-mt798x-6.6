@@ -14,6 +14,8 @@ import socket
 import struct
 import subprocess
 
+from mlo_identity import has_link_stats
+
 
 def command_output(*command):
     try:
@@ -413,6 +415,7 @@ def add_radio_measurements(report, snapshot, surveys):
                 vap.update(sample)
                 if row.get("frequency"):
                     vap["freq"] = row["frequency"]
+        direct_stats = has_link_stats()
         sightings = _address_sightings(report["vap_table"])
         pending = []
         for vap in report["vap_table"]:
@@ -430,7 +433,7 @@ def add_radio_measurements(report, snapshot, surveys):
             for sta in stations:
                 if sta["mac"] in idle:
                     sta["idletime"] = idle[sta["mac"]]
-                if sightings[sta["mac"]] == 1:
+                if not direct_stats and sightings[sta["mac"]] == 1:
                     key = (vap["name"], sta["mac"])
                     counters = station_counters(sock, *key) if sock is not None else {}
                     sta.update(counters)

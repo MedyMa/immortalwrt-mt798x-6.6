@@ -39,7 +39,7 @@ BOOT_ID = Path("/proc/sys/kernel/random/boot_id")
 
 SYSTEM_STATS = SystemStats()
 RADIO_SURVEYS = RadioSurveys()
-INFORM_IDENTITY = InformIdentity(track_vap_links=True)
+INFORM_IDENTITY = InformIdentity(track_vap_links=True, controller=True)
 
 
 def firmware_version(value):
@@ -74,8 +74,18 @@ def local(op, **data):
     measure = op == "snapshot" and data.get("stations") is not False
     before = INFORM_IDENTITY.before() if measure else None
     start = time.monotonic() if measure else None
+    request = json.dumps(dict(op=op, **data)).encode()
     with tempfile.TemporaryDirectory(prefix="be14-uci-") as private:
-        snap = json.loads(run([BRIDGE, private], input=json.dumps(dict(op=op, **data)).encode()))
+        snap = json.loads(run([BRIDGE, private], input=request))
+        current = INFORM_IDENTITY.discover(snap.get("aps", ()), before) if measure else None
+        if current:
+            now = time.monotonic()
+            try:
+                fresh = json.loads(run([BRIDGE, private], input=request))
+            except (OSError, ValueError, subprocess.SubprocessError):
+                pass
+            else:
+                snap, before, start = fresh, current, now
     if measure:
         INFORM_IDENTITY.remember(snap.get("aps", ()))
         snap["_be14_before"] = before  # private metadata, not a wire field
