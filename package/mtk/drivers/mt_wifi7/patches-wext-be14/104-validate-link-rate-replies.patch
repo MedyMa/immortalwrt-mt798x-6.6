@@ -1,0 +1,192 @@
+--- a/mt_wifi/chip/mcu/cmm_fw_uni_cmd.c
++++ b/mt_wifi/chip/mcu/cmm_fw_uni_cmd.c
+@@ -33763,3 +33763,3 @@
+-	if (!pTempBuf) {
+-		Ret = FALSE;
+-		goto error;
++	if (!pTempBuf) {
++		Ret = NDIS_STATUS_RESOURCES;
++		goto error;
+@@ -33789,3 +33789,3 @@
+-	if (!msg) {
+-		Ret = FALSE;
+-		goto error;
++	if (!msg) {
++		Ret = NDIS_STATUS_RESOURCES;
++		goto error;
+@@ -33802,2 +33802,3 @@
+-	AndesInitCmdMsg(msg, attr);
+-	msg->seq = AndesGetCmdMsgSeq(pAd);
++	AndesInitCmdMsg(msg, attr);
++	msg->wcid = u2Wcid;
++	msg->seq = AndesGetCmdMsgSeq(pAd);
+@@ -34117,3 +34118,3 @@
+-	if (!pTempBuf) {
+-		Ret = FALSE;
+-		goto error;
++	if (!pTempBuf) {
++		Ret = NDIS_STATUS_RESOURCES;
++		goto error;
+@@ -34156,3 +34157,3 @@
+-	if (!msg) {
+-		Ret = FALSE;
+-		goto error;
++	if (!msg) {
++		Ret = NDIS_STATUS_RESOURCES;
++		goto error;
+@@ -34181,2 +34182,4 @@
+-	AndesInitCmdMsg(msg, attr);
+-	msg->seq = AndesGetCmdMsgSeq(pAd);
++	AndesInitCmdMsg(msg, attr);
++	if (prStateResult && !IsMultiRsp && Num == 1)
++		msg->wcid = pu2Wcid[0];
++	msg->seq = AndesGetCmdMsgSeq(pAd);
+--- a/mt_wifi/chip/mcu/cmm_fw_uni_event.c
++++ b/mt_wifi/chip/mcu/cmm_fw_uni_event.c
+@@ -7014,2 +7014,25 @@
+-
+-VOID uni_event_per_sta_contention_rxrate_handler(struct cmd_msg *msg, char *rsp_payload,
++
++/* A synchronous per-station query has one TLV. The sequence number
++ * alone cannot identify a peer or the direction of the sample. Only
++ * require the fields actually consumed, not trailing reserved bytes. */
++static const void *be14_sta_rate_payload(struct cmd_msg *msg, const char *buf,
++					UINT16 len, UINT16 tag, size_t need)
++{
++	const struct UNI_EVENT_PER_STA_INFO_T *event;
++	const struct UNI_EVENT_PER_STA_INFO_COMMON_T *tlv;
++	UINT16 size;
++
++	if (!msg || !msg->attr.rsp.wb_buf_in_calbk || !buf ||
++	    len < sizeof(*event) + sizeof(*tlv) + need ||
++	    len > 0xffff - sizeof(EVENT_RXD))
++		return NULL;
++	event = (const void *)buf;
++	tlv = (const void *)event->au1TlvBuffer;
++	size = le2cpu16(tlv->u2Length);
++	if (le2cpu16(tlv->u2Tag) != tag || size < sizeof(*tlv) + need ||
++	    size > len - sizeof(*event))
++		return NULL;
++	return tlv->au1PerStaContent;
++}
++
++VOID uni_event_per_sta_contention_rxrate_handler(struct cmd_msg *msg, char *rsp_payload,
+@@ -7017,6 +7040,17 @@
+-{
+-	struct _EXT_EVENT_PHY_STATE_RX_RATE *rx_rate = (struct _EXT_EVENT_PHY_STATE_RX_RATE *) msg->attr.rsp.wb_buf_in_calbk;
+-	struct UNI_EVENT_PER_STA_INFO_T *event = (struct UNI_EVENT_PER_STA_INFO_T *)rsp_payload;
+-	struct UNI_EVENT_PER_STA_INFO_COMMON_T *tlv = (struct UNI_EVENT_PER_STA_INFO_COMMON_T *) &(event->au1TlvBuffer[0]);
+-	struct UNI_EVENT_PER_STA_CONTENTION_RX_PHYRATE_T *ptr = (struct UNI_EVENT_PER_STA_CONTENTION_RX_PHYRATE_T *) &(tlv->au1PerStaContent[0]);
+-
++{
++	struct _EXT_EVENT_PHY_STATE_RX_RATE *rx_rate;
++	const struct UNI_EVENT_PER_STA_CONTENTION_RX_PHYRATE_T *ptr;
++
++	if (!msg || !msg->attr.rsp.wb_buf_in_calbk)
++		return;
++	rx_rate = (void *)msg->attr.rsp.wb_buf_in_calbk;
++	ptr = be14_sta_rate_payload(msg, rsp_payload, rsp_payload_len,
++			UNI_EVENT_PER_STA_CONTENTION_RX_PHYRATE,
++			offsetof(struct UNI_EVENT_PER_STA_CONTENTION_RX_PHYRATE_T, u1Bw) + 1);
++	if (!ptr || le2cpu16(ptr->u2WlanIdx) != msg->wcid) {
++		os_zero_mem(rx_rate, sizeof(*rx_rate));
++		rx_rate->u1RxMode = MODE_UNKNOWN;
++		msg->cmd_return_status = NDIS_STATUS_FAILURE;
++		return;
++	}
++
+@@ -7126,9 +7160,19 @@
+-{
+-	P_EXT_EVENT_TX_STATISTIC_RESULT_T prTxStat = (P_EXT_EVENT_TX_STATISTIC_RESULT_T)msg->attr.rsp.wb_buf_in_calbk;
+-	struct UNI_EVENT_PER_STA_INFO_T *event = (struct UNI_EVENT_PER_STA_INFO_T *)rsp_payload;
+-	struct UNI_EVENT_PER_STA_INFO_COMMON_T *tlv = (struct UNI_EVENT_PER_STA_INFO_COMMON_T *) &(event->au1TlvBuffer[0]);
+-	struct UNI_EVENT_PER_STA_TX_RATE_T *prEventTxRate = (struct UNI_EVENT_PER_STA_TX_RATE_T *) &(tlv->au1PerStaContent[0]);
+-
+-	os_move_mem(&prTxStat->rEntryTxRate,
+-				&prEventTxRate->rEntryTxRate, sizeof(RA_PHY_CFG_T));
+-
++{
++	P_EXT_EVENT_TX_STATISTIC_RESULT_T prTxStat;
++	const struct UNI_EVENT_PER_STA_TX_RATE_T *prEventTxRate;
++
++	if (!msg || !msg->attr.rsp.wb_buf_in_calbk)
++		return;
++	prTxStat = (void *)msg->attr.rsp.wb_buf_in_calbk;
++	prEventTxRate = be14_sta_rate_payload(msg, rsp_payload, rsp_payload_len,
++			UNI_EVENT_PER_STA_TX_RATE,
++			offsetof(struct UNI_EVENT_PER_STA_TX_RATE_T, rEntryTxRate) + sizeof(RA_PHY_CFG_T));
++	if (!prEventTxRate || le2cpu16(prEventTxRate->u2WlanIdx) != msg->wcid) {
++		os_zero_mem(&prTxStat->rEntryTxRate, sizeof(prTxStat->rEntryTxRate));
++		prTxStat->rEntryTxRate.MODE = MODE_UNKNOWN;
++		msg->cmd_return_status = NDIS_STATUS_FAILURE;
++		return;
++	}
++
++	prTxStat->rEntryTxRate = prEventTxRate->rEntryTxRate;
++
+--- a/mt_wifi/common/cmm_info.c
++++ b/mt_wifi/common/cmm_info.c
+@@ -7632,6 +7632,7 @@
+-	if (raw_mode >= MODE_VHT) {
+-		if (raw_nss == 0)
+-			return lastTxRate.word;
+-		if (raw_nss > 4)
+-			raw_nss = 4;
+-		lastTxRate.field.MCS = (((raw_nss - 1) & 0x3) << 4) | (raw_mcs & 0x0F);
++	if (raw_mode >= MODE_VHT) {
++		/* Never turn an out-of-range sample into a different valid rate. */
++		if (!raw_nss || raw_nss > 4 ||
++		    ((raw_mode == MODE_EHT || raw_mode >= MODE_EHT_ER_SU) &&
++		     (raw_mcs > 15 || rTxStatResult.rEntryTxRate.ShortGI > 2)))
++			return lastTxRate.word;
++		lastTxRate.field.MCS = (((raw_nss - 1) & 0x3) << 4) | (raw_mcs & 0x0F);
+@@ -7689,2 +7690,5 @@
+-	    !mtk_rate_map_bw_for_wdev(pEntry->wdev, raw_bw, &mapped_bw))
+-		return lastRxRate.word;
++	    !mtk_rate_map_bw_for_wdev(pEntry->wdev, raw_bw, &mapped_bw))
++		return lastRxRate.word;
++	if ((raw_mode == MODE_EHT || raw_mode >= MODE_EHT_ER_SU) &&
++	    (raw_nsts > 3 || raw_mcs > 15 || rRxStatResult.u1Gi > 2))
++		return lastRxRate.word;
+@@ -7755,5 +7759,11 @@
+-	for (i = 0; VALID_UCAST_ENTRY_WCID(pAd, i); i++) {
+-		//pEntry = &(pAd->MacTab->Content[i]);
+-		pEntry = entry_get(pAd, i);
+-
+-		need_send = FALSE;
++	for (i = 0; VALID_UCAST_ENTRY_WCID(pAd, i); i++) {
++#if defined(MT7990) && defined(HWIFI_SUPPORT) && defined(DOT11_EHT_BE)
++		u64 rx_stamp;
++		struct wifi_dev *sample_wdev;
++#endif
++		pEntry = entry_get(pAd, i);
++#if defined(MT7990) && defined(HWIFI_SUPPORT) && defined(DOT11_EHT_BE)
++		rx_stamp = atomic64_read_acquire(&pEntry->be14_assoc_stamp);
++		sample_wdev = READ_ONCE(pEntry->wdev);
++#endif
++		need_send = FALSE;
+@@ -7770,5 +7780,2 @@
+-			(IS_ENTRY_WDS(pEntry) && (need_send == TRUE))) {
+-#if defined(MT7990) && defined(HWIFI_SUPPORT) && defined(DOT11_EHT_BE)
+-			u64 rx_stamp = atomic64_read_acquire(&pEntry->be14_assoc_stamp);
+-#endif
+-			if (pMacTab->Num >= ARRAY_SIZE(pMacTab->Entry))
++			(IS_ENTRY_WDS(pEntry) && (need_send == TRUE))) {
++			if (pMacTab->Num >= ARRAY_SIZE(pMacTab->Entry))
+@@ -7819,2 +7826,14 @@
+-			pDst->InactiveTime = (UINT32)(pEntry->StaIdleTimeout - pEntry->NoDataIdleCount); /* unit: ms */
+-			pMacTab->Num += 1;
++			pDst->InactiveTime = (UINT32)(pEntry->StaIdleTimeout - pEntry->NoDataIdleCount); /* unit: ms */
++#if defined(MT7990) && defined(HWIFI_SUPPORT) && defined(DOT11_EHT_BE)
++			/* The MCU queries can sleep. Never publish a mixed generation
++			 * or turn a failed snapshot into a disconnect. */
++			if (wrq->u.data.flags == 0x4d34 && IS_MT7990(pAd) &&
++			    (!sample_wdev || sample_wdev != READ_ONCE(pEntry->wdev) ||
++			     pEntry->wcid != i || (IS_ENTRY_CLIENT(pEntry) && pEntry->Sst != SST_ASSOC) ||
++			     !MAC_ADDR_EQUAL(pDst->Addr, pEntry->Addr) ||
++			     rx_stamp != atomic64_read_acquire(&pEntry->be14_assoc_stamp))) {
++				os_free_mem(pMacTab);
++				return RTMP_IO_EAGAIN;
++			}
++#endif
++			pMacTab->Num += 1;
