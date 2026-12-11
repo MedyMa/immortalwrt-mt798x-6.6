@@ -1,4 +1,5 @@
 #include <ctype.h>
+#include <errno.h>
 #include <inttypes.h>
 #include <stddef.h>
 #include "iwinfo.h"
@@ -898,6 +899,75 @@ static void fill_rate_info(HTTRANSMIT_SETTING HTSetting,
 	re->rate = (uint32_t)(DataRate * 1000);
 }
 
+/* MT7990 BE14 opt-in LastRxRate extension. Decode the allocation in
+ * this vector only. Width constrains placement, never supplies the RU. */
+static unsigned int be14_eht_nsd(unsigned int ru, unsigned int mhz)
+{
+	unsigned int idx = (ru >> 1) & 127;
+
+	/* PS160 and B0 select the 160 and 80 MHz segments. A zero
+	 * descriptor field is indistinguishable from missing telemetry. */
+	if (!ru || (mhz < 320 && (ru & 256)) || (mhz < 160 && (ru & 1)))
+		return 0;
+	if (idx <= 36)
+		return idx != 18 && idx < (mhz == 20 ? 9 : mhz == 40 ? 18 : 37) ? 24 : 0;
+	if (idx <= 52)
+		return idx < (mhz == 20 ? 41 : mhz == 40 ? 45 : 53) ? 48 : 0;
+	if (idx <= 60)
+		return idx < (mhz == 20 ? 55 : mhz == 40 ? 57 : 61) ? 102 : 0;
+	if (idx <= 64)
+		return mhz >= 20 * (idx - 60) ? 234 : 0;
+	if (idx <= 66)
+		return mhz >= 40 * (idx - 64) ? 468 : 0;
+	if (idx == 67)
+		return mhz >= 80 ? 980 : 0;
+	if (idx == 68)
+		return mhz >= 160 ? 1960 : 0;
+	if (idx == 69)
+		return mhz == 320 ? 3920 : 0;
+	/* EHT MRUs. Restrict small combinations to complete 80 MHz
+	 * segments. Larger combinations need at least 160 or 320 MHz. */
+	if (idx <= 81)
+		return mhz >= 80 ? 72 : 0;
+	if (idx <= 89)
+		return mhz >= 80 ? 126 : 0;
+	if (idx <= 93)
+		return mhz >= 80 ? 702 : 0;
+	if (idx <= 95)
+		return mhz >= 160 ? 1448 : 0;
+	if (idx <= 99)
+		return mhz >= 160 ? 1682 : 0;
+	if (mhz != 320)
+		return 0;
+	if (idx <= 103)
+		return 2428;
+	if (idx == 104)
+		return 2940;
+	return idx <= 106 ? 3408 : 0;
+}
+
+static void be14_rx_rate(HTTRANSMIT_SETTING sample, struct iwinfo_rate_entry *re)
+{
+	/* Six times the coded data bits per subcarrier, MCS 0..13.
+	 * Symbol duration includes GI, in tenths of a microsecond. */
+	static const unsigned int bits6[] = { 3, 6, 9, 12, 18, 24, 27, 30, 36, 40, 45, 50, 54, 60 };
+	static const unsigned int sym[] = { 136, 144, 160 };
+	unsigned int nsd, denom, mcs = sample.field.MCS & 15;
+
+	if ((sample.word >> 29) != 5 || !re->is_eht || re->rate ||
+	    (re->rate_issue != IWINFO_RATE_MU_NO_RU && re->rate_issue != IWINFO_RATE_TB_NO_RU) ||
+	    !sample.field.ldpc || (sample.word & 0xe000) || re->is_80p80 ||
+	    !re->nss || re->nss > 4 || mcs > 13 || re->eht_gi > 2)
+		return;
+
+	nsd = be14_eht_nsd((sample.word >> 20) & 511, re->mhz + 256 * re->mhz_hi);
+	if (!nsd)
+		return;
+	denom = 6 * sym[re->eht_gi];
+	re->rate = ((uint64_t)nsd * bits6[mcs] * re->nss * 10000 + denom / 2) / denom;
+	re->rate_issue = 0;
+}
+
 static void mtk_parse_rateinfo(RT_802_11_MAC_ENTRY *pe, 
 	struct iwinfo_rate_entry *rx_rate, struct iwinfo_rate_entry *tx_rate)
 {
@@ -944,11 +1014,13 @@ static void mtk_parse_rateinfo(RT_802_11_MAC_ENTRY *pe,
 
 		rx_rate->mcs = mcs_r;
 		fill_rate_info(RxRate, rx_rate, mcs_r, nss_r);
+		be14_rx_rate(RxRate, rx_rate);
 	}
 }
 
 static RT_802_11_MAC_TABLE *mtk_get_mac_table(const char *dev)
 {
+	int rc;
 	struct iwreq wrq = {};
 	RT_802_11_MAC_TABLE *table;
 	char ifname[IFNAMSIZ];
@@ -962,8 +1034,18 @@ static RT_802_11_MAC_TABLE *mtk_get_mac_table(const char *dev)
 
 	wrq.u.data.pointer = (caddr_t)table;
 	wrq.u.data.length  = sizeof(RT_802_11_MAC_TABLE);
+	wrq.u.data.flags = 0x4d34; /* BE14 P-RXV, ignored by older MT7990 drivers */
 
-	if (mtk_ioctl(ifname, RTPRIV_IOCTL_GET_MAC_TABLE_STRUCT, &wrq) < 0 ||
+	rc = mtk_ioctl(ifname, RTPRIV_IOCTL_GET_MAC_TABLE_STRUCT, &wrq);
+	if (rc < 0 && (errno == EINVAL || errno == EOPNOTSUPP)) {
+		/* Some WEXT implementations reject unknown flags. */
+		memset(table, 0, sizeof(*table));
+		wrq.u.data.pointer = (caddr_t)table;
+		wrq.u.data.length = sizeof(*table);
+		wrq.u.data.flags = 0;
+		rc = mtk_ioctl(ifname, RTPRIV_IOCTL_GET_MAC_TABLE_STRUCT, &wrq);
+	}
+	if (rc < 0 ||
 	    wrq.u.data.length < offsetof(RT_802_11_MAC_TABLE, Entry) ||
 	    wrq.u.data.length > sizeof(*table) ||
 	    table->Num > (wrq.u.data.length - offsetof(RT_802_11_MAC_TABLE, Entry)) /
@@ -972,6 +1054,13 @@ static RT_802_11_MAC_TABLE *mtk_get_mac_table(const char *dev)
 		return NULL;
 	}
 
+	/* Never interpret legacy padding as allocation evidence. */
+	if (wrq.u.data.flags != 0x4d34) {
+		size_t i;
+
+		for (i = 0; i < table->Num; i++)
+			table->Entry[i].LastRxRate.word &= 0xfffff;
+	}
 	return table;
 }
 
