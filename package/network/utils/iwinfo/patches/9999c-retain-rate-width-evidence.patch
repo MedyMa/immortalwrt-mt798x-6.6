@@ -1,4 +1,4 @@
-Subject: iwinfo: retain per-direction station rate width evidence
+Subject: iwinfo: retain per-direction rate width and missing rate reasons
 
 --- a/include/iwinfo.h
 +++ b/include/iwinfo.h
@@ -10,10 +10,29 @@ Subject: iwinfo: retain per-direction station rate width evidence
  	uint8_t he_gi;
  	uint8_t he_dcm;
  	uint8_t mhz;
-@@ -245,6 +246,20 @@
+@@ -245,6 +246,39 @@
  	uint8_t eht_gi;
  	uint8_t eht_dcm;
++	uint8_t rate_issue; /* former tail padding, zero if unspecified */
  };
++
++enum iwinfo_rate_issue {
++	IWINFO_RATE_MU_NO_RU = 1,
++	IWINFO_RATE_TB_NO_RU,
++	IWINFO_RATE_INVALID_CCK
++};
++
++static inline const char *iwinfo_rate_issue_name(const struct iwinfo_rate_entry *r)
++{
++	if (r->rate)
++		return NULL;
++	switch (r->rate_issue) {
++	case IWINFO_RATE_MU_NO_RU: return "mu_no_ru";
++	case IWINFO_RATE_TB_NO_RU: return "tb_no_ru";
++	case IWINFO_RATE_INVALID_CCK: return "invalid_cck";
++	default: return NULL;
++	}
++}
 +
 +/* No layout is preferable to asserting a contiguous 160 MHz channel. */
 +static inline const char *iwinfo_rate_width_layout(const struct iwinfo_rate_entry *r)
@@ -33,10 +52,15 @@ Subject: iwinfo: retain per-direction station rate width evidence
  	uint8_t	mac[6];
 --- a/iwinfo_lua.c
 +++ b/iwinfo_lua.c
-@@ -282,11 +282,21 @@
+@@ -282,11 +282,26 @@
  	lua_pushboolean(L, r->is_eht);
  	lua_setfield(L, -2, rx ? "rx_eht" : "tx_eht");
  
++	const char *issue = iwinfo_rate_issue_name(r);
++	if (issue) {
++		lua_pushstring(L, issue);
++		lua_setfield(L, -2, rx ? "rx_rate_issue" : "tx_rate_issue");
++	}
 +	const char *layout = iwinfo_rate_width_layout(r);
 +	if (layout) {
 +		lua_pushstring(L, layout);
@@ -107,7 +131,7 @@ Subject: iwinfo: retain per-direction station rate width evidence
  		re->is_short_gi = 1;
 --- a/iwinfo_cli.c
 +++ b/iwinfo_cli.c
-@@ -284,13 +284,23 @@
+@@ -284,13 +284,30 @@
  
  static char * format_assocrate(struct iwinfo_rate_entry *r)
  {
@@ -129,11 +153,18 @@ Subject: iwinfo: retain per-direction station rate width evidence
  	if (r->rate <= 0)
  	{
 -		snprintf(buf, sizeof(buf), "unknown");
-+		snprintf(buf, sizeof(buf), "unknown%s%s", mhz ? ", " : "", mhz ? width : "");
++		if (r->rate_issue == IWINFO_RATE_MU_NO_RU || r->rate_issue == IWINFO_RATE_TB_NO_RU)
++			snprintf(buf, sizeof(buf), "unknown, %s, %s %s MCS %d NSS %u GI %u (RU unknown)",
++				 width, r->is_eht ? "EHT" : "HE", r->rate_issue == IWINFO_RATE_MU_NO_RU ? "MU" : "TB",
++				 r->mcs, r->nss, r->is_eht ? r->eht_gi : r->he_gi);
++		else if (r->rate_issue == IWINFO_RATE_INVALID_CCK)
++			snprintf(buf, sizeof(buf), "unknown (invalid CCK sample)");
++		else
++			snprintf(buf, sizeof(buf), "unknown%s%s", mhz ? ", " : "", mhz ? width : "");
  	}
  	else
  	{
-@@ -299,12 +309,12 @@
+@@ -299,12 +316,12 @@
  
  		if (r->is_ht)
  		{
@@ -148,7 +179,7 @@ Subject: iwinfo: retain per-direction station rate width evidence
  			l = sizeof(buf) - (p - buf);
  
  			if (r->nss)
-@@ -315,7 +325,7 @@
+@@ -315,7 +332,7 @@
  		}
  		else if (r->is_he)
  		{
@@ -157,7 +188,7 @@ Subject: iwinfo: retain per-direction station rate width evidence
  			l = sizeof(buf) - (p - buf);
  
  			p += snprintf(p, l, ", HE-NSS %d", r->nss);
-@@ -329,7 +339,7 @@
+@@ -329,7 +346,7 @@
  		}
  		else if (r->is_eht)
  		{
@@ -166,7 +197,7 @@ Subject: iwinfo: retain per-direction station rate width evidence
  			l = sizeof(buf) - (p - buf);
  
  			p += snprintf(p, l, ", EHT-NSS %d", r->nss);
-@@ -341,6 +351,8 @@
+@@ -341,6 +358,8 @@
  			p += snprintf(p, l, ", EHT-DCM %d", r->eht_dcm);
  			l = sizeof(buf) - (p - buf);
  		}

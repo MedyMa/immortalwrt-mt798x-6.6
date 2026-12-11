@@ -187,7 +187,7 @@ local function station_table(stations, hosts, ap)
                 row[dir .. "_bytes"] = stats.bytes
                 row[dir .. "_packets"] = stats.packets
                 if stats.mcs then row[dir .. "_mcs"] = stats.mcs end
-                if stats.nss and stats.nss > 0 then row[dir .. "_nss"] = stats.nss end
+                if type(stats.nss) == "number" and stats.nss > 0 then row[dir .. "_nss"] = stats.nss end
                 local mode, contradictory = sampled_phy(stats)
                 if mode then
                     row[mode[2]] = true
@@ -196,8 +196,16 @@ local function station_table(stations, hosts, ap)
                 -- rpcd emits zero without a PHY sample. Older WEXT tables
                 -- can also decode an empty rate word as legacy CCK 1 Mbit/s.
                 local rate = stats.rate
-                if not contradictory and type(rate) == "number" and rate > 0 and (ap.radio == "ng" or mode or rate ~= 1000) then
+                if not contradictory and type(rate) == "number" and rate > 0 and rate % 1 == 0
+                    and (ap.radio == "ng" or mode or rate ~= 1000) then
                     row[dir .. "_rate"] = rate
+                elseif req.op == "overview" and not contradictory and rate == 0 then
+                    local issue = stats.rate_issue
+                    if issue == "invalid_cck" and not mode then
+                        row[dir .. "_rate_issue"] = issue
+                    elseif (issue == "mu_no_ru" or issue == "tb_no_ru") and mode and mode[1] >= 6 then
+                        row[dir .. "_rate_issue"] = issue
+                    end
                 end
                 -- A tagged PHY sample can carry a real width without usable
                 -- kbps (e.g. MU lacking RU size or EHT DUP). An untagged

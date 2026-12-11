@@ -222,14 +222,18 @@ def wireless_report(snapshot, learned, surveys=None):
                     model = station.pop("device_name", None)
                     if model and isinstance(proof, str) and isinstance(iface, str):
                         model_addresses[ap["name"], station["mac"]] = (model, proof, iface)
-                # Network retains each direction separately. Only update its
-                # balance inputs together, from the same association sample.
-                if not (station.get("rx_rate") and station.get("tx_rate")):
-                    station.pop("rx_rate", None)
-                    station.pop("tx_rate", None)
+                # Keep each real sample on its own VAP. An absent direction
+                # must neither erase the other measurement nor supply a zero.
+                for field in ("rx_rate", "tx_rate"):
+                    value = station.get(field)
+                    if type(value) is not int or not 0 < value <= 0x7fffffff:
+                        station.pop(field, None)
+                if "rx_rate" not in station or "tx_rate" not in station:
+                    station.pop("nss", None)
                 # getHostHints is global. Models can still use it internally;
                 # neither the raw LuCI fallback nor an inform may publish its L3.
-                for field in ("ip", "ipv6", "hostname", "rx_width_layout", "tx_width_layout",
+                for field in ("ip", "ipv6", "hostname", "ip_hint", "rx_rate_issue", "tx_rate_issue",
+                              "rx_width_layout", "tx_width_layout",
                               "rx_width_mhz", "tx_width_mhz"):
                     station.pop(field, None)
                 entry["sta_table"].append(station)

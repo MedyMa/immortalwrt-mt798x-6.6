@@ -711,6 +711,7 @@ static void fill_rate_info(HTTRANSMIT_SETTING HTSetting,
 	re->he_dcm = 0;
 	re->eht_gi = 0;
 	re->eht_dcm = 0;
+	re->rate_issue = 0;
 	re->mhz_hi = 0;
 	re->mhz = 0;
 	re->rate = 0;
@@ -772,7 +773,12 @@ static void fill_rate_info(HTTRANSMIT_SETTING HTSetting,
 
 		if (mode == MODE_CCK) {
 			static const uint16_t cck_kbps[] = { 1000, 2000, 5500, 11000, 0, 2000, 5500, 11000 };
-			if (bw != BW_20) {
+			/* CCK cannot use LDPC or STBC. In particular 0x40
+			 * cannot establish a 1 Mbit/s transmission. */
+			if (bw != BW_20 || HTSetting.field.ldpc || HTSetting.field.STBC) {
+				re->rate_issue = IWINFO_RATE_INVALID_CCK;
+				re->mcs = 0;
+				re->nss = 0;
 				re->mhz = 0;
 				re->is_80p80 = 0;
 				return;
@@ -865,9 +871,16 @@ static void fill_rate_info(HTTRANSMIT_SETTING HTSetting,
 		return;
 	}
 
-	if (mode == MODE_HE_TRIG || mode == MODE_HE_MU ||
-	    mode == MODE_EHT_TB || mode == MODE_EHT_MU)
-		return; /* No resource-unit allocation in the MAC-table word. */
+	/* The per-WCID MAC table carries PPDU width but no user RU.
+	 * Preserve the actual sample without using the full-band rate. */
+	if (mode == MODE_HE_TRIG || mode == MODE_EHT_TB) {
+		re->rate_issue = IWINFO_RATE_TB_NO_RU;
+		return;
+	}
+	if (mode == MODE_HE_MU || mode == MODE_EHT_MU) {
+		re->rate_issue = IWINFO_RATE_MU_NO_RU;
+		return;
+	}
 
 	if (family == RATE_EHT && table_mcs == 14)
 		return; /* No independent evidence of an unpunctured, full-width EHT DUP PPDU. */
@@ -900,7 +913,7 @@ static void mtk_parse_rateinfo(RT_802_11_MAC_ENTRY *pe,
 	TxRate.word = pe->TxRate.word;
 	RxRate.word = pe->LastRxRate.word;
 
-	if (TxRate.field.MODE != MODE_UNKNOWN) {
+	if (TxRate.field.MODE != MODE_UNKNOWN && (TxRate.word || pe->TxPackets)) {
 		mcs = TxRate.field.MCS;
 
 		if (TxRate.field.MODE >= MODE_VHT) {
@@ -916,7 +929,7 @@ static void mtk_parse_rateinfo(RT_802_11_MAC_ENTRY *pe,
 		fill_rate_info(TxRate, tx_rate, mcs, nss);
 	}
 
-	if (RxRate.field.MODE != MODE_UNKNOWN) {
+	if (RxRate.field.MODE != MODE_UNKNOWN && (RxRate.word || pe->RxPackets)) {
 		mcs_r = RxRate.field.MCS;
 
 		if (RxRate.field.MODE >= MODE_VHT) {

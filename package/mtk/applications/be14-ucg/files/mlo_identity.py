@@ -298,7 +298,7 @@ def _l3_device(scope, device, vlan_cache):
     return False
 
 
-def _l3_evidence(devices):
+def _l3_evidence(devices, cache=None):
     # Only current, positive evidence. An absent lease source is normal on
     # a bridged AP; unscoped dnsmasq/luci-rpc host hints are not a substitute.
     addresses, names, owners = defaultdict(set), defaultdict(set), defaultdict(set)
@@ -321,10 +321,29 @@ def _l3_evidence(devices):
         if isinstance(name, str) and 0 < len(name) <= 96 and name.strip() and not re.search(r"[\x00-\x1f\x7f<>]", name):
             names[dev, mac, str(ip)].add(name)
 
-    for row in _json_rows(["ip", "-j", "neigh", "show", "nud", "reachable"], list):
-        if (isinstance(row, dict) and row.get("dev") in devices and not row.get("proxy")
-                and "proxy" not in (row.get("flags") or ())):
-            add(row["dev"], str(row.get("lladdr", "")).lower(), row.get("dst"))
+    # A bridge can keep forwarding long after the AP stops exchanging
+    # packets with a peer. Only LuCI requests a separate, time-bounded hint.
+    pending = defaultdict(list)
+    args = (["ip", "-j", "-s", "neigh", "show"] if cache is not None else
+            ["ip", "-j", "neigh", "show", "nud", "reachable"])
+    for row in _json_rows(args, list):
+        if not isinstance(row, dict):
+            continue
+        dev, mac, value = row.get("dev"), str(row.get("lladdr", "")).lower(), row.get("dst")
+        flags = row.get("flags", [])
+        if (not isinstance(dev, str) or dev not in devices or not _unicast(mac)
+                or not isinstance(flags, list) or "proxy" in flags or row.get("proxy")):
+            continue
+        if row.get("state") == ["REACHABLE"] or (cache is None and "state" not in row):
+            add(dev, mac, value)
+        elif (len(devices[dev]) == 1 and row.get("state") in (["STALE"], ["DELAY"], ["PROBE"])
+              and isinstance(value, str) and not flags and not row.get("extern_learn")):
+            try:
+                ip = ipaddress.IPv4Address(value)
+            except ValueError:
+                continue
+            if not (ip.is_multicast or ip.is_unspecified or ip.is_loopback or ip.is_reserved):
+                pending[dev, mac].append((str(ip), row.get("confirmed")))
     groups = _json_rows(["ubus", "-t", "1", "call", "dhcp", "ipv4leases"], dict).get("device", {})
     for dev, group in groups.items() if isinstance(groups, dict) else ():
         if dev not in devices or len(devices[dev]) != 1 or not isinstance(group, dict):
@@ -340,12 +359,59 @@ def _l3_evidence(devices):
                 continue
             add(dev, ":".join(mac[i:i + 2] for i in range(0, 12, 2)).lower(), row.get("address"),
                 None if "broken-hostname" in flags else row.get("hostname"), 4)
+    # Do this before dropping address conflicts. A rejected lease must
+    # never reappear via a weaker source. Cache data cannot veto live data.
+    if cache is not None:
+        claims = defaultdict(set)
+        for (dev, mac), values in pending.items():
+            for ip, _ in values:
+                claims[dev, ip].add(mac)
+        for (dev, mac), values in pending.items():
+            if len(values) != 1 or addresses.get((dev, mac, 4)):
+                continue
+            ip, age = values[0]
+            if (len(claims[dev, ip]) == 1 and not owners.get((dev, ip))
+                    and type(age) is int and 0 <= age < 3600):
+                cache[dev, mac] = ip, age
     for (dev, ip), macs in owners.items():
         if len(macs) > 1:
             for mac in macs:
                 addresses[dev, mac, ipaddress.ip_address(ip).version].discard(ip)
                 names.pop((dev, mac, ip), None)
     return addresses, names
+
+
+def _learned_ports():
+    # Only the bridge master's dynamic entry proves the forwarding port.
+    # A self entry, static mapping, remote VTEP or ambiguous VLAN cannot.
+    ports = defaultdict(list)
+    for r in _json_rows(["bridge", "-j", "-s", "fdb", "show"], list):
+        if not isinstance(r, dict) or not isinstance(r.get("master"), str):
+            continue
+        mac, flags = str(r.get("mac", "")).lower(), r.get("flags")
+        if not _unicast(mac):
+            continue
+        vid, age = r.get("vlan"), r.get("updated")
+        if (r.get("state") != "" or flags not in ([], ["offload"]) or "dst" in r
+                or type(age) is not int or not 0 <= age < 300
+                or (vid is not None and type(vid) is not int)):
+            ports[r["master"], mac].append(None)
+        else:
+            ports[r["master"], mac].append((r.get("ifname"), vid, age))
+    return ports
+
+
+def _cache_hint(cache, ports, dev, scope, owner, iface, uptime):
+    if not scope or (dev, owner) not in cache or type(uptime) is not int:
+        return
+    learned = ports.get((scope[0], owner), ())
+    if len(learned) != 1 or not learned[0] or learned[0][:2] != (iface, scope[1]):
+        return
+    ip, confirmed = cache[dev, owner]
+    # Both quantities are ages in whole seconds. Allow for rounding,
+    # and reject confirmations from an earlier association.
+    if max(confirmed, learned[0][2]) + 1 < uptime:
+        return ip
 
 
 class InformIdentity:
@@ -407,7 +473,9 @@ class InformIdentity:
             if records and meta and _l3_device(scope, meta[1], vlan_cache):
                 l3_domains[p] = meta[1]
                 devices[meta[1]].add(meta[0])
-        neighbors, hostnames = _l3_evidence(devices)
+        cache = {}
+        neighbors, hostnames = _l3_evidence(devices, None if self.controller else cache)
+        learned = _learned_ports() if cache else {}
         after = self.sample(ports)
         for i, v in enumerate(vaps):
             p, ss = _port(v), v.get("sta_table")
@@ -601,6 +669,12 @@ class InformIdentity:
                     manual[key].add(configured[link])
                 if role == 2:
                     self.mld_links.add((v["name"], link))
+                    # A zero WEXT word on an MLO affiliate can coexist
+                    # with shared packet counters. It cannot establish CCK.
+                    for field in ("rx_rate", "tx_rate"):
+                        if s.get(field) == 1000:
+                            s.pop(field)
+                            s.pop("nss", None)
                     if self.controller:
                         s.update(is_mlo=True, mld_mac=key)
                     else:
@@ -608,7 +682,7 @@ class InformIdentity:
                     s.update(essid=v["essid"], bssid=v["bssid"])
                 # Scope ordinary hosts independently of cross-link MLD identity.
                 # No raw global hint may escape when an AP has no L3 proof.
-                for field in ("ip", "ipv6", "hostname"):
+                for field in ("ip", "ipv6", "hostname", "ip_hint"):
                     s.pop(field, None)
                 dev = l3_domains.get(_port(v))
                 ips = neighbors.get((dev, key, 4), ())
@@ -628,6 +702,10 @@ class InformIdentity:
                         scoped_names = hostnames.get((dev, key, ip), ())
                         if len(scoped_names) == 1:
                             s["hostname"] = next(iter(scoped_names))
+                    elif not self.controller and not ips:
+                        hint = _cache_hint(cache, learned, dev, group[2], key, v["name"], s.get("uptime"))
+                        if hint:
+                            s["ip_hint"] = hint
                     if v6:
                         s["ipv6"] = sorted(v6)
                 if s.get("device_name"):

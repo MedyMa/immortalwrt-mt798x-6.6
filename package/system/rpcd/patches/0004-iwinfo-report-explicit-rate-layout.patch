@@ -1,19 +1,22 @@
-Subject: rpcd: expose explicit per-direction channel layout
+Subject: rpcd: expose per-direction channel layout and missing rate reasons
 
 --- a/iwinfo.c
 +++ b/iwinfo.c
-@@ -471,6 +471,10 @@
+@@ -471,6 +471,13 @@
  static void
  rpc_iwinfo_add_rateinfo(struct iwinfo_rate_entry *r)
  {
 +	const char *layout = iwinfo_rate_width_layout(r);
++	const char *issue = iwinfo_rate_issue_name(r);
++	if (issue)
++		blobmsg_add_string(&buf, "rate_issue", issue);
 +	if (layout)
 +		blobmsg_add_string(&buf, "width_layout", layout);
 +
  	blobmsg_add_u8(&buf, "ht", r->is_ht);
  	blobmsg_add_u8(&buf, "vht", r->is_vht);
  	blobmsg_add_u8(&buf, "he", r->is_he);
-@@ -479,6 +483,8 @@
+@@ -479,6 +486,8 @@
  	blobmsg_add_u32(&buf, "rate", r->rate);
  
  	if (r->is_ht) {
