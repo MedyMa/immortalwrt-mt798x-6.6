@@ -1,0 +1,85 @@
+--- a/iwinfo_nl80211.c
++++ b/iwinfo_nl80211.c
+@@ -3748,6 +3748,71 @@
+ 	return 0;
+ }
+ 
++/* A hand-written selector may match more than one radio. Do not
++ * turn filesystem iteration order, or disagreement between explicit
++ * path and MAC, into a physical radio identity. */
++static int nl80211_mtwifi_selector_idx(const char *path, const char *mac)
++{
++	struct dirent *e;
++	DIR *d;
++	const size_t plen = path ? strlen(path) : 0;
++	const bool use_mac = mac && *mac;
++	int pi = -1, mi = -1, resolved = -1;
++
++	d = opendir("/sys/class/ieee80211");
++	if (!d)
++		return -1;
++
++	for (;;) {
++		char filename[512], hwmac[32];
++		int idx;
++		const char *candidate;
++		size_t len;
++
++		errno = 0;
++		e = readdir(d);
++		if (!e) {
++			if (errno)
++				goto out;
++			break;
++		}
++		if (!strcmp(e->d_name, ".") || !strcmp(e->d_name, ".."))
++			continue;
++		snprintf(filename, sizeof(filename), "/sys/class/ieee80211/%s/index", e->d_name);
++		idx = nl80211_readint(filename);
++		if (idx < 0)
++			goto out;
++
++		if (plen) {
++			candidate = nl80211_phy_path_str(e->d_name);
++			if (!candidate)
++				goto out;
++			len = strlen(candidate);
++			if (len >= plen && !strcmp(candidate + len - plen, path)) {
++				if (pi >= 0)
++					goto out;
++				pi = idx;
++			}
++		}
++		if (use_mac) {
++			snprintf(filename, sizeof(filename), "/sys/class/ieee80211/%s/macaddress", e->d_name);
++			if (nl80211_readstr(filename, hwmac, sizeof(hwmac)) <= 0)
++				goto out;
++			if (!fnmatch(mac, hwmac, FNM_CASEFOLD)) {
++				if (mi >= 0)
++					goto out;
++				mi = idx;
++			}
++		}
++	}
++	if ((!plen || pi >= 0) && (!use_mac || mi >= 0) &&
++	    (!plen || !use_mac || pi == mi))
++		resolved = plen ? pi : mi;
++out:
++	closedir(d);
++	return resolved;
++}
++
+ /* Called only by the section-to-wiphy entry point. Leave probe and
+  * ordinary nl80211 queries unchanged. For mtwifi an explicit path/MAC
+  * cannot fall back to a same-named, potentially unrelated wiphy. */
+@@ -3763,9 +3828,7 @@
+ 	path = uci_lookup_option_string(uci_ctx, s, "path");
+ 	mac = uci_lookup_option_string(uci_ctx, s, "macaddr");
+ 	if ((path && *path) || (mac && *mac)) {
+-		*idx = (path && *path) ? nl80211_phy_idx_from_path(path) : -1;
+-		if (*idx < 0 && mac && *mac)
+-			*idx = nl80211_phy_idx_from_macaddr(mac);
++		*idx = nl80211_mtwifi_selector_idx(path, mac);
+ 	} else {
+ 		*idx = -1;
+ 		if (!mtk_configured_wiphy(uci_lookup_option_string(uci_ctx, s, "phy"), buf))

@@ -132,6 +132,11 @@ def interface_counters(ifnames):
     return counters
 
 
+class WirelessReport(dict):
+    # Collection details are local attributes, never keys in an inform.
+    pass
+
+
 def wireless_report(snapshot, learned, surveys=None):
     aps = sorted(snapshot["aps"], key=lambda ap: ap["name"])
     counters = interface_counters({ap["name"] for ap in aps})
@@ -146,7 +151,7 @@ def wireless_report(snapshot, learned, surveys=None):
 
     radios, stats, vaps = [], [], []
     manual_models = {}
-    widths = {}
+    widths, model_addresses = {}, {}
     for band in ("ng", "na", "6e"):
         row = snapshot["radios"][band]
         mode, configured_width, widths[band] = radio_mode(row)
@@ -188,18 +193,31 @@ def wireless_report(snapshot, learned, surveys=None):
             entry["sta_table"] = []
             for station in ap["sta_table"] or []:  # lua-cjson represents an empty array as {}.
                 station = station.copy()
-                if station.pop("model_source", None) == "manual" and station.get("device_name"):
+                source = station.pop("model_source", None)
+                proof, iface = station.pop("model_address", None), station.pop("model_interface", None)
+                if source == "manual" and station.get("device_name"):
                     manual_models[station["mac"]] = station["device_name"]
+                elif source == "mdns":
+                    model = station.pop("device_name", None)
+                    if model and isinstance(proof, str) and isinstance(iface, str):
+                        model_addresses[ap["name"], station["mac"]] = (model, proof, iface)
                 # Network retains each direction separately. Only update its
                 # balance inputs together, from the same association sample.
                 if not (station.get("rx_rate") and station.get("tx_rate")):
                     station.pop("rx_rate", None)
                     station.pop("tx_rate", None)
+                # getHostHints is global. Models can still use it internally;
+                # neither the raw LuCI fallback nor an inform may publish its L3.
+                for field in ("ip", "ipv6", "hostname"):
+                    station.pop(field, None)
                 entry["sta_table"].append(station)
             entry["num_sta"] = len(entry["sta_table"])
         entry.update((k, v) for k, v in counters.get(ap["name"], {}).items() if k != "tx_collisions")
         vaps.append(entry)
-    report = dict(radio_table=radios, radio_table_stats=stats, vap_table=vaps)
+    report = WirelessReport(radio_table=radios, radio_table_stats=stats, vap_table=vaps)
+    report.model_addresses = model_addresses
+    report.address_domains = {(a["name"], a.get("bssid")): (a["address_network"], a["address_device"])
+                              for a in aps if a.get("address_network") and a.get("address_device")}
     # Network treats a custom fingerprint as an administrator override.
     # DNS-SD models are display hints in LuCI. A model is never a hostname.
     if manual_models:

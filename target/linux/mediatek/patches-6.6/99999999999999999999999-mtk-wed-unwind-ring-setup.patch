@@ -1,0 +1,44 @@
+Subject: [PATCH] net: ethernet: mediatek: release partially set up WED rings
+
+A primary ring allocated for initial setup belongs to WED before its
+matching WDMA ring is ready. Return that allocation on setup error
+instead of waiting for detach, which only releases configured rings.
+Never free a primary ring reused by a reset. Clear the descriptor
+pointer after release so that ownership is unambiguous to other paths.
+
+--- a/drivers/net/ethernet/mediatek/mtk_wed.c
++++ b/drivers/net/ethernet/mediatek/mtk_wed.c
+@@ -993,6 +993,7 @@
+ 
+ 	dma_free_coherent(dev->hw->dev, ring->size * ring->desc_size,
+ 			  ring->desc, ring->desc_phys);
++	ring->desc = NULL;
+ }
+ 
+ static void
+@@ -2881,8 +2882,11 @@
+ 		return -ENOMEM;
+ 
+ 	if (mtk_wed_wdma_rx_ring_setup(dev, idx, MTK_WED_WDMA_RING_SIZE,
+-				       reset))
++				       reset)) {
++		if (!reset)
++			mtk_wed_free_ring(dev, ring);
+ 		return -ENOMEM;
++	}
+ 
+ 	ring->reg_base = MTK_WED_RING_TX(idx);
+ 	ring->wpdma = regs;
+@@ -2957,8 +2961,11 @@
+ 		return -ENOMEM;
+ 
+ 	if (mtk_wed_wdma_tx_ring_setup(dev, idx, MTK_WED_WDMA_RING_SIZE,
+-				       reset))
++				       reset)) {
++		if (!reset)
++			mtk_wed_free_ring(dev, ring);
+ 		return -ENOMEM;
++	}
+ 
+ 	ring->reg_base = MTK_WED_RING_RX_DATA(idx);
+ 	ring->wpdma = regs;

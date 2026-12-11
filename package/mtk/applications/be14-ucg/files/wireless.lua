@@ -140,7 +140,9 @@ end
 
 -- A per-direction rate sample, not a station capability or negotiated maximum.
 local phy_codes = {ht={4, "is_11n"}, vht={5, "is_11ac"}, he={6, "is_11ax"}, eht={7, "is_11be"}}
-local channel_width_code = {[20]=0, [40]=1, [80]=2, [160]=3, [320]=5}
+-- iwinfo folds 80+80 and 160 into 160 MHz. A layout cannot be recovered
+-- from this station sample (the configured AP width is not a substitute).
+local channel_width_code = {[20]=0, [40]=1, [80]=2, [320]=5}
 local function sampled_phy(stats)
     -- The driver decodes the mode independently of rate/MCS/NSS validity.
     -- A missing bitrate must not erase a known mode, including at MCS 0.
@@ -287,16 +289,17 @@ local fixed_security = {
     ["sae-mixed"]=true, ["sae-mixed+ccmp"]=true, psk2=true, ["psk2+ccmp"]=true, ["psk2+aes"]=true,
     owe=true, ["owe+ccmp"]=true,
 }
-local function fixed_network(cfg, applied)
+local function fixed_network(cfg, applied, ordinary)
     if type(cfg) ~= "table" or type(applied) ~= "table" or cfg.encryption ~= applied.encryption
-        or not fixed_security[cfg.encryption] then return end
+        or not (fixed_security[cfg.encryption] or (ordinary and cfg.encryption == "none")) then return end
     local function one(s)
         for k, v in pairs(s) do
             if type(k) == "string" and (k:lower():find("vlan", 1, true) or k:lower():find("radius", 1, true)
                 or k == "auth_server" or k == "auth_servers" or k == "wpa_psk_file" or k == "wpa_psk_radius"
                 or k == "hostapd_options" or k == "hostapd_bss_options" or k == "psk_file" or k == "sae_password" or k == "sae_password_file" or k == "ppsk"
                 or k == "per_sta_vif" or k == "wds" or k == "mwds" or k == "mac_repeater") then
-                if v ~= "0" and v ~= 0 and v ~= false and v ~= "" then return end
+                local off = ordinary and k == "mac_repeater" and v == "false" and applied[k] == false
+                if not off and v ~= "0" and v ~= 0 and v ~= false and v ~= "" then return end
             end
         end
         local n = s.network
@@ -386,6 +389,7 @@ local function snapshot()
     local slots, other_ssids, direct_radios = {}, {}, {}
     local mlo_members = {}
     local hosts
+    local l3_devices = {}
     local owned = selected()
     local stale_mlo = {}
     local mlo_busy = automatic and group_reserved() or false
@@ -519,9 +523,20 @@ local function snapshot()
                         tx_power=info.txpower or row.tx_power, up=true}
                     if (req.op == "snapshot" or req.op == "overview") and req.stations ~= false and not radio.pending and not radio.setup_failed
                         and not radio.retry_setup_failed and vif and vif.config
-                        and c.ssid == observed and vif.config.ssid == observed
-                        and profile_group(dev, iface, radio_profile(), observed) == "1" then
-                        ap.identity_network = fixed_network(c, vif.config)
+                        and c.ssid == observed and vif.config.ssid == observed then
+                        if profile_group(dev, iface, radio_profile(), observed) == "1" then
+                            ap.identity_network = fixed_network(c, vif.config)
+                        end
+                        local n = not radio.teardown_failed and fixed_network(c, vif.config, true)
+                        if n then
+                            if l3_devices[n] == nil then
+                                local state = call("network.interface." .. n, "status")
+                                l3_devices[n] = state.up == true and not state.pending and state.l3_device or false
+                            end
+                            if type(l3_devices[n]) == "string" then
+                                ap.address_network, ap.address_device = n, l3_devices[n]
+                            end
+                        end
                     end
                     if req.op == "overview" and req.radio_details and eht and not radio.pending and
                         not radio.setup_failed and not radio.retry_setup_failed and vif.config and

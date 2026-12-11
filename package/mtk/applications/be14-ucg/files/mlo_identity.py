@@ -257,33 +257,95 @@ def _census(ports, query=_live_roles, scopes=network_scope):
     return out
 
 
-def _native_neighbors(before):
-    # Managed BSSes can carry both MLDs and ordinary stations. Host hints
-    # are unscoped; accept L3 evidence only from their actual native bridge.
-    bridges = {scope[0] for network, (_, scope, _, records) in before.values()
-               if network and scope and scope[1] is None and records}
-    if not bridges:
-        return {}
+def _json_rows(args, kind):
     try:
-        entries = json.loads(subprocess.check_output(["ip", "-j", "neigh", "show", "nud", "reachable"],
-                                                     timeout=1, stderr=subprocess.DEVNULL))
+        result = json.loads(subprocess.check_output(args, timeout=1, stderr=subprocess.DEVNULL))
+        if isinstance(result, kind):
+            return result
     except (OSError, ValueError, subprocess.SubprocessError):
-        return {}
-    found = defaultdict(set)
-    for row in entries if isinstance(entries, list) else ():
-        if (not isinstance(row, dict) or row.get("dev") not in bridges or row.get("proxy")
-                or "proxy" in (row.get("flags") or ())):
+        pass
+    return kind()
+
+
+def _l3_device(scope, device, vlan_cache):
+    if (not scope or not isinstance(device, str) or not _IFACE.fullmatch(device)
+            or not _IFACE.fullmatch(scope[0])):
+        return False
+    bridge, vid = scope
+    if vid is None:
+        return device == bridge
+    if device == bridge:
+        if "self" not in vlan_cache:
+            vlan_cache["self"] = _json_rows(["bridge", "-j", "vlan", "show"], list)
+        matches = [r.get("vlans") for r in vlan_cache["self"] if isinstance(r, dict) and r.get("ifname") == bridge]
+        if len(matches) != 1 or not isinstance(matches[0], list):
+            return False
+        rows = [v for v in matches[0] if isinstance(v, dict) and isinstance(v.get("flags"), list)
+                and "PVID" in v["flags"]]
+        return (len(rows) == 1 and rows[0].get("vlan") == vid and rows[0].get("vlanEnd", vid) == vid
+                and "Egress Untagged" in rows[0]["flags"])
+    # Do not guess from a device name: a VLAN upper can be renamed.
+    if "links" not in vlan_cache:
+        vlan_cache["links"] = _json_rows(["ip", "-j", "-d", "link", "show"], list)
+    for row in vlan_cache["links"]:
+        if not isinstance(row, dict) or row.get("ifname") != device or row.get("link") != bridge:
             continue
-        mac = str(row.get("lladdr", "")).lower()
-        if not _unicast(mac) or not isinstance(row.get("dst"), str):
-            continue
+        info = row.get("linkinfo") or {}
+        if isinstance(info, dict) and info.get("info_kind") == "vlan":
+            data = info.get("info_data") or {}
+            if isinstance(data, dict) and data.get("id") == vid and data.get("protocol") == "802.1Q":
+                return True
+    return False
+
+
+def _l3_evidence(devices):
+    # Only current, positive evidence. An absent lease source is normal on
+    # a bridged AP; unscoped dnsmasq/luci-rpc host hints are not a substitute.
+    addresses, names, owners = defaultdict(set), defaultdict(set), defaultdict(set)
+    if not devices:
+        return addresses, names
+
+    def add(dev, mac, value, name=None, family=None):
+        if not _unicast(mac) or not isinstance(value, str) or "%" in value:
+            return
         try:
-            ip = ipaddress.ip_address(row["dst"])
+            ip = ipaddress.ip_address(value)
         except ValueError:
+            return
+        if ((family and ip.version != family) or ip.is_multicast or ip.is_unspecified or ip.is_loopback
+                or (ip.version == 4 and str(ip) == "255.255.255.255")):
+            return
+        key = dev, mac, ip.version
+        addresses[key].add(str(ip))
+        owners[dev, str(ip)].add(mac)
+        if isinstance(name, str) and 0 < len(name) <= 96 and name.strip() and not re.search(r"[\x00-\x1f\x7f<>]", name):
+            names[dev, mac, str(ip)].add(name)
+
+    for row in _json_rows(["ip", "-j", "neigh", "show", "nud", "reachable"], list):
+        if (isinstance(row, dict) and row.get("dev") in devices and not row.get("proxy")
+                and "proxy" not in (row.get("flags") or ())):
+            add(row["dev"], str(row.get("lladdr", "")).lower(), row.get("dst"))
+    groups = _json_rows(["ubus", "-t", "1", "call", "dhcp", "ipv4leases"], dict).get("device", {})
+    for dev, group in groups.items() if isinstance(groups, dict) else ():
+        if dev not in devices or len(devices[dev]) != 1 or not isinstance(group, dict):
             continue
-        if not (ip.is_multicast or ip.is_unspecified or ip.is_loopback):
-            found[row["dev"], mac, ip.version].add(str(ip))
-    return found
+        leases = group.get("leases")
+        for row in leases if isinstance(leases, list) else ():
+            if (not isinstance(row, dict) or type(row.get("valid")) != int
+                    or (row["valid"] <= 0 and row["valid"] != -1)):
+                continue
+            flags, mac = row.get("flags"), row.get("mac")
+            if (not isinstance(flags, list) or "bound" not in flags or "removing" in flags or
+                    "reconfiguring" in flags or not isinstance(mac, str) or not re.fullmatch("[0-9A-Fa-f]{12}", mac)):
+                continue
+            add(dev, ":".join(mac[i:i + 2] for i in range(0, 12, 2)).lower(), row.get("address"),
+                None if "broken-hostname" in flags else row.get("hostname"), 4)
+    for (dev, ip), macs in owners.items():
+        if len(macs) > 1:
+            for mac in macs:
+                addresses[dev, mac, ipaddress.ip_address(ip).version].discard(ip)
+                names.pop((dev, mac, ip), None)
+    return addresses, names
 
 
 class InformIdentity:
@@ -338,7 +400,14 @@ class InformIdentity:
             elif isinstance(v["sta_table"], list) and p:
                 ports.add(p)
         ports = {p for p in ports if len(names[p[0]]) == 1 and len(bssids[p[1]]) == 1}
-        neighbors = _native_neighbors(before)
+        l3_domains = {}
+        vlan_cache, devices = {}, defaultdict(set)
+        for p, (_, (_, scope, _, records)) in before.items():
+            meta = getattr(report, "address_domains", {}).get(p[:2])
+            if records and meta and _l3_device(scope, meta[1], vlan_cache):
+                l3_domains[p] = meta[1]
+                devices[meta[1]].add(meta[0])
+        neighbors, hostnames = _l3_evidence(devices)
         after = self.sample(ports)
         for i, v in enumerate(vaps):
             p, ss = _port(v), v.get("sta_table")
@@ -537,24 +606,30 @@ class InformIdentity:
                     else:
                         s["mac"] = key
                     s.update(essid=v["essid"], bssid=v["bssid"])
-                if role == 2 or group[3]:
-                    hinted_ip = s.pop("ip", None)
-                    hinted_v6 = s.pop("ipv6", ())
-                    scope = group[2]
-                    ips = neighbors.get((scope[0], key, 4), ()) if scope and scope[1] is None else ()
-                    v6 = neighbors.get((scope[0], key, 6), ()) if scope and scope[1] is None else ()
-                    hints_match = hinted_ip in ips if hinted_ip else any(addr in v6 for addr in hinted_v6)
-                    if not hints_match:
-                        s.pop("device_name", None)  # Discovery used this link's unscoped host hints.
-                    if not hints_match or (role == 2 and link != key):
-                        s.pop("hostname", None)
-                    # A reachable MLD IP on the setup link lets Network select
-                    # that BSS when none of the affiliated MACs equals the MLD.
-                    if role != 2 or not self.controller or link == key or (key not in raw and i == primary[key]):
-                        if len(ips) == 1:
-                            s["ip"] = next(iter(ips))
-                        if v6:
-                            s["ipv6"] = sorted(v6)
+                # Scope ordinary hosts independently of cross-link MLD identity.
+                # No raw global hint may escape when an AP has no L3 proof.
+                for field in ("ip", "ipv6", "hostname"):
+                    s.pop(field, None)
+                dev = l3_domains.get(_port(v))
+                ips = neighbors.get((dev, key, 4), ())
+                v6 = neighbors.get((dev, key, 6), ())
+                proof = getattr(report, "model_addresses", {}).get((v["name"], link))
+                s.pop("device_name", None)  # Manual overrides are restored separately.
+                if proof and (role != 2 or link == key) and proof[2] == dev:
+                    try:
+                        src = str(ipaddress.ip_address(proof[1]))
+                    except ValueError:
+                        src = None
+                    if src in ips or src in v6:
+                        s["device_name"] = proof[0]
+                if role != 2 or not self.controller or link == key or (key not in raw and i == primary[key]):
+                    if len(ips) == 1:
+                        s["ip"] = ip = next(iter(ips))
+                        scoped_names = hostnames.get((dev, key, ip), ())
+                        if len(scoped_names) == 1:
+                            s["hostname"] = next(iter(scoped_names))
+                    if v6:
+                        s["ipv6"] = sorted(v6)
                 if s.get("device_name"):
                     models[key].add(s["device_name"])
                 if self.controller and "ipv6" in s:
