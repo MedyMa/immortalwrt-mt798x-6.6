@@ -4,6 +4,7 @@
 #include "iwinfo.h"
 #include "iwinfo_wext.h"
 #include "mtwifi.h"
+#include "mtk_phy.h"
 
 #include "iwinfo_mtk_ccode.c"
 
@@ -2139,6 +2140,26 @@ static int mtk_get_encryption(const char *dev, char *buf)
 	return -1;
 }
 
+/* This callback takes a wifi-device section, not an arbitrary netdev. */
+static int mtk_lookup_phy(const char *section, char *buf)
+{
+	struct uci_section *s;
+	const char *path, *mac;
+	int ret = -1;
+
+	if (!section || !*section || !buf)
+		return -1;
+	s = iwinfo_uci_get_radio(section, "mtwifi");
+	if (s) {
+		path = uci_lookup_option_string(uci_ctx, s, "path");
+		mac = uci_lookup_option_string(uci_ctx, s, "macaddr");
+		if ((!path || !*path) && (!mac || !*mac))
+			ret = mtk_configured_wiphy(uci_lookup_option_string(uci_ctx, s, "phy"), buf);
+	}
+	iwinfo_uci_free();
+	return ret;
+}
+
 static int mtk_get_phyname(const char *dev, char *buf)
 {
 	char ifname[IFNAMSIZ];
@@ -2296,6 +2317,7 @@ const struct iwinfo_ops mtk_ops = {
 	.hardware_name    = mtk_get_hardware_name,
 	.encryption       = mtk_get_encryption,
 	.phyname          = mtk_get_phyname,
+	.lookup_phy       = mtk_lookup_phy,
 	.assoclist        = mtk_get_assoclist,
 	.txpwrlist        = mtk_get_txpwrlist,
 	.scanlist         = mtk_get_scanlist,
