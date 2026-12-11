@@ -441,8 +441,6 @@ def add_radio_measurements(report, snapshot, surveys):
                         surveys.retry_oid_at[key] = time.monotonic()
                     elif "tx_retries" not in sta:
                         pending.append((vap["radio"], vap["name"], sta))
-                if sta.get("tx_nss"):
-                    sta["nss"] = sta["tx_nss"]
         # Association snapshots can briefly omit a still-connected link. Retain
         # its newer OID fence until every older fallback sample has expired.
         cutoff = time.monotonic() - 60
