@@ -1,0 +1,24 @@
+Subject: rpcd: expose explicit per-direction channel layout
+
+--- a/iwinfo.c
++++ b/iwinfo.c
+@@ -471,6 +471,10 @@
+ static void
+ rpc_iwinfo_add_rateinfo(struct iwinfo_rate_entry *r)
+ {
++	const char *layout = iwinfo_rate_width_layout(r);
++	if (layout)
++		blobmsg_add_string(&buf, "width_layout", layout);
++
+ 	blobmsg_add_u8(&buf, "ht", r->is_ht);
+ 	blobmsg_add_u8(&buf, "vht", r->is_vht);
+ 	blobmsg_add_u8(&buf, "he", r->is_he);
+@@ -479,6 +483,8 @@
+ 	blobmsg_add_u32(&buf, "rate", r->rate);
+ 
+ 	if (r->is_ht) {
++		if (r->nss)
++			blobmsg_add_u32(&buf, "nss", r->nss);
+ 		blobmsg_add_u32(&buf, "mcs", r->mcs);
+ 		blobmsg_add_u8(&buf, "40mhz", r->is_40mhz);
+ 		blobmsg_add_u8(&buf, "short_gi", r->is_short_gi);

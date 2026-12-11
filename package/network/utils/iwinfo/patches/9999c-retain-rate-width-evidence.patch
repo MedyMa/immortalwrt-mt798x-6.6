@@ -1,0 +1,177 @@
+Subject: iwinfo: retain per-direction station rate width evidence
+
+--- a/include/iwinfo.h
++++ b/include/iwinfo.h
+@@ -237,6 +237,7 @@
+ 	uint8_t is_vht:1;
+ 	uint8_t is_he:1;
+ 	uint8_t is_eht:1;
++	uint8_t is_80p80:1; /* spare bit: 160 MHz alone does not imply a layout */
+ 	uint8_t he_gi;
+ 	uint8_t he_dcm;
+ 	uint8_t mhz;
+@@ -245,6 +246,20 @@
+ 	uint8_t eht_gi;
+ 	uint8_t eht_dcm;
+ };
++
++/* No layout is preferable to asserting a contiguous 160 MHz channel. */
++static inline const char *iwinfo_rate_width_layout(const struct iwinfo_rate_entry *r)
++{
++	return r->is_80p80 && !r->mhz_hi && r->mhz == 160 ? "80+80" : NULL;
++}
++
++/* HT MCS 0..31 encode equal-modulation streams; MCS32 is 40 MHz duplicate. */
++static inline unsigned int iwinfo_ht_nss(unsigned int mcs, unsigned int mhz)
++{
++	if (mcs <= 31)
++		return 1 + (mcs >> 3);
++	return mcs == 32 && mhz == 40 ? 1 : 0;
++}
+ 
+ struct iwinfo_assoclist_entry {
+ 	uint8_t	mac[6];
+--- a/iwinfo_lua.c
++++ b/iwinfo_lua.c
+@@ -282,11 +282,21 @@
+ 	lua_pushboolean(L, r->is_eht);
+ 	lua_setfield(L, -2, rx ? "rx_eht" : "tx_eht");
+ 
++	const char *layout = iwinfo_rate_width_layout(r);
++	if (layout) {
++		lua_pushstring(L, layout);
++		lua_setfield(L, -2, rx ? "rx_width_layout" : "tx_width_layout");
++	}
++
+ 	lua_pushnumber(L, r->mhz_hi * 256 + r->mhz);
+ 	lua_setfield(L, -2, rx ? "rx_mhz" : "tx_mhz");
+ 
+ 	if (r->is_ht)
+ 	{
++		if (r->nss) {
++			lua_pushnumber(L, r->nss);
++			lua_setfield(L, -2, rx ? "rx_nss" : "tx_nss");
++		}
+ 		lua_pushboolean(L, r->is_40mhz);
+ 		lua_setfield(L, -2, rx ? "rx_40mhz" : "tx_40mhz");
+ 
+--- a/iwinfo_nl80211.c
++++ b/iwinfo_nl80211.c
+@@ -2126,21 +2126,32 @@
+ 		re->mcs = nla_get_u8(ri[NL80211_RATE_INFO_MCS]);
+ 	}
+ 
+-	if (ri[NL80211_RATE_INFO_5_MHZ_WIDTH])
+-		re->mhz = 5;
+-	else if (ri[NL80211_RATE_INFO_10_MHZ_WIDTH])
+-		re->mhz = 10;
+-	else if (ri[NL80211_RATE_INFO_40_MHZ_WIDTH])
+-		re->mhz = 40;
+-	else if (ri[NL80211_RATE_INFO_80_MHZ_WIDTH])
+-		re->mhz = 80;
+-	else if (ri[NL80211_RATE_INFO_80P80_MHZ_WIDTH] ||
+-	         ri[NL80211_RATE_INFO_160_MHZ_WIDTH])
+-		re->mhz = 160;
+-	else if (ri[NL80211_RATE_INFO_320_MHZ_WIDTH])
+-		re->mhz_hi = 320 / 256, re->mhz = 320 % 256;
+-	else
+-		re->mhz = 20;
++	/* Linux normally emits 160 for either layout. Only an explicitly
++	 * segmented report establishes 80+80. HE/EHT RU is not a 20 MHz flag. */
++	static const struct { uint8_t attr; uint16_t mhz; } widths[] = {
++		{ NL80211_RATE_INFO_1_MHZ_WIDTH, 1 }, { NL80211_RATE_INFO_2_MHZ_WIDTH, 2 },
++		{ NL80211_RATE_INFO_4_MHZ_WIDTH, 4 }, { NL80211_RATE_INFO_5_MHZ_WIDTH, 5 },
++		{ NL80211_RATE_INFO_8_MHZ_WIDTH, 8 }, { NL80211_RATE_INFO_10_MHZ_WIDTH, 10 },
++		{ NL80211_RATE_INFO_16_MHZ_WIDTH, 16 }, { NL80211_RATE_INFO_40_MHZ_WIDTH, 40 },
++		{ NL80211_RATE_INFO_80_MHZ_WIDTH, 80 }, { NL80211_RATE_INFO_160_MHZ_WIDTH, 160 },
++		{ NL80211_RATE_INFO_80P80_MHZ_WIDTH, 160 }, { NL80211_RATE_INFO_320_MHZ_WIDTH, 320 },
++	};
++	unsigned int width = 0, flags = 0, i;
++
++	for (i = 0; i < sizeof(widths) / sizeof(widths[0]); i++)
++		if (ri[widths[i].attr]) {
++			width = widths[i].mhz;
++			flags++;
++		}
++	if (flags > 1 || ri[NL80211_RATE_INFO_HE_RU_ALLOC] || ri[NL80211_RATE_INFO_EHT_RU_ALLOC])
++		width = 0;
++	else if (!flags && (re->rate || re->is_ht || re->is_vht || re->is_he || re->is_eht))
++		width = 20; /* ordinary rate; nl80211 has no 20 MHz flag */
++	re->mhz = width & 0xff;
++	re->mhz_hi = width >> 8;
++	re->is_80p80 = width == 160 && ri[NL80211_RATE_INFO_80P80_MHZ_WIDTH];
++	if (re->is_ht)
++		re->nss = iwinfo_ht_nss(re->mcs, width);
+ 
+ 	if (ri[NL80211_RATE_INFO_SHORT_GI])
+ 		re->is_short_gi = 1;
+--- a/iwinfo_cli.c
++++ b/iwinfo_cli.c
+@@ -284,13 +284,23 @@
+ 
+ static char * format_assocrate(struct iwinfo_rate_entry *r)
+ {
+-	static char buf[80];
++	static char buf[128];
++	char width[32];
++	const char *layout = iwinfo_rate_width_layout(r);
++	unsigned int mhz = ((unsigned int)r->mhz_hi << 8) | r->mhz;
+ 	char *p = buf;
+ 	int l = sizeof(buf);
+ 
++	if (layout)
++		snprintf(width, sizeof(width), "%s MHz", layout);
++	else if (mhz)
++		snprintf(width, sizeof(width), "%u MHz%s", mhz, mhz == 160 ? " total" : "");
++	else
++		snprintf(width, sizeof(width), "width unknown");
++
+ 	if (r->rate <= 0)
+ 	{
+-		snprintf(buf, sizeof(buf), "unknown");
++		snprintf(buf, sizeof(buf), "unknown%s%s", mhz ? ", " : "", mhz ? width : "");
+ 	}
+ 	else
+ 	{
+@@ -299,12 +309,12 @@
+ 
+ 		if (r->is_ht)
+ 		{
+-			p += snprintf(p, l, ", MCS %d, %dMHz", r->mcs, r->mhz);
++			p += snprintf(p, l, ", MCS %d, %s", r->mcs, width);
+ 			l = sizeof(buf) - (p - buf);
+ 		}
+ 		else if (r->is_vht)
+ 		{
+-			p += snprintf(p, l, ", VHT-MCS %d, %dMHz", r->mcs, r->mhz);
++			p += snprintf(p, l, ", VHT-MCS %d, %s", r->mcs, width);
+ 			l = sizeof(buf) - (p - buf);
+ 
+ 			if (r->nss)
+@@ -315,7 +325,7 @@
+ 		}
+ 		else if (r->is_he)
+ 		{
+-			p += snprintf(p, l, ", HE-MCS %d, %dMHz", r->mcs, r->mhz);
++			p += snprintf(p, l, ", HE-MCS %d, %s", r->mcs, width);
+ 			l = sizeof(buf) - (p - buf);
+ 
+ 			p += snprintf(p, l, ", HE-NSS %d", r->nss);
+@@ -329,7 +339,7 @@
+ 		}
+ 		else if (r->is_eht)
+ 		{
+-			p += snprintf(p, l, ", EHT-MCS %d, %dMHz", r->mcs, r->mhz_hi * 256 + r->mhz);
++			p += snprintf(p, l, ", EHT-MCS %d, %s", r->mcs, width);
+ 			l = sizeof(buf) - (p - buf);
+ 
+ 			p += snprintf(p, l, ", EHT-NSS %d", r->nss);
+@@ -341,6 +351,8 @@
+ 			p += snprintf(p, l, ", EHT-DCM %d", r->eht_dcm);
+ 			l = sizeof(buf) - (p - buf);
+ 		}
++		else if (mhz)
++			snprintf(p, l, ", %s", width);
+ 	}
+ 
+ 	return buf;

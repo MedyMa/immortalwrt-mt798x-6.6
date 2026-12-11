@@ -706,6 +706,7 @@ static void fill_rate_info(HTTRANSMIT_SETTING HTSetting,
 	re->is_ht = 0;
 	re->is_short_gi = 0;
 	re->is_40mhz = 0;
+	re->is_80p80 = 0;
 	re->he_gi = 0;
 	re->he_dcm = 0;
 	re->eht_gi = 0;
@@ -756,16 +757,61 @@ static void fill_rate_info(HTTRANSMIT_SETTING HTSetting,
 		else if (mode >= MODE_HTMIX && mode <= MODE_HTGREENFIELD)
 			re->is_ht = 1;
 
+		/* The MTK rate word holds a per-direction OID width. A raw
+		 * BW_160 can also represent 80+80; only BW_8080 proves the layout. */
 		switch (bw) {
+		case BW_5: re->mhz = 5; break;
+		case BW_10: re->mhz = 10; break;
 		case BW_20: re->mhz = 20; break;
 		case BW_40: re->mhz = 40; break;
 		case BW_80: re->mhz = 80; break;
-		case BW_8080:
+		case BW_8080: re->is_80p80 = 1; /* fall through */
 		case BW_160: re->mhz = 160; break;
-		case BW_320: re->mhz_hi = 320 / 256, re->mhz = 320 % 256; break;
-		default: re->mhz = 20; break;
+		default: break;
 		}
-		re->is_40mhz = (re->mhz == 40);
+
+		if (mode == MODE_CCK) {
+			static const uint16_t cck_kbps[] = { 1000, 2000, 5500, 11000, 0, 2000, 5500, 11000 };
+			if (bw != BW_20) {
+				re->mhz = 0;
+				re->is_80p80 = 0;
+				return;
+			}
+			if (mcs < sizeof(cck_kbps) / sizeof(cck_kbps[0]))
+				re->rate = cck_kbps[mcs];
+			return;
+		}
+		if (mode == MODE_OFDM) {
+			/* A duplicate PPDU has a reported width, not a wider OFDM rate. */
+			static const uint16_t ofdm_20[] = { 6000, 9000, 12000, 18000, 24000, 36000, 48000, 54000 };
+			if (mcs < sizeof(ofdm_20) / sizeof(ofdm_20[0]) &&
+			    (bw == BW_5 || bw == BW_10 || bw == BW_20))
+				re->rate = (uint32_t)ofdm_20[mcs] * re->mhz / 20;
+			return;
+		}
+
+		if ((re->is_ht && bw != BW_20 && bw != BW_40) ||
+		    (re->is_vht && (bw == BW_5 || bw == BW_10))) {
+			re->mhz = 0;
+			re->is_80p80 = 0;
+			return;
+		}
+		if (re->is_ht)
+			re->nss = iwinfo_ht_nss(mcs, re->mhz);
+		re->is_40mhz = re->mhz == 40;
+		if (!re->mhz || short_gi > 1 || (re->is_vht && !re->nss))
+			return;
+		if (re->is_ht && mcs == 32) {
+			if (bw == BW_40)
+				re->rate = short_gi ? 6700 : 6000;
+			return;
+		}
+		if ((re->is_ht && mcs > 31) || (re->is_vht && mcs > 11))
+			return;
+		if (bw == BW_8080)
+			HTSetting.field.BW = BW_160; /* same VHT rate table */
+		if (re->is_vht)
+			HTSetting.field.MCS = ((re->nss - 1) << 4) | mcs;
 		getRate(HTSetting, &DataRate);
 		re->rate = (uint32_t)(DataRate * 1000);
 		return;
@@ -778,7 +824,7 @@ static void fill_rate_info(HTTRANSMIT_SETTING HTSetting,
 		case BW_20: re->mhz = 20; table_bw = 0; break;
 		case BW_40: re->mhz = 40; table_bw = 1; break;
 		case BW_80: re->mhz = 80; table_bw = 2; break;
-		case BW_8080:
+		case BW_8080: re->is_80p80 = 1; /* fall through */
 		case BW_160: re->mhz = 160; table_bw = 3; break;
 		default: width_valid = 0; break;
 		}
@@ -791,7 +837,7 @@ static void fill_rate_info(HTTRANSMIT_SETTING HTSetting,
 		case BW_20: re->mhz = 20; table_bw = 0; break;
 		case BW_40: re->mhz = 40; table_bw = 1; break;
 		case BW_80: re->mhz = 80; table_bw = 2; break;
-		case BW_8080:
+		case BW_8080: re->is_80p80 = 1; /* fall through */
 		case BW_160: re->mhz = 160; table_bw = 3; break;
 		case BW_320:
 			re->mhz_hi = 320 / 256;
@@ -818,6 +864,13 @@ static void fill_rate_info(HTTRANSMIT_SETTING HTSetting,
 		re->rate = 0;
 		return;
 	}
+
+	if (mode == MODE_HE_TRIG || mode == MODE_HE_MU ||
+	    mode == MODE_EHT_TB || mode == MODE_EHT_MU)
+		return; /* No resource-unit allocation in the MAC-table word. */
+
+	if (family == RATE_EHT && table_mcs == 14)
+		return; /* No independent evidence of an unpunctured, full-width EHT DUP PPDU. */
 
 	if (family == RATE_EHT)
 		get_rate_eht(table_mcs, table_bw, nss, 0, &DataRate);
@@ -867,21 +920,13 @@ static void mtk_parse_rateinfo(RT_802_11_MAC_ENTRY *pe,
 		mcs_r = RxRate.field.MCS;
 
 		if (RxRate.field.MODE >= MODE_VHT) {
-			nss_r = (((mcs_r & (0x3 << 4)) >> 4) + 1) /
-				(RxRate.field.STBC + 1);
+			unsigned int nsts = ((mcs_r >> 4) & 3) + 1;
+			unsigned int div = RxRate.field.STBC + 1;
+			nss_r = nsts % div ? 0 : nsts / div;
 			mcs_r = mcs_r & 0xF;
 			rx_rate->nss = nss_r;
 		} else {
 			rx_rate->nss = 1;
-			if (RxRate.field.MODE >= MODE_HTMIX) {
-				mcs_r = mcs_r & 0x3f;
-			} else if (RxRate.field.MODE == MODE_OFDM) {
-				mcs_r = mcs_r & 0xf;
-				RxRate.field.MCS = mcs_r;
-			} else if (RxRate.field.MODE == MODE_CCK) {
-				mcs_r = cck_to_mcs(mcs_r & 0x7);
-				RxRate.field.MCS = mcs_r;
-			}
 		}
 
 		rx_rate->mcs = mcs_r;
@@ -1988,7 +2033,7 @@ static int mtk_get_htmodelist(const char *dev, int *buf)
 static int mtk_get_htmode(const char *dev, int *buf)
 {
 	char ifname[IFNAMSIZ];
-	struct iwreq wrq;
+	struct iwreq wrq = {};
 	unsigned char bw = 0;
 	unsigned long wmode = 0;
 
@@ -2002,13 +2047,13 @@ static int mtk_get_htmode(const char *dev, int *buf)
 	wrq.u.data.pointer = &bw;
 	wrq.u.data.flags = OID_802_11_BW;
 
-	if (mtk_ioctl(ifname, RT_PRIV_IOCTL, &wrq) >= 0)
+	if (mtk_ioctl(ifname, RT_PRIV_IOCTL, &wrq) == 0 && wrq.u.data.length == sizeof(bw))
 	{
 		wrq.u.data.length = sizeof(wmode);
 		wrq.u.data.pointer = &wmode;
 		wrq.u.data.flags = RT_OID_802_11_PHY_MODE;
 
-		if (mtk_ioctl(ifname, RT_PRIV_IOCTL, &wrq) >= 0)
+		if (mtk_ioctl(ifname, RT_PRIV_IOCTL, &wrq) == 0 && wrq.u.data.length == sizeof(wmode))
 		{
 			if (WMODE_CAP_BE(wmode)) {
 				switch (bw) {
@@ -2018,6 +2063,7 @@ static int mtk_get_htmode(const char *dev, int *buf)
 					case BW_8080: *buf = IWINFO_HTMODE_EHT80_80; break;
 					case BW_160: *buf = IWINFO_HTMODE_EHT160; break;
 					case BW_320: *buf = IWINFO_HTMODE_EHT320; break;
+					default: return -1;
 				}
 			} else if (WMODE_CAP_AX(wmode)) {
 				switch (bw) {
@@ -2026,6 +2072,7 @@ static int mtk_get_htmode(const char *dev, int *buf)
 					case BW_80: *buf = IWINFO_HTMODE_HE80; break;
 					case BW_8080: *buf = IWINFO_HTMODE_HE80_80; break;
 					case BW_160: *buf = IWINFO_HTMODE_HE160; break;
+					default: return -1;
 				}
 			} else if (WMODE_CAP_AC(wmode)) {
 				switch (bw) {
@@ -2034,14 +2081,18 @@ static int mtk_get_htmode(const char *dev, int *buf)
 					case BW_80: *buf = IWINFO_HTMODE_VHT80; break;
 					case BW_8080: *buf = IWINFO_HTMODE_VHT80_80; break;
 					case BW_160: *buf = IWINFO_HTMODE_VHT160; break;
+					default: return -1;
 				}
 			} else if (WMODE_CAP_N(wmode)) {
 				switch (bw) {
 					case BW_20: *buf = IWINFO_HTMODE_HT20; break;
 					case BW_40: *buf = IWINFO_HTMODE_HT40; break;
+					default: return -1;
 				}
-			} else {
+			} else if (wmode & (WMODE_A | WMODE_B | WMODE_G)) {
 				*buf = IWINFO_HTMODE_NOHT;
+			} else {
+				return -1;
 			}
 			return 0;
 		}
