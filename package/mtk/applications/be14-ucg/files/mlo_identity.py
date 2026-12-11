@@ -550,7 +550,7 @@ class InformIdentity:
                         s.pop("hostname", None)
                     # A reachable MLD IP on the setup link lets Network select
                     # that BSS when none of the affiliated MACs equals the MLD.
-                    if role != 2 or not self.controller or i == primary[key] or link == key:
+                    if role != 2 or not self.controller or link == key or (key not in raw and i == primary[key]):
                         if len(ips) == 1:
                             s["ip"] = next(iter(ips))
                         if v6:
