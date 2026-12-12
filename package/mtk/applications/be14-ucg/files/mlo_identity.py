@@ -477,6 +477,16 @@ def _observed_hints(keys, vaps, bad, before, after, domains, devices, learned, c
     # authenticated peer can still choose its own source address. A dynamic
     # bridge entry for its owner must point at the same native ingress port.
     candidates, owners, blocked = {}, defaultdict(set), set()
+    # Even a BSS that changed while iwinfo was running can contradict a
+    # cache hit on a stable port. Either snapshot can veto a hint, but only
+    # the stable group below can supply one. Never compare across VLANs.
+    for census in ({p: item[1] for p, item in before.items()}, after):
+        for _, scope, _, records in census.values():
+            if not scope or scope[1] is not None:
+                continue
+            for link, sample in getattr(records, "uplink", {}).items():
+                if sample:
+                    owners[scope[0], sample[0]].add(records[link][1])
     for owner, group in keys.items():
         # Tagged or unobserved peers keep their independent neighbor path.
         if any(not realm[2] or realm[2][1] is not None for _, _, _, _, _, realm, _ in group):
@@ -497,9 +507,6 @@ def _observed_hints(keys, vaps, bad, before, after, domains, devices, learned, c
             first, last = (getattr(r, "uplink", {}).get(link) for r in (prev, cur))
             if first is None and last is None:
                 continue
-            for item in (first, last):
-                if item:
-                    owners[dev, item[0]].add(owner)
             if not first or not last or first[:3] != last[:3]:
                 blocked.add(owner)
                 continue
@@ -603,6 +610,10 @@ class InformIdentity:
         neighbors, hostnames = _l3_evidence(devices, None if self.controller else cache, ip_claims)
         learned = _learned_ports() if cache or observe else {}
         after = self.sample(ports)
+        # The first observation or a conflict may arrive between the two
+        # reads. Check it before falling back to an older neighbor entry.
+        if cache and not observe:
+            observe = any(getattr(item[3], "uplink", None) for item in after.values())
         for i, v in enumerate(vaps):
             p, ss = _port(v), v.get("sta_table")
             if ss is None:
