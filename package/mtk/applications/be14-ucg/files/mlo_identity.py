@@ -2,6 +2,7 @@
 from collections import defaultdict
 from pathlib import Path
 import fcntl
+import hashlib
 import ipaddress
 import json
 import re
@@ -546,6 +547,24 @@ def _observed_hints(keys, vaps, bad, before, after, domains, devices, learned, c
     return hints
 
 
+def _digest(parts):
+    return hashlib.sha256(json.dumps(parts, separators=(",", ":")).encode()).hexdigest()
+
+
+def _setup_link(group, vaps, before, after):
+    setup = []
+    for i, _, link, *_ in group:
+        p = _port(vaps[i])
+        prior, current = before[p][1][3], after[p][3]
+        if (getattr(prior, "link_counts", {}).get(link) != len(group)
+                or getattr(current, "link_counts", {}).get(link) != len(group)
+                or (link in prior.setup) != (link in current.setup)):
+            return None
+        if link in current.setup:
+            setup.append(i)
+    return setup[0] if len(setup) == 1 else None
+
+
 class InformIdentity:
     def __init__(self, sample=None, track_vap_links=False, controller=False):
         self.ports = {}
@@ -573,6 +592,7 @@ class InformIdentity:
         self.vap_link_counts = counts
         self.incomplete_vaps = set()
         self.mld_links = set()
+        self.model_edits = {}
         vaps = report.get("vap_table", ())
         if runtime_abi() != 2:
             for table in ("vap_table", "radio_table", "radio_table_stats"):
@@ -743,19 +763,9 @@ class InformIdentity:
             for owner, group in keys.items():
                 if group[0][4] != 2:
                     continue
-                setup = []
-                for i, _, link, *_ in group:
-                    p = _port(vaps[i])
-                    prior, current = before[p][1][3], after[p][3]
-                    if (getattr(prior, "link_counts", {}).get(link) != len(group)
-                            or getattr(current, "link_counts", {}).get(link) != len(group)
-                            or (link in prior.setup) != (link in current.setup)):
-                        setup = []
-                        break
-                    if link in current.setup:
-                        setup.append(i)
-                if len(setup) == 1:
-                    primary[owner] = setup[0]
+                setup = _setup_link(group, vaps, before, after)
+                if setup is not None:
+                    primary[owner] = setup
                 else:
                     bad.update(r[0] for r in group)
             # Withholding a VAP also withholds every MLD touching that VAP.
@@ -880,6 +890,27 @@ class InformIdentity:
             report["num_sta"] = len(set().union(*clients.values()))
         fingerprints = {}
         for key, group in keys.items():
+            mlo = group[0][4] == 2
+            ssid, _, domain, network = group[0][5]
+            # Persist by verified owner and network, never by rotating affiliates.
+            section = ("mld_" + _digest((key, ssid, domain, network)) if mlo
+                       else "client_" + key.replace(":", ""))
+            override = getattr(report, "mld_models", {}).get(section) if mlo else None
+            if override is not None:
+                # An explicit discovery choice masks old per-link settings.
+                manual[key] = {override} if override else set()
+            if not self.controller and all(r[0] not in bad and r[0] not in uncertain for r in group):
+                setup = _setup_link(group, vaps, before, after) if mlo else group[0][0]
+                if setup is not None:
+                    # Reject an edit after reassociation, role or membership changes.
+                    stamps = []
+                    for i, _, link, *_ in group:
+                        p = _port(vaps[i])
+                        idx, _, cookie, records = after[p]
+                        stamps.append((p, link, idx, cookie, records[link], i == setup, configured.get(link)))
+                    revision = _digest((section, group[0][5], sorted(stamps), override))
+                    previous = next(iter(manual[key])) if len(manual[key]) == 1 else ""
+                    self.model_edits[key] = (section, revision, previous, len(manual[key]) > 1)
             names = manual[key] or models[key]
             name = next(iter(names)) if len(names) == 1 else None
             for i, station, link, *_ in group:
@@ -891,12 +922,13 @@ class InformIdentity:
                         station["model_source"] = "manual" if manual[key] else "mdns"
                 else:
                     station.pop("device_name", None)
+                    station.pop("model_source", None)
                 if name and manual[key]:
                     # Network looks up fingerprints by the affiliated MAC
                     # before it groups links into a single client.
                     fingerprints[link if self.controller else key] = name
         if fingerprints:
-            report["fingerprints"]["hosts"] = [
+            report.setdefault("fingerprints", {"version": {"custom": "be14-1"}})["hosts"] = [
                 {"mac": addr, "custom": {"device_name": name, "product_model": name}}
                 for addr, name in sorted(fingerprints.items())]
         else:

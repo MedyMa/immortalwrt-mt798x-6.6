@@ -228,6 +228,54 @@ local function station_table(stations, hosts, ap)
     return rows
 end
 
+-- Only try once, inside the identity census. A second query may see
+-- an accepted uplink vector or a decodable SU transmission. Never
+-- combine an allocation with another sample's MCS, width or streams.
+local function missing_ru(sample)
+    if type(sample) ~= "table" or sample.rate ~= 0 then return false end
+    local mode = sampled_phy(sample)
+    return mode and mode[1] == 7 and
+        (sample.rate_issue == "mu_no_ru" or sample.rate_issue == "tb_no_ru")
+end
+
+local function retry_rates(ap, stations)
+    if not ap.identity_network or #stations == 0 then return end
+    local by_mac, needed = {}, false
+    for _, sta in ipairs(stations) do
+        if type(sta.mac) ~= "string" or by_mac[sta.mac] then return end
+        by_mac[sta.mac] = sta
+        needed = needed or missing_ru(sta.rx) or missing_ru(sta.tx)
+    end
+    if not needed then return end
+    local ok, reply = pcall(call, "iwinfo", "assoclist", {device=ap.name})
+    local fresh = ok and type(reply) == "table" and reply.results
+    if type(fresh) ~= "table" or #fresh ~= #stations then return end
+    local seen = {}
+    for _, sta in ipairs(fresh) do
+        if type(sta) ~= "table" then return end
+        local old = by_mac[sta.mac]
+        if not old or seen[sta.mac] or type(old.connected_time) ~= "number" or
+            type(sta.connected_time) ~= "number" or sta.connected_time < old.connected_time or
+            sta.connected_time > old.connected_time + 1 then return end
+        seen[sta.mac] = true
+    end
+    for _, sta in ipairs(fresh) do
+        local old = by_mac[sta.mac]
+        for _, dir in ipairs({"rx", "tx"}) do
+            local sample = sta[dir]
+            if missing_ru(old[dir]) and type(sample) == "table" and not sample.rate_issue and
+                type(sample.rate) == "number" and sample.rate > 0 and sample.rate <= 2147483647 and
+                sample.rate % 1 == 0 then
+                local mode = sampled_phy(sample)
+                if mode and mode[1] == 7 then
+                    sample.bytes, sample.packets = old[dir].bytes, old[dir].packets
+                    old[dir] = sample
+                end
+            end
+        end
+    end
+end
+
 -- A driver assigns AP indices in UCI order. Insert or enable only after the last
 -- active AP, so existing BSSes keep their interface names and primary BSSID.
 local function secondary_slots(name, code, dev, radio, live)
@@ -580,6 +628,7 @@ local function snapshot()
                     local stations = req.stations ~= false and call("iwinfo", "assoclist", {device=iface}).results
                     if type(stations) == "table" then
                         if #stations > 0 and not hosts then hosts = identities() end
+                        retry_rates(ap, stations)
                         ap.sta_table = station_table(stations, hosts or {}, ap)
                     end
                     aps[#aps+1] = ap
@@ -637,7 +686,18 @@ local function snapshot()
     for _, binding in pairs(bindings) do
         binding.bridge_attached = dev ~= nil and binding.master == dev
     end
+    local mld_models = {}
+    if measuring then
+        cursor:foreach("be14_ucg", "mld", function(c)
+            local key = c[".name"]
+            if key and key:match("^mld_%x+$") then
+                if c.discover == "1" then mld_models[key] = ""
+                else mld_models[key] = label(c.model) end
+            end
+        end)
+    end
     return {radios=radios, aps=aps, bindings=bindings, mac=device_mac(mgmt_dev),
+        mld_models=next(mld_models) and mld_models or nil,
         vap_inventory_incomplete=vap_inventory_incomplete or nil,
         management_device=mgmt_dev, ip=addr and addr.address, url=config.inform_url, wlan_id=config.wlan_id or "",
         firmware_version=config.firmware_version, candidates=candidates, sshd_port=tonumber(config.sshd_port or 22),

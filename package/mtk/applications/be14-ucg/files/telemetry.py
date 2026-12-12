@@ -243,6 +243,7 @@ def wireless_report(snapshot, learned, surveys=None):
     report = WirelessReport(radio_table=radios, radio_table_stats=stats, vap_table=vaps)
     report.radio_width_layouts = layouts
     report.model_addresses = model_addresses
+    report.mld_models = snapshot.get("mld_models") or {}
     report.address_domains = {(a["name"], a.get("bssid")): (a["address_network"], a["address_device"])
                               for a in aps if a.get("address_network") and a.get("address_device")}
     # Network treats a custom fingerprint as an administrator override.
