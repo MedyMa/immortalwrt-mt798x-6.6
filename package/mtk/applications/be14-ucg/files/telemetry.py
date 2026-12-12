@@ -232,7 +232,7 @@ def wireless_report(snapshot, learned, surveys=None):
                     station.pop("nss", None)
                 # getHostHints is global. Models can still use it internally;
                 # neither the raw LuCI fallback nor an inform may publish its L3.
-                for field in ("ip", "ipv6", "hostname", "ip_hint", "rx_rate_issue", "tx_rate_issue",
+                for field in ("ip", "ipv6", "hostname", "ip_hint", "uplink_ip", "rx_rate_issue", "tx_rate_issue",
                               "rx_width_layout", "tx_width_layout",
                               "rx_width_mhz", "tx_width_mhz"):
                     station.pop(field, None)

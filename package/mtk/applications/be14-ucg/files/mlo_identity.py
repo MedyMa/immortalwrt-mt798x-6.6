@@ -153,6 +153,8 @@ _HEADER = struct.Struct("<4sQ")
 _PEER = struct.Struct("<6s6s6sBQQ")
 _STATS_PATH = _ABI_PATH.with_name("be14_link_stats_abi")
 _STATS_PEER = struct.Struct("<6s6s6sBQQBBB5Q")
+_UPLINK_PATH = _ABI_PATH.with_name("be14_uplink_abi")
+_UPLINK_PEER = struct.Struct(_STATS_PEER.format + "4sBII")
 _COUNTERS = ("rx_bytes", "tx_bytes", "rx_packets", "tx_packets", "tx_retries")
 
 
@@ -164,6 +166,7 @@ class PeerRecords(dict):
         self.metrics = {}
         self.setup = set()
         self.link_counts = {}
+        self.uplink = {}
 
 
 def has_link_stats():
@@ -194,11 +197,15 @@ def _port(v):
         return n, b, s, r
 
 
-def _live_roles(sock, iface, bssid):
+def _live_roles(sock, iface, bssid, uplink=False):
     from array import array
     extended = has_link_stats()
     record = _STATS_PEER if extended else _PEER
     flag, expected = (0x4d33, b"BML3") if extended else (0x4d32, b"BML2")
+    if uplink:
+        if not extended:
+            return None
+        record, flag, expected = _UPLINK_PEER, 0x4d35, b"BML4"
     cap = _HEADER.size + 544 * record.size
     buf = array("B", bytes(65535))
     req = bytearray(_REQ.pack(iface.encode(), buf.buffer_info()[0], cap, flag).ljust(32, b"\0"))
@@ -219,6 +226,14 @@ def _live_roles(sock, iface, bssid):
             return None
         out[link] = (role, owner, gen, ticket)
         if extended:
+            if uplink:
+                *extra, raw, age, port, bridge = extra
+                if age == 255 and role and not (any(raw) or port or bridge):
+                    out.uplink[link] = False
+                elif any(raw) or age or port or bridge:
+                    if not role or not any(raw) or age >= 120 or not port or not bridge or port == bridge:
+                        return None
+                    out.uplink[link] = str(ipaddress.IPv4Address(raw)), port, bridge, age
             setup, links, mask, *values = extra
             bits = (1, 1, 2, 2, 4)
             if (setup not in (0, 1) or (setup and role != 2) or (not role and (links or mask))
@@ -298,7 +313,7 @@ def _l3_device(scope, device, vlan_cache):
     return False
 
 
-def _l3_evidence(devices, cache=None):
+def _l3_evidence(devices, cache=None, claims=None):
     # Only current, positive evidence. An absent lease source is normal on
     # a bridged AP; unscoped dnsmasq/luci-rpc host hints are not a substitute.
     addresses, names, owners = defaultdict(set), defaultdict(set), defaultdict(set)
@@ -362,7 +377,11 @@ def _l3_evidence(devices, cache=None):
     # Do this before dropping address conflicts. A rejected lease must
     # never reappear via a weaker source. Cache data cannot veto live data.
     if cache is not None:
-        claims = defaultdict(set)
+        if claims is None:
+            claims = defaultdict(set)
+        for (dev, ip), macs in owners.items():
+            if ":" not in ip:
+                claims[dev, ip].update(macs)
         for (dev, mac), values in pending.items():
             for ip, _ in values:
                 claims[dev, ip].add(mac)
@@ -414,11 +433,117 @@ def _cache_hint(cache, ports, dev, scope, owner, iface, uptime):
         return ip
 
 
+def _display_roles(sock, iface, bssid):
+    # BML4 is optional. Never lose the station list if the extension is
+    # unavailable, permission is denied, or an older module just took over.
+    try:
+        if _UPLINK_PATH.read_bytes() in (b"1", b"1\n"):
+            result = _live_roles(sock, iface, bssid, uplink=True)
+            if result is not None:
+                return result
+    except OSError:
+        pass
+    return _live_roles(sock, iface, bssid)
+
+
+def _display_census(ports):
+    return _census(ports, query=_display_roles)
+
+
+def _local_subnets():
+    subnets, own = defaultdict(set), set()
+    for row in _json_rows(["ip", "-j", "-4", "address", "show"], list):
+        if not isinstance(row, dict) or not isinstance(row.get("addr_info"), list):
+            continue
+        name, index = row.get("ifname"), row.get("ifindex")
+        for info in row["addr_info"]:
+            if not isinstance(info, dict) or not isinstance(info.get("local"), str):
+                continue
+            own.add(info["local"])
+            prefix = info.get("prefixlen")
+            if (not isinstance(name, str) or type(index) is not int or info.get("family") != "inet"
+                    or type(prefix) is not int or not 1 <= prefix <= 30 or info.get("scope") != "global"
+                    or "peer" in info or info.get("tentative") or info.get("dadfailed")):
+                continue
+            try:
+                subnets[name, index].add(ipaddress.IPv4Network((info["local"], prefix), strict=False))
+            except ValueError:
+                continue
+    return subnets, own
+
+
+def _observed_hints(keys, vaps, bad, before, after, domains, devices, learned, claims, cache):
+    # Keep this separate from leases, fingerprints and controller data. An
+    # authenticated peer can still choose its own source address. A dynamic
+    # bridge entry for its owner must point at the same native ingress port.
+    candidates, owners, blocked = {}, defaultdict(set), set()
+    for owner, group in keys.items():
+        # Tagged or unobserved peers keep their independent neighbor path.
+        if any(not realm[2] or realm[2][1] is not None for _, _, _, _, _, realm, _ in group):
+            continue
+        values, ports, setup = set(), {}, set()
+        invalid = False
+        for i, s, link, _, role, realm, _ in group:
+            p = _port(vaps[i])
+            dev = domains.get(p)
+            prev, cur = before[p][1][3], after[p][3]
+            if (i in bad or not dev or realm[2] != (dev, None) or len(devices[dev]) != 1
+                    or (role == 2 and (prev.link_counts.get(link) != len(group) or
+                        cur.link_counts.get(link) != len(group) or (link in prev.setup) != (link in cur.setup)))):
+                invalid = True
+            if role == 1 or link in cur.setup:
+                setup.add(after[p][0])
+            ports[after[p][0]] = (p[0], dev, s.get("uptime"))
+            first, last = (getattr(r, "uplink", {}).get(link) for r in (prev, cur))
+            if first is None and last is None:
+                continue
+            for item in (first, last):
+                if item:
+                    owners[dev, item[0]].add(owner)
+            if not first or not last or first[:3] != last[:3]:
+                blocked.add(owner)
+                continue
+            values.add((*last[:3], dev))
+            for sample in (first, last):
+                if type(s.get("uptime")) is not int or sample[3] + 1 >= s["uptime"]:
+                    blocked.add(owner)
+        if not values:
+            continue
+        if invalid or len(values) != 1 or len(setup) != 1 or len({v[1] for v in ports.values()}) != 1:
+            blocked.add(owner)
+            continue
+        ip, port, master, dev = next(iter(values))
+        learned_at = learned.get((dev, owner), ())
+        iface, _, uptime = ports.get(port, (None, None, None))
+        if (port not in setup or type(uptime) is not int or len(learned_at) != 1 or not learned_at[0]
+                or learned_at[0][:2] != (iface, None) or learned_at[0][2] + 1 >= uptime
+                or claims.get((dev, ip), set()) - {owner}
+                or any(d == dev and addr != ip and owner in macs for (d, addr), macs in claims.items())):
+            blocked.add(owner)
+        candidates[owner] = dev, ip, master, iface
+    hints = {}
+    if candidates:
+        subnets, own = _local_subnets()
+        for owner, (dev, ip, master, iface) in candidates.items():
+            addr = ipaddress.IPv4Address(ip)
+            if (owners[dev, ip] != {owner} or ip in own or addr.is_link_local or addr.is_loopback
+                    or addr.is_multicast or addr.is_reserved or addr.packed[0] == 0
+                    or not any(addr in net and addr not in (net.network_address, net.broadcast_address)
+                               for net in subnets[dev, master])):
+                blocked.add(owner)
+            if owner not in blocked:
+                hints[owner, iface] = ip
+    for k in list(cache):
+        if k[1] in blocked or (owners.get((k[0], cache[k][0]), set()) - {k[1]}):
+            del cache[k]
+    return hints
+
+
 class InformIdentity:
     def __init__(self, sample=None, track_vap_links=False, controller=False):
         self.ports = {}
         self.controller = controller
-        self.sample = sample or _census
+        self.sample = sample or (_census if controller else _display_census)
         self.track_vap_links = bool(track_vap_links)
 
     def before(self):
@@ -473,9 +598,10 @@ class InformIdentity:
             if records and meta and _l3_device(scope, meta[1], vlan_cache):
                 l3_domains[p] = meta[1]
                 devices[meta[1]].add(meta[0])
-        cache = {}
-        neighbors, hostnames = _l3_evidence(devices, None if self.controller else cache)
-        learned = _learned_ports() if cache else {}
+        cache, ip_claims = {}, defaultdict(set)
+        observe = not self.controller and any(getattr(item[1][3], "uplink", None) for item in before.values())
+        neighbors, hostnames = _l3_evidence(devices, None if self.controller else cache, ip_claims)
+        learned = _learned_ports() if cache or observe else {}
         after = self.sample(ports)
         for i, v in enumerate(vaps):
             p, ss = _port(v), v.get("sta_table")
@@ -632,6 +758,8 @@ class InformIdentity:
                             if item[0] not in bad:
                                 bad.add(item[0])
                                 pending.append(item[0])
+        hints = (_observed_hints(keys, vaps, bad | uncertain, before, after,
+                                 l3_domains, devices, learned, ip_claims, cache) if observe else {})
         self.incomplete_vaps = {vaps[i].get("name") for i in bad | uncertain}
         configured = {h["mac"]: h["custom"]["product_model"]
                       for h in report.get("fingerprints", {}).get("hosts", ())
@@ -682,7 +810,7 @@ class InformIdentity:
                     s.update(essid=v["essid"], bssid=v["bssid"])
                 # Scope ordinary hosts independently of cross-link MLD identity.
                 # No raw global hint may escape when an AP has no L3 proof.
-                for field in ("ip", "ipv6", "hostname", "ip_hint"):
+                for field in ("ip", "ipv6", "hostname", "ip_hint", "uplink_ip"):
                     s.pop(field, None)
                 dev = l3_domains.get(_port(v))
                 ips = neighbors.get((dev, key, 4), ())
@@ -702,6 +830,8 @@ class InformIdentity:
                         scoped_names = hostnames.get((dev, key, ip), ())
                         if len(scoped_names) == 1:
                             s["hostname"] = next(iter(scoped_names))
+                    elif not ips and (key, v["name"]) in hints:
+                        s["uplink_ip"] = hints[key, v["name"]]
                     elif not self.controller and not ips:
                         hint = _cache_hint(cache, learned, dev, group[2], key, v["name"], s.get("uptime"))
                         if hint:
