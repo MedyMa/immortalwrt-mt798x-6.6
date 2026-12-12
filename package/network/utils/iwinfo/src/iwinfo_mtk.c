@@ -1018,7 +1018,7 @@ static void mtk_parse_rateinfo(RT_802_11_MAC_ENTRY *pe,
 	}
 }
 
-static RT_802_11_MAC_TABLE *mtk_get_mac_table(const char *dev)
+static RT_802_11_MAC_TABLE *mtk_get_mac_table(const char *dev, int summary)
 {
 	int rc;
 	struct iwreq wrq = {};
@@ -1034,7 +1034,10 @@ static RT_802_11_MAC_TABLE *mtk_get_mac_table(const char *dev)
 
 	wrq.u.data.pointer = (caddr_t)table;
 	wrq.u.data.length  = sizeof(RT_802_11_MAC_TABLE);
-	wrq.u.data.flags = 0x4d34; /* BE14 P-RXV, ignored by older MT7990 drivers */
+	/* Interface summaries never need extra firmware queries. Preserve
+	 * the P-RXV request on older drivers, which only know 0x4d34. */
+	wrq.u.data.flags = summary && !access("/sys/module/mt_wifi/parameters/be14_rate_retry_abi", F_OK)
+		? 0x4d37 : 0x4d34;
 
 	rc = mtk_ioctl(ifname, RTPRIV_IOCTL_GET_MAC_TABLE_STRUCT, &wrq);
 	if (rc < 0 && (errno == EINVAL || errno == EOPNOTSUPP)) {
@@ -1055,7 +1058,7 @@ static RT_802_11_MAC_TABLE *mtk_get_mac_table(const char *dev)
 	}
 
 	/* Never interpret legacy padding as allocation evidence. */
-	if (wrq.u.data.flags != 0x4d34) {
+	if (wrq.u.data.flags != 0x4d34 && wrq.u.data.flags != 0x4d37) {
 		size_t i;
 
 		for (i = 0; i < table->Num; i++)
@@ -1079,7 +1082,7 @@ static int mtk_get_assoclist(const char *dev, char *buf, int *len)
 	size_t max_entries;
 	size_t i;
 
-	table = mtk_get_mac_table(dev);
+	table = mtk_get_mac_table(dev, 0);
 	if (!table)
 		return -1;
 
@@ -1120,7 +1123,7 @@ static int mtk_get_assoc_bitrate(const char *dev, int *buf)
 	size_t count;
 	size_t i;
 
-	table = mtk_get_mac_table(dev);
+	table = mtk_get_mac_table(dev, 1);
 	if (!table)
 		return -1;
 

@@ -628,7 +628,12 @@ local function snapshot()
                     local stations = req.stations ~= false and call("iwinfo", "assoclist", {device=iface}).results
                     if type(stations) == "table" then
                         if #stations > 0 and not hosts then hosts = identities() end
-                        retry_rates(ap, stations)
+                        -- New MT7990 drivers resample only the missing direction
+                        -- inside the original association snapshot.
+                        if ap.identity_network and #stations > 0 and
+                            not fs.stat("/sys/module/mt_wifi/parameters/be14_rate_retry_abi") then
+                            retry_rates(ap, stations)
+                        end
                         ap.sta_table = station_table(stations, hosts or {}, ap)
                     end
                     aps[#aps+1] = ap
