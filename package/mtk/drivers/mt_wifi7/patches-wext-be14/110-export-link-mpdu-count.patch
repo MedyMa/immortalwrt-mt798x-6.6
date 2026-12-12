@@ -1,0 +1,55 @@
+Subject: [PATCH] mt_wifi7: expose association-scoped TX MPDUs alongside retries
+
+Use the existing per-WCID TX_STAT event. BML6 appends a little-endian
+64-bit count to BML3. Validity bit 3 requires a sample on this peer.
+No new firmware requests or changes to older snapshots.
+
+--- a/mt_wifi/include/common/mgmt/mgmt_entrytb.h
++++ b/mt_wifi/include/common/mgmt/mgmt_entrytb.h
+@@ -933,0 +934 @@
++	u64 be14_mpdu_sample;
+--- a/mt_wifi/chip/mcu/cmm_fw_uni_event.c
++++ b/mt_wifi/chip/mcu/cmm_fw_uni_event.c
+@@ -7531,0 +7532,3 @@
++#ifdef DOT11_EHT_BE
++			u64 stamp = atomic64_read(&pEntry->be14_assoc_stamp);
++#endif
+@@ -7532,0 +7536,3 @@
++#ifdef DOT11_EHT_BE
++			smp_store_release(&pEntry->be14_mpdu_sample, stamp);
++#endif
+--- a/mt_wifi/os/linux/rt_main_dev.c
++++ b/mt_wifi/os/linux/rt_main_dev.c
+@@ -71,0 +72,4 @@
++
++static unsigned int be14_mpdu_abi = 1;
++module_param_cb(be14_mpdu_abi, &be14_identity_abi_ops, &be14_mpdu_abi, 0444);
++MODULE_PARM_DESC(be14_mpdu_abi, "Read-only per-peer TX MPDU totals");
+--- a/mt_wifi/ap/ap_cfg.c
++++ b/mt_wifi/ap/ap_cfg.c
+@@ -24819,0 +24820 @@
++#define BE14_MPDU_FLAG 0x4d38
+@@ -24877 +24878 @@
+-	bool stats, uplink, air;
++	bool stats, uplink, air, mpdu;
+@@ -24891 +24892,2 @@
+-	if ((uplink || air) && !capable(CAP_NET_ADMIN))
++	mpdu = wrq->u.data.flags == BE14_MPDU_FLAG;
++	if ((uplink || air || mpdu) && !capable(CAP_NET_ADMIN))
+@@ -24893 +24895 @@
+-	stats = air || uplink || wrq->u.data.flags == BE14_STATS_FLAG;
++	stats = mpdu || air || uplink || wrq->u.data.flags == BE14_STATS_FLAG;
+@@ -24894,0 +24897,2 @@
++	if (mpdu)
++		stride += sizeof(u64);
+@@ -24908 +24912 @@
+-	memcpy(buf, air ? "BML5" : uplink ? "BML4" : stats ? "BML3" : "BML2", 4);
++	memcpy(buf, mpdu ? "BML6" : air ? "BML5" : uplink ? "BML4" : stats ? "BML3" : "BML2", 4);
+@@ -24974,0 +24979,5 @@
++			if (mpdu && smp_load_acquire(&e->be14_mpdu_sample) == stamp) {
++				extra[2] |= 8;
++				be14_store_le64(row + BE14_STATS_ROW,
++						READ_ONCE(e->mpdu_attempts.QuadPart));
++			}
+@@ -25157,0 +25167 @@
++                            wrq->u.data.flags == BE14_MPDU_FLAG ||

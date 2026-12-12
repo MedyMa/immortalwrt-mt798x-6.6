@@ -155,6 +155,8 @@ _HEADER = struct.Struct("<4sQ")
 _PEER = struct.Struct("<6s6s6sBQQ")
 _STATS_PATH = _ABI_PATH.with_name("be14_link_stats_abi")
 _STATS_PEER = struct.Struct("<6s6s6sBQQBBB5Q")
+_MPDU_PATH = _ABI_PATH.with_name("be14_mpdu_abi")
+_MPDU_PEER = struct.Struct(_STATS_PEER.format + "Q")
 _UPLINK_PATH = _ABI_PATH.with_name("be14_uplink_abi")
 _UPLINK_PEER = struct.Struct(_STATS_PEER.format + "4sBII")
 _COUNTERS = ("rx_bytes", "tx_bytes", "rx_packets", "tx_packets", "tx_retries")
@@ -166,6 +168,7 @@ class PeerRecords(dict):
     def __init__(self):
         super().__init__()
         self.metrics = {}
+        self.tx_mpdus = {}
         self.setup = set()
         self.link_counts = {}
         self.uplink = {}
@@ -199,7 +202,17 @@ def _port(v):
         return n, b, s, r
 
 
-def _live_roles(sock, iface, bssid, uplink=False):
+def _controller_roles(sock, iface, bssid):
+    # Keep legacy peer discovery usable during staged upgrades.
+    try:
+        if _MPDU_PATH.read_bytes() in (b"1", b"1\n"):
+            return _live_roles(sock, iface, bssid, mpdu=True)
+    except OSError:
+        pass
+    return _live_roles(sock, iface, bssid)
+
+
+def _live_roles(sock, iface, bssid, uplink=False, mpdu=False):
     from array import array
     extended = has_link_stats()
     record = _STATS_PEER if extended else _PEER
@@ -208,6 +221,10 @@ def _live_roles(sock, iface, bssid, uplink=False):
         if not extended:
             return None
         record, flag, expected = _UPLINK_PEER, 0x4d35, b"BML4"
+    if mpdu:
+        if uplink or not extended:
+            return None
+        record, flag, expected = _MPDU_PEER, 0x4d38, b"BML6"
     cap = _HEADER.size + 544 * record.size
     buf = array("B", bytes(65535))
     req = bytearray(_REQ.pack(iface.encode(), buf.buffer_info()[0], cap, flag).ljust(32, b"\0"))
@@ -238,6 +255,13 @@ def _live_roles(sock, iface, bssid, uplink=False):
                         return None
                     out.uplink[link] = str(ipaddress.IPv4Address(raw)), port, bridge, age
             setup, links, mask, *values = extra
+            if mpdu:
+                total = values.pop()
+                if mask & 8 and role:
+                    out.tx_mpdus[link] = total
+                    mask &= ~8
+                elif total:
+                    return None
             bits = (1, 1, 2, 2, 4)
             if (setup not in (0, 1) or (setup and role != 2) or (not role and (links or mask))
                     or mask & ~7 or any(v and not mask & bit for v, bit in zip(values, bits))
@@ -251,7 +275,7 @@ def _live_roles(sock, iface, bssid, uplink=False):
     return cookie, out
 
 
-def _census(ports, query=_live_roles, scopes=network_scope):
+def _census(ports, query=_controller_roles, scopes=network_scope):
     out = {}
     if ports and runtime_abi() == 2:
         try:
@@ -602,6 +626,25 @@ def _setup_link(group, vaps, before, after):
     return setup[0] if len(setup) == 1 else None
 
 
+def _controller_retries(station, link, prior, current):
+    # Network divides retries by retries + wifi_tx_attempts + wifi_tx_dropped.
+    # A lone retry counter is therefore displayed as 100%, even with tx_packets.
+    # MTK counts a retried MPDU once. Report the complementary MPDU count,
+    # never the MLD-wide MSDU count or an interface drop counter.
+    for field in ("tx_retries", "wifi_tx_attempts", "wifi_tx_dropped"):
+        station.pop(field, None)
+
+    def pair(records):
+        total = getattr(records, "tx_mpdus", {}).get(link)
+        retry = getattr(records, "metrics", {}).get(link, {}).get("tx_retries")
+        if total is not None and retry is not None and 0 <= retry <= total < 1 << 63:
+            return total, retry
+
+    old, new = pair(prior), pair(current)
+    if old and new and (new[0] or current[link][0] == 2) and 0 <= new[1] - old[1] <= new[0] - old[0]:
+        station.update(tx_retries=new[1], wifi_tx_attempts=new[0] - new[1])
+
+
 class InformIdentity:
     def __init__(self, sample=None, track_vap_links=False, controller=False):
         self.ports = {}
@@ -853,6 +896,8 @@ class InformIdentity:
                             s.pop(packets)
                         elif s.get(packets) and s.get(octets) == 0:
                             s.pop(octets)
+                if self.controller:
+                    _controller_retries(s, link, before[_port(v)][1][3], records)
                 clients[v["radio"]].add(key)
                 if link in configured:
                     manual[key].add(configured[link])
@@ -907,7 +952,13 @@ class InformIdentity:
         # incomplete counter from the wire so a partial sum cannot look exact.
         for key in primary:
             group = keys[key]
-            for field in _COUNTERS:
+            # A sampled idle affiliate contributes zero. Do not manufacture
+            # a percentage for an entirely idle MLD.
+            if not any(s.get("tx_retries") or s.get("wifi_tx_attempts") for _, s, *_ in group):
+                for _, s, *_ in group:
+                    s.pop("tx_retries", None)
+                    s.pop("wifi_tx_attempts", None)
+            for field in (*_COUNTERS, "wifi_tx_attempts"):
                 if any(field not in station for _, station, *_ in group):
                     for _, station, *_ in group:
                         station.pop(field, None)
