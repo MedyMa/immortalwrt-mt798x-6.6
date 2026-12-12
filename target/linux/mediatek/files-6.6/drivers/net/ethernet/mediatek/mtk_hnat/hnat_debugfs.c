@@ -3144,7 +3144,6 @@ static ssize_t hnat_static_entry_write(struct file *file,
 				 false, 0, NULL))
 		memcpy(foe, &entry, sizeof(entry));
 
-	debug_level = 7;
 	entry_detail(ppe_id, hash);
 
 	return len;
