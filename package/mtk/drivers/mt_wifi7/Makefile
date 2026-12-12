@@ -7,7 +7,7 @@ include $(TOPDIR)/rules.mk
 include $(INCLUDE_DIR)/kernel.mk
 
 PKG_NAME:=mt_wifi7
-PKG_RELEASE:=29
+PKG_RELEASE:=30
 P4REV:=
 PKG_VERSION:=TEST
 PKG_SOURCE_URL:=

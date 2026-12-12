@@ -1,0 +1,248 @@
+Subject: [PATCH] mt_wifi7: bind optional downlink RU evidence to one TX attempt
+
+Expose a host-side API for a trusted completion provider. The current
+per-STA firmware rate TLV does not supply a user RU. No provider is
+enabled here. Do not feed this from TXCMD plans or unbound snapshots.
+
+Use 0x4d38 only with be14_txru_abi=1. Preserve the 0x4d34/37 views.
+Bits 31..29 of TX are 6 and 28..20 hold the one-based tone class in
+be14_txru_encode. The low 20 bits describe the same completed attempt.
+Without a confirmed vector the original missing-RU semantics apply.
+
+--- /dev/null
++++ b/mt_wifi/include/be14_txru.h
+@@ -0,0 +1,30 @@
++#ifndef BE14_TXRU_H
++#define BE14_TXRU_H
++
++#include <linux/types.h>
++struct _RTMP_ADAPTER;
++
++/* Host API v1, NOT a TXV/CMDRPT layout. Call outside driver locks in
++ * deferred context with a live adapter. Keep the opaque ticket with the
++ * specific user/attempt before submission. Never reconstruct it from
++ * WCID, a wrapping TXCMD sequence, or the current station table. */
++struct be14_txru_ticket {
++	u64 serial;
++	u16 wcid;
++};
++
++/* Only final, confirmed per-user EHT MU data, plain LDPC, regular RU
++ * (including 2x/4x996). No scheduling predictions, DCM, STBC, puncturing
++ * or special coding. GI 0/1/2 = 0.8/1.6/3.2 us. Pass NULL on loss,
++ * failure, ambiguous retry or unsupported allocation. */
++#define BE14_TXRU_CONFIRMED_EHT_MU_LDPC 1
++struct be14_txru_result {
++	u16 tones, mhz;
++	u8 format, mcs, nss, gi;
++};
++
++bool be14_txru_begin(struct _RTMP_ADAPTER *ad, u16 wcid, struct be14_txru_ticket *ticket);
++bool be14_txru_complete(struct _RTMP_ADAPTER *ad, const struct be14_txru_ticket *ticket,
++			 const struct be14_txru_result *result);
++void be14_txru_reset(void);
++#endif
+--- a/mt_wifi/common/cmm_info.c
++++ b/mt_wifi/common/cmm_info.c
+@@ -7720,1 +7720,174 @@
+-static bool be14_incomplete(union _HTTRANSMIT_SETTING_FIX rate)
++#include "be14_txru.h"
++
++/* One outstanding attempt per WCID. A new attempt supersedes pending
++ * and completed samples. No firmware queries, timers or packet hooks.
++ * A provider must rotate tickets on retry and invalidate on stream loss. */
++struct be14_txru_slot {
++	u64 stamp, group, serial, started;
++	u32 word;
++	u8 channel, band, link, addr[MAC_ADDR_LEN];
++	bool pending;
++};
++static struct be14_txru_slot be14_txru_slots[MT7990_MT_WTBL_SIZE];
++static u64 be14_txru_serial;
++static bool be14_txru_active;
++
++/* Shared WCID indices across adapters. Lock after MacTabLock, never
++ * across an MCU operation. A collision may discard, never relabel. */
++static DEFINE_SPINLOCK(be14_txru_lock);
++
++static bool be14_txru_identity(PRTMP_ADAPTER ad, MAC_TABLE_ENTRY *e, u16 id,
++				struct be14_txru_slot *key)
++{
++	struct mld_entry_t *m;
++	bool valid = false;
++
++	if (!e || e->pAd != ad || !e->wdev || e->wcid != id ||
++	    !IS_ENTRY_CLIENT(e) || e->Sst != SST_ASSOC ||
++	    READ_ONCE(e->tr_entry.PortSecured) != WPA_802_1X_PORT_SECURED)
++		return false;
++	key->stamp = atomic64_read_acquire(&e->be14_assoc_stamp);
++	COPY_MAC_ADDR(key->addr, e->Addr);
++	key->channel = READ_ONCE(e->wdev->channel);
++	key->band = wlan_config_get_ch_band(e->wdev);
++	if (!(key->stamp >> 2) || !key->channel || key->band > CMD_CH_BAND_6G)
++		return false;
++	mt_rcu_read_lock();
++	m = rcu_dereference(e->mld_entry);
++	if ((key->stamp & 3) == 1) {
++		valid = !IS_ENTRY_MLO(e) && !m;
++	} else if ((key->stamp & 3) == 2 && IS_ENTRY_MLO(e) && m && READ_ONCE(m->valid)) {
++		key->link = e->mlo.link_info.link_id;
++		key->group = e->be14_group_token;
++		valid = key->link < MLD_LINK_MAX && READ_ONCE(m->link_entry[key->link]) == e &&
++			MAC_ADDR_EQUAL(m->addr, e->be14_assoc_owner) &&
++			be14_group_alive(m->mld_sta_idx, key->group);
++	}
++	mt_rcu_read_unlock();
++	return valid;
++}
++
++static bool be14_txru_matches(const struct be14_txru_slot *s, const struct be14_txru_slot *key)
++{
++	/* Count the entire submission-to-read interval against freshness. */
++	return s->stamp == key->stamp && s->group == key->group && s->link == key->link &&
++		s->channel == key->channel && s->band == key->band && MAC_ADDR_EQUAL(s->addr, key->addr) &&
++		get_jiffies_64() - s->started < msecs_to_jiffies(250);
++}
++
++bool be14_txru_begin(PRTMP_ADAPTER ad, u16 id, struct be14_txru_ticket *ticket)
++{
++	struct be14_txru_slot key = {0};
++
++	if (!ticket)
++		return false;
++	ticket->serial = 0;
++	if (!ad || !IS_MT7990(ad) || !id || id >= ARRAY_SIZE(be14_txru_slots) ||
++	    !VALID_UCAST_ENTRY_WCID(ad, id))
++		return false;
++	NdisAcquireSpinLock(ad->MacTabLock);
++	spin_lock_bh(&be14_txru_lock);
++	if (be14_txru_identity(ad, entry_get(ad, id), id, &key)) {
++		/* Never recycle a ticket within this driver instance. */
++		if (be14_txru_serial != U64_MAX)
++			key.serial = ++be14_txru_serial;
++		WRITE_ONCE(be14_txru_active, true);
++		key.started = get_jiffies_64();
++		key.pending = key.serial != 0;
++		be14_txru_slots[id] = key;
++		ticket->wcid = id;
++		ticket->serial = key.serial;
++	}
++	spin_unlock_bh(&be14_txru_lock);
++	NdisReleaseSpinLock(ad->MacTabLock);
++	return ticket->serial != 0;
++}
++EXPORT_SYMBOL(be14_txru_begin);
++
++static u32 be14_txru_encode(struct wifi_dev *wdev, const struct be14_txru_result *r)
++{
++	static const u16 tones[] = {26, 52, 106, 242, 484, 996, 1992, 3984};
++	unsigned int i, bw;
++	union _HTTRANSMIT_SETTING_FIX rate = {0};
++	u8 width;
++
++	if (!r || r->format != BE14_TXRU_CONFIRMED_EHT_MU_LDPC ||
++	    r->mcs > 13 || !r->nss || r->nss > 4 || r->gi > 2)
++		return 0;
++	for (bw = 0; bw <= 4 && r->mhz != (20U << bw); bw++)
++		;
++	if (bw > 4 || !mtk_rate_map_bw_for_wdev(wdev, bw, &width))
++		return 0;
++	for (i = 0; i < ARRAY_SIZE(tones); i++)
++		if (tones[i] == r->tones && i <= 3 + bw) {
++			rate.field.MODE = MODE_EHT_MU;
++			rate.field.MCS = ((r->nss - 1) << 4) | r->mcs;
++			rate.field.ldpc = 1;
++			rate.field.ShortGI = r->gi;
++			rate.field.BW = width;
++			/* WEXT v1: tag 6 and one-based allocation size. */
++			return rate.word | (6U << 29) | ((i + 1) << 20);
++		}
++	return 0;
++}
++
++bool be14_txru_complete(PRTMP_ADAPTER ad, const struct be14_txru_ticket *ticket,
++			 const struct be14_txru_result *result)
++{
++	struct be14_txru_slot key = {0}, *s;
++	MAC_TABLE_ENTRY *e;
++	bool accepted = false;
++	u16 id;
++
++	if (!ad || !IS_MT7990(ad) || !ticket || !ticket->serial)
++		return false;
++	id = ticket->wcid;
++	if (!id || id >= ARRAY_SIZE(be14_txru_slots) || !VALID_UCAST_ENTRY_WCID(ad, id))
++		return false;
++	NdisAcquireSpinLock(ad->MacTabLock);
++	spin_lock_bh(&be14_txru_lock);
++	s = &be14_txru_slots[id];
++	e = entry_get(ad, id);
++	if (s->pending && s->serial == ticket->serial) {
++		s->pending = false;
++		if (be14_txru_identity(ad, e, id, &key) && be14_txru_matches(s, &key)) {
++			s->word = be14_txru_encode(e->wdev, result);
++			accepted = s->word != 0;
++		}
++	}
++	spin_unlock_bh(&be14_txru_lock);
++	NdisReleaseSpinLock(ad->MacTabLock);
++	return accepted;
++}
++EXPORT_SYMBOL(be14_txru_complete);
++
++/* On a provider reset or unbounded loss discard all pending and
++ * completed vectors. Keep the sequence so late completions stay invalid. */
++void be14_txru_reset(void)
++{
++	spin_lock_bh(&be14_txru_lock);
++	memset(be14_txru_slots, 0, sizeof(be14_txru_slots));
++	WRITE_ONCE(be14_txru_active, false);
++	spin_unlock_bh(&be14_txru_lock);
++}
++EXPORT_SYMBOL(be14_txru_reset);
++
++static u32 be14_recent_tx(PRTMP_ADAPTER ad, MAC_TABLE_ENTRY *e, u16 id, u64 stamp)
++{
++	struct be14_txru_slot key = {0}, *s;
++	u32 word = 0;
++
++	if (!id || id >= ARRAY_SIZE(be14_txru_slots) || !READ_ONCE(be14_txru_active))
++		return 0;
++	NdisAcquireSpinLock(ad->MacTabLock);
++	spin_lock_bh(&be14_txru_lock);
++	s = &be14_txru_slots[id];
++	if (s->word && s->stamp == stamp && be14_txru_identity(ad, e, id, &key) &&
++	    be14_txru_matches(s, &key))
++		word = s->word;
++	spin_unlock_bh(&be14_txru_lock);
++	NdisReleaseSpinLock(ad->MacTabLock);
++	return word;
++}
++
++static bool be14_incomplete(union _HTTRANSMIT_SETTING_FIX rate)
+@@ -7846,1 +8019,2 @@
+-	scoped = IS_MT7990(pAd) && (wrq->u.data.flags == 0x4d34 || wrq->u.data.flags == 0x4d37);
++	scoped = IS_MT7990(pAd) && (wrq->u.data.flags == 0x4d34 || wrq->u.data.flags == 0x4d37 ||
++				    wrq->u.data.flags == 0x4d38);
+@@ -7929,1 +8103,1 @@
+-				if (wrq->u.data.flags == 0x4d34 && budget &&
++				if ((wrq->u.data.flags == 0x4d34 || wrq->u.data.flags == 0x4d38) && budget &&
+@@ -7938,1 +8112,9 @@
+-			}
++			}
++			if (scoped && wrq->u.data.flags == 0x4d38 &&
++			    be14_incomplete(pDst->TxRate) && pDst->TxRate.field.MODE == MODE_EHT_MU) {
++				u32 word = be14_recent_tx(pAd, pEntry, i, stamp);
++
++				/* Replace the whole vector, never splice RU into a different PPDU. */
++				if (word)
++					pDst->TxRate.word = word;
++			}
+--- a/mt_wifi/os/linux/rt_main_dev.c
++++ b/mt_wifi/os/linux/rt_main_dev.c
+@@ -61,1 +61,4 @@
+-static unsigned int be14_uplink_abi = 1;
++static unsigned int be14_txru_abi = 1;
++module_param_cb(be14_txru_abi, &be14_identity_abi_ops, &be14_txru_abi, 0444);
++MODULE_PARM_DESC(be14_txru_abi, "TX RU host interface version, not firmware availability");
++static unsigned int be14_uplink_abi = 1;
