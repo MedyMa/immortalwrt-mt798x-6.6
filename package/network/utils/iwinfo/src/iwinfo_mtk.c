@@ -872,14 +872,11 @@ static void fill_rate_info(HTTRANSMIT_SETTING HTSetting,
 		return;
 	}
 
-	/* The per-WCID MAC table carries PPDU width but no user RU.
-	 * Preserve the actual sample without using the full-band rate. */
-	if (mode == MODE_HE_TRIG || mode == MODE_EHT_TB) {
-		re->rate_issue = IWINFO_RATE_TB_NO_RU;
-		return;
-	}
-	if (mode == MODE_HE_MU || mode == MODE_EHT_MU) {
-		re->rate_issue = IWINFO_RATE_MU_NO_RU;
+	/* EHT MU/TB use the legacy nominal PHY rate for this direction's
+	 * sampled width, MCS, NSS and GI. A validated RX vector can refine
+	 * it below. Never substitute AP settings or a different link. */
+	if (mode == MODE_HE_TRIG || mode == MODE_HE_MU) {
+		re->rate_issue = mode == MODE_HE_TRIG ? IWINFO_RATE_TB_NO_RU : IWINFO_RATE_MU_NO_RU;
 		return;
 	}
 
@@ -946,18 +943,7 @@ static unsigned int be14_eht_nsd(unsigned int ru, unsigned int mhz)
 	return idx <= 106 ? 3408 : 0;
 }
 
-/* 0x4d38 TX tag 6 holds a normalized size, not an RX allocation index. */
-static unsigned int be14_tx_nsd(unsigned int size, unsigned int mhz)
-{
-	static const unsigned int nsd[] = { 0, 24, 48, 102, 234, 468, 980, 1960, 3920 };
-	static const unsigned int min_mhz[] = { 0, 20, 20, 20, 20, 40, 80, 160, 320 };
-
-	if (size >= sizeof(nsd) / sizeof(nsd[0]) || mhz < min_mhz[size])
-		return 0;
-	return nsd[size];
-}
-
-static void be14_ru_rate(HTTRANSMIT_SETTING sample, struct iwinfo_rate_entry *re, int tx)
+static void be14_rx_rate(HTTRANSMIT_SETTING sample, struct iwinfo_rate_entry *re)
 {
 	/* Six times the coded data bits per subcarrier, MCS 0..13.
 	 * Symbol duration includes GI, in tenths of a microsecond. */
@@ -965,16 +951,13 @@ static void be14_ru_rate(HTTRANSMIT_SETTING sample, struct iwinfo_rate_entry *re
 	static const unsigned int sym[] = { 136, 144, 160 };
 	unsigned int nsd, denom, mcs = sample.field.MCS & 15;
 
-	unsigned int ru = (sample.word >> 20) & 511, mhz = re->mhz + 256 * re->mhz_hi;
-
-	if ((sample.word >> 29) != (tx ? 6 : 5) || !re->is_eht || re->rate ||
-	    (tx && sample.field.MODE != MODE_EHT_MU) ||
-	    (re->rate_issue != IWINFO_RATE_MU_NO_RU && re->rate_issue != IWINFO_RATE_TB_NO_RU) ||
+	if ((sample.word >> 29) != 5 || !re->is_eht ||
+	    (sample.field.MODE != MODE_EHT_MU && sample.field.MODE != MODE_EHT_TB) ||
 	    !sample.field.ldpc || (sample.word & 0xe000) || re->is_80p80 ||
 	    !re->nss || re->nss > 4 || mcs > 13 || re->eht_gi > 2)
 		return;
 
-	nsd = tx ? be14_tx_nsd(ru, mhz) : be14_eht_nsd(ru, mhz);
+	nsd = be14_eht_nsd((sample.word >> 20) & 511, re->mhz + 256 * re->mhz_hi);
 	if (!nsd)
 		return;
 	denom = 6 * sym[re->eht_gi];
@@ -1011,7 +994,6 @@ static void mtk_parse_rateinfo(RT_802_11_MAC_ENTRY *pe,
 
 		tx_rate->mcs = mcs;
 		fill_rate_info(TxRate, tx_rate, mcs, nss);
-		be14_ru_rate(TxRate, tx_rate, 1);
 	}
 
 	if (RxRate.field.MODE != MODE_UNKNOWN && (RxRate.word || pe->RxPackets)) {
@@ -1029,26 +1011,12 @@ static void mtk_parse_rateinfo(RT_802_11_MAC_ENTRY *pe,
 
 		rx_rate->mcs = mcs_r;
 		fill_rate_info(RxRate, rx_rate, mcs_r, nss_r);
-		be14_ru_rate(RxRate, rx_rate, 0);
+		be14_rx_rate(RxRate, rx_rate);
 	}
 }
 
-static int be14_has_txru_v1(void)
+static RT_802_11_MAC_TABLE *mtk_get_mac_table(const char *dev)
 {
-	FILE *fp = fopen("/sys/module/mt_wifi/parameters/be14_txru_abi", "r");
-	int ok;
-
-	if (!fp)
-		return 0;
-	ok = getc(fp) == '1' && getc(fp) == '\n' && getc(fp) == EOF && !ferror(fp);
-	fclose(fp);
-	return ok;
-}
-
-static RT_802_11_MAC_TABLE *mtk_get_mac_table(const char *dev, int summary)
-{
-	size_t i;
-	int txru;
 	int rc;
 	struct iwreq wrq = {};
 	RT_802_11_MAC_TABLE *table;
@@ -1063,11 +1031,11 @@ static RT_802_11_MAC_TABLE *mtk_get_mac_table(const char *dev, int summary)
 
 	wrq.u.data.pointer = (caddr_t)table;
 	wrq.u.data.length  = sizeof(RT_802_11_MAC_TABLE);
-	/* Interface summaries never need extra firmware queries. Preserve
-	 * the P-RXV request on older drivers, which only know 0x4d34. */
-	txru = !summary && be14_has_txru_v1();
-	wrq.u.data.flags = summary && !access("/sys/module/mt_wifi/parameters/be14_rate_retry_abi", F_OK)
-		? 0x4d37 : (txru ? 0x4d38 : 0x4d34);
+	/* Keep the first directional samples on both ordinary and MLO links.
+	 * 0x4d37 retains scoped RX vectors without polling for a different
+	 * PPDU. Older drivers only know the 0x4d34 snapshot. */
+	wrq.u.data.flags = !access("/sys/module/mt_wifi/parameters/be14_rate_retry_abi", F_OK)
+		? 0x4d37 : 0x4d34;
 
 	rc = mtk_ioctl(ifname, RTPRIV_IOCTL_GET_MAC_TABLE_STRUCT, &wrq);
 	if (rc < 0 && (errno == EINVAL || errno == EOPNOTSUPP)) {
@@ -1075,7 +1043,6 @@ static RT_802_11_MAC_TABLE *mtk_get_mac_table(const char *dev, int summary)
 		memset(table, 0, sizeof(*table));
 		wrq.u.data.pointer = (caddr_t)table;
 		wrq.u.data.length = sizeof(*table);
-		txru = 0;
 		wrq.u.data.flags = 0;
 		rc = mtk_ioctl(ifname, RTPRIV_IOCTL_GET_MAC_TABLE_STRUCT, &wrq);
 	}
@@ -1089,11 +1056,10 @@ static RT_802_11_MAC_TABLE *mtk_get_mac_table(const char *dev, int summary)
 	}
 
 	/* Never interpret legacy padding as allocation evidence. */
-	txru = txru && wrq.u.data.flags == 0x4d38;
-	for (i = 0; i < table->Num; i++) {
-		if (!txru)
-			table->Entry[i].TxRate.word &= 0xfffff;
-		if (!txru && wrq.u.data.flags != 0x4d34 && wrq.u.data.flags != 0x4d37)
+	if (wrq.u.data.flags != 0x4d34 && wrq.u.data.flags != 0x4d37) {
+		size_t i;
+
+		for (i = 0; i < table->Num; i++)
 			table->Entry[i].LastRxRate.word &= 0xfffff;
 	}
 	return table;
@@ -1114,7 +1080,7 @@ static int mtk_get_assoclist(const char *dev, char *buf, int *len)
 	size_t max_entries;
 	size_t i;
 
-	table = mtk_get_mac_table(dev, 0);
+	table = mtk_get_mac_table(dev);
 	if (!table)
 		return -1;
 
@@ -1155,7 +1121,7 @@ static int mtk_get_assoc_bitrate(const char *dev, int *buf)
 	size_t count;
 	size_t i;
 
-	table = mtk_get_mac_table(dev, 1);
+	table = mtk_get_mac_table(dev);
 	if (!table)
 		return -1;
 
