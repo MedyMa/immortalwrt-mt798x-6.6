@@ -689,6 +689,29 @@ static int mtk_get_quality_max(const char *dev, int *buf)
 	return 0;
 }
 
+/* Keep the result in kbit/s until presentation. Rounding to whole
+ * Mbit/s before applying GI loses precision, especially at low MCS. */
+static uint32_t mtk_eht_kbps(unsigned int nsd, unsigned int mcs,
+                             unsigned int nss, unsigned int gi)
+{
+	/* Six times the coded data bits per subcarrier, MCS 0..13.
+	 * Symbol duration includes GI, in tenths of a microsecond. */
+	static const unsigned int bits6[] = { 3, 6, 9, 12, 18, 24, 27, 30, 36, 40, 45, 50, 54, 60 };
+	static const unsigned int sym[] = { 136, 144, 160 };
+	unsigned int denom;
+
+	if (gi > 2 || !nss || nss > 4 || mcs == 14 || mcs > 15)
+		return 0;
+
+	/* EHT MCS 15 uses MCS 0 with dual carrier modulation. */
+	denom = 6 * sym[gi];
+	if (mcs == 15) {
+		mcs = 0;
+		denom *= 2;
+	}
+	return ((uint64_t)nsd * bits6[mcs] * nss * 10000 + denom / 2) / denom;
+}
+
 static void fill_rate_info(HTTRANSMIT_SETTING HTSetting,
 	struct iwinfo_rate_entry *re, unsigned int mcs, unsigned int nss)
 {
@@ -880,13 +903,14 @@ static void fill_rate_info(HTTRANSMIT_SETTING HTSetting,
 		return;
 	}
 
-	if (family == RATE_EHT && table_mcs == 14)
-		return; /* No independent evidence of an unpunctured, full-width EHT DUP PPDU. */
+	if (family == RATE_EHT) {
+		static const unsigned int full_nsd[] = { 234, 468, 980, 1960, 3920 };
 
-	if (family == RATE_EHT)
-		get_rate_eht(table_mcs, table_bw, nss, 0, &DataRate);
-	else
-		get_rate_he(table_mcs, table_bw, nss, 0, &DataRate);
+		re->rate = mtk_eht_kbps(full_nsd[table_bw], table_mcs, nss, short_gi);
+		return;
+	}
+
+	get_rate_he(table_mcs, table_bw, nss, 0, &DataRate);
 
 	if (short_gi == 1)
 		DataRate = (DataRate * 967) >> 10;
@@ -945,11 +969,7 @@ static unsigned int be14_eht_nsd(unsigned int ru, unsigned int mhz)
 
 static void be14_rx_rate(HTTRANSMIT_SETTING sample, struct iwinfo_rate_entry *re)
 {
-	/* Six times the coded data bits per subcarrier, MCS 0..13.
-	 * Symbol duration includes GI, in tenths of a microsecond. */
-	static const unsigned int bits6[] = { 3, 6, 9, 12, 18, 24, 27, 30, 36, 40, 45, 50, 54, 60 };
-	static const unsigned int sym[] = { 136, 144, 160 };
-	unsigned int nsd, denom, mcs = sample.field.MCS & 15;
+	unsigned int nsd, mcs = sample.field.MCS & 15;
 
 	if ((sample.word >> 29) != 5 || !re->is_eht ||
 	    (sample.field.MODE != MODE_EHT_MU && sample.field.MODE != MODE_EHT_TB) ||
@@ -960,8 +980,7 @@ static void be14_rx_rate(HTTRANSMIT_SETTING sample, struct iwinfo_rate_entry *re
 	nsd = be14_eht_nsd((sample.word >> 20) & 511, re->mhz + 256 * re->mhz_hi);
 	if (!nsd)
 		return;
-	denom = 6 * sym[re->eht_gi];
-	re->rate = ((uint64_t)nsd * bits6[mcs] * re->nss * 10000 + denom / 2) / denom;
+	re->rate = mtk_eht_kbps(nsd, mcs, re->nss, re->eht_gi);
 	re->rate_issue = 0;
 }
 

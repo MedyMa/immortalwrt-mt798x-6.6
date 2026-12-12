@@ -9,6 +9,7 @@ import re
 import socket
 import struct
 import subprocess
+import time
 
 _REQ = struct.Struct("@16sPHH")
 _SIZE = 4 + 544 * 18
@@ -218,6 +219,7 @@ def _live_roles(sock, iface, bssid, uplink=False):
     if magic != expected or not cookie:
         return None
     out = PeerRecords()
+    out.has_uplink = uplink
     for ap, raw_link, raw_owner, role, gen, ticket, *extra in record.iter_unpack(bytes(buf[_HEADER.size:size])):
         link, owner = raw_link.hex(":"), raw_owner.hex(":")
         if (ap.hex(":") != bssid or not _unicast(link) or link in out or link == bssid
@@ -473,11 +475,15 @@ def _local_subnets():
     return subnets, own
 
 
-def _observed_hints(keys, vaps, bad, before, after, domains, devices, learned, claims, cache):
+def _observed_hints(keys, vaps, bad, before, after, domains, devices, learned, claims, cache, recent=None):
     # Keep this separate from leases, fingerprints and controller data. An
     # authenticated peer can still choose its own source address. A dynamic
     # bridge entry for its owner must point at the same native ingress port.
     candidates, owners, blocked = {}, defaultdict(set), set()
+    previous = dict(recent or {})
+    if recent is not None:
+        recent.clear()
+    now = int(time.monotonic())
     # Even a BSS that changed while iwinfo was running can contradict a
     # cache hit on a stable port. Either snapshot can veto a hint, but only
     # the stable group below can supply one. Never compare across VLANs.
@@ -492,7 +498,9 @@ def _observed_hints(keys, vaps, bad, before, after, domains, devices, learned, c
         # Tagged or unobserved peers keep their independent neighbor path.
         if any(not realm[2] or realm[2][1] is not None for _, _, _, _, _, realm, _ in group):
             continue
-        values, ports, setup = set(), {}, set()
+        values, ports, setup = {}, {}, set()
+        members = []
+        can_hold = recent is not None
         invalid = False
         for i, s, link, _, role, realm, _ in group:
             p = _port(vaps[i])
@@ -502,6 +510,8 @@ def _observed_hints(keys, vaps, bad, before, after, domains, devices, learned, c
                     or (role == 2 and (prev.link_counts.get(link) != len(group) or
                         cur.link_counts.get(link) != len(group) or (link in prev.setup) != (link in cur.setup)))):
                 invalid = True
+            can_hold &= all(getattr(r, "has_uplink", False) for r in (prev, cur))
+            members.append((p, realm, after[p][:3], link, cur[link], link in cur.setup))
             if role == 1 or link in cur.setup:
                 setup.add(after[p][0])
             ports[after[p][0]] = (p[0], dev, s.get("uptime"))
@@ -511,28 +521,52 @@ def _observed_hints(keys, vaps, bad, before, after, domains, devices, learned, c
             if not first or not last or first[:3] != last[:3]:
                 blocked.add(owner)
                 continue
-            values.add((*last[:3], dev))
+            key = (*last[:3], dev)
+            values[key] = min(last[3], values.get(key, last[3]))
             for sample in (first, last):
                 if type(s.get("uptime")) is not int or sample[3] + 1 >= s["uptime"]:
                     blocked.add(owner)
-        if not values:
+        # The setup link anchors the identity, not necessarily the data
+        # path. Accept another member only when the driver's actual ingress
+        # and the unique, dynamic FDB entry agree. Reject ambiguous samples.
+        session = _digest(sorted(members)) if can_hold else None
+        if values:
+            age = min(values.values())
+            newest = [v for v in values if values[v] == age]
+            if (len(newest) != 1 or len({(a, br, d) for a, _, br, d in values}) != 1
+                    or any(port not in ports for _, port, _, _ in values)):
+                blocked.add(owner)
+                continue
+            ip, port, master, dev = newest[0]
+            seen = now - age
+        elif session and session in previous and owner not in blocked:
+            ip, port, master, seen = previous[session]
+            if port not in ports or not 0 <= now - seen < 300:
+                continue
+            dev = ports[port][1]
+            # Old data cannot veto a current observation or a neighbor.
+            if (owners.get((dev, ip), set()) - {owner} or claims.get((dev, ip), set()) - {owner}
+                    or any(d == dev and addr != ip and owner in macs for (d, addr), macs in claims.items())):
+                continue
+            owners[dev, ip].add(owner)
+        else:
             continue
-        if invalid or len(values) != 1 or len(setup) != 1 or len({v[1] for v in ports.values()}) != 1:
+        if invalid or len(setup) != 1 or len({v[1] for v in ports.values()}) != 1:
             blocked.add(owner)
             continue
-        ip, port, master, dev = next(iter(values))
         learned_at = learned.get((dev, owner), ())
         iface, _, uptime = ports.get(port, (None, None, None))
-        if (port not in setup or type(uptime) is not int or len(learned_at) != 1 or not learned_at[0]
+        if (type(uptime) is not int or now - seen + 1 >= uptime
+                or len(learned_at) != 1 or not learned_at[0]
                 or learned_at[0][:2] != (iface, None) or learned_at[0][2] + 1 >= uptime
                 or claims.get((dev, ip), set()) - {owner}
                 or any(d == dev and addr != ip and owner in macs for (d, addr), macs in claims.items())):
             blocked.add(owner)
-        candidates[owner] = dev, ip, master, iface
+        candidates[owner] = dev, ip, master, iface, session, port, seen
     hints = {}
     if candidates:
         subnets, own = _local_subnets()
-        for owner, (dev, ip, master, iface) in candidates.items():
+        for owner, (dev, ip, master, iface, session, port, seen) in candidates.items():
             addr = ipaddress.IPv4Address(ip)
             if (owners[dev, ip] != {owner} or ip in own or addr.is_link_local or addr.is_loopback
                     or addr.is_multicast or addr.is_reserved or addr.packed[0] == 0
@@ -541,6 +575,9 @@ def _observed_hints(keys, vaps, bad, before, after, domains, devices, learned, c
                 blocked.add(owner)
             if owner not in blocked:
                 hints[owner, iface] = ip
+                if session:
+                    # Cache the observation time, never the display time.
+                    recent[session] = (ip, port, master, seen)
     for k in list(cache):
         if k[1] in blocked or (owners.get((k[0], cache[k][0]), set()) - {k[1]}):
             del cache[k]
@@ -569,6 +606,7 @@ class InformIdentity:
     def __init__(self, sample=None, track_vap_links=False, controller=False):
         self.ports = {}
         self.controller = controller
+        self.display_sources = None
         self.sample = sample or (_census if controller else _display_census)
         self.track_vap_links = bool(track_vap_links)
 
@@ -626,7 +664,9 @@ class InformIdentity:
                 l3_domains[p] = meta[1]
                 devices[meta[1]].add(meta[0])
         cache, ip_claims = {}, defaultdict(set)
-        observe = not self.controller and any(getattr(item[1][3], "uplink", None) for item in before.values())
+        recent = None if self.controller else self.display_sources
+        observe = not self.controller and (bool(recent) or any(
+            getattr(item[1][3], "uplink", None) for item in before.values()))
         neighbors, hostnames = _l3_evidence(devices, None if self.controller else cache, ip_claims)
         learned = _learned_ports() if cache or observe else {}
         after = self.sample(ports)
@@ -780,7 +820,7 @@ class InformIdentity:
                                 bad.add(item[0])
                                 pending.append(item[0])
         hints = (_observed_hints(keys, vaps, bad | uncertain, before, after,
-                                 l3_domains, devices, learned, ip_claims, cache) if observe else {})
+                                 l3_domains, devices, learned, ip_claims, cache, recent) if observe else {})
         self.incomplete_vaps = {vaps[i].get("name") for i in bad | uncertain}
         configured = {h["mac"]: h["custom"]["product_model"]
                       for h in report.get("fingerprints", {}).get("hosts", ())
