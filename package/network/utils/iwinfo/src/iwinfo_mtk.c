@@ -1092,6 +1092,28 @@ static size_t mtk_mac_table_count(const RT_802_11_MAC_TABLE *table)
 	return table->Num;
 }
 
+static void mtk_assoc_signal(const RT_802_11_MAC_ENTRY *pe,
+                             struct iwinfo_assoclist_entry *e)
+{
+	int signal = pe->AvgRssi0;
+	int noise = signal - pe->AvgSnr;
+
+	/* Firmware maps invalid RCPI to -127. A missing SNR is zero.
+	 * Validate in int before narrowing: -107 - 63 would wrap to +86.
+	 * Zero is iwinfo's unknown value, never a measured noise floor. */
+	if (signal >= 0 || signal <= -127)
+		return;
+
+	/* An idle affiliate can have no ACK sample. Do not use shared
+	 * MLD packet counts to corroborate a contradictory ACK/SNR pair. */
+	if (noise < INT8_MIN && !pe->TxBytes && pe->TxRate.field.MODE == MODE_UNKNOWN)
+		return;
+
+	e->signal = e->signal_avg = signal;
+	if (pe->AvgSnr && noise >= INT8_MIN)
+		e->noise = noise;
+}
+
 static int mtk_get_assoclist(const char *dev, char *buf, int *len)
 {
 	RT_802_11_MAC_TABLE *table;
@@ -1114,9 +1136,7 @@ static int mtk_get_assoclist(const char *dev, char *buf, int *len)
 
 		memset(e, 0, sizeof(*e));
 		memcpy(e->mac, pe->Addr, 6);
-		e->signal = pe->AvgRssi0;
-		e->signal_avg = pe->AvgRssi0;
-		e->noise = pe->AvgRssi0 - pe->AvgSnr;
+		mtk_assoc_signal(pe, e);
 		e->inactive = pe->InactiveTime;
 		e->connected_time = pe->ConnectedTime;
 		e->rx_packets = pe->RxPackets;

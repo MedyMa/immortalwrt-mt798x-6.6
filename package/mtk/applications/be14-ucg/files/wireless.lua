@@ -123,7 +123,7 @@ local function dbm(value)
     if type(value) ~= "number" then return end
     -- rpcd serializes dBm in a 32-bit ubus integer.
     if value >= 2^31 then value = value - 2^32 end
-    if value < 0 and value >= -127 then return value end
+    if value % 1 == 0 and value < 0 and value >= -128 then return value end
 end
 
 local function label(value)
@@ -180,7 +180,18 @@ local function station_table(stations, hosts, ap)
                 ip=(host.ipaddrs or {})[1], hostname=label(host.name),
                 device_name=override, model_source=override and "manual"}
             if #(host.ip6addrs or {}) > 0 then row.ipv6 = host.ip6addrs end
-            if row.signal and row.noise then row.rssi = row.signal - row.noise end
+            -- Older iwinfo versions may wrap an out-of-range noise floor
+            -- or report signal == noise when the SNR query failed.
+            if row.signal and row.signal <= -127 then row.signal = nil end
+            if ap.identity_network and type(sta.noise) == "number" and sta.noise > 0 and sta.noise <= 127
+                and type(sta.tx) == "table" and sta.tx.bytes == 0 and sta.tx.rate == 0 and sta.tx.mhz == 0 then
+                row.signal = nil
+            end
+            if row.signal and row.noise and row.signal > row.noise then
+                row.rssi = row.signal - row.noise
+            else
+                row.noise = nil
+            end
             local widths = {}
             for _, dir in ipairs({"rx", "tx"}) do
                 local stats = sta[dir] or {}

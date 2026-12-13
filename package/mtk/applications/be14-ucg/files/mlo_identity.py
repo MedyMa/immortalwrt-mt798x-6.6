@@ -654,8 +654,8 @@ def _mld_address(group, vaps, before, after, domains, ip, neighbors, cache, prev
     # to an idle affiliate as soon as a neighbor leaves REACHABLE.
     _, _, _, owner, _, realm, _ = group[0]
     dev = realm[2][0]
-    active, members = [], []
-    for i, _, link, *_ in group:
+    active, paired, members = [], [], []
+    for i, station, link, *_ in group:
         p = _port(vaps[i])
         if domains.get(p[:2]) != (realm[3], dev):
             return None
@@ -667,6 +667,10 @@ def _mld_address(group, vaps, before, after, domains, ip, neighbors, cache, prev
         # a different member. Do not infer the radio from the FDB alone.
         if first.uplink.get(link) and last.uplink.get(link):
             active.append((i, last.uplink[link][3]))
+            # wireless_report has removed missing/invalid rates. A 1 Mbps
+            # legacy word is ambiguous on MLO (see finish below).
+            if all(station.get(k) not in (None, 1000) for k in ("rx_rate", "tx_rate")):
+                paired.append(i)
     if not active:
         return None
     # A kernel neighbor must still independently agree on every poll.
@@ -683,7 +687,10 @@ def _mld_address(group, vaps, before, after, domains, ip, neighbors, cache, prev
         if value != ip or (age >= 3600 and (session not in previous or not 0 <= now - previous[session] < 120)):
             return None
     current[session] = now - min(age for _, age in active)
-    return active[0][0] if len(active) == 1 else _setup_link(group, vaps, before, after)
+    if len(active) == 1:
+        return active[0][0]
+    # Never combine directions across radios or rank by speed or balance.
+    return paired[0] if len(paired) == 1 else _setup_link(group, vaps, before, after)
 
 
 def _controller_retries(station, link, prior, current):
