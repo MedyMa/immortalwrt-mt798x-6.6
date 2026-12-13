@@ -360,7 +360,7 @@ def _l3_device(scope, device, vlan_cache):
     return False
 
 
-def _l3_evidence(devices, cache=None, claims=None, controller=False):
+def _l3_evidence(devices, cache=None, claims=None, controller=False, display_v6=None):
     # Only current, positive evidence. An absent lease source is normal on
     # a bridged AP; unscoped dnsmasq/luci-rpc host hints are not a substitute.
     addresses, names, owners = defaultdict(set), defaultdict(set), defaultdict(set)
@@ -385,7 +385,7 @@ def _l3_evidence(devices, cache=None, claims=None, controller=False):
 
     # A bridge can keep forwarding long after the AP stops exchanging
     # packets with a peer. Keep aging neighbors separate from live evidence.
-    pending = defaultdict(list)
+    pending, pending6 = defaultdict(list), defaultdict(dict)
     args = (["ip", "-j", "-s", "neigh", "show"] if cache is not None else
             ["ip", "-j", "neigh", "show", "nud", "reachable"])
     for row in _json_rows(args, list):
@@ -401,11 +401,23 @@ def _l3_evidence(devices, cache=None, claims=None, controller=False):
         elif (len(devices[dev]) == 1 and row.get("state") in (["STALE"], ["DELAY"], ["PROBE"])
               and isinstance(value, str) and not flags and not row.get("extern_learn")):
             try:
-                ip = ipaddress.IPv4Address(value)
+                ip = ipaddress.ip_address(value)
             except ValueError:
+                continue
+            if ip.version == 6:
+                if (display_v6 is not None and "%" not in value and not ip.ipv4_mapped
+                        and not (ip.is_multicast or ip.is_unspecified or ip.is_loopback)):
+                    pending6[dev, str(ip)][mac] = row.get("confirmed")
                 continue
             if not (ip.is_multicast or ip.is_unspecified or ip.is_loopback or ip.is_reserved):
                 pending[dev, mac].append((str(ip), row.get("confirmed")))
+    # An aging NDP record is only a display candidate. Never use it for
+    # inform, model discovery or as a substitute for a live conflicting owner.
+    for (dev, ip), peers in pending6.items():
+        if len(peers) == 1 and not owners.get((dev, ip)):
+            mac, age = next(iter(peers.items()))
+            if type(age) is int and 0 <= age < 300:
+                display_v6[dev, mac].append((ip, age))
     groups = _json_rows(["ubus", "-t", "1", "call", "dhcp", "ipv4leases"], dict).get("device", {})
     for dev, group in groups.items() if isinstance(groups, dict) else ():
         if dev not in devices or len(devices[dev]) != 1 or not isinstance(group, dict):
@@ -469,13 +481,13 @@ def _learned_ports():
     return ports
 
 
-def _cache_hint(cache, ports, dev, scope, owner, iface, uptime):
-    if not scope or (dev, owner) not in cache or type(uptime) is not int:
+def _cache_hint(candidate, ports, scope, owner, iface, uptime):
+    if not scope or not candidate or type(uptime) is not int:
         return
     learned = ports.get((scope[0], owner), ())
     if len(learned) != 1 or not learned[0] or learned[0][:2] != (iface, scope[1]):
         return
-    ip, confirmed = cache[dev, owner]
+    ip, confirmed = candidate
     # Both quantities are ages in whole seconds. Allow for rounding,
     # and reject confirmations from an earlier association.
     if max(confirmed, learned[0][2]) + 1 < uptime:
@@ -776,13 +788,14 @@ class InformIdentity:
                 l3_domains[p] = meta[1]
                 devices[meta[1]].add(meta[0])
         cache, ip_claims = {}, defaultdict(set)
+        display_v6 = defaultdict(list) if not self.controller else None
         recent = None if self.controller else self.display_sources
         observe = bool(recent) or any(
             getattr(records, "uplink", None) and (not self.controller or getattr(records, "has_uplink", False))
             for _, (_, _, _, records) in before.values())
         neighbors, hostnames = _l3_evidence(devices, cache if observe or not self.controller else None,
-                                            ip_claims, self.controller)
-        learned = _learned_ports() if cache or observe else {}
+                                            ip_claims, self.controller, display_v6)
+        learned = _learned_ports() if cache or observe or display_v6 else {}
         after = self.sample(ports)
         # The first observation or a conflict may arrive between the two
         # reads. Check it before falling back to an older neighbor entry.
@@ -1022,9 +1035,18 @@ class InformIdentity:
                     elif not self.controller and not ips and (key, v["name"]) in hints:
                         s["uplink_ip"] = hints[key, v["name"]]
                     elif not self.controller and not ips:
-                        hint = _cache_hint(cache, learned, dev, group[2], key, v["name"], s.get("uptime"))
+                        hint = _cache_hint(cache.get((dev, key)), learned, group[2], key, v["name"], s.get("uptime"))
                         if hint:
                             s["ip_hint"] = hint
+                    candidates = display_v6.get((dev, key)) if display_v6 else None
+                    if candidates and (role != 2 or _setup_link(keys[key], vaps, before, after) is not None):
+                        # Aging NDP is display-only and requires a complete
+                        # stable MLD plus a current forwarding entry on this VLAN.
+                        v6 = set(v6)
+                        for candidate in candidates:
+                            addr = _cache_hint(candidate, learned, group[2], key, v["name"], s.get("uptime"))
+                            if addr:
+                                v6.add(addr)
                     if v6:
                         s["ipv6"] = sorted(v6)
                 if s.get("device_name"):
