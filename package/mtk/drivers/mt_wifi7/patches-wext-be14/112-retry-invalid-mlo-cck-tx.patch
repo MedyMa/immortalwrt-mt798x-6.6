@@ -6,7 +6,46 @@ is unusable. Only the old ioctl may resample incomplete EHT vectors.
 
 --- a/mt_wifi/common/cmm_info.c
 +++ b/mt_wifi/common/cmm_info.c
-@@ -7748,0 +7749,27 @@
+@@ -7599 +7599,26 @@
+-UINT32 RTMPGetLastTxRate_FIX(PRTMP_ADAPTER pAd, MAC_TABLE_ENTRY *pEntry)
++#ifdef RACTRL_FW_OFFLOAD_SUPPORT
++/* Check the full firmware bytes before WEXT masks MCS or narrows GI.
++ * Only a decodable same-link reply may replace an invalid CCK sample. */
++static bool be14_tx_replacement(const RA_PHY_CFG_T *r)
++{
++	if (r->MODE == MODE_CCK || r->MODE == MODE_OFDM) {
++		if (r->BW != BW_20 || r->ldpc || r->STBC || r->ShortGI > 1)
++			return false;
++		if (r->MODE == MODE_CCK)
++			return r->MCS && r->MCS != 4 && r->MCS <= 7;
++		/* The legacy mapper accepts both indices and hardware codes. */
++		return r->MCS <= 15;
++	}
++	if (r->MODE < MODE_VHT)
++		return r->ShortGI <= 1 && (r->MCS < 32 || (r->MCS == 32 && r->BW == BW_40));
++	if (r->MODE == MODE_VHT)
++		return r->ShortGI <= 1 && r->MCS <= 9;
++	if (r->MODE == MODE_EHT || r->MODE >= MODE_EHT_ER_SU)
++		return !r->STBC && r->MCS != 14; /* NSS, GI and MCS range checked below */
++	/* Unlike EHT, iwinfo cannot supply a nominal HE MU/TB rate. */
++	return r->MODE != MODE_HE_TRIG && r->MODE != MODE_HE_MU &&
++		r->ShortGI <= 2 && r->MCS < 12;
++}
++#endif
++
++static UINT32 be14_get_tx_rate(PRTMP_ADAPTER pAd, MAC_TABLE_ENTRY *pEntry, UINT32 invalid_cck)
+@@ -7628,0 +7654,4 @@
++	/* A contradictory reply is local to this WCID. Keep the original
++	 * diagnostic without cancelling the retry budget of other clients. */
++	if (invalid_cck && !be14_tx_replacement(&rTxStatResult.rEntryTxRate))
++		return invalid_cck;
+@@ -7656,0 +7686,5 @@
++}
++
++UINT32 RTMPGetLastTxRate_FIX(PRTMP_ADAPTER pAd, MAC_TABLE_ENTRY *pEntry)
++{
++	return be14_get_tx_rate(pAd, pEntry, 0);
+@@ -7748,0 +7783,9 @@
 +/* Mirror iwinfo's invalid CCK check. Never clear conflicting bits to
 + * manufacture a rate (in particular, LDPC alone is not 1 Mbps). */
 +static bool be14_bad_cck_tx(union _HTTRANSMIT_SETTING_FIX rate)
@@ -16,45 +55,31 @@ is unusable. Only the old ioctl may resample incomplete EHT vectors.
 +		 rate.field.MCS == 4 || rate.field.MCS > 7);
 +}
 +
-+static bool be14_tx_replacement(union _HTTRANSMIT_SETTING_FIX rate)
-+{
-+	/* A zero CCK index is ambiguous on MLO even with a preamble flag.
-+	 * Leave final PHY decoding, including nominal MU rates, to iwinfo. */
-+	if (rate.field.MODE == MODE_CCK)
-+		return rate.field.MCS && !be14_bad_cck_tx(rate);
-+	if (rate.field.MODE == MODE_OFDM)
-+		return rate.field.BW == BW_20 && rate.field.MCS < 8 &&
-+			!rate.field.ldpc && !rate.field.STBC;
-+	if (rate.field.MODE == MODE_EHT || rate.field.MODE >= MODE_EHT_ER_SU)
-+		return !rate.field.STBC && (rate.field.MCS & 15) != 14;
-+	if (rate.field.MODE >= MODE_HE)
-+		return rate.field.ShortGI <= 2 && (rate.field.MCS & 15) < 12;
-+	if (rate.field.MODE == MODE_VHT)
-+		return (rate.field.MCS & 15) <= 9;
-+	return rate.field.MCS < 32;
-+}
-+
-@@ -7783 +7810,2 @@
+@@ -7783 +7826,2 @@
 -			    u64 stamp, u64 token, unsigned long deadline, unsigned int *budget)
 +			    u64 stamp, u64 token, unsigned long deadline, unsigned int *budget,
 +			    bool retry_eht)
-@@ -7792,2 +7820,3 @@
+@@ -7792,2 +7836,3 @@
 -
 -		if (!be14_incomplete(*dst))
 +		bool bad_cck = !dir && be14_bad_cck_tx(*dst);
 +
 +		if (!bad_cck && !(retry_eht && be14_incomplete(*dst)))
-@@ -7804 +7833,4 @@
+@@ -7799 +7844,2 @@
+-		fresh.word = dir ? RTMPGetLastRxRate(ad, e) : RTMPGetLastTxRate_FIX(ad, e);
++		fresh.word = dir ? RTMPGetLastRxRate(ad, e) :
++			be14_get_tx_rate(ad, e, bad_cck ? dst->word : 0);
+@@ -7804,2 +7850,3 @@
 -		else if ((fresh.field.MODE == MODE_EHT || fresh.field.MODE == MODE_EHT_ER_SU) &&
-+		else if (bad_cck) {
-+			if (be14_tx_replacement(fresh))
-+				*dst = fresh;
-+		} else if ((fresh.field.MODE == MODE_EHT || fresh.field.MODE == MODE_EHT_ER_SU) &&
-@@ -7807 +7839,2 @@
+-			 !fresh.field.STBC && (fresh.field.MCS & 15) != 14)
++		else if (bad_cck ||
++			 ((fresh.field.MODE == MODE_EHT || fresh.field.MODE == MODE_EHT_ER_SU) &&
++			  !fresh.field.STBC && (fresh.field.MCS & 15) != 14))
+@@ -7807 +7854,2 @@
 -		be14_try_rx_vector(ad, e, wdev, row, id, stamp);
 +		if (!bad_cck)
 +			be14_try_rx_vector(ad, e, wdev, row, id, stamp);
-@@ -7929,7 +7962,5 @@
+@@ -7929,7 +7977,5 @@
 -				if (wrq->u.data.flags == 0x4d34 && budget &&
 -				    (be14_incomplete(pDst->TxRate) || be14_incomplete(pDst->LastRxRate))) {
 -					if (!be14_retry_link(pAd, pEntry, wdev, pDst, i, channel,
