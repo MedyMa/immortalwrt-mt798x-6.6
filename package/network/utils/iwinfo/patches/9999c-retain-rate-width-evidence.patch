@@ -6,7 +6,7 @@ Subject: iwinfo: retain per-direction rate width and missing rate reasons
  	uint8_t is_vht:1;
  	uint8_t is_he:1;
  	uint8_t is_eht:1;
-+	uint8_t is_80p80:1; /* spare bit: 160 MHz alone does not imply a layout */
++	uint8_t is_80p80:1, is_eht_rx_mru_3x996:1; /* existing flag byte */
  	uint8_t he_gi;
  	uint8_t he_dcm;
  	uint8_t mhz;

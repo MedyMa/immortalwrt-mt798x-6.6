@@ -226,6 +226,10 @@ local function station_table(stations, hosts, ap)
                     widths[dir] = mhz
                     if req.op == "overview" then
                         row[dir .. "_width_mhz"], row[dir .. "_width_layout"] = mhz, layout
+                        if dir == "rx" and mode and mode[1] == 7 and mhz == 320
+                            and stats.allocation_mhz == 240 and row.rx_rate then
+                            row.rx_allocation_mhz = 240
+                        end
                     end
                 end
             end

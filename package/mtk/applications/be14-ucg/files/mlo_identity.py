@@ -676,7 +676,7 @@ def _report_link(group, vaps, before, after, setup, active=None):
                   and any(last[k] > first[k] for k in fields))
         # A 1 Mbps WEXT word is suppressed on MLO by finish() below.
         directions = sum(station.get(k) not in (None, 1000) for k in ("rx_rate", "tx_rate"))
-        return (-directions, not moving, i != setup, vaps[i]["name"])
+        return (not moving, -directions, i != setup, vaps[i]["name"])
 
     candidates = (r for r in group if active is None or r[0] in active)
     return min(candidates, key=rank)[0]

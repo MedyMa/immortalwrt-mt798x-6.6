@@ -736,6 +736,7 @@ static void fill_rate_info(HTTRANSMIT_SETTING HTSetting,
 	re->is_short_gi = 0;
 	re->is_40mhz = 0;
 	re->is_80p80 = 0;
+	re->is_eht_rx_mru_3x996 = 0;
 	re->he_gi = 0;
 	re->he_dcm = 0;
 	re->eht_gi = 0;
@@ -986,6 +987,7 @@ static void be14_rx_rate(HTTRANSMIT_SETTING sample, struct iwinfo_rate_entry *re
 	if (!nsd)
 		return;
 	re->rate = mtk_eht_kbps(nsd, mcs, re->nss, re->eht_gi);
+	re->is_eht_rx_mru_3x996 = (nsd == 2940 && re->rate != 0);
 	re->rate_issue = 0;
 }
 
