@@ -11,7 +11,7 @@ LUCI_DEPENDS:=+mtwifi-cfg +luci-mod-network +rpcd-mod-iwinfo +luci-lib-uqr
 LUCI_PKGARCH:=all
 
 PKG_VERSION:=1
-PKG_RELEASE:=11
+PKG_RELEASE:=12
 
 # LuCI preserves checkout modes when copying these public resources.
 define Build/Prepare/luci-app-mtwifi-cfg

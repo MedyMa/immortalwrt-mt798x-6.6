@@ -1,0 +1,119 @@
+Subject: [PATCH] mt7990: allow a verified fixed 6 GHz 320 MHz AP to puncture one edge 80
+
+Use the existing static PP command and let the firmware DSCB event
+update the beacon. Keep WEXT rate words and the normal PP path intact.
+Do not let the subsequent automatic PP initialization undo this request.
+
+--- a/mt_wifi/os/linux/rt_main_dev.c
++++ b/mt_wifi/os/linux/rt_main_dev.c
+@@ -67,1 +67,7 @@
+-MODULE_PARM_DESC(be14_rate_retry_abi, "Bounded directional MLO rate resampling");
++MODULE_PARM_DESC(be14_rate_retry_abi, "Bounded directional MLO rate resampling");
++#endif
++#if defined(MT7990) && defined(HWIFI_SUPPORT) && defined(CONFIG_6G_SUPPORT) && \
++    defined(WIFI_UNIFIED_COMMAND) && defined(CFG_SUPPORT_FALCON_PP)
++static unsigned int be14_pp240_abi = 1;
++module_param_cb(be14_pp240_abi, &be14_identity_abi_ops, &be14_pp240_abi, 0444);
++MODULE_PARM_DESC(be14_pp240_abi, "MT7990 WEXT static 6 GHz edge puncturing");
+--- a/mt_wifi/profiles/cmm_profile.c
++++ b/mt_wifi/profiles/cmm_profile.c
+@@ -7913,1 +7913,15 @@
+-#endif /* CFG_SUPPORT_FALCON_PP */
++#if defined(MT7990) && defined(HWIFI_SUPPORT) && defined(CONFIG_6G_SUPPORT) && \
++    defined(WIFI_UNIFIED_COMMAND) && defined(DOT11_EHT_BE) && defined(CFG_SUPPORT_FALCON_PP)
++	/* Reuse the driver's 16-bit PP request field on this WEXT-only path.
++	 * Reset on every profile read, including a return to ordinary EHT320. */
++	pAd->CommonCfg.punctured_bitmap = 0;
++	if (RTMPGetKeyParameter("Eht240Bitmap", tmpbuf, 32, pBuffer, TRUE)) {
++		if (!strcmp(tmpbuf, "61440"))
++			pAd->CommonCfg.punctured_bitmap = 0xf000;
++		else if (!strcmp(tmpbuf, "15"))
++			pAd->CommonCfg.punctured_bitmap = 0x000f;
++		else if (strcmp(tmpbuf, "0"))
++			pAd->CommonCfg.punctured_bitmap = 0xffff; /* reject at AP open */
++	}
++#endif
++#endif /* CFG_SUPPORT_FALCON_PP */
+--- a/mt_wifi/hw_ctrl/pp_cmd.c
++++ b/mt_wifi/hw_ctrl/pp_cmd.c
+@@ -42,1 +42,39 @@
+-NDIS_STATUS pp_mbss_init(IN PRTMP_ADAPTER pAd, IN struct wifi_dev *wdev)
++#if defined(MT7990) && defined(HWIFI_SUPPORT) && defined(CONFIG_6G_SUPPORT) && \
++    defined(WIFI_UNIFIED_COMMAND) && defined(DOT11_EHT_BE) && defined(CFG_SUPPORT_FALCON_PP)
++static BOOLEAN be14_pp240_valid(PRTMP_ADAPTER ad, struct wifi_dev *wdev, UINT8 band)
++{
++	struct freq_oper oper = {0};
++	UINT16 mask = ad->CommonCfg.punctured_bitmap;
++	INT first, offset, i;
++
++	if (wdev->wdev_type != WDEV_TYPE_AP || !WMODE_CAP_BE_6G(wdev->PhyMode) ||
++	    band >= PP_BL_BAND_MAX_NUM || band != hc_get_hw_band_idx(ad) ||
++	    ad->CommonCfg.pp_bl_valid || ad->CommonCfg.pp_enable != PP_CTRL_PP_EN ||
++	    ad->ApCfg.bAutoChannelAtBootup ||
++#ifdef CONFIG_STA_SUPPORT
++	    ad->StaCfg[0].pp_bl_valid ||
++#endif
++	    wlan_operate_get_ch_band(wdev) != CMD_CH_BAND_6G ||
++	    wlan_operate_get_eht_bw(wdev) != EHT_BW_320 ||
++	    hc_radio_query_by_wdev(wdev, &oper) != HC_STATUS_OK ||
++	    oper.bw != BW_320 || oper.prim_ch != wdev->channel)
++		return FALSE;
++
++	/* HWIFI exposes the 320 MHz center in cen_ch_1. It must agree
++	 * with the EHT Operation IE and the permitted 16-channel block. */
++	first = (INT)oper.cen_ch_1 - 30;
++	offset = (INT)oper.prim_ch - first;
++	if (first < 1 || first > 161 || (first - 1) % 32 ||
++	    offset < 0 || offset > 60 || offset % 4 ||
++	    ad->ApCfg.Eht320Layout != 1 + ((first - 1) / 32) % 2 ||
++	    oper.cen_ch_1 != eht_cent_ch_freq(wdev, oper.prim_ch, EHT_BW_320, CMD_CH_BAND_6G) ||
++	    mask != (offset < 32 ? 0xf000 : 0x000f))
++		return FALSE;
++	for (i = 0; i < 16; i++)
++		if (!ChannelSanity(ad, first + 4 * i))
++			return FALSE;
++	return TRUE;
++}
++#endif
++
++NDIS_STATUS pp_mbss_init(IN PRTMP_ADAPTER pAd, IN struct wifi_dev *wdev)
+@@ -69,1 +107,14 @@
+-	pp_cmd_cap.pp_ctrl = pp_ctrl;
++	pp_cmd_cap.pp_ctrl = pp_ctrl;
++
++#if defined(MT7990) && defined(HWIFI_SUPPORT) && defined(CONFIG_6G_SUPPORT) && \
++    defined(WIFI_UNIFIED_COMMAND) && defined(DOT11_EHT_BE) && defined(CFG_SUPPORT_FALCON_PP)
++	if (pAd->CommonCfg.punctured_bitmap) {
++		if (!cap->uni_cmd_support || !be14_pp240_valid(pAd, wdev, dbdc_idx))
++			return NDIS_STATUS_FAILURE;
++		/* Same static tuple as mtk_cfg80211_set_pp_bitmap: 0-2-mask-1-0. */
++		pp_cmd_cap.pp_ctrl = PP_CTRL_SU_AUTOBW_EN;
++		pp_cmd_cap.pp_bitmap = pAd->CommonCfg.punctured_bitmap;
++		pp_cmd_cap.pp_mgmt_mode = 1;
++		return UniCmdPPCapCtrl(pAd, &pp_cmd_cap, NULL, NULL, NULL);
++	}
++#endif
+--- a/mt_wifi/ap/ap.c
++++ b/mt_wifi/ap/ap.c
+@@ -1360,1 +1360,6 @@
+-	pp_mbss_init(pAd, wdev);
++#if defined(MT7990) && defined(HWIFI_SUPPORT) && defined(CONFIG_6G_SUPPORT) && \
++    defined(WIFI_UNIFIED_COMMAND) && defined(DOT11_EHT_BE) && defined(CFG_SUPPORT_FALCON_PP)
++	/* Static WEXT requests run once below in place of automatic PP. */
++	if (!pAd->CommonCfg.punctured_bitmap)
++#endif
++		pp_mbss_init(pAd, wdev);
+@@ -9513,1 +9518,12 @@
+-	pp_black_list_init(pAd);
++#if defined(MT7990) && defined(HWIFI_SUPPORT) && defined(CONFIG_6G_SUPPORT) && \
++    defined(WIFI_UNIFIED_COMMAND) && defined(DOT11_EHT_BE) && defined(CFG_SUPPORT_FALCON_PP)
++	if (pAd->CommonCfg.punctured_bitmap) {
++		if (pp_mbss_init(pAd, wdev) != NDIS_STATUS_SUCCESS) {
++			MTWF_DBG(pAd, DBG_CAT_CFG, CATCFG_PP, DBG_LVL_ERROR,
++				 "static 240 MHz PP rejected on %s\n", wdev->if_dev->name);
++			ap_inf_close(wdev);
++			return FALSE;
++		}
++	} else
++#endif
++		pp_black_list_init(pAd);

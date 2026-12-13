@@ -991,7 +991,8 @@ function mtwifi_cfg_setup(argv)
         dats.CountryCode = country
         dats[radio.band == "2g" and "CountryRegion" or "CountryRegionABand"] = region
     end
-    local bandwidth_ok, bandwidth_err, WirelessMode = bandwidth.apply(cfg.config, dats)
+    local bandwidth_ok, bandwidth_err, WirelessMode = bandwidth.apply(cfg.config, dats,
+        bssid_num > 0 and apcli_num == 0 and dev or nil)
     if not bandwidth_ok then
         nixio.syslog("err", "mtwifi-cfg: " .. bandwidth_err .. "!")
         return false

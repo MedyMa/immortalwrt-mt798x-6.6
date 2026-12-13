@@ -911,11 +911,11 @@ function mtkRadioHtMode(map, device) {
 			return value[0];
 	}
 
-	return uci.get('wireless', device, 'htmode');
+	return mtwifi_configured_width(device);
 }
 
 function mtkIsEhtMode(value) {
-	return /^EHT(?:20|40|80|80_80|160|320)$/.test(String(value || ''));
+	return /^EHT(?:20|40|80|80_80|160|240|320(?:-[12])?)$/.test(String(value || ''));
 }
 
 function validateMtkMloGroups(records, focusedDevice) {
@@ -1059,8 +1059,8 @@ function validateMtkMloForm(map, currentSection, currentGroup) {
 			original: original,
 			current: current,
 			deviceType: device ? uci.get('wireless', device, 'type') : null,
-			originalHtMode: device ? uci.get('wireless', device, 'htmode') : null,
-			currentHtMode: device ? (device === focusedDevice ? mtkRadioHtMode(map, device) : uci.get('wireless', device, 'htmode')) : null,
+			originalHtMode: device ? mtwifi_configured_width(device) : null,
+			currentHtMode: device ? (device === focusedDevice ? mtkRadioHtMode(map, device) : mtwifi_configured_width(device)) : null,
 			originalRadioDisabled: device ? mtkMloDisabled(uci.get('wireless', device, 'disabled')) : false,
 			radioDisabled: device ? mtkMloDisabled(device === focusedDevice ? formValue('disabled', device, uci.get('wireless', device, 'disabled')) : uci.get('wireless', device, 'disabled')) : false
 		});
@@ -1399,6 +1399,7 @@ function add_dep_be_feature(o) {
 	o.depends({'_freq': 'EHT40', '!contains': true});
 	o.depends({'_freq': 'EHT80', '!contains': true});
 	o.depends({'_freq': 'EHT160', '!contains': true});
+	o.depends({'_freq': 'EHT240', '!contains': true});
 	o.depends({'_freq': 'EHT320', '!contains': true});
 	o.depends({'_freq': 'EHT320-1', '!contains': true});
 	o.depends({'_freq': 'EHT320-2', '!contains': true});
@@ -1420,7 +1421,7 @@ function add_dep_eht_ap_feature(o) {
 }
 
 function add_dep_eht_radio_feature(o) {
-	[ 'EHT20', 'EHT40', 'EHT80', 'EHT160', 'EHT320', 'EHT320-1', 'EHT320-2' ].forEach(function(mode) {
+	[ 'EHT20', 'EHT40', 'EHT80', 'EHT160', 'EHT240', 'EHT320', 'EHT320-1', 'EHT320-2' ].forEach(function(mode) {
 		o.depends({ '_freq': mode, '!contains': true });
 	});
 }
@@ -1462,6 +1463,9 @@ function validate_mtwifi_frequency(section_id, value, channels) {
 	if (!Array.isArray(value) || !value[0] || ['2g', '5g', '6g'].indexOf(value[1]) < 0 ||
 	    !(value[2] == 'auto' || /^[1-9][0-9]*$/.test(String(value[2] || ''))))
 		return _('Wireless band or channel information is unavailable. Refresh before saving.');
+	if (value[0] == 'EHT240')
+		return value[1] == '6g' && mtwifi_240_layout(value[2], channels?.['6g'])
+			? true : _('Select a fixed 6 GHz primary channel within a permitted 320 MHz block.');
 	var band = value[1], mode = String(value[0]).match(/^(HT|VHT|HE|EHT)(20|40|80_80|80|160|320)([+-]|-[12])?$/);
 	var split = mode && mode[2] == '80_80';
 	var valid = value[0] == 'NOHT' ? band != '6g' : mode &&
@@ -1498,6 +1502,20 @@ function mtwifi_320_primary(channel, layout, channels) {
 			return true;
 	}
 	return false;
+}
+
+// The over-the-air channel stays EHT320. Resolve the overlapping layouts
+// deterministically and require every subchannel, including the punctured edge.
+function mtwifi_240_layout(channel, channels) {
+	if (!channels || !+channel) return 0;
+	return mtwifi_320_primary(+channel, 1, channels) ? 1 :
+		mtwifi_320_primary(+channel, 2, channels) ? 2 : 0;
+}
+
+function mtwifi_configured_width(section_id) {
+	var width = uci.get('wireless', section_id, 'htmode');
+	return /^EHT320-[12]$/.test(width) && uci.get('wireless', section_id, 'type') == 'mtwifi' &&
+		uci.get('wireless', section_id, 'eht240') == '1' ? 'EHT240' : width;
 }
 
 var CBIWifiFrequencyValue = form.Value.extend({
@@ -1609,6 +1627,7 @@ var CBIWifiFrequencyValue = form.Value.extend({
 				],
 				'be': [
 					'EHT320', '320 MHz', htmodelist.EHT320,
+					'EHT240', _('240 MHz (320 MHz with 80 MHz punctured)'), this.mtwifi && this.radio?.pp240 && htmodelist.EHT320,
 					'EHT160', '160 MHz', htmodelist.EHT160,
 					'EHT80', '80 MHz',  htmodelist.EHT80,
 					'EHT40', '40 MHz',  htmodelist.EHT40,
@@ -1704,7 +1723,27 @@ var CBIWifiFrequencyValue = form.Value.extend({
 		this.country = country;
 		this.updateMtkChannels();
 		var node = this.map.findElement('data-field', this.cbid(this.sectionId));
+		if (node && this.radio?.pp240) {
+			var width = node.querySelector('.htmode');
+			var was240 = width.value == 'EHT240';
+			this.toggleWifiHTMode(node);
+			if (was240 && width.value != 'EHT240') width.value = '';
+		}
 		if (node) this.toggleWifiChannel(node);
+	},
+
+	canPuncture: function() {
+		if (this.radio?.band != '6g' || this.radio.pp240 !== true) return false;
+		var country = this.country || this.radio.country || '';
+		var vifs = uci.sections('wireless', 'wifi-iface').filter(function(vif) {
+			return vif.device == this.sectionId && !mtkMloDisabled(vif.disabled);
+		}, this);
+		return vifs.some(function(vif) { return vif.mode == 'ap'; }) &&
+			!vifs.some(function(vif) { return vif.mode == 'sta'; }) &&
+			!String(this.radio.pp_blacklist || '').toUpperCase().split(';').includes(country.toUpperCase()) &&
+			this.channels['6g']?.some(function(ch, i, channels) {
+				return i % 3 == 0 && mtwifi_240_layout(ch, channels);
+			});
 	},
 
 	toggleWifiMode: function(elem) {
@@ -1723,6 +1762,7 @@ var CBIWifiFrequencyValue = form.Value.extend({
 			var maximum = band == '2g' ? 40 : band == '5g' ? 160 : band == '6g' ? 320 : 0;
 			for (var i = 0; values && i < values.length; i += 3) {
 				var width = +(String(values[i]).match(/[0-9]+/) || [20])[0];
+				if (width == 240 && !this.canPuncture()) continue;
 				if (width <= maximum && (width != 320 || (band == '6g' && mode.value == 'be')))
 					filtered.push(values[i], values[i+1], values[i+2]);
 			}
@@ -1777,10 +1817,12 @@ var CBIWifiFrequencyValue = form.Value.extend({
 		var width = elem.querySelector('.htmode').value;
 		var split = this.mtwifi && /^(VHT|HE)80_80$/.test(width);
 		var eht320 = this.mtwifi && /^EHT320(?:-[12])?$/.test(width);
-		if (split || eht320) {
+		var eht240 = this.mtwifi && width == 'EHT240';
+		if (split || eht320 || eht240) {
 			var filtered = [];
 			for (var i = 0; values && i < values.length; i += 3)
 				if (split ? mtwifi_segment_available(this.channels, band.value, values[i]) :
+				    eht240 ? mtwifi_240_layout(values[i], values) :
 				    values[i] == 'auto' || mtwifi_320_primary(+values[i], +width.slice(7), values))
 					filtered.push(values[i], values[i+1], values[i+2]);
 			values = filtered;
@@ -1796,7 +1838,7 @@ var CBIWifiFrequencyValue = form.Value.extend({
 		    band = elem.querySelector('.band'),
 		    chan = elem.querySelector('.channel'),
 		    bwdt = elem.querySelector('.htmode'),
-		    htval = uci.get('wireless', section_id, 'htmode'),
+		    htval = mtwifi_configured_width(section_id),
 		    hwval = uci.get('wireless', section_id, 'hwmode'),
 		    chval = uci.get('wireless', section_id, 'channel'),
 		    bandval = (this.radio && this.radio.band) || uci.get('wireless', section_id, 'band');
@@ -1806,7 +1848,7 @@ var CBIWifiFrequencyValue = form.Value.extend({
 
 		this.setValues(mode, this.modes);
 
-		if (/EHT20|EHT40|EHT80|EHT80_80|EHT160|EHT320/.test(htval))
+		if (/EHT20|EHT40|EHT80|EHT80_80|EHT160|EHT240|EHT320/.test(htval))
 			mode.value = 'be';
 		else if (/HE20|HE40|HE80|HE80_80|HE160/.test(htval))
 			mode.value = 'ax';
@@ -1898,7 +1940,7 @@ var CBIWifiFrequencyValue = form.Value.extend({
 
 	cfgvalue: function(section_id) {
 		var values = [
-		    uci.get('wireless', section_id, 'htmode'),
+		    mtwifi_configured_width(section_id),
 		    uci.get('wireless', section_id, 'hwmode') || uci.get('wireless', section_id, 'band'),
 		    uci.get('wireless', section_id, 'channel')
 		];
@@ -1919,6 +1961,8 @@ var CBIWifiFrequencyValue = form.Value.extend({
 	validate: function(section_id, value) {
 		var valid = validate_mtwifi_frequency(section_id, value, this.channels);
 		if (valid !== true || !this.mtwifi) return valid;
+		if (value[0] == 'EHT240' && !this.canPuncture())
+			return _('Static puncturing is unavailable on this radio or in this region.');
 		if (this.radio?.band && value[1] != this.radio.band)
 			return _('The selected band does not match this radio.');
 		if (/^EHT320(?:-[12])?$/.test(value[0]) && value[2] != 'auto' &&
@@ -1936,7 +1980,14 @@ var CBIWifiFrequencyValue = form.Value.extend({
 		if (uci.get('wireless', section_id, 'type') == 'mtwifi') {
 			var valid = this.validate(section_id, value);
 			if (valid !== true) throw new Error(valid);
-			uci.set('wireless', section_id, 'htmode', value[0]);
+			var width = value[0];
+			if (width == 'EHT240') {
+				width = 'EHT320-' + mtwifi_240_layout(value[2], this.channels['6g']);
+				uci.set('wireless', section_id, 'eht240', '1');
+			}
+			else
+				uci.unset('wireless', section_id, 'eht240');
+			uci.set('wireless', section_id, 'htmode', width);
 			uci.set('wireless', section_id, 'band', value[1]);
 			uci.set('wireless', section_id, 'channel', value[2]);
 			if (/^(VHT|HE)80_80$/.test(value[0]))

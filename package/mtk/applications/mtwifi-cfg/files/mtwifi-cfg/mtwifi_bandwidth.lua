@@ -156,7 +156,18 @@ local function center80(band, channel)
     end
 end
 
-function M.apply(config, dats)
+function M.pp240_supported(dev, band, dats)
+    if band ~= "6g" or not dev or dev.INDEX ~= "MT7990" or tonumber(dats.PPEnable) ~= 1 then
+        return false
+    end
+    local abi = io.open("/sys/module/mt_wifi/parameters/be14_pp240_abi", "r")
+    if not abi then return false end
+    local version = abi:read("*l")
+    abi:close()
+    return version == "1"
+end
+
+function M.apply(config, dats, dev)
     local htmode = config.htmode
     local family, width, suffix
     if htmode == "NOHT" then
@@ -198,6 +209,21 @@ function M.apply(config, dats)
         wmode = 1
     end
 
+    -- 240 MHz is a punctured EHT320 channel, never a new PHY width.
+    if config.eht240 == true or tonumber(config.eht240) == 1 then
+        local center = primary and available and layout ~= 0 and center320(primary, layout, available)
+        if not center or not M.pp240_supported(dev, config.band, dats) then
+            return nil, "240 MHz requires a fixed, permitted 6 GHz EHT320 AP and static PP support"
+        end
+        for country in tostring(dats.PPBlackList or ""):gmatch("[^;]+") do
+            if country:upper() == tostring(dats.CountryCode):upper() then
+                return nil, "preamble puncturing unavailable in this country"
+            end
+        end
+        dats.Eht240Bitmap = primary < center and 61440 or 15
+    elseif dats.Eht240Bitmap ~= nil then
+        dats.Eht240Bitmap = 0
+    end
     dats.HT_BW, dats.VHT_BW, dats.EHT_ApBw, dats.Eht320Layout = 0, 0, 0, layout
     if width >= 40 then
         dats.HT_BW = 1

@@ -76,6 +76,8 @@ local action = {
         print(require("cjson").encode({
             band = band, ifname = dev.main_ifname, countries = countries,
             channels = band and bandwidth.region_channels[band] or nil,
+            pp240 = bandwidth.pp240_supported(dev, band, settings),
+            pp_blacklist = settings.PPBlackList,
             region = region,
             country = settings.CountryCode
         }))
