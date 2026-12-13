@@ -1,0 +1,69 @@
+Subject: [PATCH] mt_wifi7: retry inconsistent MLO CCK TX samples once
+
+Use the existing per-request budget and secured link checks on both
+scoped ioctl versions. Keep the first diagnostic if the new WCID reply
+is unusable. Only the old ioctl may resample incomplete EHT vectors.
+
+--- a/mt_wifi/common/cmm_info.c
++++ b/mt_wifi/common/cmm_info.c
+@@ -7748,0 +7749,27 @@
++/* Mirror iwinfo's invalid CCK check. Never clear conflicting bits to
++ * manufacture a rate (in particular, LDPC alone is not 1 Mbps). */
++static bool be14_bad_cck_tx(union _HTTRANSMIT_SETTING_FIX rate)
++{
++	return rate.field.MODE == MODE_CCK &&
++		(rate.field.BW != BW_20 || rate.field.ldpc || rate.field.STBC ||
++		 rate.field.MCS == 4 || rate.field.MCS > 7);
++}
++
++static bool be14_tx_replacement(union _HTTRANSMIT_SETTING_FIX rate)
++{
++	/* A zero CCK index is ambiguous on MLO even with a preamble flag.
++	 * Leave final PHY decoding, including nominal MU rates, to iwinfo. */
++	if (rate.field.MODE == MODE_CCK)
++		return rate.field.MCS && !be14_bad_cck_tx(rate);
++	if (rate.field.MODE == MODE_OFDM)
++		return rate.field.BW == BW_20 && rate.field.MCS < 8 &&
++			!rate.field.ldpc && !rate.field.STBC;
++	if (rate.field.MODE == MODE_EHT || rate.field.MODE >= MODE_EHT_ER_SU)
++		return !rate.field.STBC && (rate.field.MCS & 15) != 14;
++	if (rate.field.MODE >= MODE_HE)
++		return rate.field.ShortGI <= 2 && (rate.field.MCS & 15) < 12;
++	if (rate.field.MODE == MODE_VHT)
++		return (rate.field.MCS & 15) <= 9;
++	return rate.field.MCS < 32;
++}
++
+@@ -7783 +7810,2 @@
+-			    u64 stamp, u64 token, unsigned long deadline, unsigned int *budget)
++			    u64 stamp, u64 token, unsigned long deadline, unsigned int *budget,
++			    bool retry_eht)
+@@ -7792,2 +7820,3 @@
+-
+-		if (!be14_incomplete(*dst))
++		bool bad_cck = !dir && be14_bad_cck_tx(*dst);
++
++		if (!bad_cck && !(retry_eht && be14_incomplete(*dst)))
+@@ -7804 +7833,4 @@
+-		else if ((fresh.field.MODE == MODE_EHT || fresh.field.MODE == MODE_EHT_ER_SU) &&
++		else if (bad_cck) {
++			if (be14_tx_replacement(fresh))
++				*dst = fresh;
++		} else if ((fresh.field.MODE == MODE_EHT || fresh.field.MODE == MODE_EHT_ER_SU) &&
+@@ -7807 +7839,2 @@
+-		be14_try_rx_vector(ad, e, wdev, row, id, stamp);
++		if (!bad_cck)
++			be14_try_rx_vector(ad, e, wdev, row, id, stamp);
+@@ -7929,7 +7962,5 @@
+-				if (wrq->u.data.flags == 0x4d34 && budget &&
+-				    (be14_incomplete(pDst->TxRate) || be14_incomplete(pDst->LastRxRate))) {
+-					if (!be14_retry_link(pAd, pEntry, wdev, pDst, i, channel,
+-							     stamp, token, deadline, &budget)) {
+-						os_free_mem(pMacTab);
+-						return RTMP_IO_EAGAIN;
+-					}
++				if (budget && !be14_retry_link(pAd, pEntry, wdev, pDst, i, channel,
++							       stamp, token, deadline, &budget,
++							       wrq->u.data.flags == 0x4d34)) {
++					os_free_mem(pMacTab);
++					return RTMP_IO_EAGAIN;
