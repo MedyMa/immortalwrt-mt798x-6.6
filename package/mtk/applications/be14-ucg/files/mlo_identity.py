@@ -728,6 +728,7 @@ class InformIdentity:
     def __init__(self, sample=None, track_vap_links=False, controller=False):
         self.ports = {}
         self.controller = controller
+        self.station_view = False
         self.display_sources = None
         self.confirmed_sources = {}
         self.sample = sample or (_census if controller else _display_census)
@@ -788,7 +789,7 @@ class InformIdentity:
                 l3_domains[p] = meta[1]
                 devices[meta[1]].add(meta[0])
         cache, ip_claims = {}, defaultdict(set)
-        display_v6 = defaultdict(list) if not self.controller else None
+        display_v6 = defaultdict(list) if self.station_view and not self.controller else None
         recent = None if self.controller else self.display_sources
         observe = bool(recent) or any(
             getattr(records, "uplink", None) and (not self.controller or getattr(records, "has_uplink", False))
@@ -1038,8 +1039,8 @@ class InformIdentity:
                         hint = _cache_hint(cache.get((dev, key)), learned, group[2], key, v["name"], s.get("uptime"))
                         if hint:
                             s["ip_hint"] = hint
-                    candidates = display_v6.get((dev, key)) if display_v6 else None
-                    if candidates and (role != 2 or _setup_link(keys[key], vaps, before, after) is not None):
+                    candidates = display_v6.get((dev, key)) if display_v6 and role == 2 else None
+                    if candidates and _setup_link(keys[key], vaps, before, after) is not None:
                         # Aging NDP is display-only and requires a complete
                         # stable MLD plus a current forwarding entry on this VLAN.
                         v6 = set(v6)
