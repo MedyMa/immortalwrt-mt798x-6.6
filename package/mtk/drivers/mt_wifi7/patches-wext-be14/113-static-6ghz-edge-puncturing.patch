@@ -11,7 +11,7 @@ Do not let the subsequent automatic PP initialization undo this request.
 +MODULE_PARM_DESC(be14_rate_retry_abi, "Bounded directional MLO rate resampling");
 +#endif
 +#if defined(MT7990) && defined(HWIFI_SUPPORT) && defined(CONFIG_6G_SUPPORT) && \
-+    defined(WIFI_UNIFIED_COMMAND) && defined(CFG_SUPPORT_FALCON_PP)
++    defined(WIFI_UNIFIED_COMMAND) && defined(DOT11_EHT_BE) && defined(CFG_SUPPORT_FALCON_PP)
 +static unsigned int be14_pp240_abi = 1;
 +module_param_cb(be14_pp240_abi, &be14_identity_abi_ops, &be14_pp240_abi, 0444);
 +MODULE_PARM_DESC(be14_pp240_abi, "MT7990 WEXT static 6 GHz edge puncturing");
