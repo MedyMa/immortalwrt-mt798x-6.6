@@ -133,14 +133,11 @@ out:
 	return ret;
 }
 
-static int mtk_get_band(const char *dev, int *buf)
+static int mtk_get_radio_band(const char *dev, int *buf)
 {
 	char ifname[IFNAMSIZ];
 	struct iwreq wrq = {};
-	unsigned char band = 0;
-
-	if (!mtk_get_band_from_uci(dev, buf))
-		return 0;
+	unsigned char band = 0xff;
 
 	if (mtk_dev2phy(dev, ifname))
 		return -1;
@@ -153,12 +150,20 @@ static int mtk_get_band(const char *dev, int *buf)
 	wrq.u.data.flags = OID_GET_WIRELESS_BAND;
 
 	if (mtk_ioctl(ifname, RT_PRIV_IOCTL, &wrq) >= 0 &&
-	    band <= MTK_CH_BAND_6G) {
+	    wrq.u.data.length == sizeof(band) && band <= MTK_CH_BAND_6G) {
 		*buf = band;
 		return 0;
 	}
 
 	return -1;
+}
+
+static int mtk_get_band(const char *dev, int *buf)
+{
+	if (!mtk_get_band_from_uci(dev, buf))
+		return 0;
+
+	return mtk_get_radio_band(dev, buf);
 }
 
 static int mtk_get_phy_mode(const char *dev, unsigned long *buf)
@@ -861,7 +866,7 @@ static void fill_rate_info(HTTRANSMIT_SETTING HTSetting,
 	} else {
 		re->is_eht = 1;
 		re->eht_gi = short_gi;
-		/* NSS shares the MCS byte. Only EHT MCS 15 implies DCM. */
+		/* EHT DUP (MCS 14) requires separate band validation below. */
 		re->eht_dcm = (table_mcs == 15);
 		switch (bw) {
 		case BW_20: re->mhz = 20; table_bw = 0; break;
@@ -984,7 +989,31 @@ static void be14_rx_rate(HTTRANSMIT_SETTING sample, struct iwinfo_rate_entry *re
 	re->rate_issue = 0;
 }
 
-static void mtk_parse_rateinfo(RT_802_11_MAC_ENTRY *pe, 
+/* EHT DUP uses one stream, DCM and two copies of the same data.
+ * A masked MCS nibble alone is insufficient. Verify the operating band
+ * once per table, only for a possible DUP sample. Never infer it from UCI. */
+static void mtk_eht_dup_rate(const char *dev, int *band, HTTRANSMIT_SETTING sample,
+	struct iwinfo_rate_entry *re)
+{
+	unsigned int mhz = re->mhz + 256 * re->mhz_hi;
+
+	if (!re->is_eht || re->nss != 1 || sample.field.MCS != 14 ||
+	    (sample.field.MODE != MODE_EHT && sample.field.MODE != MODE_EHT_MU) ||
+	    !sample.field.ldpc || sample.field.STBC || (sample.word >> 20) || re->is_80p80 ||
+	    (mhz != 80 && mhz != 160 && mhz != 320))
+		return;
+
+	if (*band < 0 && mtk_get_radio_band(dev, band))
+		*band = 0xff;
+	if (*band != MTK_CH_BAND_6G)
+		return;
+
+	/* MCS 15 modulation over half the subcarriers, rounded only once. */
+	re->rate = mtk_eht_kbps(490 * (mhz / 80), 15, 1, re->eht_gi);
+	re->eht_dcm = 1;
+}
+
+static void mtk_parse_rateinfo(const char *dev, int *band, RT_802_11_MAC_ENTRY *pe,
 	struct iwinfo_rate_entry *rx_rate, struct iwinfo_rate_entry *tx_rate)
 {
 	HTTRANSMIT_SETTING TxRate;
@@ -1013,6 +1042,7 @@ static void mtk_parse_rateinfo(RT_802_11_MAC_ENTRY *pe,
 
 		tx_rate->mcs = mcs;
 		fill_rate_info(TxRate, tx_rate, mcs, nss);
+		mtk_eht_dup_rate(dev, band, TxRate, tx_rate);
 	}
 
 	if (RxRate.field.MODE != MODE_UNKNOWN && (RxRate.word || pe->RxPackets)) {
@@ -1030,6 +1060,7 @@ static void mtk_parse_rateinfo(RT_802_11_MAC_ENTRY *pe,
 
 		rx_rate->mcs = mcs_r;
 		fill_rate_info(RxRate, rx_rate, mcs_r, nss_r);
+		mtk_eht_dup_rate(dev, band, RxRate, rx_rate);
 		be14_rx_rate(RxRate, rx_rate);
 	}
 }
@@ -1117,6 +1148,7 @@ static void mtk_assoc_signal(const RT_802_11_MAC_ENTRY *pe,
 static int mtk_get_assoclist(const char *dev, char *buf, int *len)
 {
 	RT_802_11_MAC_TABLE *table;
+	int band = -1;
 	size_t count;
 	size_t max_entries;
 	size_t i;
@@ -1143,7 +1175,7 @@ static int mtk_get_assoclist(const char *dev, char *buf, int *len)
 		e->tx_packets = pe->TxPackets;
 		e->rx_bytes = pe->RxBytes;
 		e->tx_bytes = pe->TxBytes;
-		mtk_parse_rateinfo(pe, &e->rx_rate, &e->tx_rate);
+		mtk_parse_rateinfo(dev, &band, pe, &e->rx_rate, &e->tx_rate);
 	}
 
 	*len = count * sizeof(struct iwinfo_assoclist_entry);
@@ -1157,6 +1189,7 @@ static int mtk_get_assoc_bitrate(const char *dev, int *buf)
 	struct iwinfo_rate_entry rx_rate;
 	struct iwinfo_rate_entry tx_rate;
 	uint32_t best = 0;
+	int band = -1;
 	size_t count;
 	size_t i;
 
@@ -1166,7 +1199,7 @@ static int mtk_get_assoc_bitrate(const char *dev, int *buf)
 
 	count = mtk_mac_table_count(table);
 	for (i = 0; i < count; i++) {
-		mtk_parse_rateinfo(&table->Entry[i], &rx_rate, &tx_rate);
+		mtk_parse_rateinfo(dev, &band, &table->Entry[i], &rx_rate, &tx_rate);
 
 		if (tx_rate.rate > best)
 			best = tx_rate.rate;

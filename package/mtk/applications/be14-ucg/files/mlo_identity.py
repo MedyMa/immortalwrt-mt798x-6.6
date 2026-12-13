@@ -660,14 +660,36 @@ def _setup_link(group, vaps, before, after):
     return setup[0] if len(setup) == 1 else None
 
 
+def _report_link(group, vaps, before, after, setup, active=None):
+    # Only choose where to attach an independently verified MLD address.
+    # Preserve every physical MAC and both of its own rate samples. When
+    # WCID ingress was verified, do not fall back to an idle setup link.
+    def rank(row):
+        i, station, link, *_ = row
+        p = _port(vaps[i])
+        first, last = (getattr(records, "metrics", {}).get(link, {})
+                       for records in (before[p][1][3], after[p][3]))
+        # Count traffic only across the two snapshots of this association.
+        # Lifetime totals, rate magnitude and RSSI do not establish activity.
+        fields = ("rx_bytes", "tx_bytes")
+        moving = (all(k in first and k in last and last[k] >= first[k] for k in fields)
+                  and any(last[k] > first[k] for k in fields))
+        # A 1 Mbps WEXT word is suppressed on MLO by finish() below.
+        directions = sum(station.get(k) not in (None, 1000) for k in ("rx_rate", "tx_rate"))
+        return (-directions, not moving, i != setup, vaps[i]["name"])
+
+    candidates = (r for r in group if active is None or r[0] in active)
+    return min(candidates, key=rank)[0]
+
+
 def _mld_address(group, vaps, before, after, domains, ip, neighbors, cache, previous, current):
     # Network selects the row with the MLD MAC, then a row with an IP,
     # then the lowest link MAC. On a bridge that can switch the summary
     # to an idle affiliate as soon as a neighbor leaves REACHABLE.
     _, _, _, owner, _, realm, _ = group[0]
     dev = realm[2][0]
-    active, paired, members = [], [], []
-    for i, station, link, *_ in group:
+    active, members = {}, []
+    for i, _, link, *_ in group:
         p = _port(vaps[i])
         if domains.get(p[:2]) != (realm[3], dev):
             return None
@@ -678,11 +700,7 @@ def _mld_address(group, vaps, before, after, domains, ip, neighbors, cache, prev
         # BML4 is indexed by physical WCID. Its bridge ingress can be
         # a different member. Do not infer the radio from the FDB alone.
         if first.uplink.get(link) and last.uplink.get(link):
-            active.append((i, last.uplink[link][3]))
-            # wireless_report has removed missing/invalid rates. A 1 Mbps
-            # legacy word is ambiguous on MLO (see finish below).
-            if all(station.get(k) not in (None, 1000) for k in ("rx_rate", "tx_rate")):
-                paired.append(i)
+            active[i] = last.uplink[link][3]
     if not active:
         return None
     # A kernel neighbor must still independently agree on every poll.
@@ -698,11 +716,8 @@ def _mld_address(group, vaps, before, after, domains, ip, neighbors, cache, prev
         value, age = cache.get((dev, owner), (None, None))
         if value != ip or (age >= 3600 and (session not in previous or not 0 <= now - previous[session] < 120)):
             return None
-    current[session] = now - min(age for _, age in active)
-    if len(active) == 1:
-        return active[0][0]
-    # Never combine directions across radios or rank by speed or balance.
-    return paired[0] if len(paired) == 1 else _setup_link(group, vaps, before, after)
+    current[session] = now - min(active.values())
+    return active
 
 
 def _controller_retries(station, link, prior, current):
@@ -949,7 +964,7 @@ class InformIdentity:
                                 pending.append(item[0])
         hints = (_observed_hints(keys, vaps, bad | uncertain, before, after,
                                  l3_domains, devices, learned, ip_claims, cache, recent) if observe else {})
-        confirmed = {}
+        confirmed, active = {}, {}
         if self.controller:
             for (owner, _), ip in hints.items():
                 if owner not in primary:
@@ -957,8 +972,10 @@ class InformIdentity:
                 selected = _mld_address(keys[owner], vaps, before, after, report.address_domains, ip,
                                         neighbors, cache, prior_sources, self.confirmed_sources)
                 if selected is not None:
-                    primary[owner] = selected
+                    active[owner] = selected
                     confirmed[owner] = ip
+            for owner, setup in primary.items():
+                primary[owner] = _report_link(keys[owner], vaps, before, after, setup, active.get(owner))
         self.incomplete_vaps = {vaps[i].get("name") for i in bad | uncertain}
         configured = {h["mac"]: h["custom"]["product_model"]
                       for h in report.get("fingerprints", {}).get("hosts", ())
