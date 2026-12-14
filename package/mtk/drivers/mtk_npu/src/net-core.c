@@ -18,6 +18,9 @@
 #include "npu/net-core.h"
 #include "npu/mbox.h"
 #include "npu/mcu.h"
+#if IS_ENABLED(CONFIG_MTK_NPU_DPDK)
+#include "npu-dpdk/npu-dpdk-cmd.h"
+#endif
 
 struct npu_net_core {
 	struct npu_net_dev *ndev; /* we only support 1 npu_net_dev per platform for now */
@@ -96,20 +99,32 @@ static int __mtk_npu_net_send_cmd_all_no_wait(struct net_cmd *cmd)
 		.msg3 = cmd->arg[0],
 		.msg4 = cmd->arg[1],
 	};
-	int ret;
+	bool stopping = false;
+	int ret, err;
 	u32 i;
 
 	if (!mtk_npu_mcu_bring_up_done())
 		return -EBUSY;
 
+#if IS_ENABLED(CONFIG_MTK_NPU_DPDK)
+	/* A failed mailbox must not strand other cores in filtering mode.
+	 * Keep the first error and preserve fail-fast for all other commands.
+	 */
+	if (cmd->type == NPU_NET_CMD_TYPE_DPDK)
+		stopping = (cmd->sub_type == NPU_DPDK_NET_CMD_SET_EN && !cmd->arg[0]) ||
+			   (cmd->sub_type == NPU_DPDK_NET_CMD_MAC_FILTER &&
+			    cmd->arg[0] == NPU_MAC_FILTER_NET_CMD_SET_EN && !cmd->arg[1]);
+#endif
 	ret = mbox_send_msg_no_wait(&net_core.mgmt_mdev, &msg);
-	if (ret)
+	if (ret && !stopping)
 		return ret;
 
 	for (i = CORE_OFFLOAD_0; i < CORE_OFFLOAD_NUM; i++) {
-		ret = mbox_send_msg_no_wait(&net_core.offload_mdev[i], &msg);
-		if (ret)
-			return ret;
+		err = mbox_send_msg_no_wait(&net_core.offload_mdev[i], &msg);
+		if (err && !stopping)
+			return err;
+		if (!ret)
+			ret = err;
 	}
 
 	return ret;

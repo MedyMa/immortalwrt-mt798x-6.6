@@ -60,6 +60,9 @@ config MTK_NPU_24_10_DPDK_BACKEND
 	  Select the vendor's customized DPDK MAC-filter mode instead of the
 	  router tunnel/HNAT backend. This does not provide a full userspace
 	  DPDK packet-processing stack. The two firmware modes cannot coexist.
+	  Rules and port selections are staged in RAM. Explicitly write 1 to
+	  npu/net/dpdk/mac_filter_enable only after configuring both. Disable
+	  filtering before editing live rules. MCU resets leave filtering off.
 
 config MTK_NPU_SECURE_FW
 	bool "NPU Secure Firmware Load"
