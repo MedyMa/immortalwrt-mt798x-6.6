@@ -82,6 +82,7 @@ static ssize_t fw_info_show(struct device *dev, struct device_attribute *attr, c
 	u32 nattr;
 	u32 i;
 
+	mutex_lock(&npu_fw_info_lock);
 	for (type = NPU_ROLE_TYPE_MGMT; type < __NPU_ROLE_TYPE_MAX; type++) {
 		mtk_npu_fw_get_built_date(type, &tm);
 
@@ -110,6 +111,7 @@ static ssize_t fw_info_show(struct device *dev, struct device_attribute *attr, c
 		len += scnprintf(buf + len, PAGE_SIZE - len, "\n");
 	}
 
+	mutex_unlock(&npu_fw_info_lock);
 	return len;
 }
 

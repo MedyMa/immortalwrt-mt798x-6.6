@@ -32,10 +32,9 @@ static struct mailbox_dev mirror_core = MBOX_SEND_OFFLOAD_DEV(0, NET);
 void mtk_npu_mirror_online(bool reload)
 {
 	mutex_lock(&mirror_lock);
-	if (reload) {
-		fault = false;
+	/* Only a successful boot self-test can lift quarantine. */
+	if (reload)
 		negotiated = false;
-	}
 	running = true;
 	mutex_unlock(&mirror_lock);
 }
@@ -92,11 +91,78 @@ static int negotiate(void)
 	return 0;
 }
 
-static int classify(struct dpdk_batch *b)
+static int exchange(const struct dpdk_header *frames, u32 count, u32 *result)
 {
 	struct mailbox_msg ack = {};
-	struct mailbox_msg req = { .msg1 = MIRROR_MAGIC, .msg2 = b->count };
+	struct mailbox_msg req = { .msg1 = MIRROR_MAGIC, .msg2 = count };
 	unsigned int i;
+	int ret;
+
+	lockdep_assert_held(&mirror_lock);
+	if (readl(npu.base + MIRROR_OFFSET + 4092) != MIRROR_COOKIE)
+		return -EPROTO;
+	if (!negotiated) {
+		ret = negotiate();
+		if (ret)
+			return ret;
+		if (readl(npu.base + MIRROR_OFFSET + 4092) != MIRROR_COOKIE)
+			return -EPROTO;
+	}
+	req.msg3 = ++sequence;
+	/* Use the same 32-bit SRAM accesses as the TOPS image loader. */
+	for (i = 0; i < count * sizeof(*frames); i += sizeof(u32)) {
+		u32 word;
+
+		memcpy(&word, (const u8 *)frames + i, sizeof(word));
+		writel(word, npu.base + MIRROR_OFFSET + i);
+	}
+	wmb();
+	ret = mbox_send_msg(&mirror_core, &req, &ack, reply);
+	if (ret)
+		return ret;
+	if (ack.msg1 != ~MIRROR_MAGIC || ack.msg2 != count ||
+	    ack.msg3 != sequence ||
+	    readl(npu.base + MIRROR_OFFSET + 4092) != MIRROR_COOKIE)
+		return -EPROTO;
+	*result = ack.msg4;
+	return 0;
+}
+
+/* Run after all INIT replies, before publishing success or enabling traffic.
+ * Distinct counters verify byte order, VLAN traversal and short-frame handling.
+ */
+int mtk_npu_mirror_selftest(void)
+{
+	static const struct dpdk_header frames[] = {
+		{ 14, { [12] = 0x08, 0x00 } },
+		{ 14, { [12] = 0x86, 0xdd } },
+		{ 14, { [12] = 0x08, 0x06 } },
+		{ 18, { [12] = 0x81, 0x00, [16] = 0x08, 0x06 } },
+		{ 18, { [12] = 0x81, 0x00, [16] = 0x08, 0x06 } },
+		{ 22, { [12] = 0x88, 0xa8, [16] = 0x81, 0x00, [20] = 0x86, 0xdd } },
+		{ 14, { [12] = 0x81, 0x00 } },
+		{ 13, { [12] = 0x08 } },
+	};
+	u32 result;
+	int ret = -EPROTO;
+
+	mutex_lock(&mirror_lock);
+	if (running || !mtk_npu_fw_mirror_capable() || npu.size < MIRROR_OFFSET + 4096)
+		goto out;
+	negotiated = false;
+	ret = exchange(frames, ARRAY_SIZE(frames), &result);
+	if (!ret && result != 0x04030201)
+		ret = -EPROTO;
+	negotiated = false;
+	fault = !!ret;
+out:
+	mutex_unlock(&mirror_lock);
+	return ret;
+}
+
+static int classify(struct dpdk_batch *b)
+{
+	u32 result;
 	u64 now;
 	int ret;
 
@@ -113,34 +179,13 @@ static int classify(struct dpdk_batch *b)
 	}
 	/* Bound mailbox traffic even if several clients sample concurrently. */
 	next_ns = now + 4 * NSEC_PER_MSEC;
-	if (readl(npu.base + MIRROR_OFFSET + 4092) != MIRROR_COOKIE) {
-		ret = -EPROTO;
+	ret = exchange(b->frame, b->count, &result);
+	if (ret)
 		goto quarantine;
-	}
-	if (!negotiated) {
-		ret = negotiate();
-		if (ret)
-			goto quarantine;
-	}
-	req.msg3 = ++sequence;
-	/* Use the same 32-bit SRAM accesses as the TOPS image loader. */
-	for (i = 0; i < b->count * sizeof(b->frame[0]); i += sizeof(u32)) {
-		u32 word;
-
-		memcpy(&word, (const u8 *)b->frame + i, sizeof(word));
-		writel(word, npu.base + MIRROR_OFFSET + i);
-	}
-	wmb();
-	ret = mbox_send_msg(&mirror_core, &req, &ack, reply);
-	if (ret || ack.msg1 != ~MIRROR_MAGIC || ack.msg2 != b->count ||
-	    ack.msg3 != sequence) {
-		ret = ret ?: -EPROTO;
-		goto quarantine;
-	}
-	b->ipv4 = ack.msg4;
-	b->ipv6 = ack.msg4 >> 8;
-	b->arp = ack.msg4 >> 16;
-	b->tagged = ack.msg4 >> 24;
+	b->ipv4 = result;
+	b->ipv6 = result >> 8;
+	b->arp = result >> 16;
+	b->tagged = result >> 24;
 	if (b->ipv4 + b->ipv6 + b->arp > b->count || b->tagged > b->count) {
 		ret = -EPROTO;
 		goto quarantine;
@@ -148,6 +193,8 @@ static int classify(struct dpdk_batch *b)
 	goto out;
 quarantine:
 	fault = true;
+	negotiated = false;
+	pr_warn("mtk-npu: mirror disabled until firmware reload (%d)\n", ret);
 out:
 	mutex_unlock(&mirror_lock);
 	return ret;
