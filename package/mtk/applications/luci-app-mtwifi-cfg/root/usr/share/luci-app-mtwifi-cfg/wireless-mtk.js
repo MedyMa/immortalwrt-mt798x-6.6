@@ -551,6 +551,13 @@ function add_mlo_interface_option(section, section_id, radioNet) {
 	if (uci.get('wireless', device, 'type') != 'mtwifi')
 		return;
 
+	// A controller-created MLD has no LuCI group to close or restore.
+	// Use the interface section, never the radio or a shared SSID.
+	var groupId = uci.get('wireless', section_id, 'mldgroup');
+	if (uci.get('wireless', section_id, 'be14_ucg_managed') == '1' &&
+	    uci.get('wireless', section_id, 'be14_ucg_mlo') && +groupId > 0)
+		return;
+
 	mlo_install_inline_styles();
 	var state = { status: null, group: null, operation: null, payload: null, preview: null, checkbox: null, rows: {}, editing: false, editor: null,
 		can_create: radioNet.getMode() == 'ap' && uci.get('wireless', section_id, 'wds') != '1' && /^EHT/.test(htmode) };
@@ -590,10 +597,19 @@ function add_mlo_interface_option(section, section_id, radioNet) {
 	option.default = '0';
 	option.retain = true;
 	option.depends('mode', 'ap');
+	var checkDepends = option.checkDepends;
+	option.checkDepends = function(id) {
+		return !state.external && checkDepends.call(this, id);
+	};
 	option.load = function(id) {
 		return mlo_rpc('/usr/sbin/mtwifi-mlo-status', 'status', {}).then(function(status) {
 			state.status = status;
 			state.group = mlo_group_for_section(status, id);
+			// Explicit groups from other tools also lack a local snapshot.
+			// Leave legacy mlo=1 flags under the existing cleanup workflow.
+			state.external = !state.group && (+groupId > 0 || status.inventory.some(function(item) {
+				return item.section === id && item.device === device && item.grouped && !item.legacy;
+			}));
 			if (mlo_pending_action && mlo_pending_action.owner == id) {
 				state.operation = mlo_pending_action.action;
 				state.payload = mlo_pending_action.payload;
@@ -622,6 +638,7 @@ function add_mlo_interface_option(section, section_id, radioNet) {
 			_('Finish the other MLO change before starting another one.') : true;
 	};
 	option.parse = async function(id) {
+		if (state.external) return;
 		if (mlo_pending_action && mlo_pending_action.owner != id)
 			throw new TypeError(_('Finish the other MLO change before starting another one.'));
 		if (this.isActive(id) && this.formvalue(id) == '1' && (!state.group || state.editing)) {
@@ -2574,12 +2591,18 @@ return view.extend({
 						o.default = o.disabled;
 						o.rmempty = false;
 
-						o = ss.taboption('advanced', form.ListValue, 'twt', _('Target Wake Time'));
+						o = ss.taboption('advanced', form.ListValue, 'twt', _('Target Wake Time'),
+							_('Applies to all SSIDs on this radio. Restricted TWT also enables broadcast TWT support.'));
 						add_dep_he_feature(o);
 						add_dep_be_feature(o);
-						o.value('', _('Disable'));
-						o.value('1', _('Enable'));
-						o.value('2', _('Force'));
+						o.value('0', _('Disabled'));
+						o.value('1', _('Individual TWT'));
+						o.value('2', _('Broadcast TWT'));
+						o.value('3', _('Individual and broadcast TWT'));
+						o.retain = true;
+						o.cfgvalue = function(id) {
+							return uci.get('wireless', id, 'twt') || '0';
+						};
 
 						if (ifmode == 'ap') {
 							o = ss.taboption('advanced', form.ListValue, 'eht_restricted_twt', _('EHT Restricted TWT'), _('Controls the vendor EHT Restricted TWT capability. This is separate from HE Target Wake Time; leave unset to preserve the profile value.'));
@@ -2902,7 +2925,7 @@ return view.extend({
 					o.depends('mode', 'ap');
 					o.default = o.enabled;
 
-					add_mlo_interface_option(ss, s.section, radioNet);
+					add_mlo_interface_option(ss, radioNet.getName(), radioNet);
 
 					o = ss.taboption('advanced', form.Flag, 'isolate', _('Isolate Clients'), _('Prevents client-to-client communication'));
 					o.depends('mode', 'ap');

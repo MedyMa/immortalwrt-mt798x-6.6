@@ -4,6 +4,18 @@ msgstr "Content-Type: text/plain; charset=UTF-8\n"
 msgid "Target Wake Time"
 msgstr "目标唤醒时间（TWT）"
 
+msgid "Applies to all SSIDs on this radio. Restricted TWT also enables broadcast TWT support."
+msgstr "适用于该射频上的所有 SSID。启用受限 TWT 时，驱动也会启用广播 TWT 支持。"
+
+msgid "Individual TWT"
+msgstr "单独 TWT"
+
+msgid "Broadcast TWT"
+msgstr "广播 TWT"
+
+msgid "Individual and broadcast TWT"
+msgstr "单独和广播 TWT"
+
 msgid "EHT Restricted TWT"
 msgstr "EHT 受限 TWT"
 
