@@ -567,7 +567,8 @@ def _local_subnets():
     return subnets, own
 
 
-def _observed_hints(keys, vaps, bad, before, after, domains, devices, learned, claims, cache, recent=None, station_view=False):
+def _observed_hints(keys, vaps, bad, before, after, domains, devices, learned, claims, cache, recent=None,
+                    station_view=False, ingress6=None):
     # Keep this separate from leases and fingerprints. An
     # authenticated peer can still choose its own source address. A dynamic
     # bridge entry for its owner must point at the same native ingress port.
@@ -661,9 +662,17 @@ def _observed_hints(keys, vaps, bad, before, after, domains, devices, learned, c
             continue
         learned_at = learned.get((dev, owner), ())
         iface, _, uptime = ports.get(port, (None, None, None))
+        # The bridge learns one port per MLD, not one per protocol.
+        # A newer authenticated IPv6 frame may have moved that entry.
+        # Keep the original IPv4 ingress and age for all cache checks.
+        expected = iface
+        if station_view and group[0][4] == 2 and ingress6:
+            evidence = ingress6.get((dev, master, owner))
+            if evidence and evidence[1] <= now - seen:
+                expected = evidence[0]
         if (type(uptime) is not int or now - seen + 1 >= uptime
                 or len(learned_at) != 1 or not learned_at[0]
-                or learned_at[0][:2] != (iface, None) or learned_at[0][2] + 1 >= uptime
+                or learned_at[0][:2] != (expected, None) or learned_at[0][2] + 1 >= uptime
                 or claims.get((dev, ip), set()) - {owner}
                 or any(d == dev and addr != ip and owner in macs for (d, addr), macs in claims.items())):
             blocked.add(owner)
@@ -689,7 +698,7 @@ def _observed_hints(keys, vaps, bad, before, after, domains, devices, learned, c
     return hints
 
 
-def _observed_ipv6(keys, vaps, bad, before, after, domains, devices, learned, claims):
+def _observed_ipv6(keys, vaps, bad, before, after, domains, devices, learned, claims, ingress):
     # A bridge may forward an entire IPv6 session without creating an NDP
     # entry on the AP. Keep these observations out of identity and inform.
     for census in ({p: row[1] for p, row in before.items()}, after):
@@ -715,7 +724,13 @@ def _observed_ipv6(keys, vaps, bad, before, after, domains, devices, learned, cl
             p = _port(vaps[i])
             first, last = (getattr(r, "uplink6", {}).get(link)
                            for r in (before[p][1][3], after[p][3]))
-            if not first or not last or first[:3] != last[:3]:
+            # The setup WCID can stay the same across an ingress switch.
+            # Require both samples on this MLD and the same bridge/address.
+            if (not first or not last or first[0] != last[0] or first[2] != last[2]
+                    or first[1] not in ports):
+                continue
+            prior_uptime = ports[first[1]][1]
+            if type(prior_uptime) is not int or first[3] + 1 >= prior_uptime:
                 continue
             addr, port, bridge, age = last
             iface, uptime = ports.get(port, (None, None))
@@ -724,7 +739,7 @@ def _observed_ipv6(keys, vaps, bad, before, after, domains, devices, learned, cl
                     not _cache_hint((addr, max(age, first[3])), learned, realm[2],
                                     owner, iface, uptime)):
                 continue
-            pending.append((dev, bridge, owner, addr))
+            pending.append((dev, bridge, owner, addr, iface, age))
     result = defaultdict(set)
     if pending:
         links, local = set(), set()
@@ -739,9 +754,12 @@ def _observed_ipv6(keys, vaps, bad, before, after, domains, devices, learned, cl
                         local.add(str(ipaddress.IPv6Address(info["local"])))
                     except ValueError:
                         continue
-        for dev, bridge, owner, addr in pending:
+        for dev, bridge, owner, addr, iface, age in pending:
             if (dev, bridge) in links and addr not in local:
                 result[dev, owner].add(addr)
+                key = dev, bridge, owner
+                if key not in ingress or age < ingress[key][1]:
+                    ingress[key] = iface, age
     return result
 
 
@@ -1073,11 +1091,12 @@ class InformIdentity:
                             if item[0] not in bad:
                                 bad.add(item[0])
                                 pending.append(item[0])
+        ingress6 = {}
+        observed6 = (_observed_ipv6(keys, vaps, bad | uncertain, before, after, l3_domains,
+                                    devices, learned, claims6, ingress6) if claims6 is not None else {})
         hints = (_observed_hints(keys, vaps, bad | uncertain, before, after,
                                  l3_domains, devices, learned, ip_claims, cache, recent,
-                                 station_view=display_v6 is not None) if observe else {})
-        observed6 = (_observed_ipv6(keys, vaps, bad | uncertain, before, after, l3_domains,
-                                    devices, learned, claims6) if claims6 is not None else {})
+                                 station_view=display_v6 is not None, ingress6=ingress6) if observe else {})
         confirmed, active = {}, {}
         if self.controller:
             for (owner, _), ip in hints.items():

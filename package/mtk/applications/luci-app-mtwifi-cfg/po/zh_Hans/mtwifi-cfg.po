@@ -451,12 +451,6 @@ msgstr "所选主信道不支持此频宽。"
 msgid "The selected channel is unavailable for this country or region."
 msgstr "所选信道在此国家或地区不可用。"
 
-msgid "320 MHz (320-1)"
-msgstr "320 MHz（320-1）"
-
-msgid "320 MHz (320-2)"
-msgstr "320 MHz（320-2）"
-
 msgid "Allowed primary channels"
 msgstr "允许的主信道"
 
@@ -561,9 +555,6 @@ msgstr "请为所选射频统一使用 WPA3 个人版（SAE）或增强型开放
 
 msgid "Set management frame protection to Required on each MLO link."
 msgstr "请在每个 MLO 接口的无线安全设置中将管理帧保护设为“必需”。"
-
-msgid "240 MHz (320 MHz with 80 MHz punctured)"
-msgstr "240 MHz（320 MHz 打孔 80 MHz）"
 
 msgid "Select a fixed 6 GHz primary channel within a permitted 320 MHz block."
 msgstr "请在允许的 320 MHz 信道块内选择固定的 6 GHz 主信道。"

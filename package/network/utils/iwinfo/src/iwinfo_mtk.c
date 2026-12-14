@@ -532,7 +532,7 @@ static int mtk_get_bssid(const char *dev, char *buf)
 static int mtk_is_eht320(const char *dev)
 {
 	struct uci_section *s;
-	const char *htmode = NULL;
+	const char *htmode, *punctured;
 	int ret = 0;
 
 	s = iwinfo_uci_get_radio(dev, "mtwifi");
@@ -540,7 +540,9 @@ static int mtk_is_eht320(const char *dev)
 		goto out;
 
 	htmode = uci_lookup_option_string(uci_ctx, s, "htmode");
-	if (htmode && !strcmp(htmode, "EHT320"))
+	punctured = uci_lookup_option_string(uci_ctx, s, "eht240");
+	if (htmode && (!strcmp(htmode, "EHT320") || !strcmp(htmode, "EHT320-1") ||
+		       !strcmp(htmode, "EHT320-2")) && (!punctured || strcmp(punctured, "1")))
 		ret = 1;
 
 out:
@@ -718,7 +720,7 @@ static uint32_t mtk_eht_kbps(unsigned int nsd, unsigned int mcs,
 }
 
 static void fill_rate_info(HTTRANSMIT_SETTING HTSetting,
-	struct iwinfo_rate_entry *re, unsigned int mcs, unsigned int nss)
+	struct iwinfo_rate_entry *re, unsigned int mcs, unsigned int nss, int tx)
 {
 	enum { RATE_UNKNOWN, RATE_LEGACY, RATE_HE, RATE_EHT } family = RATE_UNKNOWN;
 	unsigned long DataRate = 0;
@@ -901,10 +903,9 @@ static void fill_rate_info(HTTRANSMIT_SETTING HTSetting,
 		return;
 	}
 
-	/* EHT MU/TB use the legacy nominal PHY rate for this direction's
-	 * sampled width, MCS, NSS and GI. A validated RX vector can refine
-	 * it below. Never substitute AP settings or a different link. */
-	if (mode == MODE_HE_TRIG || mode == MODE_HE_MU) {
+	/* Use the sampled tuple for nominal HE TX and EHT rates without
+	 * a per-user RU. Keep HE RX dependent on its own allocation. */
+	if (!tx && (mode == MODE_HE_TRIG || mode == MODE_HE_MU)) {
 		re->rate_issue = mode == MODE_HE_TRIG ? IWINFO_RATE_TB_NO_RU : IWINFO_RATE_MU_NO_RU;
 		return;
 	}
@@ -1043,7 +1044,7 @@ static void mtk_parse_rateinfo(const char *dev, int *band, RT_802_11_MAC_ENTRY *
 		}
 
 		tx_rate->mcs = mcs;
-		fill_rate_info(TxRate, tx_rate, mcs, nss);
+		fill_rate_info(TxRate, tx_rate, mcs, nss, 1);
 		mtk_eht_dup_rate(dev, band, TxRate, tx_rate);
 	}
 
@@ -1061,7 +1062,7 @@ static void mtk_parse_rateinfo(const char *dev, int *band, RT_802_11_MAC_ENTRY *
 		}
 
 		rx_rate->mcs = mcs_r;
-		fill_rate_info(RxRate, rx_rate, mcs_r, nss_r);
+		fill_rate_info(RxRate, rx_rate, mcs_r, nss_r, 0);
 		mtk_eht_dup_rate(dev, band, RxRate, rx_rate);
 		be14_rx_rate(RxRate, rx_rate);
 	}

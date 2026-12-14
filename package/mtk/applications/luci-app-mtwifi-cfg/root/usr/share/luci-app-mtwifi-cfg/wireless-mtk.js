@@ -791,17 +791,6 @@ function render_network_badge(radioNet) {
 			radioNet.isUp() ? radioNet.getSignalPercent() : -1,
 			radioNet.getSignal(), radioNet.getNoise(), false, radioNet.getMode());
 }
-function fixMtkEht320Bitrate(radioNet, bitrate) {
-	var radio = radioNet ? radioNet.getWifiDeviceName() : null;
-
-	if (radio && uci.get('wireless', radio, 'type') == 'mtwifi' &&
-	    uci.get('wireless', radio, 'htmode') == 'EHT320' &&
-	    bitrate >= 500 && bitrate <= 530)
-		return 8647;
-
-	return bitrate;
-}
-
 function mtkMldGroup(config) {
 	var value = config.mldgroup;
 
@@ -1077,7 +1066,7 @@ function render_radio_status(radioDev, wifiNets) {
 	for (var i = 0; i < wifiNets.length; i++) {
 		channel   = channel   || wifiNets[i].getChannel();
 		frequency = frequency || wifiNets[i].getFrequency();
-		bitrate   = bitrate   || fixMtkEht320Bitrate(wifiNets[i], wifiNets[i].getBitRate());
+		bitrate   = bitrate   || wifiNets[i].getBitRate();
 	}
 
 	if (radioDev.isUp())
@@ -1150,7 +1139,7 @@ function render_modal_status(node, radioNet) {
 		_('Tx-Power'),   is_assoc ? '%d %s'.format(radioNet.getTXPower(), _('dBm')) : null,
 		_('Signal'),     (is_assoc && (hwtype != 'mtwifi')) ? '%d %s'.format(radioNet.getSignal(), _('dBm')) : null,
 		_('Noise'),      (is_assoc && noise != null) ? '%d %s'.format(noise, _('dBm')) : null,
-		_('Bitrate'),    is_assoc ? '%.1f %s'.format(fixMtkEht320Bitrate(radioNet, radioNet.getBitRate()) || 0, _('Mbit/s')) : null,
+		_('Bitrate'),    is_assoc ? '%.1f %s'.format(radioNet.getBitRate() || 0, _('Mbit/s')) : null,
 		_('Country'),    is_assoc ? radioNet.getCountryCode() : null
 	], [ ' | ', E('br'), E('br'), E('br'), E('br'), E('br'), ' | ', E('br'), ' | ' ]);
 
@@ -1464,7 +1453,7 @@ function validate_mtwifi_frequency(section_id, value, channels) {
 	    !(value[2] == 'auto' || /^[1-9][0-9]*$/.test(String(value[2] || ''))))
 		return _('Wireless band or channel information is unavailable. Refresh before saving.');
 	if (value[0] == 'EHT240')
-		return value[1] == '6g' && mtwifi_240_layout(value[2], channels?.['6g'])
+		return value[1] == '6g' && mtwifi_320_layout(value[2], channels?.['6g'])
 			? true : _('Select a fixed 6 GHz primary channel within a permitted 320 MHz block.');
 	var band = value[1], mode = String(value[0]).match(/^(HT|VHT|HE|EHT)(20|40|80_80|80|160|320)([+-]|-[12])?$/);
 	var split = mode && mode[2] == '80_80';
@@ -1506,7 +1495,7 @@ function mtwifi_320_primary(channel, layout, channels) {
 
 // The over-the-air channel stays EHT320. Resolve the overlapping layouts
 // deterministically and require every subchannel, including the punctured edge.
-function mtwifi_240_layout(channel, channels) {
+function mtwifi_320_layout(channel, channels) {
 	if (!channels || !+channel) return 0;
 	return mtwifi_320_primary(+channel, 1, channels) ? 1 :
 		mtwifi_320_primary(+channel, 2, channels) ? 2 : 0;
@@ -1514,8 +1503,23 @@ function mtwifi_240_layout(channel, channels) {
 
 function mtwifi_configured_width(section_id) {
 	var width = uci.get('wireless', section_id, 'htmode');
-	return /^EHT320-[12]$/.test(width) && uci.get('wireless', section_id, 'type') == 'mtwifi' &&
-		uci.get('wireless', section_id, 'eht240') == '1' ? 'EHT240' : width;
+	if (uci.get('wireless', section_id, 'type') == 'mtwifi' && /^EHT320-[12]$/.test(width))
+		return uci.get('wireless', section_id, 'eht240') == '1' ? 'EHT240' : 'EHT320';
+	return width;
+}
+
+// Present a single width, but keep the stored layout on overlapping blocks.
+// ACS can select either layout unless the existing ACS configuration pins one.
+function mtwifi_320_mode(section_id, channel, channels, punctured) {
+	var mode = uci.get('wireless', section_id, 'htmode');
+	var previous = uci.get('wireless', section_id, 'channel');
+	if (/^EHT320-[12]$/.test(mode) && (channel == 'auto'
+	    ? previous == 'auto' || previous == '0'
+	    : mtwifi_320_primary(+channel, +mode.slice(7), channels)))
+		return mode;
+	if (channel == 'auto' || (!punctured && mode == 'EHT320' && channel == previous))
+		return 'EHT320';
+	return 'EHT320-' + mtwifi_320_layout(channel, channels);
 }
 
 var CBIWifiFrequencyValue = form.Value.extend({
@@ -1627,17 +1631,13 @@ var CBIWifiFrequencyValue = form.Value.extend({
 				],
 				'be': [
 					'EHT320', '320 MHz', htmodelist.EHT320,
-					'EHT240', _('240 MHz (320 MHz with 80 MHz punctured)'), this.mtwifi && this.radio?.pp240 && htmodelist.EHT320,
+					'EHT240', '240 MHz', this.mtwifi && this.radio?.pp240 && htmodelist.EHT320,
 					'EHT160', '160 MHz', htmodelist.EHT160,
 					'EHT80', '80 MHz',  htmodelist.EHT80,
 					'EHT40', '40 MHz',  htmodelist.EHT40,
 					'EHT20', '20 MHz',  htmodelist.EHT20
 				]
 			};
-
-			if (this.mtwifi && htmodelist.EHT320)
-				this.htmodes.be.unshift('EHT320-1', _('320 MHz (320-1)'), true,
-					'EHT320-2', _('320 MHz (320-2)'), true);
 
 			var configured = String(uci.get('wireless', section_id, 'htmode') || '').match(/^(HT|VHT|HE|EHT)40[+-]$/);
 			if (this.mtwifi && configured && htmodelist[configured[1] + '40']) {
@@ -1742,7 +1742,7 @@ var CBIWifiFrequencyValue = form.Value.extend({
 			!vifs.some(function(vif) { return vif.mode == 'sta'; }) &&
 			!String(this.radio.pp_blacklist || '').toUpperCase().split(';').includes(country.toUpperCase()) &&
 			this.channels['6g']?.some(function(ch, i, channels) {
-				return i % 3 == 0 && mtwifi_240_layout(ch, channels);
+				return i % 3 == 0 && mtwifi_320_layout(ch, channels);
 			});
 	},
 
@@ -1822,7 +1822,7 @@ var CBIWifiFrequencyValue = form.Value.extend({
 			var filtered = [];
 			for (var i = 0; values && i < values.length; i += 3)
 				if (split ? mtwifi_segment_available(this.channels, band.value, values[i]) :
-				    eht240 ? mtwifi_240_layout(values[i], values) :
+				    eht240 ? mtwifi_320_layout(values[i], values) :
 				    values[i] == 'auto' || mtwifi_320_primary(+values[i], +width.slice(7), values))
 					filtered.push(values[i], values[i+1], values[i+2]);
 			values = filtered;
@@ -1981,10 +1981,10 @@ var CBIWifiFrequencyValue = form.Value.extend({
 			var valid = this.validate(section_id, value);
 			if (valid !== true) throw new Error(valid);
 			var width = value[0];
-			if (width == 'EHT240') {
-				width = 'EHT320-' + mtwifi_240_layout(value[2], this.channels['6g']);
+			if (width == 'EHT320' || width == 'EHT240')
+				width = mtwifi_320_mode(section_id, value[2], this.channels['6g'], width == 'EHT240');
+			if (value[0] == 'EHT240')
 				uci.set('wireless', section_id, 'eht240', '1');
-			}
 			else
 				uci.unset('wireless', section_id, 'eht240');
 			uci.set('wireless', section_id, 'htmode', width);
