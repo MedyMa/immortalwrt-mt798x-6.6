@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: BSD-3-Clause
-"""Build a separate unsigned MT7988 ReBB offload image for the R4 sampler."""
+"""Build a separate unsigned MT7988 ReBB offload image for the DPDK sampler."""
 import argparse
 import hashlib
 import os
@@ -31,7 +31,7 @@ def assemble(prefix, directory):
         subprocess.run([prefix + tool, *args], cwd=directory, check=True)
 
     objects = []
-    for src in ('dispatch.S', 'r4_mirror.c'):
+    for src in ('dispatch.S', 'mirror.c'):
         objects.append(src + '.o')
         run('gcc', '-Os', '-mabi=windowed', '-mtext-section-literals', '-mno-longcalls',
             '-ffreestanding', '-fno-builtin', '-fno-jump-tables', '-nostdlib',
@@ -86,7 +86,7 @@ def main():
     args = parser.parse_args()
     vendor('mgmt', MGMT)
     image = vendor('offload', OFFLOAD)
-    prefix = os.getenv('R4_XTENSA_CROSS', 'xtensa-dc233c_zephyr-elf-')
+    prefix = os.getenv('MTK_XTENSA_CROSS', 'xtensa-dc233c_zephyr-elf-')
     with tempfile.TemporaryDirectory() as tmp:
         result = build(image, *assemble(prefix, tmp))
     if hashlib.sha256(result).hexdigest() != EXPECTED:

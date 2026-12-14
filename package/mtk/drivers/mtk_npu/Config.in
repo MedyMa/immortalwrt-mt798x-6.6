@@ -70,8 +70,8 @@ config MTK_NPU_SECURE_FW
 	help
 	  Enable NPU secure firmware load
 
-config MTK_NPU_R4_MIRROR_FW
-	bool "Build MT7988 ReBB with the R4 CX0 mirror classifier"
+config MTK_NPU_MIRROR_FW
+	bool "Build MT7988 ReBB with the CX0 mirror classifier"
 	depends on MTK_NPU_REBB_SUPPORT && !MTK_NPU_SECURE_FW && !MTK_NPU_DPDK
 	depends on !MTK_NPU_24_10_DPDK_BACKEND
 	default n

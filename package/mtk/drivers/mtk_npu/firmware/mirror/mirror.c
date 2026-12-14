@@ -1,29 +1,29 @@
 // SPDX-License-Identifier: BSD-3-Clause
-#include "r4_mirror.h"
+#include "mirror.h"
 
-#define R4_MAGIC 0x52344d31u
-#define R4_HEADERS 128u
-#define R4_STRIDE 24u
+#define DPDK_MAGIC 0x52344d31u
+#define DPDK_HEADERS 128u
+#define DPDK_STRIDE 24u
 
 _Static_assert(sizeof(unsigned int) == 4, "TOPS mailbox word");
 
-int r4_mirror_net(volatile unsigned char *page, volatile unsigned int words[4])
+int mirror_net(volatile unsigned char *page, volatile unsigned int words[4])
 {
 	unsigned int i, count = words[1], ipv4 = 0, ipv6 = 0, arp = 0, vlan = 0;
 
-	if (words[0] != R4_MAGIC)
+	if (words[0] != DPDK_MAGIC)
 		return 0;
 	/* Count zero with the page cookie is a read-only discovery request. */
 	if (!count && words[3] == 0x52345031u) {
 		words[3] = 0xd000;
-		words[0] = ~R4_MAGIC;
+		words[0] = ~DPDK_MAGIC;
 		return 1;
 	}
 	words[0] = 0;
-	if (!page || !count || count > R4_HEADERS || words[3])
+	if (!page || !count || count > DPDK_HEADERS || words[3])
 		return 1;
 	for (i = 0; i < count; ++i) {
-		volatile unsigned char *h = page + i * R4_STRIDE;
+		volatile unsigned char *h = page + i * DPDK_STRIDE;
 		unsigned int len = h[0], at = 13, type;
 
 		if (len > 22 || h[23])
@@ -41,6 +41,6 @@ int r4_mirror_net(volatile unsigned char *page, volatile unsigned int words[4])
 		arp += type == 0x0806;
 	}
 	words[3] = ipv4 | (ipv6 << 8) | (arp << 16) | (vlan << 24);
-	words[0] = ~R4_MAGIC;
+	words[0] = ~DPDK_MAGIC;
 	return 1;
 }

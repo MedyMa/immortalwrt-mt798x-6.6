@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0-only
-/* R4 opt-in TOPS header classifier. No PCE, forwarding or DMA changes. */
+/* Opt-in TOPS header classifier. No PCE, forwarding or DMA changes. */
 #include <linux/capability.h>
 #include <linux/compat.h>
 #include <linux/ktime.h>
@@ -12,7 +12,7 @@
 #include "npu/mcu.h"
 #include "npu/mirror.h"
 #include "npu/procfs.h"
-#include "npu/r4-mirror-abi.h"
+#include "npu/mirror-abi.h"
 
 #define MIRROR_PAGE 0xd000U
 #define MIRROR_OFFSET (CLUST_L2SRAM_COM + MIRROR_PAGE)
@@ -92,7 +92,7 @@ static int negotiate(void)
 	return 0;
 }
 
-static int classify(struct r4_batch *b)
+static int classify(struct dpdk_batch *b)
 {
 	struct mailbox_msg ack = {};
 	struct mailbox_msg req = { .msg1 = MIRROR_MAGIC, .msg2 = b->count };
@@ -149,24 +149,24 @@ out:
 static long mirror_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
 {
 	void __user *ptr = (void __user *)arg;
-	struct r4_batch *b;
+	struct dpdk_batch *b;
 	unsigned int i;
 	int ret = -EINVAL;
 
-	if (cmd != R4_CLASSIFY)
+	if (cmd != DPDK_CLASSIFY)
 		return -ENOTTY;
 	if (!capable(CAP_NET_ADMIN))
 		return -EPERM;
 	b = memdup_user(ptr, sizeof(*b));
 	if (IS_ERR(b))
 		return PTR_ERR(b);
-	if (!b->count || b->count > R4_BATCH)
+	if (!b->count || b->count > DPDK_BATCH)
 		goto out;
 	for (i = 0; i < b->count; i++)
 		if (b->frame[i].len > sizeof(b->frame[i].data) || b->frame[i].reserved)
 			goto out;
 	ret = classify(b);
-	if (!ret && copy_to_user(ptr, b, offsetof(struct r4_batch, frame)))
+	if (!ret && copy_to_user(ptr, b, offsetof(struct dpdk_batch, frame)))
 		ret = -EFAULT;
 out:
 	kfree_sensitive(b);
@@ -184,7 +184,7 @@ static const struct proc_ops mirror_ops = {
 void mtk_npu_mirror_init(void)
 {
 	BUILD_BUG_ON(MIRROR_PAGE + 4096 > L2SRAM_COM_LEN);
-	BUILD_BUG_ON(sizeof(struct r4_batch) != 3080);
+	BUILD_BUG_ON(sizeof(struct dpdk_batch) != 3080);
 	endpoint = proc_create("mirror", 0600, npu_proc_root, &mirror_ops);
 }
 

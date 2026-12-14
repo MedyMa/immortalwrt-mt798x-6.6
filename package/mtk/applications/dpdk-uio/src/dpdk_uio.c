@@ -11,11 +11,11 @@
 #include <linux/vmalloc.h>
 #include <net/dsa.h>
 #include <net/net_namespace.h>
-#include "r4.h"
+#include "dpdk_uio.h"
 
 struct endpoint {
 	struct uio_info info;
-	struct r4_map *map;
+	struct dpdk_map *map;
 	struct net_device *dev;
 	struct net *net;
 	spinlock_t lock;
@@ -23,7 +23,7 @@ struct endpoint {
 	bool hooked, promisc;
 };
 static struct endpoint ep[2];
-static const char * const names[] = { "r4lab0", "r4lab1" };
+static const char * const names[] = { "dpdklab0", "dpdklab1" };
 static struct device *parent;
 static bool active, ready, retired;
 
@@ -31,8 +31,8 @@ static rx_handler_result_t lab_rx(struct sk_buff **pskb)
 {
 	struct sk_buff *skb = *pskb;
 	struct endpoint *e = rcu_dereference(skb->dev->rx_handler_data);
-	struct r4_queue *q = &e->map->rx;
-	struct r4_slot *s;
+	struct dpdk_queue *q = &e->map->rx;
+	struct dpdk_slot *s;
 	unsigned int len = skb->len + ETH_HLEN;
 	unsigned int vlan = skb_vlan_tag_present(skb) ? VLAN_HLEN : 0;
 	struct vlan_ethhdr *vh;
@@ -157,7 +157,7 @@ fail:
 static int kick(struct uio_info *info, s32 op)
 {
 	struct endpoint *e = info->priv;
-	struct r4_queue *q = &e->map->tx;
+	struct dpdk_queue *q = &e->map->tx;
 	unsigned int head, len;
 	int rc = -EPERM;
 
@@ -178,7 +178,7 @@ static int kick(struct uio_info *info, s32 op)
 	if (head - e->tail > SLOTS)
 		goto fault;
 	while (head != e->tail) {
-		struct r4_slot *s = &q->slot[e->tail % SLOTS];
+		struct dpdk_slot *s = &q->slot[e->tail % SLOTS];
 		struct sk_buff *skb;
 
 		len = READ_ONCE(s->len);
@@ -225,7 +225,7 @@ static int lab_open(struct uio_info *info, struct inode *inode)
 		goto out;
 	e->net = get_net(net);
 	memset(e->map, 0, PAGE_ALIGN(sizeof(*e->map)));
-	e->map->magic = R4_MAGIC;
+	e->map->magic = DPDK_UIO_MAGIC;
 	e->map->port = id;
 	ether_addr_copy(e->map->mac, d->dev_addr);
 	e->head = e->tail = 0;
@@ -272,7 +272,7 @@ static int __init lab_init(void)
 {
 	int i, rc;
 
-	parent = root_device_register("r4_dpdk_lab");
+	parent = root_device_register("dpdk_lab");
 	if (IS_ERR(parent))
 		return PTR_ERR(parent);
 	rc = register_netdevice_notifier(&notifier);
@@ -289,7 +289,7 @@ static int __init lab_init(void)
 			rc = -ENOMEM;
 			goto fail;
 		}
-		e->info.name = i ? "r4-lab1" : "r4-lab0";
+		e->info.name = i ? "dpdk-lab1" : "dpdk-lab0";
 		e->info.version = "1";
 		e->info.irq = UIO_IRQ_CUSTOM;
 		e->info.mem[0].name = "packet-rings";

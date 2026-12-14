@@ -33,7 +33,7 @@ dispatch:
 	l32r a11, set_addr
 	addi a11, a11, 12
 	memw
-	call8 r4_mirror_net
+	call8 mirror_net
 	memw
 	l32r a3, clr_addr
 	movi a4, 2
