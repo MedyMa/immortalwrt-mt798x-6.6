@@ -737,7 +737,7 @@ static bool select_mirror(const char *path, const struct firmware **fw)
 	    !image_matches(*fw, "029354b8e39d655e4d272efc965d423912d6e5f8c6a4dce13b6eaba6cd60f955") ||
 	    request_firmware_direct(&alt, NPU_MIRROR_IMG, npu.dev))
 		return false;
-	if (!image_matches(alt, "cb3478dfa94aadd067bb2c0a2d49aea4c7aae32b3c7a45ccd989746560efa5b6")) {
+	if (!image_matches(alt, "c91eaa238e0ce3f18ad2b4c3fe3057ab5d3c8d925a4de8a39286b4938822e4d2")) {
 		release_firmware(alt);
 		return false;
 	}

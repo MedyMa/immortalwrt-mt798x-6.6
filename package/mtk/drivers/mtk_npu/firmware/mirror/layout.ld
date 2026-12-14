@@ -12,6 +12,7 @@ SECTIONS {
 	}
 	ASSERT(SIZEOF(.extension) <= 4096, "CX0 code exceeds reserved region")
 	.mailbox 0x4e10d000 : {
+		mirror_page = .;
 		. += 4096 - 4;
 		LONG(0x52345031)
 	}

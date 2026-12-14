@@ -24,7 +24,7 @@
 
 static struct rchan *relay;
 
-static int cpu_utilization_show(struct seq_file *s, void *private)
+static int cpu_utilization_report(struct seq_file *s, bool precise)
 {
 	u32 cpu_utilization;
 	enum core_id core;
@@ -32,17 +32,33 @@ static int cpu_utilization_show(struct seq_file *s, void *private)
 
 	seq_puts(s, "CPU Utilization:\n");
 	for (core = CORE_OFFLOAD_0; core <= CORE_MGMT; core++) {
-		ret = mtk_trm_cpu_utilization(core, &cpu_utilization);
+		ret = mtk_trm_cpu_utilization_milli(core, &cpu_utilization);
 		if (ret)
 			return ret;
 
 		if (core <= CORE_OFFLOAD_3)
-			seq_printf(s, "Core%d\t\t%u%%\n", core, cpu_utilization);
+			seq_printf(s, "Core%d\t\t", core);
 		else
-			seq_printf(s, "CoreM\t\t%u%%\n", cpu_utilization);
+			seq_puts(s, "CoreM\t\t");
+
+		if (precise)
+			seq_printf(s, "%u.%03u%%\n", cpu_utilization / 1000,
+				   cpu_utilization % 1000);
+		else
+			seq_printf(s, "%u%%\n", cpu_utilization / 1000);
 	}
 
 	return 0;
+}
+
+static int cpu_utilization_show(struct seq_file *s, void *private)
+{
+	return cpu_utilization_report(s, false);
+}
+
+static int cpu_utilization_milli_show(struct seq_file *s, void *private)
+{
+	return cpu_utilization_report(s, true);
 }
 
 static int cpu_utilization_open(struct inode *inode, struct file *file)
@@ -127,13 +143,23 @@ int mtk_npu_trm_fs_init(void)
 	if (!entry)
 		return -ENOMEM;
 
+	entry = proc_create_single("cpu-utilization-milli", 0444, npu_proc_root,
+				   cpu_utilization_milli_show);
+	if (!entry) {
+		remove_proc_entry("cpu-utilization", npu_proc_root);
+		return -ENOMEM;
+	}
+
 	if (!relay) {
 		relay = relay_open("dump-data", npu_debugfs_root,
 				   RLY_DUMP_SUBBUF_SZ,
 				   RLY_DUMP_SUBBUF_NUM,
 				   &relay_cb, NULL);
-		if (!relay)
+		if (!relay) {
+			remove_proc_entry("cpu-utilization-milli", npu_proc_root);
+			remove_proc_entry("cpu-utilization", npu_proc_root);
 			return -EINVAL;
+		}
 	}
 
 	relay_reset(relay);
@@ -143,6 +169,8 @@ int mtk_npu_trm_fs_init(void)
 
 void mtk_npu_trm_fs_deinit(void)
 {
+	remove_proc_entry("cpu-utilization-milli", npu_proc_root);
 	remove_proc_entry("cpu-utilization", npu_proc_root);
 	relay_close(relay);
+	relay = NULL;
 }

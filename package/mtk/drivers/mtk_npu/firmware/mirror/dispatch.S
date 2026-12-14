@@ -13,7 +13,7 @@
 set_addr: .word 0x09610b00
 clr_addr: .word 0x09610b04
 magic:    .word 0x52344d31
-page:     .word 0x0980d000
+page:     .word mirror_page
 dispatch:
 	rsr.prid a3
 	extui a4, a3, 0, 2
@@ -28,6 +28,23 @@ dispatch:
 	l32r a3, magic
 	bne a4, a3, original
 
+	/* AP writes through its own SRAM window. Invalidate the read-only
+	 * CX0 view before each batch, using ReBB's 128-byte D-cache lines.
+	 * The 24 lines cover exactly 128 x 24 bytes, never the page cookie.
+	 */
+	l32r a3, set_addr
+	memw
+	l32i a4, a3, 16
+	beqz a4, classify
+	l32r a3, page
+	movi a4, 24
+invalidate:
+	dhi a3, 0
+	addi a3, a3, 128
+	addi a4, a4, -1
+	bnez a4, invalidate
+	memw
+classify:
 	/* No extra stack frame beyond the original call8 at 0x4e1056ef. */
 	l32r a10, page
 	l32r a11, set_addr

@@ -13,28 +13,38 @@ command -v timeout >/dev/null 2>&1 || unavailable no_timeout_tool
 capability=$(timeout 2 head -c 129 /proc/npu/telemetry-capabilities 2>/dev/null)
 [ "$?" -eq 0 ] && [ "$capability" = 'schema=1 mailbox_bounded=1 utilization_cores=5' ] ||
 	unavailable driver_unsupported
-[ -r /proc/npu/cpu-utilization ] || unavailable missing
-sample=$(timeout 2 head -c 513 /proc/npu/cpu-utilization 2>/dev/null; rc=$?; printf '.'; exit "$rc")
+node=/proc/npu/cpu-utilization
+precise=0
+if [ -e "$node-milli" ]; then
+	node="$node-milli"
+	precise=1
+fi
+[ -r "$node" ] || unavailable missing
+sample=$(timeout 2 head -c 513 "$node" 2>/dev/null; rc=$?; printf '.'; exit "$rc")
 [ "$?" -eq 0 ] || unavailable read_failed
 sample=${sample%.}
 [ "${#sample}" -le 512 ] || unavailable oversized
 
-result=$(printf '%s' "$sample" | awk '
+result=$(printf '%s' "$sample" | awk -v precise="$precise" '
 	NR == 1 { if ($0 != "CPU Utilization:") bad = 1; next }
 	{
 		if (NF != 2 || $1 !~ /^Core[0123M]$/ || seen[$1]++ ||
-		    $2 !~ /^[0-9]+%$/ || length($2) > 4) { bad = 1; next }
+		    (precise && $2 !~ /^(0|[1-9][0-9]?[0-9]?)[.][0-9][0-9][0-9]%$/) ||
+		    (!precise && $2 !~ /^(0|[1-9][0-9]?[0-9]?)%$/)) { bad = 1; next }
 		value = substr($2, 1, length($2) - 1)
-		if ((length(value) > 1 && substr(value, 1, 1) == "0") || value + 0 > 100) {
-			bad = 1; next
-		}
-		core[$1] = value * 1000; sum += value; count++
+		if (precise) sub(/[.]/, "", value)
+		else value *= 1000
+		if (value + 0 > 100000) { bad = 1; next }
+		core[$1] = value + 0; sum += value; count++
 	}
 	END {
 		if (bad || NR != 6 || count != 5 || !seen["Core0"] ||
 		    !seen["Core1"] || !seen["Core2"] || !seen["Core3"] || !seen["CoreM"])
 			exit 1
-		printf "{\"schema\":1,\"available\":true,\"unit\":\"mean_core_busy_percent\",\"percent_milli\":%.0f,\"core_count\":5,\"coverage\":\"complete\",\"cores\":{", sum * 1000 / 5
+		# Keep the threshold comparison conservative and reserve 0 for idle.
+		mean = int(sum / 5)
+		if (sum && !mean) mean = 1
+		printf "{\"schema\":1,\"available\":true,\"unit\":\"mean_core_busy_percent\",\"percent_milli\":%d,\"core_count\":5,\"coverage\":\"complete\",\"cores\":{", mean
 		printf "\"Core0\":%d,\"Core1\":%d,\"Core2\":%d,\"Core3\":%d,\"CoreM\":%d}}", core["Core0"], core["Core1"], core["Core2"], core["Core3"], core["CoreM"]
 	}') || unavailable invalid
 

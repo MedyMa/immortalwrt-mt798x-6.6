@@ -143,6 +143,10 @@ int mtk_npu_mirror_selftest(void)
 		{ 14, { [12] = 0x81, 0x00 } },
 		{ 13, { [12] = 0x08 } },
 	};
+	/* Reuse the same slots with different contents to detect stale lines. */
+	static const struct dpdk_header replacement[ARRAY_SIZE(frames)] = {
+		[0 ... ARRAY_SIZE(frames) - 1] = { 14, { [12] = 0x86, 0xdd } },
+	};
 	u32 result;
 	int ret = -EPROTO;
 
@@ -153,6 +157,11 @@ int mtk_npu_mirror_selftest(void)
 	ret = exchange(frames, ARRAY_SIZE(frames), &result);
 	if (!ret && result != 0x04030201)
 		ret = -EPROTO;
+	if (!ret) {
+		ret = exchange(replacement, ARRAY_SIZE(replacement), &result);
+		if (!ret && result != (ARRAY_SIZE(replacement) << 8))
+			ret = -EPROTO;
+	}
 	negotiated = false;
 	fault = !!ret;
 out:

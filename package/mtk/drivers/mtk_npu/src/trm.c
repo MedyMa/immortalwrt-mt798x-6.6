@@ -221,7 +221,7 @@ static int __mtk_trm_dump(struct trm_hw_config *trm_hw_cfg,
 }
 
 struct trm_cpu_utilization_result {
-	u32 percent;
+	u32 percent_milli;
 	int error;
 };
 
@@ -238,12 +238,17 @@ static void trm_cpu_utilization_ret_handler(void *priv,
 		result->error = -ERANGE;
 		return;
 	}
-	result->percent = div_u64((u64)(msg->msg2 - msg->msg1) * 100,
-				 msg->msg2);
+	/* Truncate at 0.001% so a sample below 95% never trips the limit.
+	 * Reserve zero for a completely idle measurement interval.
+	 */
+	result->percent_milli = div_u64((u64)(msg->msg2 - msg->msg1) * 100000,
+					msg->msg2);
+	if (!result->percent_milli && msg->msg1 != msg->msg2)
+		result->percent_milli = 1;
 	result->error = 0;
 }
 
-int mtk_trm_cpu_utilization(enum core_id core, u32 *cpu_utilization)
+int mtk_trm_cpu_utilization_milli(enum core_id core, u32 *cpu_utilization)
 {
 	struct mailbox_dev *send_mdev;
 	struct mailbox_msg msg;
@@ -281,7 +286,7 @@ int mtk_trm_cpu_utilization(enum core_id core, u32 *cpu_utilization)
 				     (unsigned int)core, result.error);
 		return result.error;
 	}
-	*cpu_utilization = result.percent;
+	*cpu_utilization = result.percent_milli;
 	return 0;
 }
 
