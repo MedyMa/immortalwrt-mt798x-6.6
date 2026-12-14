@@ -12,6 +12,7 @@
 
 #include "npu/internal.h"
 #include "npu/procfs.h"
+#include "npu/mirror.h"
 #include "npu/mbox.h"
 #include "npu/tunnel.h"
 
@@ -223,6 +224,8 @@ static const struct proc_ops tnl_proc_ops = {
 #endif /* KERNEL_VERSION(5, 6, 0) > LINUX_VERSION_CODE */
 
 
+static struct proc_dir_entry *communication;
+
 static int communication_show(struct seq_file *s, void *unused)
 {
 	mtk_npu_mbox_health_show(s);
@@ -266,8 +269,10 @@ int mtk_npu_procfs_init(struct platform_device *pdev)
 		remove_proc_entry("tnl", npu_proc_root);
 		goto err_out;
 	}
-	if (!proc_create("communication", 0400, npu_proc_root, &communication_ops))
+	communication = proc_create("communication", 0400, npu_proc_root, &communication_ops);
+	if (!communication)
 		NPU_NOTICE("mailbox diagnostics unavailable\n");
+	mtk_npu_mirror_init();
 	return 0;
 
 err_out:
@@ -278,6 +283,9 @@ err_out:
 
 void mtk_npu_procfs_deinit(struct platform_device *pdev)
 {
+	mtk_npu_mirror_exit();
+	proc_remove(communication);
+	communication = NULL;
 	remove_proc_entry("dataplane", npu_proc_root);
 	remove_proc_entry("telemetry-capabilities", npu_proc_root);
 	remove_proc_entry("tunnels", npu_proc_root);

@@ -110,7 +110,7 @@ npu-$(CONFIG_MTK_NPU_PPTP) += protocol/tunnel/pptp/pptp.o
 npu-$(CONFIG_MTK_NPU_PPTP) += protocol/tunnel/pptp/pptp_seq.o
 npu-$(CONFIG_MTK_NPU_VXLAN) += protocol/tunnel/vxlan/vxlan.o
 
-npu-$(CONFIG_PROC_FS) += procfs.o
+npu-$(CONFIG_PROC_FS) += procfs.o mirror.o
 npu-$(CONFIG_SYSFS) += sysfs.o
 npu-$(CONFIG_SYSFS) += sysfs-net.o
 

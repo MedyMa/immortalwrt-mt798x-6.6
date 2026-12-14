@@ -1,0 +1,9 @@
+/* SPDX-License-Identifier: BSD-3-Clause */
+#ifndef R4_TOPS_CLASSIFIER_H
+#define R4_TOPS_CLASSIFIER_H
+/* NET mailbox handler for CX0. The dispatcher owns cache maintenance and
+ * passes the uncached, linker-reserved last page of cluster common SRAM.
+ * Return 0 to let the existing NET dispatcher process unrelated commands.
+ */
+int r4_mirror_net(volatile unsigned char *page, unsigned int words[4]);
+#endif

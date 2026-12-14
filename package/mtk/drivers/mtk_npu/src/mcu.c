@@ -24,6 +24,7 @@
 #include <pce/pce.h>
 
 #include "npu/firmware.h"
+#include "npu/mirror.h"
 #include "npu/internal.h"
 #include "npu/logger.h"
 #include "npu/mbox.h"
@@ -393,6 +394,7 @@ static void mcu_power_off(void)
 		return;
 
 	/* Fence all five cores before removing their clocks or firmware state. */
+	mtk_npu_mirror_offline();
 	mtk_npu_fw_stop_default_cores();
 	mtk_npu_pptp_seq_suspend_stalled();
 	mtk_npu_mbox_irq_disable();
@@ -924,10 +926,14 @@ state_trans_end:
 static int mtk_npu_mcu_state_transition(u32 mcu_act)
 {
 	int ret = 0;
+	bool reloaded = mcu.cur_state->state == MCU_STATE_TYPE_INIT;
 
 	mcu.next_state = mcu.cur_state->state_trans(mcu_act, mcu.cur_state);
 	if (IS_ERR(mcu.next_state))
 		return PTR_ERR(mcu.next_state);
+
+	if (mcu.cur_state->state == MCU_STATE_TYPE_FREERUN)
+		mtk_npu_mirror_offline();
 
 	/* skip mcu_state leave if current MCU_ACT has failure */
 	if (unlikely(mcu_act == MCU_ACT_ABNORMAL))
@@ -947,6 +953,8 @@ skip_state_leave:
 	mcu_state_trans_start();
 
 	ret = mtk_npu_mcu_state_enter();
+	if (!ret && mcu.cur_state->state == MCU_STATE_TYPE_FREERUN)
+		mtk_npu_mirror_online(reloaded);
 	if (ret)
 		goto state_trans_end;
 

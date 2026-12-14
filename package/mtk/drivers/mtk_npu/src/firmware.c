@@ -17,6 +17,7 @@
 #include <linux/platform_device.h>
 
 #include "npu/firmware.h"
+#include "npu/mirror.h"
 #include "npu/internal.h"
 #include "npu/mem-test.h"
 #include "npu/mcu.h"
@@ -755,15 +756,40 @@ err_out:
 	return ret;
 }
 
+static bool mirror_capable;
+
+bool mtk_npu_fw_mirror_capable(void)
+{
+	return READ_ONCE(mirror_capable);
+}
+
+static bool has_mirror_contract(void)
+{
+	const struct npu_fw_info *fw = &npu_fw_infos[NPU_ROLE_TYPE_CLUSTER];
+	u32 i;
+
+	for (i = 0; i < fw->nattr; i++) {
+		const struct npu_fw_attr *a = &fw->attrs[i];
+
+		if (a->property && a->value && !strcmp(a->property, "r4-mirror") &&
+		    !strcmp(a->value, "cx0-net-v1-clust-com-3f000"))
+			return true;
+	}
+	return false;
+}
+
 int mtk_npu_fw_bring_up_default_cores(void)
 {
 	int ret;
 
+	WRITE_ONCE(mirror_capable, false);
 	ret = mtk_npu_fw_bring_up_core(NPU_MGMT_IMG);
 	if (ret)
 		return ret;
 
 	ret = mtk_npu_fw_bring_up_core(NPU_OFFLOAD_IMG);
+	if (!ret)
+		WRITE_ONCE(mirror_capable, has_mirror_contract());
 
 	return ret;
 }
@@ -800,6 +826,7 @@ void mtk_npu_fw_stop_default_cores(void)
 
 void mtk_npu_fw_clean_up(void)
 {
+	WRITE_ONCE(mirror_capable, false);
 	mtk_npu_fw_put_info();
 }
 
