@@ -16,6 +16,7 @@ MGMT = '06e851c7f7c8fb42b797cfbaeca7a60ebbe94b23df6010c6d0efa2b5bf43fee0'
 # Pin the complete candidate, including the generated Xtensa machine code.
 EXPECTED = 'cb3478dfa94aadd067bb2c0a2d49aea4c7aae32b3c7a45ccd989746560efa5b6'
 SITE = 0x56d0
+SOURCES = '30dcd00baf40656892f466f093eb746faf697d8bf4a8ce10d1e3e77bd404c45a'
 
 
 def vendor(role, digest):
@@ -83,12 +84,28 @@ def build(image, site, code, page):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('output', type=Path)
+    parser.add_argument('--prebuilt', action='store_true',
+                        help='Use bundled CX0 code instead of the Zephyr 0.17.0 dc233c SDK')
     args = parser.parse_args()
     vendor('mgmt', MGMT)
     image = vendor('offload', OFFLOAD)
-    prefix = os.getenv('MTK_XTENSA_CROSS', 'xtensa-dc233c_zephyr-elf-')
-    with tempfile.TemporaryDirectory() as tmp:
-        result = build(image, *assemble(prefix, tmp))
+    if args.prebuilt:
+        # cx0.bin contains just the six-byte branch and the linked extension.
+        # Rebuild without --prebuilt to verify the same full image digest.
+        sources = hashlib.sha256()
+        for name in ('dispatch.S', 'layout.ld', 'mirror.c', 'mirror.h'):
+            sources.update((HERE / name).read_bytes() + b'\0')
+        if sources.hexdigest() != SOURCES:
+            raise SystemExit('CX0 sources changed. Rebuild and revalidate cx0.bin.')
+        blob = (HERE / 'cx0.bin').read_bytes()
+        result = build(image, blob[:6], blob[6:], bytes(4092) + struct.pack('<I', 0x52345031))
+    else:
+        prefix = os.getenv('MTK_XTENSA_CROSS', 'xtensa-dc233c_zephyr-elf-')
+        with tempfile.TemporaryDirectory() as tmp:
+            site, code, page = assemble(prefix, tmp)
+            result = build(image, site, code, page)
+            if (HERE / 'cx0.bin').read_bytes() != site + code:
+                raise SystemExit('Bundled cx0.bin differs from the rebuilt extension.')
     if hashlib.sha256(result).hexdigest() != EXPECTED:
         raise SystemExit('Unexpected CX0 image. Check the SDK and revalidate changes.')
     with args.output.open('xb') as f:

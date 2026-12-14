@@ -5,6 +5,8 @@
  * Author: Ren-Ting Wang <ren-ting.wang@mediatek.com>
  */
 
+#include <crypto/sha2.h>
+#include <linux/moduleparam.h>
 #include <linux/arm-smccc.h>
 #include <linux/device.h>
 #include <linux/dma-mapping.h>
@@ -698,11 +700,55 @@ static void mtk_npu_fw_put_info(void)
 	}
 }
 
-static int mtk_npu_fw_bring_up_core(const char *fw_path)
+/* Loading the extension changes CX0 even before a sampler opens /proc.
+ * Keep it separate from the autoload path and never retry it on recovery.
+ */
+static bool mirror_fw;
+#if defined(CONFIG_MTK_NPU_MIRROR_BUNDLE) && !defined(CONFIG_MTK_NPU_SECURE_FW)
+module_param(mirror_fw, bool, 0);
+MODULE_PARM_DESC(mirror_fw, "Try CX0 mirror firmware on first boot only");
+#endif
+
+#define NPU_MIRROR_IMG "mediatek/tops-offload-mirror.img"
+
+static bool image_matches(const struct firmware *fw, const char *hex)
+{
+	u8 expected[SHA256_DIGEST_SIZE], digest[SHA256_DIGEST_SIZE];
+
+	if (fw->size > U32_MAX || hex2bin(expected, hex, sizeof(expected)))
+		return false;
+	sha256(fw->data, fw->size, digest);
+	return !memcmp(digest, expected, sizeof(expected));
+}
+
+/* Check the actual objects returned by the firmware loader, including
+ * the stock pair, before allowing a different dispatch routine.
+ */
+static bool select_mirror(const char *path, const struct firmware **fw)
+{
+	const struct firmware *alt;
+
+	if (!strcmp(path, NPU_MGMT_IMG))
+		return image_matches(*fw, "06e851c7f7c8fb42b797cfbaeca7a60ebbe94b23df6010c6d0efa2b5bf43fee0");
+
+	if (strcmp(path, NPU_OFFLOAD_IMG) ||
+	    !image_matches(*fw, "029354b8e39d655e4d272efc965d423912d6e5f8c6a4dce13b6eaba6cd60f955") ||
+	    firmware_request_nowarn(&alt, NPU_MIRROR_IMG, npu.dev))
+		return false;
+	if (!image_matches(alt, "cb3478dfa94aadd067bb2c0a2d49aea4c7aae32b3c7a45ccd989746560efa5b6")) {
+		release_firmware(alt);
+		return false;
+	}
+	release_firmware(*fw);
+	*fw = alt;
+	return true;
+}
+
+static int mtk_npu_fw_bring_up_core(const char *fw_path, bool *use_mirror)
 {
 	const struct firmware *fw;
 	const struct npu_fw *tfw;
-	struct npu_fw_part part;
+	struct npu_fw_part part = {};
 	struct tm tm = {0};
 	int ret;
 
@@ -712,6 +758,13 @@ static int mtk_npu_fw_bring_up_core(const char *fw_path)
 		return ret;
 	}
 
+	if (*use_mirror) {
+		*use_mirror = select_mirror(fw_path, &fw);
+		if (!*use_mirror)
+			NPU_NOTICE("CX0 mirror image unavailable or mismatched, using stock ReBB\n");
+		else if (!strcmp(fw_path, NPU_OFFLOAD_IMG))
+			fw_path = NPU_MIRROR_IMG;
+	}
 	tfw = (const void *)fw->data;
 
 	ret = mtk_npu_fw_valid_hdr(tfw, fw->size);
@@ -780,16 +833,19 @@ static bool has_mirror_contract(void)
 
 int mtk_npu_fw_bring_up_default_cores(void)
 {
+	bool use_mirror = mirror_fw;
 	int ret;
 
+	mirror_fw = false;
+
 	WRITE_ONCE(mirror_capable, false);
-	ret = mtk_npu_fw_bring_up_core(NPU_MGMT_IMG);
+	ret = mtk_npu_fw_bring_up_core(NPU_MGMT_IMG, &use_mirror);
 	if (ret)
 		return ret;
 
-	ret = mtk_npu_fw_bring_up_core(NPU_OFFLOAD_IMG);
+	ret = mtk_npu_fw_bring_up_core(NPU_OFFLOAD_IMG, &use_mirror);
 	if (!ret)
-		WRITE_ONCE(mirror_capable, has_mirror_contract());
+		WRITE_ONCE(mirror_capable, use_mirror && has_mirror_contract());
 
 	return ret;
 }

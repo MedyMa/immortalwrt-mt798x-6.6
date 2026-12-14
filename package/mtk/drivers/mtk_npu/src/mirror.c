@@ -96,6 +96,7 @@ static int classify(struct dpdk_batch *b)
 {
 	struct mailbox_msg ack = {};
 	struct mailbox_msg req = { .msg1 = MIRROR_MAGIC, .msg2 = b->count };
+	unsigned int i;
 	u64 now;
 	int ret;
 
@@ -122,7 +123,13 @@ static int classify(struct dpdk_batch *b)
 			goto quarantine;
 	}
 	req.msg3 = ++sequence;
-	memcpy_toio(npu.base + MIRROR_OFFSET, b->frame, b->count * sizeof(b->frame[0]));
+	/* Use the same 32-bit SRAM accesses as the TOPS image loader. */
+	for (i = 0; i < b->count * sizeof(b->frame[0]); i += sizeof(u32)) {
+		u32 word;
+
+		memcpy(&word, (const u8 *)b->frame + i, sizeof(word));
+		writel(word, npu.base + MIRROR_OFFSET + i);
+	}
 	wmb();
 	ret = mbox_send_msg(&mirror_core, &req, &ack, reply);
 	if (ret || ack.msg1 != ~MIRROR_MAGIC || ack.msg2 != b->count ||

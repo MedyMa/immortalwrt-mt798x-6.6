@@ -70,15 +70,16 @@ config MTK_NPU_SECURE_FW
 	help
 	  Enable NPU secure firmware load
 
-config MTK_NPU_MIRROR_FW
-	bool "Build MT7988 ReBB with the CX0 mirror classifier"
+config MTK_NPU_MIRROR_BUNDLE
+	bool "Bundle optional MT7988 ReBB CX0 mirror classifier"
 	depends on MTK_NPU_REBB_SUPPORT && !MTK_NPU_SECURE_FW && !MTK_NPU_DPDK
 	depends on !MTK_NPU_24_10_DPDK_BACKEND
 	default n
 	help
-	  Requires the Zephyr SDK 0.17.0 dc233c Xtensa tools on the host.
-	  Only for boards validating the extended ReBB image. Keep disabled
-	  to use the original MediaTek image and CPU classification.
+	  Install a separate classifier image alongside the factory ReBB pair.
+	  Boot always uses stock firmware unless npu is explicitly loaded with
+	  mirror_fw=1. For hardware validation only. The build uses the bundled
+	  CX0 code and verifies the complete image before installation.
 
 config MTK_NPU_MEM_TEST
 	bool "NPU Memory Test"
