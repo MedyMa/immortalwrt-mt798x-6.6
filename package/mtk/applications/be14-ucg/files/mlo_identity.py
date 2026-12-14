@@ -159,6 +159,8 @@ _MPDU_PATH = _ABI_PATH.with_name("be14_mpdu_abi")
 _MPDU_PEER = struct.Struct(_STATS_PEER.format + "Q")
 _UPLINK_PATH = _ABI_PATH.with_name("be14_uplink_abi")
 _UPLINK_PEER = struct.Struct(_STATS_PEER.format + "4sBII")
+_DUAL_PATH = _ABI_PATH.with_name("be14_dual_abi")
+_DUAL_PEER = struct.Struct(_UPLINK_PEER.format + "16sBII")
 _COUNTERS = ("rx_bytes", "tx_bytes", "rx_packets", "tx_packets", "tx_retries")
 
 
@@ -172,6 +174,7 @@ class PeerRecords(dict):
         self.setup = set()
         self.link_counts = {}
         self.uplink = {}
+        self.uplink6 = {}
 
 
 def has_link_stats():
@@ -232,12 +235,16 @@ def _counter_roles(sock, iface, bssid):
     return _live_roles(sock, iface, bssid)
 
 
-def _live_roles(sock, iface, bssid, uplink=False, mpdu=False):
+def _live_roles(sock, iface, bssid, uplink=False, mpdu=False, dual=False):
     from array import array
     extended = has_link_stats()
     record = _STATS_PEER if extended else _PEER
     flag, expected = (0x4d33, b"BML3") if extended else (0x4d32, b"BML2")
-    if uplink:
+    if dual:
+        if not extended or not uplink:
+            return None
+        record, flag, expected = _DUAL_PEER, 0x4d39, b"BML7"
+    elif uplink:
         if not extended:
             return None
         record, flag, expected = _UPLINK_PEER, 0x4d35, b"BML4"
@@ -266,6 +273,14 @@ def _live_roles(sock, iface, bssid, uplink=False, mpdu=False):
             return None
         out[link] = (role, owner, gen, ticket)
         if extended:
+            if dual:
+                *extra, raw, age, port, bridge = extra
+                if any(raw) or age or port or bridge:
+                    addr = ipaddress.IPv6Address(raw)
+                    if (role != 2 or age >= 120 or not port or not bridge or port == bridge
+                            or not (raw[0] >> 5 == 1 or raw[0] & 0xfe == 0xfc or addr.is_link_local)):
+                        return None
+                    out.uplink6[link] = str(addr), port, bridge, age
             if uplink:
                 *extra, raw, age, port, bridge = extra
                 if age == 255 and role and not (any(raw) or port or bridge):
@@ -360,7 +375,7 @@ def _l3_device(scope, device, vlan_cache):
     return False
 
 
-def _l3_evidence(devices, cache=None, claims=None, controller=False, display_v6=None):
+def _l3_evidence(devices, cache=None, claims=None, controller=False, display_v6=None, claims6=None):
     # Only current, positive evidence. An absent lease source is normal on
     # a bridged AP; unscoped dnsmasq/luci-rpc host hints are not a substitute.
     addresses, names, owners = defaultdict(set), defaultdict(set), defaultdict(set)
@@ -411,6 +426,12 @@ def _l3_evidence(devices, cache=None, claims=None, controller=False, display_v6=
                 continue
             if not (ip.is_multicast or ip.is_unspecified or ip.is_loopback or ip.is_reserved):
                 pending[dev, mac].append((str(ip), row.get("confirmed")))
+    if claims6 is not None:
+        for key, peers in owners.items():
+            if ":" in key[1]:
+                claims6[key].update(peers)
+        for key, peers in pending6.items():
+            claims6[key].update(peers)
     # An aging NDP record is only a display candidate. Never use it for
     # inform, model discovery or as a substitute for a live conflicting owner.
     for (dev, ip), peers in pending6.items():
@@ -507,6 +528,19 @@ def _display_roles(sock, iface, bssid):
     return _live_roles(sock, iface, bssid)
 
 
+def _station_roles(sock, iface, bssid):
+    # Only the LuCI station tables need IPv6 observations. A staged upgrade
+    # or refused extension must not suppress the existing IPv4 census.
+    try:
+        if _DUAL_PATH.read_bytes() in (b"1", b"1\n"):
+            result = _live_roles(sock, iface, bssid, uplink=True, dual=True)
+            if result is not None:
+                return result
+    except OSError:
+        pass
+    return _display_roles(sock, iface, bssid)
+
+
 def _display_census(ports):
     return _census(ports, query=_display_roles)
 
@@ -533,7 +567,7 @@ def _local_subnets():
     return subnets, own
 
 
-def _observed_hints(keys, vaps, bad, before, after, domains, devices, learned, claims, cache, recent=None):
+def _observed_hints(keys, vaps, bad, before, after, domains, devices, learned, claims, cache, recent=None, station_view=False):
     # Keep this separate from leases and fingerprints. An
     # authenticated peer can still choose its own source address. A dynamic
     # bridge entry for its owner must point at the same native ingress port.
@@ -576,7 +610,13 @@ def _observed_hints(keys, vaps, bad, before, after, domains, devices, learned, c
             first, last = (getattr(r, "uplink", {}).get(link) for r in (prev, cur))
             if first is None and last is None:
                 continue
-            if not first or not last or first[:3] != last[:3]:
+            # A forwarded packet can move between members even while
+            # reading the two snapshots. Both ports must belong to this
+            # connection, and the final one must match the dynamic FDB.
+            switched = (station_view and role == 2 and first and last and
+                        first[0] == last[0] and first[2] == last[2] and
+                        first[1] in {after[_port(vaps[j])][0] for j, *_ in group})
+            if not first or not last or (first[:3] != last[:3] and not switched):
                 blocked.add(owner)
                 continue
             key = (*last[:3], dev)
@@ -591,6 +631,13 @@ def _observed_hints(keys, vaps, bad, before, after, domains, devices, learned, c
         if values:
             age = min(values.values())
             newest = [v for v in values if values[v] == age]
+            # Ages have whole-second resolution. Two active MLO links can
+            # tie for the same source. Only the current FDB port breaks a
+            # tie in the display path. Keep controller selection strict.
+            if len(newest) > 1 and (recent is not None or station_view):
+                current = learned.get((newest[0][3], owner), ())
+                if len(current) == 1 and current[0]:
+                    newest = [v for v in newest if v[1] in ports and ports[v[1]][0] == current[0][0]]
             if (len(newest) != 1 or len({(a, br, d) for a, _, br, d in values}) != 1
                     or any(port not in ports for _, port, _, _ in values)):
                 blocked.add(owner)
@@ -640,6 +687,62 @@ def _observed_hints(keys, vaps, bad, before, after, domains, devices, learned, c
         if k[1] in blocked or (owners.get((k[0], cache[k][0]), set()) - {k[1]}):
             del cache[k]
     return hints
+
+
+def _observed_ipv6(keys, vaps, bad, before, after, domains, devices, learned, claims):
+    # A bridge may forward an entire IPv6 session without creating an NDP
+    # entry on the AP. Keep these observations out of identity and inform.
+    for census in ({p: row[1] for p, row in before.items()}, after):
+        for _, scope, _, records in census.values():
+            if scope and scope[1] is None:
+                for link, sample in getattr(records, "uplink6", {}).items():
+                    claims[scope[0], sample[0]].add(records[link][1])
+    pending = []
+    for owner, group in keys.items():
+        if (group[0][4] != 2 or any(row[0] in bad for row in group)
+                or _setup_link(group, vaps, before, after) is None):
+            continue
+        dev = domains.get(_port(vaps[group[0][0]]))
+        if not dev or len(devices[dev]) != 1 or any(
+                realm[2] != (dev, None) or domains.get(_port(vaps[i])) != dev
+                for i, _, _, _, _, realm, _ in group):
+            continue
+        # Firmware can redirect a frame to the setup WCID. Validate the
+        # actual ingress against all members of this same stable group.
+        ports = {after[_port(vaps[i])][0]: (vaps[i]["name"], sta.get("uptime"))
+                 for i, sta, *_ in group}
+        for i, sta, link, _, _, realm, _ in group:
+            p = _port(vaps[i])
+            first, last = (getattr(r, "uplink6", {}).get(link)
+                           for r in (before[p][1][3], after[p][3]))
+            if not first or not last or first[:3] != last[:3]:
+                continue
+            addr, port, bridge, age = last
+            iface, uptime = ports.get(port, (None, None))
+            if (claims[dev, addr] != {owner} or type(sta.get("uptime")) is not int or
+                    max(age, first[3]) + 1 >= sta["uptime"] or
+                    not _cache_hint((addr, max(age, first[3])), learned, realm[2],
+                                    owner, iface, uptime)):
+                continue
+            pending.append((dev, bridge, owner, addr))
+    result = defaultdict(set)
+    if pending:
+        links, local = set(), set()
+        for row in _json_rows(["ip", "-j", "address", "show"], list):
+            if (not isinstance(row, dict) or type(row.get("ifindex")) is not int or
+                    not isinstance(row.get("ifname"), str) or not isinstance(row.get("addr_info"), list)):
+                continue
+            links.add((row["ifname"], row["ifindex"]))
+            for info in row["addr_info"]:
+                if isinstance(info, dict) and isinstance(info.get("local"), str):
+                    try:
+                        local.add(str(ipaddress.IPv6Address(info["local"])))
+                    except ValueError:
+                        continue
+        for dev, bridge, owner, addr in pending:
+            if (dev, bridge) in links and addr not in local:
+                result[dev, owner].add(addr)
+    return result
 
 
 def _digest(parts):
@@ -749,8 +852,13 @@ class InformIdentity:
         self.sample = sample or (_census if controller else _display_census)
         self.track_vap_links = bool(track_vap_links)
 
+    def _snapshot(self, ports):
+        if self.station_view and not self.controller and self.sample is _display_census:
+            return _census(ports, query=_station_roles)
+        return self.sample(ports)
+
     def before(self):
-        return {p: (self.ports[p], v) for p, v in self.sample(self.ports).items()}
+        return {p: (self.ports[p], v) for p, v in self._snapshot(self.ports).items()}
 
     def remember(self, aps):
         # Only the identities of AP interfaces are kept between polls.
@@ -805,14 +913,17 @@ class InformIdentity:
                 devices[meta[1]].add(meta[0])
         cache, ip_claims = {}, defaultdict(set)
         display_v6 = defaultdict(list) if self.station_view and not self.controller else None
+        claims6 = defaultdict(set) if display_v6 is not None else None
         recent = None if self.controller else self.display_sources
         observe = bool(recent) or any(
             getattr(records, "uplink", None) and (not self.controller or getattr(records, "has_uplink", False))
             for _, (_, _, _, records) in before.values())
         neighbors, hostnames = _l3_evidence(devices, cache if observe or not self.controller else None,
-                                            ip_claims, self.controller, display_v6)
-        learned = _learned_ports() if cache or observe or display_v6 else {}
-        after = self.sample(ports)
+                                            ip_claims, self.controller, display_v6, claims6)
+        has_v6 = display_v6 is not None and any(
+            getattr(item[3], "uplink6", None) for _, item in before.values())
+        learned = _learned_ports() if cache or observe or display_v6 or has_v6 else {}
+        after = self._snapshot(ports)
         # The first observation or a conflict may arrive between the two
         # reads. Check it before falling back to an older neighbor entry.
         if cache and not observe:
@@ -963,7 +1074,10 @@ class InformIdentity:
                                 bad.add(item[0])
                                 pending.append(item[0])
         hints = (_observed_hints(keys, vaps, bad | uncertain, before, after,
-                                 l3_domains, devices, learned, ip_claims, cache, recent) if observe else {})
+                                 l3_domains, devices, learned, ip_claims, cache, recent,
+                                 station_view=display_v6 is not None) if observe else {})
+        observed6 = (_observed_ipv6(keys, vaps, bad | uncertain, before, after, l3_domains,
+                                    devices, learned, claims6) if claims6 is not None else {})
         confirmed, active = {}, {}
         if self.controller:
             for (owner, _), ip in hints.items():
@@ -1065,6 +1179,8 @@ class InformIdentity:
                             addr = _cache_hint(candidate, learned, group[2], key, v["name"], s.get("uptime"))
                             if addr:
                                 v6.add(addr)
+                    if (dev, key) in observed6:
+                        v6 = set(v6) | observed6[dev, key]
                     if v6:
                         s["ipv6"] = sorted(v6)
                 if s.get("device_name"):
