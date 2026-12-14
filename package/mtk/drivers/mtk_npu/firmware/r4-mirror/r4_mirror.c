@@ -7,12 +7,18 @@
 
 _Static_assert(sizeof(unsigned int) == 4, "TOPS mailbox word");
 
-int r4_mirror_net(volatile unsigned char *page, unsigned int words[4])
+int r4_mirror_net(volatile unsigned char *page, volatile unsigned int words[4])
 {
 	unsigned int i, count = words[1], ipv4 = 0, ipv6 = 0, arp = 0, vlan = 0;
 
 	if (words[0] != R4_MAGIC)
 		return 0;
+	/* Count zero with the page cookie is a read-only discovery request. */
+	if (!count && words[3] == 0x52345031u) {
+		words[3] = 0xd000;
+		words[0] = ~R4_MAGIC;
+		return 1;
+	}
 	words[0] = 0;
 	if (!page || !count || count > R4_HEADERS || words[3])
 		return 1;

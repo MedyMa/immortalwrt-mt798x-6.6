@@ -772,7 +772,7 @@ static bool has_mirror_contract(void)
 		const struct npu_fw_attr *a = &fw->attrs[i];
 
 		if (a->property && a->value && !strcmp(a->property, "r4-mirror") &&
-		    !strcmp(a->value, "cx0-net-v1-clust-com-3f000"))
+		    !strcmp(a->value, "cx0-net-v2-clust-com-d000"))
 			return true;
 	}
 	return false;

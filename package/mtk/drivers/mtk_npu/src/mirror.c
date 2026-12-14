@@ -14,12 +14,14 @@
 #include "npu/procfs.h"
 #include "npu/r4-mirror-abi.h"
 
-#define MIRROR_OFFSET (CLUST_L2SRAM_COM + L2SRAM_COM_LEN - 4096)
+#define MIRROR_PAGE 0xd000U
+#define MIRROR_OFFSET (CLUST_L2SRAM_COM + MIRROR_PAGE)
+#define MIRROR_COOKIE 0x52345031U
 #define MIRROR_MAGIC 0x52344d31U
 
 static DEFINE_MUTEX(mirror_lock);
 static struct proc_dir_entry *endpoint;
-static bool running, fault;
+static bool running, fault, negotiated;
 static u64 next_ns;
 static u32 sequence;
 static struct mailbox_dev mirror_core = MBOX_SEND_OFFLOAD_DEV(0, NET);
@@ -30,8 +32,10 @@ static struct mailbox_dev mirror_core = MBOX_SEND_OFFLOAD_DEV(0, NET);
 void mtk_npu_mirror_online(bool reload)
 {
 	mutex_lock(&mirror_lock);
-	if (reload)
+	if (reload) {
 		fault = false;
+		negotiated = false;
+	}
 	running = true;
 	mutex_unlock(&mirror_lock);
 }
@@ -40,6 +44,7 @@ void mtk_npu_mirror_offline(void)
 {
 	mutex_lock(&mirror_lock);
 	running = false;
+	negotiated = false;
 	mutex_unlock(&mirror_lock);
 }
 
@@ -66,6 +71,27 @@ static void reply(void *priv, struct mailbox_msg *msg)
 	*(struct mailbox_msg *)priv = *msg;
 }
 
+/* Never write a frame before checking both the loaded page and live CX0.
+ * A count-zero probe only uses mailbox registers, even on an ABI mismatch.
+ */
+static int negotiate(void)
+{
+	struct mailbox_msg ack = {};
+	struct mailbox_msg req = {
+		.msg1 = MIRROR_MAGIC, .msg3 = ++sequence, .msg4 = MIRROR_COOKIE,
+	};
+	int ret;
+
+	ret = mbox_send_msg(&mirror_core, &req, &ack, reply);
+	if (ret)
+		return ret;
+	if (ack.msg1 != ~MIRROR_MAGIC || ack.msg2 || ack.msg3 != sequence ||
+	    ack.msg4 != MIRROR_PAGE)
+		return -EPROTO;
+	negotiated = true;
+	return 0;
+}
+
 static int classify(struct r4_batch *b)
 {
 	struct mailbox_msg ack = {};
@@ -86,6 +112,15 @@ static int classify(struct r4_batch *b)
 	}
 	/* Bound mailbox traffic even if several clients sample concurrently. */
 	next_ns = now + 4 * NSEC_PER_MSEC;
+	if (readl(npu.base + MIRROR_OFFSET + 4092) != MIRROR_COOKIE) {
+		ret = -EPROTO;
+		goto quarantine;
+	}
+	if (!negotiated) {
+		ret = negotiate();
+		if (ret)
+			goto quarantine;
+	}
 	req.msg3 = ++sequence;
 	memcpy_toio(npu.base + MIRROR_OFFSET, b->frame, b->count * sizeof(b->frame[0]));
 	wmb();
@@ -148,6 +183,7 @@ static const struct proc_ops mirror_ops = {
 
 void mtk_npu_mirror_init(void)
 {
+	BUILD_BUG_ON(MIRROR_PAGE + 4096 > L2SRAM_COM_LEN);
 	BUILD_BUG_ON(sizeof(struct r4_batch) != 3080);
 	endpoint = proc_create("mirror", 0600, npu_proc_root, &mirror_ops);
 }
