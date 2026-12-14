@@ -3,6 +3,8 @@
 #include <linux/capability.h>
 #include <linux/compat.h>
 #include <linux/ktime.h>
+#include <linux/math64.h>
+#include <linux/seq_file.h>
 #include <linux/mutex.h>
 #include <linux/slab.h>
 #include <linux/uaccess.h>
@@ -21,20 +23,108 @@
 
 static DEFINE_MUTEX(mirror_lock);
 static struct proc_dir_entry *endpoint;
+static struct proc_dir_entry *load_endpoint;
 static bool running, fault, negotiated;
 static u64 next_ns;
 static u32 sequence;
 static struct mailbox_dev mirror_core = MBOX_SEND_OFFLOAD_DEV(0, NET);
 
+/* CX0 CCOUNT advances at the offload clock. Keep a rolling window
+ * independent of proc reader frequency and longer than a slow sample gap.
+ * Slots are dated, so stopping the sampler needs no timer or cleanup work.
+ */
+#define SLOT_NS (NSEC_PER_SEC / 4)
+#define LOAD_SLOTS 24
+struct cycle_slot {
+	u64 slot;
+	u64 cycles;
+};
+
+struct mirror_load {
+	u64 cycles;
+	u64 busy_ns;
+	u64 window_ns;
+	u32 milli;
+};
+
+static struct cycle_slot slots[LOAD_SLOTS];
+static u64 started_ns;
+static u32 clock_hz;
+
+static void record_cycles(u32 elapsed)
+{
+	u64 slot = div_u64(ktime_get_ns(), SLOT_NS);
+	struct cycle_slot *s = &slots[slot % LOAD_SLOTS];
+
+	if (s->slot != slot) {
+		s->slot = slot;
+		s->cycles = 0;
+	}
+	s->cycles += elapsed;
+}
+
+static struct mirror_load recent_load(void)
+{
+	struct mirror_load load = {};
+	u64 now = ktime_get_ns(), slot = div_u64(now, SLOT_NS);
+	u64 first = slot >= LOAD_SLOTS ? slot - LOAD_SLOTS + 1 : 0;
+	u64 start = max_t(u64, started_ns, first * SLOT_NS);
+	unsigned int i;
+
+	lockdep_assert_held(&mirror_lock);
+	if (!running || fault || !clock_hz || now <= start)
+		return load;
+	load.window_ns = now - start;
+	for (i = 0; i < LOAD_SLOTS; i++)
+		if (slots[i].slot >= first && slots[i].slot <= slot)
+			load.cycles += slots[i].cycles;
+
+	if (load.cycles) {
+		load.busy_ns = mul_u64_u32_div(load.cycles, NSEC_PER_SEC, clock_hz);
+		load.milli = clamp_t(u64, div64_u64(load.busy_ns * 100000,
+						    load.window_ns), 1, 100000);
+	}
+	return load;
+}
+
+u32 mtk_npu_mirror_milli(void)
+{
+	struct mirror_load load;
+
+	mutex_lock(&mirror_lock);
+	load = recent_load();
+	mutex_unlock(&mirror_lock);
+	return load.milli;
+}
+
+static int load_show(struct seq_file *s, void *unused)
+{
+	struct mirror_load load;
+	u32 hz;
+
+	mutex_lock(&mirror_lock);
+	load = recent_load();
+	hz = clock_hz;
+	mutex_unlock(&mirror_lock);
+	if (!load.window_ns)
+		return -ENODATA;
+	seq_printf(s, "clock_hz=%u cycles=%llu busy_ns=%llu window_ns=%llu core0_milli=%u\n",
+		   hz, load.cycles, load.busy_ns, load.window_ns, load.milli);
+	return 0;
+}
+
 /* Only firmware explicitly reserving this page and command may opt in.
  * A timeout quarantines the page until a full firmware reload.
  */
-void mtk_npu_mirror_online(bool reload)
+void mtk_npu_mirror_online(bool reload, unsigned long hz)
 {
 	mutex_lock(&mirror_lock);
 	/* Only a successful boot self-test can lift quarantine. */
 	if (reload)
 		negotiated = false;
+	memset(slots, 0, sizeof(slots));
+	started_ns = ktime_get_ns();
+	clock_hz = mtk_npu_fw_mirror_capable() && hz <= U32_MAX ? hz : 0;
 	running = true;
 	mutex_unlock(&mirror_lock);
 }
@@ -85,7 +175,7 @@ static int negotiate(void)
 	if (ret)
 		return ret;
 	if (ack.msg1 != ~MIRROR_MAGIC || ack.msg2 || ack.msg3 != sequence ||
-	    ack.msg4 != (0x00030000U | MIRROR_PAGE))
+	    ack.msg4 != (0x00040000U | MIRROR_PAGE))
 		return -EPROTO;
 	negotiated = true;
 	return 0;
@@ -96,7 +186,7 @@ static int exchange(const struct dpdk_header *frames, u32 count, u32 *result)
 	struct mailbox_msg ack = {};
 	struct mailbox_msg req = { .msg1 = MIRROR_MAGIC, .msg2 = count };
 	const u8 *bytes = (const u8 *)frames;
-	u32 check;
+	u32 check, elapsed;
 	unsigned int i;
 	int ret;
 
@@ -111,7 +201,7 @@ static int exchange(const struct dpdk_header *frames, u32 count, u32 *result)
 			return -EPROTO;
 	}
 	req.msg3 = ++sequence;
-	/* v3: the mailbox sequence alone cannot detect cached SRAM data.
+	/* v4: the mailbox sequence alone cannot detect cached SRAM data.
 	 * Match CX0's FNV-1a over the exact slots, including unused bytes.
 	 * Compute outside the IRQ-disabled mailbox transaction.
 	 */
@@ -130,10 +220,18 @@ static int exchange(const struct dpdk_header *frames, u32 count, u32 *result)
 	ret = mbox_send_msg(&mirror_core, &req, &ack, reply);
 	if (ret)
 		return ret;
-	if (ack.msg1 != ~MIRROR_MAGIC || ack.msg3 != sequence ||
-	    ack.msg2 != (check ^ ack.msg4) ||
+	/* The sequence and FNV receipt cover both the result and the
+	 * CCOUNT delta. Reject zero and durations beyond the 2 ms mailbox
+	 * timeout (allow one extra millisecond for clock granularity).
+	 */
+	elapsed = ack.msg1 ^ ~MIRROR_MAGIC;
+	if (!elapsed || (clock_hz && elapsed > 3 * (clock_hz / 1000)) ||
+	    ack.msg3 != sequence ||
+	    ack.msg2 != (((check ^ elapsed) * 16777619U) ^ ack.msg4) ||
 	    readl(npu.base + MIRROR_OFFSET + 4092) != MIRROR_COOKIE)
 		return -EPROTO;
+	if (running && clock_hz)
+		record_cycles(elapsed);
 	*result = ack.msg4;
 	return 0;
 }
@@ -261,10 +359,13 @@ void mtk_npu_mirror_init(void)
 	BUILD_BUG_ON(DPDK_BATCH != 128);
 	BUILD_BUG_ON(sizeof(struct dpdk_batch) != 3080);
 	endpoint = proc_create("mirror", 0600, npu_proc_root, &mirror_ops);
+	load_endpoint = proc_create_single("mirror-load", 0444, npu_proc_root, load_show);
 }
 
 void mtk_npu_mirror_exit(void)
 {
+	proc_remove(load_endpoint);
+	load_endpoint = NULL;
 	proc_remove(endpoint);
 	endpoint = NULL;
 }

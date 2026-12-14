@@ -966,7 +966,7 @@ skip_state_leave:
 
 	ret = mtk_npu_mcu_state_enter();
 	if (!ret && mcu.cur_state->state == MCU_STATE_TYPE_FREERUN)
-		mtk_npu_mirror_online(reloaded);
+		mtk_npu_mirror_online(reloaded, clk_get_rate(mcu.offload_clk));
 	if (ret)
 		goto state_trans_end;
 

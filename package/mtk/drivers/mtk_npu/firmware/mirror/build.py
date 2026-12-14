@@ -14,9 +14,9 @@ HERE = Path(__file__).resolve().parent
 OFFLOAD = '029354b8e39d655e4d272efc965d423912d6e5f8c6a4dce13b6eaba6cd60f955'
 MGMT = '06e851c7f7c8fb42b797cfbaeca7a60ebbe94b23df6010c6d0efa2b5bf43fee0'
 # Pin the complete candidate, including the generated Xtensa machine code.
-EXPECTED = '8f2f9cd23d9ef2703c140afecd4bd74658cd41a942e30f51729af965d0ae5e21'
+EXPECTED = 'ab3917eb434fdc243725872fbb06859cffe45301200730aeb7ae04218d7dfdef'
 SITE = 0x56d0
-SOURCES = 'fe217c2f472baaa0128fe4e5649b601716016c67a6db1fe565afe8bed486fc30'
+SOURCES = '1c28d1b621154777081e78ef83a97bb6b82aeea7652bf81f22de45d522926ee3'
 
 
 def vendor(role, digest):
@@ -67,7 +67,7 @@ def build(image, site, code, page):
     key = b'r4-mirror\0'
     pos = len(meta) + 8
     parts[3] = (struct.pack('<11I', 5, *offsets, pos, pos + len(key)) +
-                meta[36:] + key + b'cx0-net-v3-clust-com-d000\0')
+                meta[36:] + key + b'cx0-net-v4-clust-com-d000\0')
 
     payload = bytearray()
     for i, part in enumerate(parts):

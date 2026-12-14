@@ -15,6 +15,7 @@
 
 #include "npu/debugfs.h"
 #include "npu/internal.h"
+#include "npu/mirror.h"
 #include "npu/npu-ocd.h"
 #include "npu/procfs.h"
 #include "npu/trm-fs.h"
@@ -35,6 +36,13 @@ static int cpu_utilization_report(struct seq_file *s, bool precise)
 		ret = mtk_trm_cpu_utilization_milli(core, &cpu_utilization);
 		if (ret)
 			return ret;
+
+		/* TRM idle ticks may already account for some CX0 IRQ time.
+		 * Use the measured floor instead of adding overlapping loads.
+		 * Keep the old integer report as raw TRM diagnostics.
+		 */
+		if (precise && core == CORE_OFFLOAD_0)
+			cpu_utilization = max(cpu_utilization, mtk_npu_mirror_milli());
 
 		if (core <= CORE_OFFLOAD_3)
 			seq_printf(s, "Core%d\t\t", core);
