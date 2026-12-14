@@ -10,12 +10,13 @@ _Static_assert(sizeof(unsigned int) == 4, "TOPS mailbox word");
 int mirror_net(volatile unsigned char *page, volatile unsigned int words[4])
 {
 	unsigned int i, count = words[1], ipv4 = 0, ipv6 = 0, arp = 0, vlan = 0;
+	unsigned int result, check = 2166136261u ^ words[2] ^ count;
 
 	if (words[0] != DPDK_MAGIC)
 		return 0;
 	/* Count zero with the page cookie is a read-only discovery request. */
 	if (!count && words[3] == 0x52345031u) {
-		words[3] = 0xd000;
+		words[3] = 0x0003d000; /* v3, offset 0xd000 */
 		words[0] = ~DPDK_MAGIC;
 		return 1;
 	}
@@ -23,9 +24,15 @@ int mirror_net(volatile unsigned char *page, volatile unsigned int words[4])
 	if (!page || !count || count > DPDK_HEADERS || words[3])
 		return 1;
 	for (i = 0; i < count; ++i) {
-		volatile unsigned char *h = page + i * DPDK_STRIDE;
-		unsigned int len = h[0], at = 13, type;
+		unsigned char h[DPDK_STRIDE];
+		unsigned int j, len, at = 13, type;
 
+		/* Classify the same bytes we acknowledge, never a second SRAM read. */
+		for (j = 0; j < DPDK_STRIDE; ++j) {
+			h[j] = *page++;
+			check = (check ^ h[j]) * 16777619u;
+		}
+		len = h[0];
 		if (len > 22 || h[23])
 			return 1;
 		if (len < 14)
@@ -40,7 +47,10 @@ int mirror_net(volatile unsigned char *page, volatile unsigned int words[4])
 		ipv6 += type == 0x86dd;
 		arp += type == 0x0806;
 	}
-	words[3] = ipv4 | (ipv6 << 8) | (arp << 16) | (vlan << 24);
+	result = ipv4 | (ipv6 << 8) | (arp << 16) | (vlan << 24);
+	/* Echo the sequence separately and bind the result to the input. */
+	words[1] = check ^ result;
+	words[3] = result;
 	words[0] = ~DPDK_MAGIC;
 	return 1;
 }

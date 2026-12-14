@@ -737,7 +737,7 @@ static bool select_mirror(const char *path, const struct firmware **fw)
 	    !image_matches(*fw, "029354b8e39d655e4d272efc965d423912d6e5f8c6a4dce13b6eaba6cd60f955") ||
 	    request_firmware_direct(&alt, NPU_MIRROR_IMG, npu.dev))
 		return false;
-	if (!image_matches(alt, "c91eaa238e0ce3f18ad2b4c3fe3057ab5d3c8d925a4de8a39286b4938822e4d2")) {
+	if (!image_matches(alt, "8f2f9cd23d9ef2703c140afecd4bd74658cd41a942e30f51729af965d0ae5e21")) {
 		release_firmware(alt);
 		return false;
 	}
@@ -836,7 +836,7 @@ static bool has_mirror_contract(void)
 		const struct npu_fw_attr *a = &fw->attrs[i];
 
 		if (a->property && a->value && !strcmp(a->property, "r4-mirror") &&
-		    !strcmp(a->value, "cx0-net-v2-clust-com-d000"))
+		    !strcmp(a->value, "cx0-net-v3-clust-com-d000"))
 			return true;
 	}
 	return false;

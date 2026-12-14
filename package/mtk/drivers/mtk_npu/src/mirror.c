@@ -85,7 +85,7 @@ static int negotiate(void)
 	if (ret)
 		return ret;
 	if (ack.msg1 != ~MIRROR_MAGIC || ack.msg2 || ack.msg3 != sequence ||
-	    ack.msg4 != MIRROR_PAGE)
+	    ack.msg4 != (0x00030000U | MIRROR_PAGE))
 		return -EPROTO;
 	negotiated = true;
 	return 0;
@@ -95,6 +95,8 @@ static int exchange(const struct dpdk_header *frames, u32 count, u32 *result)
 {
 	struct mailbox_msg ack = {};
 	struct mailbox_msg req = { .msg1 = MIRROR_MAGIC, .msg2 = count };
+	const u8 *bytes = (const u8 *)frames;
+	u32 check;
 	unsigned int i;
 	int ret;
 
@@ -109,19 +111,27 @@ static int exchange(const struct dpdk_header *frames, u32 count, u32 *result)
 			return -EPROTO;
 	}
 	req.msg3 = ++sequence;
+	/* v3: the mailbox sequence alone cannot detect cached SRAM data.
+	 * Match CX0's FNV-1a over the exact slots, including unused bytes.
+	 * Compute outside the IRQ-disabled mailbox transaction.
+	 */
+	check = 2166136261U ^ sequence ^ count;
+	for (i = 0; i < count * sizeof(*frames); i++)
+		check = (check ^ bytes[i]) * 16777619U;
+
 	/* Use the same 32-bit SRAM accesses as the TOPS image loader. */
 	for (i = 0; i < count * sizeof(*frames); i += sizeof(u32)) {
 		u32 word;
 
-		memcpy(&word, (const u8 *)frames + i, sizeof(word));
+		memcpy(&word, bytes + i, sizeof(word));
 		writel(word, npu.base + MIRROR_OFFSET + i);
 	}
 	wmb();
 	ret = mbox_send_msg(&mirror_core, &req, &ack, reply);
 	if (ret)
 		return ret;
-	if (ack.msg1 != ~MIRROR_MAGIC || ack.msg2 != count ||
-	    ack.msg3 != sequence ||
+	if (ack.msg1 != ~MIRROR_MAGIC || ack.msg3 != sequence ||
+	    ack.msg2 != (check ^ ack.msg4) ||
 	    readl(npu.base + MIRROR_OFFSET + 4092) != MIRROR_COOKIE)
 		return -EPROTO;
 	*result = ack.msg4;
@@ -216,7 +226,7 @@ static long mirror_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
 	unsigned int i;
 	int ret = -EINVAL;
 
-	if (cmd != DPDK_CLASSIFY)
+	if (cmd != DPDK_CLASSIFY && cmd != DPDK_CLASSIFY_VERIFIED)
 		return -ENOTTY;
 	if (!capable(CAP_NET_ADMIN))
 		return -EPERM;
@@ -247,6 +257,8 @@ static const struct proc_ops mirror_ops = {
 void mtk_npu_mirror_init(void)
 {
 	BUILD_BUG_ON(MIRROR_PAGE + 4096 > L2SRAM_COM_LEN);
+	BUILD_BUG_ON(sizeof(struct dpdk_header) != 24);
+	BUILD_BUG_ON(DPDK_BATCH != 128);
 	BUILD_BUG_ON(sizeof(struct dpdk_batch) != 3080);
 	endpoint = proc_create("mirror", 0600, npu_proc_root, &mirror_ops);
 }
