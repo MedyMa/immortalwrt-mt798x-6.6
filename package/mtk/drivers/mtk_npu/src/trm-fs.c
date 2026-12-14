@@ -41,8 +41,13 @@ static int cpu_utilization_report(struct seq_file *s, bool precise)
 		 * Use the measured floor instead of adding overlapping loads.
 		 * Keep the old integer report as raw TRM diagnostics.
 		 */
-		if (precise && core == CORE_OFFLOAD_0)
-			cpu_utilization = max(cpu_utilization, mtk_npu_mirror_milli());
+		if (precise && core == CORE_OFFLOAD_0) {
+			int mirror = mtk_npu_mirror_milli();
+
+			if (mirror < 0)
+				return mirror;
+			cpu_utilization = max(cpu_utilization, (u32)mirror);
+		}
 
 		if (core <= CORE_OFFLOAD_3)
 			seq_printf(s, "Core%d\t\t", core);

@@ -72,14 +72,14 @@ static struct mirror_load recent_load(void)
 	unsigned int i;
 
 	lockdep_assert_held(&mirror_lock);
-	if (!running || fault || !clock_hz || now <= start)
+	if (!running || fault || now <= start)
 		return load;
 	load.window_ns = now - start;
 	for (i = 0; i < LOAD_SLOTS; i++)
 		if (slots[i].slot >= first && slots[i].slot <= slot)
 			load.cycles += slots[i].cycles;
 
-	if (load.cycles) {
+	if (load.cycles && clock_hz) {
 		load.busy_ns = mul_u64_u32_div(load.cycles, NSEC_PER_SEC, clock_hz);
 		load.milli = clamp_t(u64, div64_u64(load.busy_ns * 100000,
 						    load.window_ns), 1, 100000);
@@ -87,14 +87,19 @@ static struct mirror_load recent_load(void)
 	return load;
 }
 
-u32 mtk_npu_mirror_milli(void)
+int mtk_npu_mirror_milli(void)
 {
 	struct mirror_load load;
+	int milli;
 
 	mutex_lock(&mirror_lock);
 	load = recent_load();
+	/* An unclocked batch is missing data until it ages out. Stock
+	 * firmware has no batches and continues to use raw TRM alone.
+	 */
+	milli = load.cycles && !clock_hz ? -ENODATA : (int)load.milli;
 	mutex_unlock(&mirror_lock);
-	return load.milli;
+	return milli;
 }
 
 static int load_show(struct seq_file *s, void *unused)
@@ -106,7 +111,7 @@ static int load_show(struct seq_file *s, void *unused)
 	load = recent_load();
 	hz = clock_hz;
 	mutex_unlock(&mirror_lock);
-	if (!load.window_ns)
+	if (!hz || !load.window_ns)
 		return -ENODATA;
 	seq_printf(s, "clock_hz=%u cycles=%llu busy_ns=%llu window_ns=%llu core0_milli=%u\n",
 		   hz, load.cycles, load.busy_ns, load.window_ns, load.milli);
@@ -230,7 +235,7 @@ static int exchange(const struct dpdk_header *frames, u32 count, u32 *result)
 	    ack.msg2 != (((check ^ elapsed) * 16777619U) ^ ack.msg4) ||
 	    readl(npu.base + MIRROR_OFFSET + 4092) != MIRROR_COOKIE)
 		return -EPROTO;
-	if (running && clock_hz)
+	if (running)
 		record_cycles(elapsed);
 	*result = ack.msg4;
 	return 0;
