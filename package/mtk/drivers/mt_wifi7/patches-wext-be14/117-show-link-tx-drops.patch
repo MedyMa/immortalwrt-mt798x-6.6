@@ -1,0 +1,78 @@
+Subject: [PATCH] wifi7: expose per-BSS TX diagnostics without querying firmware
+
+--- a/mt_wifi/ap/ap_cfg.c
++++ b/mt_wifi/ap/ap_cfg.c
+@@ -377,6 +377,7 @@
+-
+-INT Show_StaCount_Proc(RTMP_ADAPTER *pAd, RTMP_STRING *arg);
+-static INT show_rx_drop_info(RTMP_ADAPTER *pAd, RTMP_STRING *arg);
+-INT Show_Sat_Proc(RTMP_ADAPTER *pAd, RTMP_STRING *arg);
+-static INT show_apcfg_info(RTMP_ADAPTER *pAd, RTMP_STRING *arg);
+-
++
++INT Show_StaCount_Proc(RTMP_ADAPTER *pAd, RTMP_STRING *arg);
++static INT show_rx_drop_info(RTMP_ADAPTER *pAd, RTMP_STRING *arg);
++static INT show_tx_drop_info(RTMP_ADAPTER *pAd, RTMP_STRING *arg);
++INT Show_Sat_Proc(RTMP_ADAPTER *pAd, RTMP_STRING *arg);
++static INT show_apcfg_info(RTMP_ADAPTER *pAd, RTMP_STRING *arg);
++
+@@ -2710,6 +2711,7 @@
+-	{"channelset",				Show_ChannelSet_Proc},
+-#endif /* DOT11_N_SUPPORT */
+-	{"rx_drop_info",			show_rx_drop_info},
+-	{"stat",				Show_Sat_Proc},
+-#ifdef RTMP_MAC_PCI
+-#ifdef DBG_DIAGNOSE
++	{"channelset",				Show_ChannelSet_Proc},
++#endif /* DOT11_N_SUPPORT */
++	{"rx_drop_info",			show_rx_drop_info},
++	{"tx_drop_info",			show_tx_drop_info},
++	{"stat",				Show_Sat_Proc},
++#ifdef RTMP_MAC_PCI
++#ifdef DBG_DIAGNOSE
+@@ -16732,6 +16734,39 @@
+-}
+-#endif/*ANDLINK_FEATURE_SUPPORT*/
+-
+-static INT show_rx_drop_info(RTMP_ADAPTER *pAd, RTMP_STRING *arg)
+-{
+-	POS_COOKIE obj = (POS_COOKIE)pAd->OS_Cookie;
++}
++#endif/*ANDLINK_FEATURE_SUPPORT*/
++
++/* Read cached counters only. stacountinfo issues a separate per-STA
++ * firmware query which can consume the MSDU retry/drop interval. */
++static INT show_tx_drop_info(RTMP_ADAPTER *pAd, RTMP_STRING *arg)
++{
++	POS_COOKIE obj = (POS_COOKIE)pAd->OS_Cookie;
++	struct wifi_dev *wdev = get_wdev_by_ioctl_idx_and_iftype(pAd, obj->ioctl_if,
++								 obj->ioctl_if_type);
++	BSS_STRUCT *mbss;
++	UINT16 i, limit;
++
++	if (!wdev || wdev->wdev_type != WDEV_TYPE_AP || !wdev->if_dev)
++		return FALSE;
++	mbss = READ_ONCE(wdev->func_dev);
++	if (!mbss)
++		return FALSE;
++	MTWF_PRINT("%s: fw_tx_fail=%lu driver_tx_drop=%lu\n",
++		   RtmpOsGetNetDevName(wdev->if_dev),
++		   READ_ONCE(mbss->TxErrorCount), READ_ONCE(mbss->TxDropCount));
++	limit = GET_MAX_UCAST_NUM(pAd);
++	for (i = 0; i < limit && i < WTBL_MAX_NUM(pAd); ++i) {
++		PMAC_TABLE_ENTRY e = entry_get(pAd, i);
++
++		if (!e || READ_ONCE(e->wdev) != wdev || !IS_ENTRY_CLIENT(e) ||
++		    READ_ONCE(e->Sst) != SST_ASSOC)
++			continue;
++		MTWF_PRINT("%s: wcid=%u aid=%u ps=%u mpdu=%llu fw_tx_fail=%llu mpdu_retry=%lu\n",
++			   RtmpOsGetNetDevName(wdev->if_dev), i, READ_ONCE(e->Aid),
++			   READ_ONCE(e->PsMode), (unsigned long long)READ_ONCE(e->mpdu_attempts.QuadPart),
++			   (unsigned long long)READ_ONCE(e->TxFailCount), READ_ONCE(e->TxRetriedPktCount));
++	}
++	return TRUE;
++}
++
++static INT show_rx_drop_info(RTMP_ADAPTER *pAd, RTMP_STRING *arg)
++{
++	POS_COOKIE obj = (POS_COOKIE)pAd->OS_Cookie;
