@@ -95,7 +95,7 @@ Global_StatusReport(void)
 {
     GlobalControl97_Error_t rc;
     unsigned int i;
-    unsigned int NofPE;
+    unsigned int NofPE = 0;
 
     LOG_INFO("\n\t\t Global_StatusReport \n");
 
@@ -300,7 +300,7 @@ Global_Init(void)
 {
     GlobalControl97_Error_t rc = GLOBAL_CONTROL_NO_ERROR;
     unsigned int i;
-    unsigned int NofPE;
+    unsigned int NofPE = 0;
 
     LOG_INFO("DA_GC: Global_Init \n");
 
@@ -316,7 +316,7 @@ Global_Init(void)
     // This version enables all configured rings on Packet Engine #0 only.
     {
         GlobalControl97_Ring_PE_Map_t RingPEMap;
-        unsigned int NofRings, NofLAInterfaces, NofInlineInterfaces;
+        unsigned int NofRings = 0, NofLAInterfaces = 0, NofInlineInterfaces = 0;
 
         ZEROINIT(RingPEMap);
 
@@ -325,7 +325,13 @@ Global_Init(void)
                                        &NofLAInterfaces,
                                        &NofInlineInterfaces);
 
-        RingPEMap.RingPE_Mask = (1<< (NofRings + NofLAInterfaces + NofInlineInterfaces))-1;
+        if (!NofPE || NofRings > 32 || NofLAInterfaces > 32 - NofRings ||
+            NofInlineInterfaces > 32 - NofRings - NofLAInterfaces)
+        {
+            GlobalControl97_UnInit();
+            return false;
+        }
+        RingPEMap.RingPE_Mask = (1ULL << (NofRings + NofLAInterfaces + NofInlineInterfaces)) - 1;
         /* Enable the number of configured rings */
         RingPEMap.RingPrio_Mask = 0x00; /* All rings at standard priority */
 
@@ -336,7 +342,7 @@ Global_Init(void)
             {
                 LOG_CRIT("DA_GC: Ring configuration failed for PE %d\n", i);
                 GlobalControl97_UnInit();
-                return rc;
+                return false;
             }
         }
     }
@@ -348,7 +354,8 @@ Global_Init(void)
 
         if (rc != GLOBAL_CONTROL_NO_ERROR && rc != GLOBAL_CONTROL_ERROR_NOT_IMPLEMENTED)
         {
-                return false;
+            GlobalControl97_UnInit();
+            return false;
         }
 
         if (rc != GLOBAL_CONTROL_ERROR_NOT_IMPLEMENTED)
@@ -372,7 +379,7 @@ Global_Init(void)
                 {
                     LOG_CRIT("Could not ressed PRNG of PE#%d\n",i);
                     GlobalControl97_UnInit();
-                    return rc;
+                    return false;
                 }
             }
         }

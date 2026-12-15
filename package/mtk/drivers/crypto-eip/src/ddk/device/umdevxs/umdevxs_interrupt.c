@@ -322,12 +322,12 @@ UMDevXS_Interrupt_TopHalfHandler(
 /*----------------------------------------------------------------------------
  * UMDevXS_Interrupt_Init
  */
-void
+int
 UMDevXS_Interrupt_Init(
         const int nIRQ)
 {
     if (nIRQ < 0)
-        return; // Invalid IRQ
+        return -EINVAL; // Invalid IRQ
 
 #ifndef UMDEVXS_REMOVE_INTERRUPT
     {
@@ -345,7 +345,7 @@ UMDevXS_Interrupt_Init(
         else
         {
             if (nIRQ >= UMDEVXS_INTERRUPT_IC_DEVICE_COUNT)
-                return; // Invalid IRQ
+                return -EINVAL; // Invalid IRQ
 
             VirtualIrq = UMDevXS_Interrupt_VirtualIrq_Get(nIRQ);
             ICDeviceId = nIRQ;
@@ -358,6 +358,9 @@ UMDevXS_Interrupt_Init(
         dev = (void *)&UMDevXS_Interrupt_InstalledIRQ[0];
         flags = IRQF_SHARED;
 #endif
+
+        if (VirtualIrq <= 0 || !dev)
+            return -EINVAL;
 
         // semaphore is used in top-half, so make it ready
         sema_init(&UMDevXS_Interrupt_sem[ICDeviceId], /*initial value:*/0);
@@ -386,6 +389,7 @@ UMDevXS_Interrupt_Init(
                      res,
                      VirtualIrq,
                      ICDeviceId);
+            return res;
         }
         else
         {
@@ -399,6 +403,7 @@ UMDevXS_Interrupt_Init(
         }
     }
 #endif /* UMDEVXS_REMOVE_INTERRUPT */
+    return 0;
 }
 
 
@@ -439,6 +444,7 @@ UMDevXS_Interrupt_UnInit(
 
         // Unhook the interrupt
         free_irq(UMDevXS_Interrupt_InstalledIRQ[ICDeviceId], dev);
+        UMDevXS_Interrupt_fInstalled[ICDeviceId] = false;
 
         UMDevXS_Interrupt_InstalledIRQ[ICDeviceId] = -1;
     }
@@ -462,7 +468,8 @@ UMDevXS_Interrupt_Request(
     void * dev;
     unsigned long flags;
 
-    if (!UMDevXS_Interrupt_fInstalled[ICDeviceId])
+    if (ICDeviceId < 0 || ICDeviceId >= UMDEVXS_INTERRUPT_IC_DEVICE_COUNT ||
+        !UMDevXS_Interrupt_fInstalled[ICDeviceId])
     {
         LOG_CRIT(UMDEVXS_LOG_PREFIX
                  "%s: failed, IC device %d not initialized\n",
@@ -486,15 +493,12 @@ UMDevXS_Interrupt_Request(
              __func__,
              UMDevXS_Interrupt_InstalledIRQ[ICDeviceId]);
 
-    if (nIRQ == UMDevXS_Interrupt_InstalledIRQ[ICDeviceId] ||
-                Handler_p == NULL)
-    {
-        // unhook original interrupt
-        free_irq(nIRQ, dev);
-    }
+    if (nIRQ <= 0 || nIRQ != UMDevXS_Interrupt_InstalledIRQ[ICDeviceId])
+        return -EINVAL;
+    free_irq(nIRQ, dev);
+    UMDevXS_Interrupt_fInstalled[ICDeviceId] = false;
 
-    if (Handler_p == NULL && nIRQ ==
-                        UMDevXS_Interrupt_InstalledIRQ[ICDeviceId])
+    if (Handler_p == NULL)
         Handler_p = UMDevXS_Interrupt_TopHalfHandler;
 
     if (Handler_p != NULL)
@@ -516,6 +520,7 @@ UMDevXS_Interrupt_Request(
             return -1;
         }
 
+        UMDevXS_Interrupt_fInstalled[ICDeviceId] = true;
         LOG_INFO(UMDEVXS_LOG_PREFIX
                  "%s: successfully hooked new handler "
                  "for IRQ %d, IC device %d\n",

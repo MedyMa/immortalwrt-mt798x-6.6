@@ -243,6 +243,7 @@ Global_DRBG_Init(void)
     else
     {
         LOG_CRIT("EIP74 initialization error\n");
+        return false;
     }
 
     Capabilities.szTextDescription[0] = 0;

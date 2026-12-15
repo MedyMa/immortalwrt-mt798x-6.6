@@ -78,17 +78,19 @@ EXPORT_SYMBOL(app_dep);
 static int
 da_gc_module_init(void)
 {
-    LOG_INFO("DA_GC: da_gc_module_init, %s module exit\n",
-             DEMOAPP_GLOBAL_NAME);
-
-    // Initialize Packet I/O Global Control
-    Global_Init();
-
-    // Initialize Packet Classification Global Control
-    Global_Cs_Init();
-
-    // Initialize DRBG Global Control
-    Global_DRBG_Init();
+    if (!Global_Init())
+        return -1;
+    if (!Global_Cs_Init())
+    {
+        Global_UnInit();
+        return -1;
+    }
+    if (!Global_DRBG_Init())
+    {
+        Global_Cs_UnInit();
+        Global_UnInit();
+        return -1;
+    }
 
     LOG_INFO("DA_GC: da_gc_kmodule_init done \n");
 
@@ -182,7 +184,11 @@ main()
         return -1;
     }
 
-    da_gc_module_init();
+    if (da_gc_module_init())
+    {
+        Driver197_Global_Exit();
+        return -1;
+    }
 
     // Start the global status monitor
     da_gc_monitor();

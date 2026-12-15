@@ -67,8 +67,6 @@
  * Definitions and macros
  */
 
-#define MAX_OS_IRQS                     256
-
 #define ARRAY_ELEMCOUNT(_a)             (sizeof(_a) / sizeof(_a[0]))
 
 #define ADAPTERINT_REQUEST_IRQ_FLAGS    (IRQF_SHARED)
@@ -114,7 +112,7 @@ static bool Adapter_IRQ_Initialized = false;
 static Adapter_AIC_t Adapter_AICTable[] = { ADAPTER_EIP202_AICS };
 
 #define ADAPTER_EIP202_ADD_IRQ(_name,_phy,_aicname,_tasklet,_pol)    \
-    {(1<<(_phy)),#_name,NULL,_aicname,{},NULL,0,NULL,_tasklet, \
+    {(1U<<(_phy)),#_name,NULL,_aicname,{},NULL,0,NULL,_tasklet, \
                                               EIP201_CONFIG_##_pol}
 
 static Adapter_Interrupt_t Adapter_IRQTable[] = { ADAPTER_EIP202_IRQS };
@@ -122,7 +120,6 @@ static Adapter_Interrupt_t Adapter_IRQTable[] = { ADAPTER_EIP202_IRQS };
 // Define maximum number of supported interrupts
 #define ADAPTER_MAX_INTERRUPTS  ARRAY_ELEMCOUNT(Adapter_IRQTable)
 
-static Adapter_AIC_t * IRQ_AIC_Mapping[MAX_OS_IRQS];
 
 
 /*----------------------------------------------------------------------------
@@ -193,7 +190,7 @@ AdapterINT_Report_InterruptCounters(void)
     int i;
     for (i=0; i<ARRAY_ELEMCOUNT(Adapter_IRQTable); i++)
     {
-        if ( (1<<i) & ADAPTER_EIP202_INTERRUPTS_TRACEFILTER)
+        if (i < 32 && ((1U << i) & ADAPTER_EIP202_INTERRUPTS_TRACEFILTER))
         {
             LOG_CRIT("AIC %s interrupt source %s mask %08x counter %d\n",
                      Adapter_IRQTable[i].AICName,
@@ -395,7 +392,7 @@ AdapterINT_AICHandler(Adapter_AIC_t *AIC)
         IntNr = AdapterINT_GetActiveIntNr(Sources);
 
         /* Get number of first bit set */
-        Sources &= ~(1<<IntNr);
+        Sources &= ~(1U << IntNr);
 
         /* Clear this in sources */
         irq = AIC->BitIRQs[IntNr];
@@ -408,12 +405,13 @@ AdapterINT_AICHandler(Adapter_AIC_t *AIC)
                      __func__,
                      AIC->name,
                      IntNr);
-            EIP201_SourceMask_DisableSource(AIC->Device, (1<<IntNr));
+            EIP201_SourceMask_DisableSource(AIC->Device, (1U << IntNr));
+            continue;
         }
 
         Adapter_IRQTable[irq].Counter++;
 
-        if ( (1<<irq) & ADAPTER_EIP202_INTERRUPTS_TRACEFILTER)
+        if (irq < 32 && ((1U << irq) & ADAPTER_EIP202_INTERRUPTS_TRACEFILTER))
             LOG_CRIT("%s: encountered interrupt %d, bit %d for AIC %s\n",
                      __func__,
                      irq,
@@ -467,27 +465,19 @@ AdapterINT_TopHalfHandler(
         int irq,
         void * dev_id)
 {
-    irqreturn_t Int_Rc = IRQ_NONE;
-    LOG_INFO("\n\t\t%s \n", __func__);
-
-    if (irq < 0 || irq >= MAX_OS_IRQS || IRQ_AIC_Mapping[irq]==NULL)
-    {
-        LOG_CRIT("%s: No AIC defined for IRQ %d\n",__func__,irq);
-        goto error;
-    }
-
-    if ( AdapterINT_AICHandler(IRQ_AIC_Mapping[irq]) < 0)
-    {
-        goto error;
-    }
-
-    Int_Rc = IRQ_HANDLED;
-
-error:
-    LOG_INFO("\n\t\t%s done\n", __func__);
+    unsigned int i;
 
     IDENTIFIER_NOT_USED(dev_id);
-    return Int_Rc;
+    /* Linux virtual IRQs are sparse and can exceed 255. Only the small
+     * controller table is bounded, never index an array by the Linux IRQ. */
+    for (i = 0; i < ARRAY_ELEMCOUNT(Adapter_AICTable); i++)
+    {
+        Adapter_AIC_t *aic = &Adapter_AICTable[i];
+
+        if (irq > 0 && READ_ONCE(aic->irq) == irq)
+            return AdapterINT_AICHandler(aic) < 0 ? IRQ_NONE : IRQ_HANDLED;
+    }
+    return IRQ_NONE;
 }
 
 
@@ -670,6 +660,8 @@ Adapter_Interrupts_Init(
                            Adapter_IRQTable[i].SourceBitMask);
     }
 
+    // All tasklets are ready. Unwind partial IRQ registration on failure.
+    Adapter_IRQ_Initialized = true;
     // Request the IRQs for each AIC or register to IRQ of other AIC.
     for (i=0; i<ARRAY_ELEMCOUNT(Adapter_AICTable); i++)
     {
@@ -699,12 +691,12 @@ Adapter_Interrupts_Init(
             if (res < 0)
             {
                 LOG_CRIT("%s: Request IRQ error %d\n", __func__, res);
+                Adapter_Interrupts_UnInit(nIRQ);
                 return res;
             }
             else
             {
-                Adapter_AICTable[i].irq = IntNr;
-                IRQ_AIC_Mapping[IntNr] = Adapter_AICTable + i;
+                WRITE_ONCE(Adapter_AICTable[i].irq, IntNr);
                 LOG_INFO("%s: Successfully hooked IRQ %d\n", __func__, IntNr);
             }
         }
@@ -718,6 +710,8 @@ Adapter_Interrupts_Init(
             if (IntNr < 0 || IntNr >= ADAPTER_MAX_INTERRUPTS)
             {
                 LOG_CRIT("%s: IRQ %d out of range\n", __func__,IntNr);
+                Adapter_Interrupts_UnInit(nIRQ);
+                return -EINVAL;
             }
             Adapter_IRQTable[IntNr].extra =  Adapter_AICTable + i;
             Adapter_Interrupt_SetHandler(IntNr, AdapterINT_ChainedAIC);
@@ -728,8 +722,6 @@ Adapter_Interrupts_Init(
     AdapterINT_AIC_Enable();
 
     LOG_INFO("\n\t\t %s done\n", __func__);
-    Adapter_IRQ_Initialized = true;
-
     return 0;
 }
 
@@ -754,9 +746,12 @@ Adapter_Interrupts_UnInit(const int nIRQ)
         {
             EIP201_SourceMask_DisableSource(Adapter_AICTable[i].Device,
                                             EIP201_SOURCE_ALL);
-            Adapter_AICTable[i].Device = NULL;
         }
+    }
 
+    // Drain handlers before invalidating devices used by IRQs or tasklets.
+    for (i = 0; i < ARRAY_ELEMCOUNT(Adapter_AICTable); i++)
+    {
         if(Adapter_AICTable[i].isIRQ && Adapter_AICTable[i].irq > 0)
         {
 #ifdef ADAPTER_EIP202_USE_UMDEVXS_IRQ
@@ -778,6 +773,7 @@ Adapter_Interrupts_UnInit(const int nIRQ)
                      Adapter_AICTable[i].irq,
                      Adapter_AICTable[i].name);
 #endif
+            WRITE_ONCE(Adapter_AICTable[i].irq, -1);
         }
     }
 
@@ -788,7 +784,8 @@ Adapter_Interrupts_UnInit(const int nIRQ)
 
     AdapterINT_Report_InterruptCounters();
 
-    ZEROINIT(IRQ_AIC_Mapping);
+    for (i = 0; i < ARRAY_ELEMCOUNT(Adapter_AICTable); i++)
+        Adapter_AICTable[i].Device = NULL;
 
     Adapter_IRQ_Initialized = false;
 

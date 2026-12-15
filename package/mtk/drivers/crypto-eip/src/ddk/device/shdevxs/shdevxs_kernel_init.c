@@ -78,6 +78,7 @@ SHDevXS_Init(void)
     if (SHDevXS_Device == NULL)
     {
         LOG_CRIT("SHDevXS_Init: Failed to locate %s\n", SHDEVXS_DEVICE_NAME);
+        Device_UnInitialize();
         return -1;
     }
 #endif // SHDEVXS_ENABLE_FUNCTIONS

@@ -307,7 +307,7 @@ UMDevXS_Device_LockRangeIndex(
 
 
 // Interrupts
-void
+int
 UMDevXS_Interrupt_Init(
         const int nIRQ);
 
