@@ -10,7 +10,9 @@ esac
 [ -d /sys/class/net/eth2 ] || exit 0
 
 backlog=/proc/sys/net/core/netdev_max_backlog
-[ -w "$backlog" ] && read -r current < "$backlog" || exit 0
+# ash reads a byte at a time. This sysctl returns EOF at any nonzero offset.
+[ -w "$backlog" ] || exit 0
+current="$(cat "$backlog")" || exit 0
 case "$current" in
     1000|2000) ;;
     *) exit 0 ;;
