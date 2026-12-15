@@ -179,11 +179,13 @@
 +	const u8 *owner, u8 *out);
 --- a/mt_wifi/ap/ap_cfg.c
 +++ b/mt_wifi/ap/ap_cfg.c
-@@ -24824,0 +24825,4 @@
+@@ -24832,2 +24832,6 @@
+ #define BE14_UPLINK_SIZE 13
 +/* BML7 extends BML4 with IPv6, age and LE32 ingress/bridge indices.
 + * 12 + 544 * 116 fits within the 16-bit WEXT response length. */
 +#define BE14_DUAL_FLAG 0x4d39
 +#define BE14_V6_SIZE 25
+ /* BML5 = BML3 + LE16 secured MLO AID + primary channel, or three
 @@ -24885 +24889 @@
 -	bool stats, uplink, air, mpdu;
 +	bool stats, uplink, air, mpdu, dual;

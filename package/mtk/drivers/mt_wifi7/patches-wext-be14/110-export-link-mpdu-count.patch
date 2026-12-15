@@ -27,8 +27,10 @@ No new firmware requests or changes to older snapshots.
 +MODULE_PARM_DESC(be14_mpdu_abi, "Read-only per-peer TX MPDU totals");
 --- a/mt_wifi/ap/ap_cfg.c
 +++ b/mt_wifi/ap/ap_cfg.c
-@@ -24819,0 +24820 @@
+@@ -24827,2 +24827,3 @@
+ #define BE14_ASSOC_FLAG 0x4d32
 +#define BE14_MPDU_FLAG 0x4d38
+ #define BE14_ASSOC_ROW (3 * MAC_ADDR_LEN + 1 + 8 + 8)
 @@ -24877 +24878 @@
 -	bool stats, uplink, air;
 +	bool stats, uplink, air, mpdu;

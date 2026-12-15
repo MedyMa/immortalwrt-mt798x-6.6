@@ -1,0 +1,24 @@
+#!/bin/sh
+# RPS backlog is per CPU, with one system-wide limit. Modem hotplug
+# writes 2000 even for inactive WWAN interfaces. Run after those hooks.
+[ "$ACTION" = add ] || exit 0
+case "$INTERFACE" in
+    eth2|wwan*|rmnet_mhi*) ;;
+    *) exit 0 ;;
+esac
+[ "$(board_name)" = bananapi,bpi-r4 ] || exit 0
+[ -d /sys/class/net/eth2 ] || exit 0
+
+backlog=/proc/sys/net/core/netdev_max_backlog
+[ -w "$backlog" ] && read -r current < "$backlog" || exit 0
+case "$current" in
+    1000|2000) ;;
+    *) exit 0 ;;
+esac
+
+# Respect sysctl policy even when it deliberately selects a default.
+for conf in /etc/sysctl.d/*.conf /etc/sysctl.conf; do
+    [ -f "$conf" ] || continue
+    grep -Eq '^[[:space:]]*-?/?(proc/sys/)?net[./]core[./]netdev_max_backlog[[:space:]]*=' "$conf" && exit 0
+done
+echo 4096 > "$backlog"
