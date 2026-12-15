@@ -131,7 +131,7 @@ static bool available(void);
 #define RX_CONTROL (CLUST_L2SRAM_COM + 0xf000)
 #define RX_LINE 128
 #define RX_LIMIT 512
-static struct proc_dir_entry *rx_endpoint;
+static struct proc_dir_entry *rx_endpoint, *rx_progress_endpoint;
 static struct file *rx_owner;
 static u32 rx_generation;
 static u64 rx_start;
@@ -144,6 +144,38 @@ struct rx_sample {
 	u32 from_wdma, to_wdma, both, wifi_bytes, wifi_ipv4, wifi_ipv6, wifi_arp, wifi_vlan;
 	u32 peak_pending, partial;
 };
+
+/* Reuse the two mandatory layout checks. Index movement is evidence of
+ * queue activity, never a packet count (wraps and non-Wi-Fi are possible).
+ * Publish only the latest successfully sealed window. No MMIO on reads. */
+static struct mtk_tdma_rx_cursor rx_begin, rx_finish;
+static struct rx_sample rx_sealed[TDMA_RING_NUM];
+static u64 rx_end_ns;
+
+static int rx_progress_show(struct seq_file *s, void *unused)
+{
+	unsigned int i;
+	u64 age;
+	int ret = -ENODATA;
+
+	if (!capable(CAP_NET_ADMIN))
+		return -EPERM;
+	mutex_lock(&mirror_lock);
+	age = ktime_get_ns() - rx_end_ns;
+	if (!rx_end_ns || !running || fault || age > 5 * NSEC_PER_SEC)
+		goto out;
+	seq_puts(s, "# tdma-progress-v1 generation age_ms ring crx_start crx_end drx_start drx_end attempts frames wdma\n");
+	for (i = 0; i < TDMA_RING_NUM; i++)
+		seq_printf(s, "%u %u %u %u %u %u %u %u %u %u\n",
+			   rx_generation, (u32)div_u64(age, NSEC_PER_MSEC), i,
+			   rx_begin.crx[i], rx_finish.crx[i],
+			   rx_begin.drx[i], rx_finish.drx[i],
+			   rx_sealed[i].attempts, rx_sealed[i].frames, rx_sealed[i].wdma);
+	ret = 0;
+out:
+	mutex_unlock(&mirror_lock);
+	return ret;
+}
 
 static void rx_stop(void)
 {
@@ -184,7 +216,7 @@ static int rx_release(struct inode *inode, struct file *file)
 
 static int rx_show(struct seq_file *s, void *unused)
 {
-	struct rx_sample row[4] = {};
+	struct rx_sample row[TDMA_RING_NUM] = {};
 	unsigned int i;
 	int ret = -ENODATA;
 
@@ -192,7 +224,7 @@ static int rx_show(struct seq_file *s, void *unused)
 	if (!rx_owner || s->file != rx_owner)
 		goto out;
 	rx_stop();
-	if (!available() || !mtk_npu_fw_rx_capable() || !mtk_npu_tdma_rx_layout() ||
+	if (!available() || !mtk_npu_fw_rx_capable() || !mtk_npu_tdma_rx_layout(&rx_finish) ||
 	    ktime_get_ns() - rx_start > 5 * NSEC_PER_SEC)
 		goto out;
 	/* A writer can still be finishing the last cache line. Fail closed
@@ -230,6 +262,8 @@ static int rx_show(struct seq_file *s, void *unused)
 		    r->wifi_arp > r->frames - r->wdma)
 			goto out;
 	}
+	memcpy(rx_sealed, row, sizeof(row));
+	rx_end_ns = ktime_get_ns();
 	seq_puts(s, "# tdma-rx-v3 ring attempts frames bytes qdma wdma ipv4 ipv6 arp vlan rejected cycles "
 		    "from_wdma to_wdma both wifi_bytes wifi_ipv4 wifi_ipv6 wifi_arp wifi_vlan peak_pending partial\n");
 	for (i = 0; i < ARRAY_SIZE(row); ++i) {
@@ -250,6 +284,7 @@ out:
 
 static int rx_open(struct inode *inode, struct file *file)
 {
+	struct mtk_tdma_rx_cursor cursor;
 	int ret;
 
 	if (!capable(CAP_NET_ADMIN))
@@ -259,13 +294,15 @@ static int rx_open(struct inode *inode, struct file *file)
 		return ret;
 	mutex_lock(&mirror_lock);
 	if (!available() || !mtk_npu_fw_rx_capable() || !clock_hz ||
-	    npu.size < RX_CONTROL + 4096 || !mtk_npu_tdma_rx_layout()) {
+	    npu.size < RX_CONTROL + 4096 || !mtk_npu_tdma_rx_layout(&cursor)) {
 		ret = -EOPNOTSUPP;
 	} else if (rx_owner || ktime_get_ns() - rx_start < NSEC_PER_SEC) {
 		ret = -EBUSY;
 	} else if (rx_generation >= U32_MAX - 1) {
 		ret = -EOVERFLOW;
 	} else {
+		rx_end_ns = 0;
+		rx_begin = cursor;
 		rx_start = ktime_get_ns();
 		rx_owner = file;
 		writel(++rx_generation, npu.base + RX_CONTROL);
@@ -307,6 +344,7 @@ void mtk_npu_mirror_offline(void)
 {
 	mutex_lock(&mirror_lock);
 	rx_stop();
+	rx_end_ns = 0;
 	running = false;
 	negotiated = false;
 	mutex_unlock(&mirror_lock);
@@ -664,12 +702,16 @@ void mtk_npu_mirror_init(void)
 	BUILD_BUG_ON(DPDK_BATCH != 128);
 	BUILD_BUG_ON(sizeof(struct dpdk_batch) != 3080);
 	rx_endpoint = proc_create("mirror-rx", 0400, npu_proc_root, &rx_ops);
+	rx_progress_endpoint = proc_create_single("mirror-rx-progress", 0400, npu_proc_root,
+						  rx_progress_show);
 	endpoint = proc_create("mirror", 0600, npu_proc_root, &mirror_ops);
 	load_endpoint = proc_create_single("mirror-load", 0444, npu_proc_root, load_show);
 }
 
 void mtk_npu_mirror_exit(void)
 {
+	proc_remove(rx_progress_endpoint);
+	rx_progress_endpoint = NULL;
 	proc_remove(rx_endpoint);
 	cancel_delayed_work_sync(&rx_watchdog);
 	rx_endpoint = NULL;

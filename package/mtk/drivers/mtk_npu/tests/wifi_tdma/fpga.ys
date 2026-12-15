@@ -1,0 +1,4 @@
+read_verilog -sv wifi_tap.sv rx_writer.sv top.sv
+synth_xilinx -family xc7 -top wifi_tdma -noiopad -noclkbuf
+check -assert
+stat

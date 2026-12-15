@@ -1,0 +1,5 @@
+read_verilog -sv wifi_tap.sv rx_writer.sv top.sv
+hierarchy -check -top wifi_tdma
+synth -top wifi_tdma -flatten -noabc -run :fine
+check -assert
+stat
