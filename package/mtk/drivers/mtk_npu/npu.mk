@@ -94,6 +94,7 @@ define KernelPackage/npu-autoload
   SUBMENU:=Drivers
   TITLE:= MediaTek Network Processor Unit Kernel Driver Auto Load
   AUTOLOAD:=$(call AutoLoad,70,npu)
+  MODPARAMS:=$(if $(and $(filter y,$(CONFIG_MTK_NPU_MIRROR_BUNDLE)),$(filter y,$(CONFIG_PACKAGE_dpdk))),mirror_fw=1)
   KCONFIG:=
   DEPENDS:= \
 	kmod-npu \

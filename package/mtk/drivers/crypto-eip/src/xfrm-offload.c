@@ -33,8 +33,10 @@
 #include "crypto-eip/crypto-eip.h"
 #include "crypto-eip/ddk-wrapper.h"
 #include "crypto-eip/internal.h"
+#include "crypto-eip/lookaside-gcm.h"
 
-static DEFINE_MUTEX(sa_setup_lock);
+/* Both rings share the transform pool and record cache. */
+DEFINE_MUTEX(mtk_eip_sa_lock);
 static LIST_HEAD(quarantined_states);
 static void mtk_xfrm_params_free(struct mtk_xfrm_params *params);
 
@@ -307,7 +309,7 @@ int mtk_xfrm_offload_state_add(struct xfrm_state *xs, struct netlink_ext_ack *ex
         params->inbound = inbound;
         params->dir = inbound ? SAB_DIRECTION_INBOUND : SAB_DIRECTION_OUTBOUND;
         INIT_LIST_HEAD(&params->node);
-        mutex_lock(&sa_setup_lock);
+        mutex_lock(&mtk_eip_sa_lock);
         /* The official PCE SPI classifier does not match an outer address.
          * Reject ambiguous inbound SPIs rather than select another peer's SA.
          */
@@ -347,11 +349,11 @@ int mtk_xfrm_offload_state_add(struct xfrm_state *xs, struct netlink_ext_ack *ex
                 memcpy(extack->cookie, &params->cdrt->idx, sizeof(params->cdrt->idx));
                 extack->cookie_len = sizeof(params->cdrt->idx);
         }
-        mutex_unlock(&sa_setup_lock);
+        mutex_unlock(&mtk_eip_sa_lock);
         return 0;
 err:
         mtk_xfrm_params_free(params);
-        mutex_unlock(&sa_setup_lock);
+        mutex_unlock(&mtk_eip_sa_lock);
         return ret;
 }
 
@@ -401,7 +403,7 @@ void mtk_xfrm_offload_state_free(struct xfrm_state *xs)
 {
         struct mtk_xfrm_params *params;
 
-        mutex_lock(&sa_setup_lock);
+        mutex_lock(&mtk_eip_sa_lock);
         spin_lock_bh(&xfrm_params_list.lock);
         params = (void *)xs->xso.offload_handle;
         if (params) {
@@ -413,7 +415,7 @@ void mtk_xfrm_offload_state_free(struct xfrm_state *xs)
         spin_unlock_bh(&xfrm_params_list.lock);
         if (params)
                 mtk_xfrm_params_free(params);
-        mutex_unlock(&sa_setup_lock);
+        mutex_unlock(&mtk_eip_sa_lock);
 }
 
 void mtk_xfrm_offload_state_tear_down(void)
@@ -421,7 +423,7 @@ void mtk_xfrm_offload_state_tear_down(void)
         struct mtk_xfrm_params *params;
         LIST_HEAD(retired);
 
-        mutex_lock(&sa_setup_lock);
+        mutex_lock(&mtk_eip_sa_lock);
         spin_lock_bh(&xfrm_params_list.lock);
         list_splice_init(&xfrm_params_list.list, &retired);
         list_for_each_entry(params, &retired, node) {
@@ -435,7 +437,7 @@ void mtk_xfrm_offload_state_tear_down(void)
                 list_del_init(&params->node);
                 mtk_xfrm_params_free(params);
         }
-        mutex_unlock(&sa_setup_lock);
+        mutex_unlock(&mtk_eip_sa_lock);
 }
 
 int mtk_xfrm_offload_policy_add(struct xfrm_policy *xp, struct netlink_ext_ack *extack)

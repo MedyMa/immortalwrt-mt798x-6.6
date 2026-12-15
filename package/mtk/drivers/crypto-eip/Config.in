@@ -5,7 +5,7 @@ choice
 	prompt "Crypto Offload Mode"
 	default CRYPTO_OFFLOAD_INLINE
 	help
-	  This port supports inline XFRM packet offload only.
+	  This port supports inline XFRM with optional AES-GCM lookaside.
 
 config CRYPTO_OFFLOAD_INLINE
 	bool "Inline Mode"
@@ -34,10 +34,13 @@ config CRYPTO_XFRM_OFFLOAD_MTK_PCE
 endchoice
 
 config CRYPTO_MTK_DDK_LOOKASIDE
-	bool
-	default n
+	bool "Build opt-in EIP-197 AES-GCM lookaside with AF_ALG"
+	depends on CRYPTO_OFFLOAD_INLINE && CRYPTO_XFRM_OFFLOAD_MTK_PCE
+	default y if TARGET_mediatek_filogic_a73
+	select PACKAGE_kmod-crypto-user
 	help
-	  select y to enable ddk look-aside mode
+	  Keep XFRM on ring 0. Enable ring 1 with lookaside=1 at module
+	  load. Only explicit crypto-eip-gcm-aes requests use it after self-test.
 
 config CRYPTO_OFFLOAD_INLINE_FLOWBLOCK
 	bool

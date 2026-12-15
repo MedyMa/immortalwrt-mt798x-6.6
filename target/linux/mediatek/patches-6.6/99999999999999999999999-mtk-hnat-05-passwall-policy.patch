@@ -1,0 +1,353 @@
+--- a/drivers/net/ethernet/mediatek/mtk_hnat/hnat.c
++++ b/drivers/net/ethernet/mediatek/mtk_hnat/hnat.c
+@@ -1401,6 +1401,7 @@
+ 	platform_set_drvdata(pdev, hnat_priv);
+ 	hnat_flow_gc_start();
+ 
++	hnat_passwall_init(hnat_priv);
+ 	return 0;
+ 
+ err_out:
+--- a/drivers/net/ethernet/mediatek/mtk_hnat/hnat.h
++++ b/drivers/net/ethernet/mediatek/mtk_hnat/hnat.h
+@@ -1006,6 +1006,7 @@
+ 	bool guest_en;
+ 	bool dscp_en;
+ 	bool macvlan_support;
++	u32 passwall_policy, passwall_retired;
+  };
+ 
+ struct extdev_entry {
+--- a/drivers/net/ethernet/mediatek/mtk_hnat/hnat_account.c
++++ b/drivers/net/ethernet/mediatek/mtk_hnat/hnat_account.c
+@@ -66,7 +66,7 @@
+ 	struct foe_entry identity;
+ 	unsigned int dir;
+ 	unsigned long seen;
+-	bool prefill;
++	bool prefill, routed;
+ };
+ struct hnat_slot {
+ 	struct hnat_owner *owner;
+@@ -602,6 +602,61 @@
+ 	return true;
+ }
+ 
++/* PassWall owns routing. This guard only vetoes hardware publication.
++ * 0 = absent, U32_MAX = policy in transition, otherwise exact TPROXY mark.
++ * Never borrow a mark bit from QoS or change conntrack state.
++ */
++static bool passwall_skip(u32 policy, const struct nf_conn *ct, u32 mark)
++{
++	const struct nf_conntrack_tuple *orig, *reply;
++	u32 cm = 0;
++
++	if (!policy)
++		return false;
++	if (policy == U32_MAX || mark == policy || (mark & 0xff) == 0xff)
++		return true;
++	if (!ct || nf_ct_is_template(ct) || nf_ct_is_dying(ct))
++		return true;
++#ifdef CONFIG_NF_CONNTRACK_MARK
++	cm = READ_ONCE(ct->mark);
++#endif
++	if (cm == policy || (cm & 0xff) == 0xff)
++		return true;
++	orig = &ct->tuplehash[IP_CT_DIR_ORIGINAL].tuple;
++	reply = &ct->tuplehash[IP_CT_DIR_REPLY].tuple;
++	if (orig->dst.protonum != IPPROTO_TCP && orig->dst.protonum != IPPROTO_UDP)
++		return false;
++	/* REDIRECT is DNAT, often without the TPROXY mark. Cover both directions. */
++	return (READ_ONCE(ct->status) & IPS_DST_NAT) ||
++	       orig->dst.u.all == htons(53) || reply->src.u.all == htons(53);
++}
++
++bool hnat_passwall_skip(struct mtk_hnat *h, struct sk_buff *skb)
++{
++	enum ip_conntrack_info info;
++	u32 policy = READ_ONCE(h->passwall_policy);
++
++	if (!policy)
++		return false;
++	return skb->sk || passwall_skip(policy, nf_ct_get(skb, &info), skb->mark);
++}
++
++/* Exclude static, bridge, multicast and dedicated TDMA/EIP descriptors. */
++static bool passwall_candidate(const struct foe_entry *e)
++{
++#if defined(CONFIG_MEDIATEK_NETSYS_V3)
++	if (e->bfib1.sta)
++		return false;
++	if (IS_IPV4_GRP(e))
++		return !e->ipv4_hnapt.iblk2.mcast && e->ipv4_hnapt.tport_id <= 1;
++	if (IS_IPV6_5T_ROUTE(e) || IS_IPV6_3T_ROUTE(e))
++		return !e->ipv6_5t_route.iblk2.mcast && e->ipv6_5t_route.tport_id <= 1;
++	if (IS_IPV6_HNAPT(e) || IS_IPV6_HNAT(e))
++		return !e->ipv6_hnapt.iblk2.mcast && e->ipv6_hnapt.tport_id <= 1;
++#endif
++	return false;
++}
++
+ /* Own the accounting epoch. A WHNAT prefill records its owner while leaving
+  * the hardware descriptor UNBIND; confirm drains and revalidates immediately
+  * before publishing. Return true means accounting handled the operation (so
+@@ -613,7 +668,7 @@
+ 			 bool prefill, bool confirm, u64 expected_generation,
+ 			 bool *accepted, struct nf_conn *saved_ct,
+ 			 enum ip_conntrack_info saved_info, bool require_owner,
+-			 const struct net_device *out, u64 tx_cookie)
++			 const struct net_device *out, u64 tx_cookie, bool routed)
+ {
+ 	struct hnat_account_ppe *p;
+ 	struct hnat_slot *s;
+@@ -645,6 +700,7 @@
+ 			o->zone = *nf_ct_zone(ct);
+ 			o->dir = CTINFO2DIR(info);
+ 			o->prefill = prefill;
++			o->routed = routed && passwall_candidate(entry);
+ 			o->seen = jiffies;
+ 			owner_get_vifs(o, skb, out);
+ 			o->rx_cookie = rx_cookie;
+@@ -674,6 +730,19 @@
+ 		spin_unlock_bh(&p->lock);
+ 		return true; /* handled: block publication during reset/stop */
+ 	}
++	/* Recheck under the publication lock, including delayed Wi-Fi TX.
++	 * The original CT may only be available through the prefill owner.
++	 */
++	if (unlikely(READ_ONCE(h->passwall_policy)) && skb &&
++	    (routed || (confirm && s->owner && s->owner->routed)) &&
++	    passwall_candidate(entry) &&
++	    (skb->sk || passwall_skip(READ_ONCE(h->passwall_policy),
++			confirm && s->owner ? s->owner->ct : ct, skb->mark))) {
++		if (o)
++			call_rcu(&o->rcu, owner_free);
++		spin_unlock_bh(&p->lock);
++		return true;
++	}
+ 	if (confirm && (s->generation != expected_generation || !s->prepared)) {
+ 		p->mismatch++;
+ 		spin_unlock_bh(&p->lock);
+@@ -772,6 +841,11 @@
+ 			spin_unlock_bh(&p->lock);
+ 			return true; /* handled: live slot changed before commit */
+ 		}
++		if (!o && routed && skb && READ_ONCE(h->passwall_policy) && passwall_candidate(entry)) {
++			p->untracked++;
++			spin_unlock_bh(&p->lock);
++			return true;
++		}
+ 		s->owner = o;
+ 		if (o)
+ 			o->generation = s->generation;
+@@ -816,16 +890,16 @@
+ 			 bool prefill, bool confirm, u64 generation, bool *accepted)
+ {
+ 	return account_commit(h, ppe, slot, skb, entry, prefill, confirm,
+-			      generation, accepted, NULL, 0, false, NULL, 0);
++			      generation, accepted, NULL, 0, false, NULL, 0, false);
+ }
+ 
+ bool hnat_account_commit_vif(struct mtk_hnat *h, u32 ppe, u32 slot,
+ 			     struct sk_buff *skb, const struct foe_entry *entry,
+ 			     bool prefill, bool *accepted,
+-			     const struct net_device *out, u64 tx_cookie)
++			     const struct net_device *out, u64 tx_cookie, bool routed)
+ {
+ 	return account_commit(h, ppe, slot, skb, entry, prefill, false,
+-			      0, accepted, NULL, 0, false, out, tx_cookie);
++			      0, accepted, NULL, 0, false, out, tx_cookie, routed);
+ }
+ 
+ bool hnat_account_tunnel_commit(struct mtk_hnat *h, u32 ppe, u32 slot,
+@@ -837,7 +911,7 @@
+ 	 * skb's conntrack association or account its bytes a second time.
+ 	 */
+ 	return account_commit(h, ppe, slot, NULL, entry, false, true,
+-			      generation, accepted, ct, ctinfo, true, NULL, 0);
++			      generation, accepted, ct, ctinfo, true, NULL, 0, false);
+ }
+ 
+ bool hnat_account_publish_delta(struct mtk_hnat *h, u32 ppe, u32 slot,
+@@ -1437,6 +1511,89 @@
+ 	.size = sizeof(struct hnat_account_net),
+ };
+ 
++/* ACLs may change from direct to proxy. Re-evaluate dynamic routed TCP/UDP
++ * owners in both directions, even those that previously had no mark.
++ * This is not a conntrack flush. Unrelated L2 and tunnel owners stay live.
++ */
++static unsigned int passwall_retire(struct mtk_hnat *h, u32 ppe)
++{
++	struct hnat_account_ppe *p = &h->account->ppe[ppe];
++	unsigned int slot, retired = 0;
++
++	for (slot = 0; slot < h->account->slot_count; slot++) {
++		struct hnat_slot *s = &p->slots[slot];
++		struct foe_entry *e = &h->foe_table_cpu[ppe][slot];
++		struct hnat_owner *o;
++
++		if (!(slot & 63))
++			cond_resched();
++		spin_lock_bh(&h->entry_lock);
++		spin_lock(&p->lock);
++		o = s->owner;
++		if (p->paused || p->clearing || !o || !o->routed ||
++		    (nf_ct_protonum(o->ct) != IPPROTO_TCP &&
++		     nf_ct_protonum(o->ct) != IPPROTO_UDP))
++			goto next;
++		if (o->prefill) {
++			/* A queued WHNAT confirm must fail its generation check. */
++			retire_locked(p, s);
++			s->generation++;
++			goto next;
++		}
++		if (passwall_candidate(e) && owner_matches(h, ppe, slot) &&
++		    retire_dying_locked(h, ppe, slot))
++			retired++;
++next:
++		spin_unlock(&p->lock);
++		spin_unlock_bh(&h->entry_lock);
++	}
++	if (retired) {
++		hnat_cache_invalidate(ppe);
++	}
++	return retired;
++}
++
++static int passwall_get(void *data, u64 *value)
++{
++	struct mtk_hnat *h = data;
++
++	*value = READ_ONCE(h->passwall_policy);
++	return 0;
++}
++
++static int passwall_set(void *data, u64 value)
++{
++	struct mtk_hnat *h = data;
++	u32 ppe, count = 0;
++
++	if (!capable(CAP_NET_ADMIN))
++		return -EPERM;
++	if (value > U32_MAX)
++		return -EINVAL;
++	if (!hnat_account_enabled(h))
++		return -EOPNOTSUPP;
++	hnat_account_admin_lock();
++	if (READ_ONCE(h->passwall_policy) != U32_MAX) {
++		WRITE_ONCE(h->passwall_policy, U32_MAX);
++		synchronize_net();
++		for (ppe = 0; ppe < h->account->ppe_num; ppe++)
++			count += passwall_retire(h, ppe);
++		WRITE_ONCE(h->passwall_retired, count);
++	}
++	WRITE_ONCE(h->passwall_policy, (u32)value);
++	hnat_account_admin_unlock();
++	return 0;
++}
++DEFINE_DEBUGFS_ATTRIBUTE(passwall_fops, passwall_get, passwall_set, "%llu\n");
++
++void hnat_passwall_init(struct mtk_hnat *h)
++{
++	if (IS_ERR_OR_NULL(h->root) || !hnat_account_enabled(h))
++		return;
++	debugfs_create_file("passwall", 0600, h->root, h, &passwall_fops);
++	debugfs_create_u32("passwall_retired", 0400, h->root, &h->passwall_retired);
++}
++
+ int hnat_account_init(struct mtk_hnat *h)
+ {
+ 	struct hnat_account_ctx *ctx;
+--- a/drivers/net/ethernet/mediatek/mtk_hnat/hnat_account.h
++++ b/drivers/net/ethernet/mediatek/mtk_hnat/hnat_account.h
+@@ -4,6 +4,8 @@
+ struct hnat_account_ctx;
+ struct nf_conn;
+ struct seq_file;
++void hnat_passwall_init(struct mtk_hnat *h);
++bool hnat_passwall_skip(struct mtk_hnat *h, struct sk_buff *skb);
+ void hnat_account_admin_lock(void);
+ void hnat_account_admin_unlock(void);
+ int hnat_account_init(struct mtk_hnat *h);
+@@ -29,7 +31,7 @@
+ bool hnat_account_commit_vif(struct mtk_hnat *h, u32 ppe, u32 slot,
+ 			     struct sk_buff *skb, const struct foe_entry *entry,
+ 			     bool prefill, bool *accepted,
+-			     const struct net_device *out, u64 tx_cookie);
++			     const struct net_device *out, u64 tx_cookie, bool routed);
+ bool hnat_account_tunnel_commit(struct mtk_hnat *h, u32 ppe, u32 slot,
+ 			       struct nf_conn *ct, u8 ctinfo,
+ 			       const struct foe_entry *entry, u64 generation,
+--- a/drivers/net/ethernet/mediatek/mtk_hnat/hnat_nf_hook.c
++++ b/drivers/net/ethernet/mediatek/mtk_hnat/hnat_nf_hook.c
+@@ -1082,6 +1082,7 @@
+ }
+ 
+ struct hnat_frame {
++	bool routed;
+ 	struct flow_offload_vlan_stack vlans;
+ 	__be16 protocol;
+ 	u16 pppoe_sid;
+@@ -3330,7 +3331,7 @@
+ 			entry.bfib1.state = BIND;
+ 			hnat_account_commit_vif(hnat_priv, skb_hnat_ppe(skb),
+ 					    skb_hnat_entry(skb), skb, &entry,
+-					    false, &accepted, vif, hw_path->pppoe_cookie);
++					    false, &accepted, vif, hw_path->pppoe_cookie, frame->routed && !tunnel_prefill);
+ 		}
+ 		return 0;
+ 	}
+@@ -3341,7 +3342,7 @@
+ 			return hnat_diag_skip(skb, HNAT_DIAG_ACCOUNT_OWNER);
+ 		account_handled = hnat_account_commit_vif(hnat_priv, skb_hnat_ppe(skb),
+ 						      skb_hnat_entry(skb), skb,
+-						      &entry, true, &accepted, vif, hw_path->pppoe_cookie);
++						      &entry, true, &accepted, vif, hw_path->pppoe_cookie, frame->routed && !tunnel_prefill);
+ 		if ((account_handled && !accepted) ||
+ 		    (!account_handled && hnat_priv->data->per_flow_accounting))
+ 			return hnat_diag_skip(skb, account_handled ? HNAT_DIAG_ACCOUNT_OWNER : HNAT_DIAG_ACCOUNT_UNAVAILABLE);
+@@ -3370,7 +3371,7 @@
+ 	entry.bfib1.state = BIND;
+ 	account_handled = hnat_account_commit_vif(hnat_priv, skb_hnat_ppe(skb),
+ 						      skb_hnat_entry(skb), skb,
+-						      &entry, false, &accepted, vif, hw_path->pppoe_cookie);
++						      &entry, false, &accepted, vif, hw_path->pppoe_cookie, frame->routed && !tunnel_prefill);
+ 	if (!account_handled) {
+ 		hnat_diag_note(skb, HNAT_DIAG_ACCOUNT_UNAVAILABLE, 0, 0, -1, 0, -1);
+ 		if (!hnat_priv->data->per_flow_accounting &&
+@@ -4759,7 +4760,7 @@
+ 	const char *func)
+ {
+ 	struct foe_entry *entry;
+-	struct hnat_frame frame = {};
++	struct hnat_frame frame = { .routed = !!fn };
+ 	struct flow_offload_hw_path hw_path = { .dev = (struct net_device*)out,
+ 						.virt_dev = (struct net_device*)out,
+ 						.priority = skb->priority,
+@@ -4785,6 +4786,25 @@
+ 	}
+ #endif
+ 
++	/* br_netfilter can invoke IPv4/IPv6 postrouting for a bridged frame.
++	 * Conversely, a routed frame can reach the bridge hook a second time.
++	 */
++#if IS_ENABLED(CONFIG_BRIDGE_NETFILTER)
++	if (nf_bridge_get_physoutdev(skb))
++		frame.routed = false;
++	else
++#endif
++	if (!fn && (skb_dst(skb) || skb->sk))
++		frame.routed = true;
++	if (frame.routed && unlikely(READ_ONCE(hnat_priv->passwall_policy)) &&
++	    IS_SPACE_AVAILABLE_HEAD(skb) && is_magic_tag_valid(skb) &&
++	    skb_hnat_reason(skb) == HIT_UNBIND_RATE_REACH &&
++	    hnat_passwall_skip(hnat_priv, skb)) {
++		/* Prevent a later bridge or WED hook from reusing this candidate. */
++		hnat_mark_unbindable(skb);
++		return hnat_diag_skip(skb, HNAT_DIAG_MARK_EXCLUDED);
++	}
++
+ 	if (xlat_toggle && !mtk_464xlat_post_process(skb, out))
+ 		return hnat_diag_skip(skb, HNAT_DIAG_REJECTED);
+ 

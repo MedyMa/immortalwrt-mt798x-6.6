@@ -69,7 +69,7 @@ define KernelPackage/crypto-eip/description
   Optional MT7988 EIP-197 inline IPsec ESP support with Linux XFRM policy
   checks. This port supports physical MTK GMAC devices and per-packet QDMA
   submission; it does not advertise crypto HNAT fast binding, PPPoE/VLAN,
-  ESN, lookaside or flowblock offload. Enable only for a compatible SA.
+  ESN or flowblock offload. Enable only for a compatible SA.
 endef
 
 define KernelPackage/crypto-eip/config

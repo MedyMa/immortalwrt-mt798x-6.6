@@ -9,6 +9,9 @@
 #include <linux/rtnetlink.h>
 #include <linux/uio_driver.h>
 #include <linux/vmalloc.h>
+#include <linux/inetdevice.h>
+#include <linux/workqueue.h>
+#include <net/addrconf.h>
 #include <net/dsa.h>
 #include <net/net_namespace.h>
 #include "dpdk_uio.h"
@@ -20,12 +23,17 @@ struct endpoint {
 	struct net *net;
 	spinlock_t lock;
 	unsigned int head, tail;
+	int ifindex;
 	bool hooked, promisc;
 };
 static struct endpoint ep[2];
 static const char * const names[] = { "dpdklab0", "dpdklab1" };
 static struct device *parent;
 static bool active, ready, retired;
+module_param_named(pair_active, active, bool, 0444);
+static unsigned long expires;
+static void check_pair(struct work_struct *work);
+static DECLARE_DELAYED_WORK(pair_watch, check_pair);
 
 static rx_handler_result_t lab_rx(struct sk_buff **pskb)
 {
@@ -107,12 +115,46 @@ static int change(struct notifier_block *nb, unsigned long event, void *ptr)
 }
 static struct notifier_block notifier = { .notifier_call = change };
 
+/* RTNL protects address changes and pair lifetime. Never bridge an L3 port. */
+static bool addressed(struct net_device *d)
+{
+	struct in_device *ip = __in_dev_get_rtnl(d);
+#if IS_ENABLED(CONFIG_IPV6)
+	struct inet6_dev *ip6 = __in6_dev_get(d);
+
+	if (ip6) {
+		bool has_ip6;
+
+		read_lock_bh(&ip6->lock);
+		has_ip6 = !list_empty(&ip6->addr_list);
+		read_unlock_bh(&ip6->lock);
+		if (has_ip6)
+			return true;
+	}
+#endif
+	return ip && rtnl_dereference(ip->ifa_list);
+}
+
+static void check_pair(struct work_struct *work)
+{
+	rtnl_lock();
+	if (active) {
+		if (time_after_eq(jiffies, expires) ||
+		    addressed(ep[0].dev) || addressed(ep[1].dev) ||
+		    !netif_carrier_ok(ep[0].dev) || !netif_carrier_ok(ep[1].dev))
+			detach();
+		else
+			schedule_delayed_work(&pair_watch, HZ / 4);
+	}
+	rtnl_unlock();
+}
+
 static bool allowed(struct net_device *d)
 {
 	return d && d->dev.parent && d->dev.parent->driver &&
 		!strcmp(d->dev.parent->driver->name, "mtk_soc_eth") &&
 		of_device_is_compatible(d->dev.parent->of_node, "mediatek,mt7988-eth") &&
-		d->type == ARPHRD_ETHER && d->mtu == 1500 &&
+		d->type == ARPHRD_ETHER && d->mtu == 1500 && !addressed(d) &&
 		netif_running(d) && netif_carrier_ok(d) &&
 		!netdev_has_any_upper_dev(d) && !netdev_uses_dsa(d) &&
 		!netdev_is_rx_handler_busy(d) &&
@@ -129,7 +171,8 @@ static int activate(void)
 		struct endpoint *e = &ep[i];
 		struct net_device *d = __dev_get_by_name(e->net, names[i]);
 
-		if (!allowed(d))
+		if (!allowed(d) || d->ifindex != e->ifindex ||
+		    !ether_addr_equal(d->dev_addr, e->map->mac))
 			goto fail;
 		e->dev = d;
 	}
@@ -145,7 +188,9 @@ static int activate(void)
 			goto fail;
 		e->hooked = true;
 	}
+	expires = jiffies + 2 * HZ;
 	smp_store_release(&active, true);
+	mod_delayed_work(system_wq, &pair_watch, HZ / 4);
 	for (i = 0; i < 2; i++)
 		smp_store_release(&ep[i].map->online, 1);
 	return 0;
@@ -171,7 +216,17 @@ static int kick(struct uio_info *info, s32 op)
 		goto out;
 	}
 	rc = -ENETDOWN;
-	if (!active || op != 1)
+	if (!active)
+		goto out;
+	if (time_after_eq(jiffies, expires))
+		goto fault;
+	/* Only the forwarding loop can keep the pair alive, even when idle. */
+	if (op == 3 && e == &ep[1]) {
+		expires = jiffies + 2 * HZ;
+		rc = 0;
+		goto out;
+	}
+	if (op != 1)
 		goto out;
 	head = smp_load_acquire(&q->head);
 	rc = -EINVAL;
@@ -224,6 +279,7 @@ static int lab_open(struct uio_info *info, struct inode *inode)
 	if (!smp_load_acquire(&ready) || retired || e->net || !allowed(d))
 		goto out;
 	e->net = get_net(net);
+	e->ifindex = d->ifindex;
 	memset(e->map, 0, PAGE_ALIGN(sizeof(*e->map)));
 	e->map->magic = DPDK_UIO_MAGIC;
 	e->map->port = id;
@@ -259,6 +315,7 @@ static int lab_mmap(struct uio_info *info, struct vm_area_struct *vma)
 
 static void teardown(int count)
 {
+	cancel_delayed_work_sync(&pair_watch);
 	while (count) {
 		struct endpoint *e = &ep[--count];
 		uio_unregister_device(&e->info);
@@ -290,7 +347,7 @@ static int __init lab_init(void)
 			goto fail;
 		}
 		e->info.name = i ? "dpdk-lab1" : "dpdk-lab0";
-		e->info.version = "1";
+		e->info.version = "2";
 		e->info.irq = UIO_IRQ_CUSTOM;
 		e->info.mem[0].name = "packet-rings";
 		e->info.mem[0].size = PAGE_ALIGN(sizeof(*e->map));

@@ -700,7 +700,7 @@ static void mtk_npu_fw_put_info(void)
 }
 
 /* Loading the extension changes CX0 even before a sampler opens /proc.
- * Keep it separate from the autoload path and never retry it on recovery.
+ * Restrict it to the supported board and never retry it on recovery.
  */
 static bool mirror_fw;
 #if defined(CONFIG_MTK_NPU_MIRROR_BUNDLE) && !defined(CONFIG_MTK_NPU_SECURE_FW)
@@ -737,7 +737,7 @@ static bool select_mirror(const char *path, const struct firmware **fw)
 	    !image_matches(*fw, "029354b8e39d655e4d272efc965d423912d6e5f8c6a4dce13b6eaba6cd60f955") ||
 	    request_firmware_direct(&alt, NPU_MIRROR_IMG, npu.dev))
 		return false;
-	if (!image_matches(alt, "ab3917eb434fdc243725872fbb06859cffe45301200730aeb7ae04218d7dfdef")) {
+	if (!image_matches(alt, "66df125e6065e5b333b47b1397ebfa0fc84ce28c400c408e315ecc75d714a690")) {
 		release_firmware(alt);
 		return false;
 	}
@@ -836,7 +836,7 @@ static bool has_mirror_contract(void)
 		const struct npu_fw_attr *a = &fw->attrs[i];
 
 		if (a->property && a->value && !strcmp(a->property, "r4-mirror") &&
-		    !strcmp(a->value, "cx0-net-v4-clust-com-d000"))
+		    !strcmp(a->value, "cx0-net-v5-clust-com-d000"))
 			return true;
 	}
 	return false;
@@ -844,7 +844,9 @@ static bool has_mirror_contract(void)
 
 int mtk_npu_fw_bring_up_default_cores(bool *mirror_attempted)
 {
-	bool use_mirror = mirror_fw;
+	/* Variants may list the regular R4 as a fallback compatible. */
+	bool use_mirror = mirror_fw && of_root &&
+		of_property_match_string(of_root, "compatible", "bananapi,bpi-r4") == 0;
 	int ret;
 
 	*mirror_attempted = false;

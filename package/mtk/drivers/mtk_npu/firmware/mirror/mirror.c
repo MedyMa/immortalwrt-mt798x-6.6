@@ -7,27 +7,82 @@
 
 _Static_assert(sizeof(unsigned int) == 4, "TOPS mailbox word");
 
+/* CX0 reads a bounded 192-byte rule bank then one 40-byte tuple per
+ * cache miss. No persistent pointers or policy state in shared SRAM.
+ * Compute the receipt from the same local copy used for classification.
+ */
+static inline __attribute__((always_inline)) unsigned int
+flow_match(const volatile unsigned char *rule, const volatile unsigned char *tuple)
+{
+	unsigned int i, bits = rule[1];
+	unsigned int port = (tuple[4] << 8) | tuple[5];
+
+	if (!rule[0] || rule[0] != tuple[0] ||
+	    (rule[2] && rule[2] != tuple[1]) ||
+	    port < ((rule[4] << 8) | rule[5]) ||
+	    port > ((rule[6] << 8) | rule[7]) ||
+	    bits > (rule[0] == 4 ? 32 : 128))
+		return 0;
+	for (i = 0; bits >= 8; bits -= 8, ++i)
+		if (rule[8+i] != tuple[22+i])
+			return 0;
+	return !bits || !((rule[8+i] ^ tuple[22+i]) >> (8-bits));
+}
+
 int mirror_net(volatile unsigned char *page, volatile unsigned int words[4])
 {
 	unsigned int i, count = words[1], ipv4 = 0, ipv6 = 0, arp = 0, vlan = 0;
 	unsigned int start, end, elapsed;
+	unsigned int flow = words[3] == 0x35464c57u;
 	unsigned int result, check = 2166136261u ^ words[2] ^ count;
 
 	if (words[0] != DPDK_MAGIC)
 		return 0;
 	/* Count zero with the page cookie is a read-only discovery request. */
 	if (!count && words[3] == 0x52345031u) {
-		words[3] = 0x0004d000; /* v4, offset 0xd000 */
+		words[3] = 0x0005d000; /* v5, offset 0xd000 */
 		words[0] = ~DPDK_MAGIC;
 		return 1;
 	}
 	words[0] = 0;
-	if (!page || !count || count > DPDK_HEADERS || words[3])
+	if (!page || !count || count > (flow ? 8 : DPDK_HEADERS) || (!flow && words[3]))
 		return 1;
 	/* Unsigned subtraction covers one CCOUNT wrap. Measure only the
 	 * header scan, including the integrity check, not AP mailbox latency.
 	 */
 	__asm__ volatile("rsr.ccount %0" : "=a"(start) : : "memory");
+	if (flow) {
+		/* Keep the ISR stack within the v4 budget. CX0 alone owns two
+		 * cache lines after the AP input window [0,3072). The dispatcher
+		 * never invalidates these lines and the cookie is on line 31.
+		 * Overwrite all bytes before use, even after a failed exchange.
+		 */
+		volatile unsigned char *rules = page + DPDK_HEADERS * DPDK_STRIDE;
+		volatile unsigned char *tuple = rules + 8 * 24;
+		unsigned int j;
+
+		check ^= 0x35464c57u;
+		result = 0;
+		for (i = 0; i < 8; i++)
+			for (j = 0; j < 24; j++) {
+				unsigned char b = *page++;
+				rules[i * 24 + j] = b;
+				check = (check ^ b) * 16777619u;
+			}
+		for (i = 0; i < count; i++) {
+			for (j = 0; j < 40; j++) {
+				unsigned char b = *page++;
+				tuple[j] = b;
+				check = (check ^ b) * 16777619u;
+			}
+			for (j = 0; j < 8; j++)
+				if (flow_match(rules + j * 24, tuple)) {
+					result |= (j + 1u) << (4 * i);
+					break;
+				}
+		}
+		goto done;
+	}
 	for (i = 0; i < count; ++i) {
 		unsigned char h[DPDK_STRIDE];
 		unsigned int j, len, at = 13, type;
@@ -53,6 +108,7 @@ int mirror_net(volatile unsigned char *page, volatile unsigned int words[4])
 		arp += type == 0x0806;
 	}
 	result = ipv4 | (ipv6 << 8) | (arp << 16) | (vlan << 24);
+done:
 	__asm__ volatile("rsr.ccount %0" : "=a"(end) : : "memory");
 	elapsed = end - start;
 	/* Keep the sequence echo and bind the cycle delta to the receipt.

@@ -21,6 +21,7 @@
 #include <pce/cls.h>
 #include <pce/pce.h>
 #include "crypto-eip/crypto-eip.h"
+#include "crypto-eip/lookaside-gcm.h"
 #include "crypto-eip/ddk-wrapper.h"
 #include "crypto-eip/internal.h"
 #include "crypto-eip/debugfs.h"
@@ -112,6 +113,7 @@ static int mtk_crypto_netdev_event(struct notifier_block *nb,
                                 break;
                 if (i == MTK_MAX_DEVS)
                         return NOTIFY_DONE;
+                mtk_gcm_reset();
                 /* FE recovery calls mtk_stop directly, without NETDEV_DOWN.
                  * Do not reuse a transform after its FE tables were reset.
                  */
@@ -124,8 +126,10 @@ static int mtk_crypto_netdev_event(struct notifier_block *nb,
         if (event != NETDEV_UNREGISTER)
                 return NOTIFY_DONE;
         for (i = 0; i < MTK_MAX_DEVS; i++)
-                if (offload_devs[i] == dev)
+                if (offload_devs[i] == dev) {
+                        mtk_gcm_reset();
                         WRITE_ONCE(offload_available[i], false);
+                }
         spin_lock_bh(&list->lock);
         list_for_each_entry(params, &list->list, node) {
                 if (params->xs->xso.dev == dev) {
@@ -289,6 +293,7 @@ static int __init mtk_crypto_eip_init(void)
                         WRITE_ONCE(offload_available[i], false);
         rtnl_unlock();
         mtk_crypto_debugfs_init();
+        mtk_gcm_start();
         CRYPTO_INFO("EIP inline ready; XFRM offload remains opt-in per SA\n");
         return 0;
 err_cls:
@@ -310,6 +315,7 @@ static void __exit mtk_crypto_eip_exit(void)
 {
         unsigned int i;
 
+        mtk_gcm_stop();
         /* Live states hold a module reference, so this is reached only after
          * XFRM state_free has fenced and retired every hardware context.
          */

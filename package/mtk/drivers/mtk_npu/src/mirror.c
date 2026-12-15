@@ -3,6 +3,7 @@
 #include <linux/capability.h>
 #include <linux/compat.h>
 #include <linux/ktime.h>
+#include <linux/in.h>
 #include <linux/math64.h>
 #include <linux/seq_file.h>
 #include <linux/mutex.h>
@@ -19,6 +20,7 @@
 #define MIRROR_PAGE 0xd000U
 #define MIRROR_OFFSET (CLUST_L2SRAM_COM + MIRROR_PAGE)
 #define MIRROR_COOKIE 0x52345031U
+#define FLOW_TAG 0x35464c57U
 #define MIRROR_MAGIC 0x52344d31U
 
 static DEFINE_MUTEX(mirror_lock);
@@ -180,17 +182,20 @@ static int negotiate(void)
 	if (ret)
 		return ret;
 	if (ack.msg1 != ~MIRROR_MAGIC || ack.msg2 || ack.msg3 != sequence ||
-	    ack.msg4 != (0x00040000U | MIRROR_PAGE))
+	    ack.msg4 != (0x00050000U | MIRROR_PAGE))
 		return -EPROTO;
 	negotiated = true;
 	return 0;
 }
 
-static int exchange(const struct dpdk_header *frames, u32 count, u32 *result)
+static int exchange(const void *frames, u32 count, u32 *result, bool flow)
 {
 	struct mailbox_msg ack = {};
 	struct mailbox_msg req = { .msg1 = MIRROR_MAGIC, .msg2 = count };
-	const u8 *bytes = (const u8 *)frames;
+	const u8 *bytes = frames;
+	u32 size = flow ? sizeof_field(struct dpdk_flow_batch, rule) +
+			  count * sizeof(struct dpdk_tuple) :
+			  count * sizeof(struct dpdk_header);
 	u32 check, elapsed;
 	unsigned int i;
 	int ret;
@@ -206,16 +211,17 @@ static int exchange(const struct dpdk_header *frames, u32 count, u32 *result)
 			return -EPROTO;
 	}
 	req.msg3 = ++sequence;
-	/* v4: the mailbox sequence alone cannot detect cached SRAM data.
+	/* v5: the mailbox sequence alone cannot detect cached SRAM data.
 	 * Match CX0's FNV-1a over the exact slots, including unused bytes.
 	 * Compute outside the IRQ-disabled mailbox transaction.
 	 */
-	check = 2166136261U ^ sequence ^ count;
-	for (i = 0; i < count * sizeof(*frames); i++)
+	req.msg4 = flow ? FLOW_TAG : 0;
+	check = 2166136261U ^ sequence ^ count ^ req.msg4;
+	for (i = 0; i < size; i++)
 		check = (check ^ bytes[i]) * 16777619U;
 
 	/* Use the same 32-bit SRAM accesses as the TOPS image loader. */
-	for (i = 0; i < count * sizeof(*frames); i += sizeof(u32)) {
+	for (i = 0; i < size; i += sizeof(u32)) {
 		u32 word;
 
 		memcpy(&word, bytes + i, sizeof(word));
@@ -260,6 +266,19 @@ int mtk_npu_mirror_selftest(void)
 	static const struct dpdk_header replacement[ARRAY_SIZE(frames)] = {
 		[0 ... ARRAY_SIZE(frames) - 1] = { 14, { [12] = 0x86, 0xdd } },
 	};
+	static const struct dpdk_flow_batch probe = {
+		.rule = {
+			{ .family = 4, .bits = 9, .dst = { 10, 128 }, .proto = 6,
+			  .first = { 1, 187 }, .last = { 1, 187 } },
+			{ .family = 6, .bits = 64, .dst = { 0x20, 1 }, .proto = 17,
+			  .first = { 0, 53 }, .last = { 0, 53 } },
+		},
+		.tuple = {
+			{ .family = 4, .proto = 6, .dst = { 10, 129 }, .dport = { 1, 187 } },
+			{ .family = 6, .proto = 17, .dst = { 0x20, 1 }, .dport = { 0, 53 } },
+			{ .family = 4, .proto = 6, .dst = { 10, 127 }, .dport = { 1, 187 } },
+		},
+	};
 	u32 result;
 	int ret = -EPROTO;
 
@@ -267,12 +286,17 @@ int mtk_npu_mirror_selftest(void)
 	if (running || !mtk_npu_fw_mirror_capable() || npu.size < MIRROR_OFFSET + 4096)
 		goto out;
 	negotiated = false;
-	ret = exchange(frames, ARRAY_SIZE(frames), &result);
+	ret = exchange(frames, ARRAY_SIZE(frames), &result, false);
 	if (!ret && result != 0x04030201)
 		ret = -EPROTO;
 	if (!ret) {
-		ret = exchange(replacement, ARRAY_SIZE(replacement), &result);
+		ret = exchange(replacement, ARRAY_SIZE(replacement), &result, false);
 		if (!ret && result != (ARRAY_SIZE(replacement) << 8))
+			ret = -EPROTO;
+	}
+	if (!ret) {
+		ret = exchange((const u8 *)&probe + offsetof(struct dpdk_flow_batch, rule), 3, &result, true);
+		if (!ret && result != 0x021)
 			ret = -EPROTO;
 	}
 	negotiated = false;
@@ -282,7 +306,7 @@ out:
 	return ret;
 }
 
-static int classify(struct dpdk_batch *b)
+static int classify(struct dpdk_batch *b, struct dpdk_flow_batch *f)
 {
 	u32 result;
 	u64 now;
@@ -301,7 +325,25 @@ static int classify(struct dpdk_batch *b)
 	}
 	/* Bound mailbox traffic even if several clients sample concurrently. */
 	next_ns = now + 4 * NSEC_PER_MSEC;
-	ret = exchange(b->frame, b->count, &result);
+	if (f) {
+		unsigned int i;
+
+		ret = exchange((const u8 *)f + offsetof(struct dpdk_flow_batch, rule),
+			       f->count, &result, true);
+		if (ret)
+			goto quarantine;
+		for (i = 0; i < DPDK_FLOWS; i++) {
+			u32 id = (result >> (4 * i)) & 15;
+
+			if (id > DPDK_RULES || (id && (i >= f->count || !f->rule[id-1].family))) {
+				ret = -EPROTO;
+				goto quarantine;
+			}
+		}
+		f->result = result;
+		goto out;
+	}
+	ret = exchange(b->frame, b->count, &result, false);
 	if (ret)
 		goto quarantine;
 	b->ipv4 = result;
@@ -322,6 +364,39 @@ out:
 	return ret;
 }
 
+static long flow_ioctl(void __user *ptr)
+{
+	struct dpdk_flow_batch f;
+	unsigned int i;
+	int ret;
+
+	if (copy_from_user(&f, ptr, sizeof(f)))
+		return -EFAULT;
+	if (!f.count || f.count > DPDK_FLOWS)
+		return -EINVAL;
+	for (i = 0; i < DPDK_RULES; i++) {
+		const struct dpdk_rule *r = &f.rule[i];
+
+		if ((r->family && r->family != 4 && r->family != 6) ||
+		    r->bits > (r->family == 4 ? 32 : 128) || r->pad ||
+		    (r->proto && r->proto != IPPROTO_TCP && r->proto != IPPROTO_UDP) ||
+		    memcmp(r->first, r->last, 2) > 0)
+			return -EINVAL;
+	}
+	for (i = 0; i < f.count; i++) {
+		const struct dpdk_tuple *t = &f.tuple[i];
+
+		if ((t->family != 4 && t->family != 6) ||
+		    (t->proto != IPPROTO_TCP && t->proto != IPPROTO_UDP) ||
+		    t->pad[0] || t->pad[1])
+			return -EINVAL;
+	}
+	ret = classify(NULL, &f);
+	if (!ret && copy_to_user(ptr, &f, offsetof(struct dpdk_flow_batch, rule)))
+		ret = -EFAULT;
+	return ret;
+}
+
 static long mirror_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
 {
 	void __user *ptr = (void __user *)arg;
@@ -329,10 +404,12 @@ static long mirror_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
 	unsigned int i;
 	int ret = -EINVAL;
 
-	if (cmd != DPDK_CLASSIFY && cmd != DPDK_CLASSIFY_VERIFIED)
+	if (cmd != DPDK_CLASSIFY && cmd != DPDK_CLASSIFY_VERIFIED && cmd != DPDK_FLOW_CLASSIFY)
 		return -ENOTTY;
 	if (!capable(CAP_NET_ADMIN))
 		return -EPERM;
+	if (cmd == DPDK_FLOW_CLASSIFY)
+		return flow_ioctl(ptr);
 	b = memdup_user(ptr, sizeof(*b));
 	if (IS_ERR(b))
 		return PTR_ERR(b);
@@ -341,7 +418,7 @@ static long mirror_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
 	for (i = 0; i < b->count; i++)
 		if (b->frame[i].len > sizeof(b->frame[i].data) || b->frame[i].reserved)
 			goto out;
-	ret = classify(b);
+	ret = classify(b, NULL);
 	if (!ret && copy_to_user(ptr, b, offsetof(struct dpdk_batch, frame)))
 		ret = -EFAULT;
 out:
@@ -360,6 +437,13 @@ static const struct proc_ops mirror_ops = {
 void mtk_npu_mirror_init(void)
 {
 	BUILD_BUG_ON(MIRROR_PAGE + 4096 > L2SRAM_COM_LEN);
+	BUILD_BUG_ON(sizeof(struct dpdk_rule) != 24 || sizeof(struct dpdk_tuple) != 40);
+	BUILD_BUG_ON(offsetof(struct dpdk_tuple, dst) != 22);
+	BUILD_BUG_ON(sizeof(struct dpdk_flow_batch) != 520);
+	BUILD_BUG_ON(offsetof(struct dpdk_flow_batch, tuple) != 8 + 8 * 24);
+	/* CX0 scratch starts at offset 3072 and never shares the cookie line. */
+	BUILD_BUG_ON(sizeof_field(struct dpdk_batch, frame) != 3072);
+	BUILD_BUG_ON(3072 + 8 * 24 + 40 > 4096 - 128);
 	BUILD_BUG_ON(sizeof(struct dpdk_header) != 24);
 	BUILD_BUG_ON(DPDK_BATCH != 128);
 	BUILD_BUG_ON(sizeof(struct dpdk_batch) != 3080);

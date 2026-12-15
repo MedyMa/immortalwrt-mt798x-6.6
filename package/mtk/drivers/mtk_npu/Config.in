@@ -77,9 +77,9 @@ config MTK_NPU_MIRROR_BUNDLE
 	default n
 	help
 	  Install a separate classifier image alongside the factory ReBB pair.
-	  Boot always uses stock firmware unless npu is explicitly loaded with
-	  mirror_fw=1. For hardware validation only. The build uses the bundled
-	  CX0 code and verifies the complete image before installation.
+	  With DPDK in the image, the BPI-R4 autoloader requests CX0 once at
+	  cold boot. The monitor submits headers only while sampling. No live
+	  NPU unload is needed. Missing or incompatible images use stock ReBB.
 
 config MTK_NPU_MEM_TEST
 	bool "NPU Memory Test"

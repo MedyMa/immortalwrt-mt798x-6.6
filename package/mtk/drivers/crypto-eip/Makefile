@@ -9,7 +9,7 @@ include $(TOPDIR)/rules.mk
 include $(INCLUDE_DIR)/kernel.mk
 
 PKG_NAME:=crypto-eip
-PKG_RELEASE:=3
+PKG_RELEASE:=4
 PKG_FILE_DEPENDS:=$(CURDIR)/src/ $(CURDIR)/firmware/
 PKG_BUILD_DEPENDS:=pce
 PKG_CONFIG_DEPENDS:= \
@@ -43,8 +43,8 @@ define Build/Prepare
 endef
 
 define Build/Compile
-	$(if $(filter y,$(CONFIG_CRYPTO_MTK_DDK_LOOKASIDE) $(CONFIG_CRYPTO_OFFLOAD_INLINE_FLOWBLOCK) $(CONFIG_MTK_TOPS_CAPWAP_DTLS)), \
-		$(error This EIP port supports XFRM inline mode only; disable lookaside, flowblock and CAPWAP DTLS))
+	$(if $(filter y,$(CONFIG_CRYPTO_OFFLOAD_INLINE_FLOWBLOCK) $(CONFIG_MTK_TOPS_CAPWAP_DTLS)), \
+		$(error Disable unsupported flowblock and CAPWAP DTLS))
 	+$(MAKE) $(PKG_JOBS) -C "$(LINUX_DIR)" \
 		$(KERNEL_MAKE_FLAGS) \
 		M="$(PKG_BUILD_DIR)" \
