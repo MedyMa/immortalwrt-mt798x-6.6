@@ -1,0 +1,133 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: BSD-3-Clause
+"""Run the real RX C loop with a checked, read-only register model.
+Test bursts, CRX/DRX transitions and forced races between snapshot and commit.
+"""
+from pathlib import Path
+import subprocess,tempfile,sys,re
+src=Path(sys.argv[1]) if len(sys.argv)>1 else Path(__file__).resolve().parents[1]/"firmware/mirror/tdma.c"
+code=src.read_text()
+code=re.sub(r'^#define REG.*$', '#define REG(a) readword(a)',code,flags=re.M)
+code=re.sub(r'__asm__ volatile\(.*?\);','(void)0;',code)
+code=re.sub(r"^#define FENCE.*$", "#define FENCE() ((void)0)",code,flags=re.M)
+code=code.replace('u32 n;','u32 n = tick;')
+preamble=r'''
+#include <stdint.h>
+#include <assert.h>
+#include <stdio.h>
+#include <string.h>
+static unsigned readword(unsigned);
+static unsigned tick,*window;
+'''
+test=r'''
+static unsigned h,drx,ring,reads,fault,branch,slots[52],copies[52];
+static unsigned readword(unsigned a) {
+ unsigned r=TDMA+0x100+16*ring, b=0x09818000u+0x3250*ring, p=0x09700200u+0x40000*ring;
+ assert(!(a&3));
+ if(a==TDMA+0x204)return 4;
+ if(a==r)return b;
+ if(a==r+4)return 52;
+ if(a==r+8)return h+(fault==1&&reads!=0);
+ if(a==r+12)return reads&&fault==2?52:drx;
+ if(a>=b&&a<b+32*52){
+  unsigned slot=(a-b)/32;
+  assert(slots[slot]);
+  switch((a-b)%32){
+   case 0:return p+2048*slot+(fault==3&&reads!=0);
+   case 4:return 0xc0004000+(fault==4&&reads!=0?256:0);
+   case 8:return (5+(fault==5&&reads!=0))<<8;
+   case 16:return (8+(fault==6&&reads!=0))<<16;
+  }
+ }
+ if(a>=p&&a<p+2048*52){
+  unsigned slot=(a-p)/2048;
+  assert(slots[slot]);
+  reads++;
+  if(fault==7)tick+=32000;
+  if(fault==8)window[0]=0;
+  unsigned pos=(a-p)%2048;
+  assert(pos<=12+4*branch);
+  if(!pos)copies[slot]++;
+  if(pos<12)return 0x11223344;
+  return pos<12+4*branch?0xa888:0x6666dd86;
+ }
+ assert(0);return 0;
+}
+int main(void){
+ unsigned ctl[32*10],n=0;
+ window=ctl;
+ for(ring=0;ring<4;ring++)for(branch=0;branch<3;branch++)
+ for(h=0;h<52;h++)for(unsigned len=1;len<52;len++){
+  unsigned orig=h;
+  memset(ctl,0,sizeof ctl);
+  memset(slots,0,sizeof slots);
+  memset(copies,0,sizeof copies);
+  drx=(h+len+1)%52;
+  for(unsigned i=1;i<=len;i++)slots[(h+i)%52]=1;
+  struct stats *s=(struct stats *)(ctl+(ring+1)*32);
+  for(fault=1;fault<=6;fault++){
+   ctl[0]=fault;reads=0;observe_rx(ring,ctl,fault);
+   assert(!s->frames && s->attempts==1 && s->rejected==1);
+   for(unsigned i=5*32;i<10*32;i++)assert(!ctl[i]);
+  }
+  if(len>1){
+   for(fault=7;fault<=8;fault++){
+    tick=~15u;ctl[0]=fault;reads=0;observe_rx(ring,ctl,fault);
+    assert(s->frames==1 && s->seen==1 && s->partial==1 && s->attempts==1 && !s->rejected);
+    for(unsigned j=5*32;j<10*32;j++)assert(!ctl[j]);
+   }
+  }
+  /* Repeated wakeup after restriction: do not classify the first header twice. */
+  fault=0;
+  memset(copies,0,sizeof copies);
+  if(len>1){
+   ctl[0]=8;observe_rx(ring,ctl,8);
+   assert(s->frames==len && s->partial==1 && s->attempts==len && !s->rejected);
+   assert(copies[(h+1)%52]==0);
+   memset(copies,0,sizeof copies);
+  }
+  for(unsigned i=0;i<len;i++){
+   for(int repeat=0;repeat<2;repeat++){
+    ctl[0]=9;observe_rx(ring,ctl,9);
+    assert(s->frames==len && s->peak_pending==len && !s->partial && s->frames==s->from_wdma);
+    assert(s->wifi_bytes==s->frames*64 && s->wifi_ipv6==s->frames && s->wifi_vlan==(branch? s->frames:0));
+    assert(!s->rejected && s->attempts<=512);
+    for(unsigned j=5*32;j<10*32;j++)assert(!ctl[j]);
+   }
+   h=(h+1)%52;
+   assert(copies[h]==1);
+   slots[h]=0;
+  }
+  ctl[0]=9;observe_rx(ring,ctl,9);
+  assert(s->frames==len&&!s->seen);
+  h=orig;
+  n++;
+ }
+ /* Producer appends during processing. Only the next snapshot can claim
+  * the new slots. Unchanged CRX with shorter occupancy is ambiguous. */
+ branch=0;ring=0;h=49;drx=2;fault=0;
+ memset(ctl,0,sizeof ctl);
+ memset(copies,0,sizeof copies);
+ for(unsigned i=0;i<52;i++)slots[i]=1;
+ ctl[0]=10;
+ struct stats *s=(struct stats *)(ctl+32);
+ observe_rx(ring,ctl,10);
+ assert(s->frames==4 && s->peak_pending==4 && s->seen==4);
+ drx=5;observe_rx(ring,ctl,10);
+ assert(s->frames==7 && s->peak_pending==7 && s->seen==7);
+ h=51;drx=7;observe_rx(ring,ctl,10);
+ assert(s->frames==9 && s->seen==7 && s->wifi_bytes==576);
+ drx=3;observe_rx(ring,ctl,10);
+ assert(s->frames==9 && s->partial==1 && s->rejected==1);
+ for(unsigned i=0;i<52;i++)assert(copies[i]==(i<7||i>=50));
+ puts("PASS wrap, extending prefix, producer reset, deadline with CCOUNT wrap and mid-burst cancellation");
+ printf("PASS %u ring layouts, %u ownership/routing changes, repeated IRQ, full scratch wipe\n",n,n*6);
+ return 0;
+}
+'''
+with tempfile.TemporaryDirectory() as d:
+ p=Path(d)/'rx.c'
+ p.write_text(preamble+code+test)
+ exe=Path(d)/'test'
+ subprocess.run(['gcc','-O2','-Wall','-Werror','-fno-strict-aliasing','-fsanitize=undefined,bounds','-fno-sanitize-recover=all',p,'-o',exe],check=True)
+ subprocess.run([exe],check=True)

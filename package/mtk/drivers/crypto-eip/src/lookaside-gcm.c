@@ -18,7 +18,18 @@ static atomic_t state = ATOMIC_INIT(OFF);
 static atomic_t pending;
 static atomic64_t enc, dec, bytes, bad_tag, faults, rejected;
 static struct workqueue_struct *queue;
-static bool registered;
+static bool registered, managed_registered, tls_registered;
+static atomic64_t tls_records, tls_bytes, tls_cpu, tls_busy;
+static bool prefer_hw;
+static atomic64_t tx_bytes, rx_bytes, software, recovered, sw_bad_tag, sw_errors;
+module_param(prefer_hw, bool, 0600);
+MODULE_PARM_DESC(prefer_hw, "Prefer ring 1 for managed AEAD and opted-in TLS TX");
+MODULE_INFO(eip_managed, "1");
+
+struct managed_ctx {
+	struct mtk_gcm_key key;
+	struct crypto_aead *cpu;
+};
 static bool lookaside;
 module_param(lookaside, bool, 0444);
 MODULE_PARM_DESC(lookaside, "Test and enable dedicated ring 1 AES-GCM");
@@ -38,6 +49,29 @@ static int show_stats(char *buf, const struct kernel_param *kp)
 
 static const struct kernel_param_ops stats_ops = { .get = show_stats };
 module_param_cb(gcm_stats, &stats_ops, NULL, 0444);
+
+static int show_managed(char *buf, const struct kernel_param *kp)
+{
+	return sysfs_emit(buf, "%u %lld %lld %lld %lld %lld %lld\n",
+			  READ_ONCE(managed_registered), atomic64_read(&tx_bytes),
+			  atomic64_read(&rx_bytes), atomic64_read(&software),
+			  atomic64_read(&recovered), atomic64_read(&sw_bad_tag),
+			  atomic64_read(&sw_errors));
+}
+
+static const struct kernel_param_ops managed_ops = { .get = show_managed };
+module_param_cb(managed_stats, &managed_ops, NULL, 0444);
+
+static int show_tls(char *buf, const struct kernel_param *kp)
+{
+	return sysfs_emit(buf, "%u %lld %lld %lld %lld\n",
+			  READ_ONCE(tls_registered), atomic64_read(&tls_records),
+			  atomic64_read(&tls_bytes), atomic64_read(&tls_cpu),
+			  atomic64_read(&tls_busy));
+}
+
+static const struct kernel_param_ops tls_ops = { .get = show_tls };
+module_param_cb(tls_tx_stats, &tls_ops, NULL, 0444);
 
 struct gcm_request {
 	struct work_struct work;
@@ -130,6 +164,7 @@ static int transform(struct aead_request *req, bool decrypt)
 		else {
 			atomic64_inc(decrypt ? &dec : &enc);
 			atomic64_add(len, &bytes);
+			atomic64_add(len, decrypt ? &rx_bytes : &tx_bytes);
 		}
 	}
 out:
@@ -137,10 +172,168 @@ out:
 	return ret;
 }
 
+static int managed_init(struct crypto_aead *tfm)
+{
+	struct managed_ctx *ctx = crypto_aead_ctx(tfm);
+
+	/* A synchronous, separate implementation, never our asynchronous rings. */
+	ctx->cpu = crypto_alloc_aead("gcm(aes)", 0, CRYPTO_ALG_ASYNC);
+	if (IS_ERR(ctx->cpu))
+		return PTR_ERR(ctx->cpu);
+	crypto_aead_set_reqsize(tfm, sizeof(struct gcm_request));
+	return 0;
+}
+
+static void managed_exit(struct crypto_aead *tfm)
+{
+	struct managed_ctx *ctx = crypto_aead_ctx(tfm);
+
+	crypto_free_aead(ctx->cpu);
+	memzero_explicit(ctx, sizeof(*ctx));
+}
+
+static int managed_key(struct crypto_aead *tfm, const u8 *key, unsigned int len)
+{
+	struct managed_ctx *ctx = crypto_aead_ctx(tfm);
+	int ret = crypto_aead_setkey(ctx->cpu, key, len);
+
+	return ret ?: expand(&ctx->key, key, len);
+}
+
+/* Internal AEAD only. A TLS 1.3 record has a 5-byte AAD and one
+ * additional encrypted content-type byte after up to 16 KiB of data.
+ * Keep room in the request for a synchronous CPU child so a full ring
+ * cannot abort an otherwise healthy TLS stream. */
+static int tls_init(struct crypto_aead *tfm)
+{
+	struct managed_ctx *ctx = crypto_aead_ctx(tfm);
+	int ret;
+
+	if (!READ_ONCE(prefer_hw) || atomic_read(&state) != READY)
+		return -ENODEV;
+	ret = managed_init(tfm);
+	if (ret)
+		return ret;
+	crypto_aead_set_reqsize(tfm, max_t(unsigned int, sizeof(struct gcm_request),
+				sizeof(struct aead_request) + crypto_aead_reqsize(ctx->cpu)));
+	return 0;
+}
+
+static bool tls_tx(struct aead_request *req)
+{
+	return crypto_aead_alg(crypto_aead_reqtfm(req))->init == tls_init;
+}
+
+static int tls_cpu_now(struct aead_request *req)
+{
+	struct managed_ctx *ctx = crypto_aead_ctx(crypto_aead_reqtfm(req));
+	struct aead_request *child = aead_request_ctx(req);
+	u8 iv[12];
+	int ret;
+
+	memcpy(iv, req->iv, sizeof(iv));
+	aead_request_set_tfm(child, ctx->cpu);
+	aead_request_set_callback(child, 0, NULL, NULL);
+	aead_request_set_ad(child, req->assoclen);
+	aead_request_set_crypt(child, req->src, req->dst, req->cryptlen, iv);
+	ret = crypto_aead_encrypt(child);
+	memzero_explicit(child, sizeof(*child) + crypto_aead_reqsize(ctx->cpu));
+	if (ret)
+		atomic64_inc(&sw_errors);
+	else {
+		atomic64_inc(&software);
+		atomic64_inc(&tls_cpu);
+		if (READ_ONCE(prefer_hw))
+			atomic64_inc(&recovered);
+	}
+	return ret;
+}
+
+static bool managed(struct aead_request *req)
+{
+	return tls_tx(req) || crypto_aead_alg(crypto_aead_reqtfm(req))->init == managed_init;
+}
+
+/* Never publish unverified plaintext. Hardware only touches private DMA
+ * buffers, so a ring failure leaves the original request intact for retry. */
+static int cpu_record(struct aead_request *req, bool decrypt)
+{
+	struct managed_ctx *ctx = crypto_aead_ctx(crypto_aead_reqtfm(req));
+	unsigned int aad = req->assoclen, src = aad + req->cryptlen;
+	unsigned int dst = decrypt ? src - TAG_SIZE : src + TAG_SIZE;
+	int ns = sg_nents_for_len(req->src, src);
+	int nd = sg_nents_for_len(req->dst, dst);
+	struct aead_request *child;
+	struct scatterlist sg;
+	u8 iv[12], *buf;
+	int ret = -ENOMEM;
+
+	if (ns < 0 || nd < 0)
+		return -EINVAL;
+	child = aead_request_alloc(ctx->cpu, GFP_KERNEL);
+	if (!child)
+		return -ENOMEM;
+	buf = kmalloc(max(src, dst), GFP_KERNEL);
+	if (!buf)
+		goto free;
+	ret = -EINVAL;
+	if (sg_copy_to_buffer(req->src, ns, buf, src) != src)
+		goto free;
+	memcpy(iv, req->iv, sizeof(iv));
+	sg_init_one(&sg, buf, max(src, dst));
+	aead_request_set_callback(child, CRYPTO_TFM_REQ_MAY_SLEEP, NULL, NULL);
+	aead_request_set_ad(child, aad);
+	aead_request_set_crypt(child, &sg, &sg, req->cryptlen, iv);
+	ret = decrypt ? crypto_aead_decrypt(child) : crypto_aead_encrypt(child);
+	if (!ret && sg_pcopy_from_buffer(req->dst, nd, buf + aad, dst - aad,
+					  aad) != dst - aad)
+		ret = -EINVAL;
+free:
+	kfree_sensitive(buf);
+	aead_request_free(child);
+	return ret;
+}
+
+static int managed_record(struct aead_request *req, bool decrypt)
+{
+	bool wanted = READ_ONCE(prefer_hw);
+	int ret;
+
+	if (wanted && atomic_read(&state) == READY) {
+		ret = transform(req, decrypt);
+		if (!ret && tls_tx(req)) {
+			atomic64_inc(&tls_records);
+			atomic64_add(req->cryptlen, &tls_bytes);
+		}
+		if (!ret || ret == -EBADMSG || (ret == -EINVAL && !tls_tx(req)))
+			return ret;
+	}
+	/* The async worker still owns a work_struct in the parent request.
+	 * Do not reuse its storage for a child until the callback. */
+	ret = cpu_record(req, decrypt);
+	if (!ret && tls_tx(req))
+		atomic64_inc(&tls_cpu);
+	if (ret == -EBADMSG)
+		atomic64_inc(&sw_bad_tag);
+	else if (ret)
+		atomic64_inc(&sw_errors);
+	else {
+		atomic64_inc(&software);
+		if (wanted)
+			atomic64_inc(&recovered);
+	}
+	return ret;
+}
+
 static void process(struct work_struct *work)
 {
 	struct gcm_request *r = container_of(work, struct gcm_request, work);
-	int ret = atomic_read(&state) == READY ? transform(r->req, r->decrypt) : -EIO;
+	int ret;
+
+	if (managed(r->req))
+		ret = managed_record(r->req, r->decrypt);
+	else
+		ret = atomic_read(&state) == READY ? transform(r->req, r->decrypt) : -EIO;
 
 	atomic_dec(&pending);
 	aead_request_complete(r->req, ret);
@@ -151,13 +344,23 @@ static int submit(struct aead_request *req, bool decrypt)
 	struct gcm_request *r = aead_request_ctx(req);
 	unsigned int tag = decrypt ? TAG_SIZE : 0;
 
-	if (atomic_read(&state) != READY)
+	if (atomic_read(&state) != READY && !managed(req))
 		return -EIO;
 	if (!req->src || !req->dst || !req->iv || req->assoclen > MAX_AAD ||
-	    req->cryptlen <= tag || req->cryptlen > MAX_RECORD + tag)
+	    req->cryptlen <= tag || req->cryptlen > MAX_RECORD + tag + tls_tx(req))
 		return -EINVAL;
+	if (tls_tx(req)) {
+		if (decrypt || req->assoclen != 5)
+			return -EINVAL;
+		if (!READ_ONCE(prefer_hw) || atomic_read(&state) != READY)
+			return tls_cpu_now(req);
+	}
 	if (atomic_inc_return(&pending) > QUEUE_DEPTH) {
 		atomic_dec(&pending);
+		if (tls_tx(req)) {
+			atomic64_inc(&tls_busy);
+			return tls_cpu_now(req);
+		}
 		atomic64_inc(&rejected);
 		return -ENOSPC;
 	}
@@ -203,6 +406,31 @@ static struct aead_alg alg = {
 	},
 };
 
+static struct aead_alg managed_alg = {
+	.setkey = managed_key, .setauthsize = setauthsize,
+	.encrypt = encrypt, .decrypt = decrypt, .init = managed_init, .exit = managed_exit,
+	.ivsize = 12, .maxauthsize = TAG_SIZE,
+	.base = {
+		.cra_name = "mtk-managed-gcm",
+		.cra_driver_name = "crypto-eip-managed-gcm",
+		.cra_module = THIS_MODULE, .cra_flags = CRYPTO_ALG_ASYNC,
+		.cra_blocksize = 1, .cra_ctxsize = sizeof(struct managed_ctx),
+	},
+};
+
+static struct aead_alg tls_alg = {
+	.setkey = managed_key, .setauthsize = setauthsize,
+	.encrypt = encrypt, .decrypt = decrypt, .init = tls_init, .exit = managed_exit,
+	.ivsize = 12, .maxauthsize = TAG_SIZE,
+	.base = {
+		.cra_name = "mtk-tls13-tx-gcm",
+		.cra_driver_name = "crypto-eip-tls13-tx-gcm",
+		.cra_module = THIS_MODULE,
+		.cra_flags = CRYPTO_ALG_ASYNC | CRYPTO_ALG_INTERNAL,
+		.cra_blocksize = 1, .cra_ctxsize = sizeof(struct managed_ctx),
+	},
+};
+
 /* Independent vectors. Key, IV, AAD and plaintext each count from zero. */
 static int selftest(void)
 {
@@ -213,6 +441,14 @@ static int selftest(void)
 		"\x1e\x08\xbb\x90\x88\xe4\x38\x0a\x3b\x77\x23\x4b\x60\x38\x79\xac\x0a",
 		"\x47\x03\xd4\x18\xc1\xe0\xc4\x1c\x85\x48\x9d\x80\xbd\xe4\x76\x62"
 		"\x93\x31\x84\xfa\xb6\xa5\xca\x32\x59\xcb\x01\x83\x34\x0e\x85\x24\xe6"
+	};
+	static const u8 tls_expected[][33] = {
+		"\x93\x6d\xa5\xcd\x62\x1e\xf1\x53\x43\xdb\x6b\x81\x3a\xae\x7e\x07"
+		"\xa4\xad\xaa\xa6\xbb\xf8\x2c\x5d\xcc\x26\xa6\x88\x3f\x0a\x8f\x24"
+		"\x36",
+		"\x47\x03\xd4\x18\xc1\xe0\xc4\x1c\x85\x48\x9d\x80\xbd\xe4\x76\x62"
+		"\x94\x73\xbe\x13\xf3\x46\x7d\xe7\x45\x66\xa5\x03\x71\x99\x74\x6d"
+		"\x3b",
 	};
 	struct mtk_gcm_key key;
 	u8 seq[32], buf[13 + 33];
@@ -236,6 +472,14 @@ static int selftest(void)
 		ret = run_record(&key, seq, buf, 13, 17, true);
 		if (ret != -EBADMSG)
 			return ret ?: -EIO;
+		if (i == 1)
+			continue;
+		memcpy(buf, "\x17\x03\x03\x00\x21", 5);
+		memcpy(buf + 5, seq, 16);
+		buf[21] = 0x17;
+		ret = run_record(&key, seq, buf, 5, 17, false);
+		if (ret || memcmp(buf + 5, tls_expected[i / 2], 33))
+			return ret ?: -EIO;
 	}
 	return 0;
 }
@@ -252,7 +496,7 @@ void mtk_gcm_start(void)
 		ret = crypto_register_aead(&alg);
 		if (!ret) {
 			registered = true;
-			return;
+			goto setup_managed;
 		}
 	}
 	atomic64_inc(&faults);
@@ -263,6 +507,12 @@ void mtk_gcm_start(void)
 		atomic_cmpxchg(&state, READY, FAILED);
 	}
 	pr_warn("EIP GCM unavailable (%d)\n", ret);
+setup_managed:
+	if (queue && !crypto_register_aead(&managed_alg))
+		WRITE_ONCE(managed_registered, true);
+	if (managed_registered && atomic_read(&state) == READY &&
+	    !crypto_register_aead(&tls_alg))
+		WRITE_ONCE(tls_registered, true);
 }
 
 void mtk_gcm_reset(void)
@@ -277,6 +527,10 @@ void mtk_gcm_reset(void)
 void mtk_gcm_stop(void)
 {
 	mtk_gcm_reset();
+	if (tls_registered)
+		crypto_unregister_aead(&tls_alg);
+	if (managed_registered)
+		crypto_unregister_aead(&managed_alg);
 	if (registered)
 		crypto_unregister_aead(&alg);
 	if (queue)

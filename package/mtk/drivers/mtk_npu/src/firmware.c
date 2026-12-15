@@ -702,9 +702,17 @@ static void mtk_npu_fw_put_info(void)
 /* Loading the extension changes CX0 even before a sampler opens /proc.
  * Restrict it to the supported board and never retry it on recovery.
  */
-static bool mirror_fw;
+static bool mirror_fw, rx_observer, rx_capable;
+
+bool mtk_npu_fw_rx_capable(void)
+{
+	return READ_ONCE(rx_capable) && mtk_npu_fw_mirror_capable();
+}
+
 #if defined(CONFIG_MTK_NPU_MIRROR_BUNDLE) && !defined(CONFIG_MTK_NPU_SECURE_FW)
 module_param(mirror_fw, bool, 0);
+module_param(rx_observer, bool, 0);
+MODULE_PARM_DESC(rx_observer, "Opt into the separate read-only ReBB RX task observer");
 MODULE_PARM_DESC(mirror_fw, "Try CX0 mirror firmware on first boot only");
 #endif
 
@@ -735,9 +743,12 @@ static bool select_mirror(const char *path, const struct firmware **fw)
 	 */
 	if (strcmp(path, NPU_OFFLOAD_IMG) ||
 	    !image_matches(*fw, "029354b8e39d655e4d272efc965d423912d6e5f8c6a4dce13b6eaba6cd60f955") ||
-	    request_firmware_direct(&alt, NPU_MIRROR_IMG, npu.dev))
+	    request_firmware_direct(&alt, rx_observer ? "mediatek/tops-offload-rx.img" :
+				    NPU_MIRROR_IMG, npu.dev))
 		return false;
-	if (!image_matches(alt, "66df125e6065e5b333b47b1397ebfa0fc84ce28c400c408e315ecc75d714a690")) {
+	if (!image_matches(alt, rx_observer ?
+			   "9fb10279ba6a9be3f4625934f31f3c7766c1259204b3555e377902b993ae6dc6" :
+			   "84af56b7ce349a57a360a8f637a697a5b2ae836396c2d6bc5fcb343abe1cf890")) {
 		release_firmware(alt);
 		return false;
 	}
@@ -767,7 +778,7 @@ static int mtk_npu_fw_bring_up_core(const char *fw_path, bool *use_mirror,
 			NPU_NOTICE("CX0 mirror image unavailable or mismatched, using stock ReBB\n");
 		else if (!strcmp(fw_path, NPU_OFFLOAD_IMG)) {
 			*mirror_attempted = true;
-			fw_path = NPU_MIRROR_IMG;
+			fw_path = rx_observer ? "mediatek/tops-offload-rx.img" : NPU_MIRROR_IMG;
 		}
 	}
 	tfw = (const void *)fw->data;
@@ -836,7 +847,8 @@ static bool has_mirror_contract(void)
 		const struct npu_fw_attr *a = &fw->attrs[i];
 
 		if (a->property && a->value && !strcmp(a->property, "r4-mirror") &&
-		    !strcmp(a->value, "cx0-net-v5-clust-com-d000"))
+		    !strcmp(a->value, rx_observer ? "cx0-rxt-v5-clust-com-d000" :
+			     "cx0-net-v5-clust-com-d000"))
 			return true;
 	}
 	return false;
@@ -850,6 +862,7 @@ int mtk_npu_fw_bring_up_default_cores(bool *mirror_attempted)
 	int ret;
 
 	*mirror_attempted = false;
+	WRITE_ONCE(rx_capable, false);
 	mirror_fw = false;
 
 	WRITE_ONCE(mirror_capable, false);
@@ -861,6 +874,7 @@ int mtk_npu_fw_bring_up_default_cores(bool *mirror_attempted)
 	if (!ret && use_mirror) {
 		if (!has_mirror_contract())
 			return -EPROTO;
+		WRITE_ONCE(rx_capable, rx_observer);
 		WRITE_ONCE(mirror_capable, true);
 	}
 

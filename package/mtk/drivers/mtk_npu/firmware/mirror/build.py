@@ -14,9 +14,9 @@ HERE = Path(__file__).resolve().parent
 OFFLOAD = '029354b8e39d655e4d272efc965d423912d6e5f8c6a4dce13b6eaba6cd60f955'
 MGMT = '06e851c7f7c8fb42b797cfbaeca7a60ebbe94b23df6010c6d0efa2b5bf43fee0'
 # Pin the complete candidate, including the generated Xtensa machine code.
-EXPECTED = '66df125e6065e5b333b47b1397ebfa0fc84ce28c400c408e315ecc75d714a690'
+EXPECTED = '84af56b7ce349a57a360a8f637a697a5b2ae836396c2d6bc5fcb343abe1cf890'
 SITE = 0x56d0
-SOURCES = '6c6fc48d2232dedf1c706724797f0f9e2f8f08444da86a03809b4eea107c2e54'
+SOURCES = 'da0f56ee6039fbb116853c8495d43ea4a29c66ce5f919b8d69492feaf5855a31'
 
 
 def vendor(role, digest):

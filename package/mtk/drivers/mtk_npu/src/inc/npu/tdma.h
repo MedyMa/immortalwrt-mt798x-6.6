@@ -100,5 +100,7 @@
 #define TDMA_RING_NUM				(4)
 #define TDMA_RING_NUM_MOD			(TDMA_RING_NUM - 1)
 
+#define TDMA_RX_BASE_X(idx) (0x100 + 0x10 * (idx))
+bool mtk_npu_tdma_rx_layout(void);
 int mtk_npu_tdma_init(struct platform_device *pdev);
 #endif /* _NPU_TDMA_H_ */

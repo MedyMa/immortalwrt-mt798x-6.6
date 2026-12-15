@@ -36,6 +36,15 @@ dispatch:
 	memw
 	l32i a4, a3, 16
 	beqz a4, classify
+	/* A flow request is 192 + count * 40 bytes, at most 512.
+	 * Keep the full 24-line invalidation for the frame-header ABI.
+	 */
+	l32i a4, a3, 24
+	beqz a4, headers
+	l32r a3, page
+	movi a4, 4
+	j invalidate
+headers:
 	l32r a3, page
 	movi a4, 24
 invalidate:

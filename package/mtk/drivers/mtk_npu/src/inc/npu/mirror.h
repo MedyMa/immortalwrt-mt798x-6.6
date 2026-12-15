@@ -4,7 +4,9 @@
 #include <linux/errno.h>
 #include <linux/types.h>
 bool mtk_npu_fw_mirror_capable(void);
+bool mtk_npu_fw_rx_capable(void);
 #ifdef CONFIG_PROC_FS
+int mtk_npu_mirror_l2_v1(const __be16 (*l2)[2], u32 count);
 int mtk_npu_mirror_selftest(void);
 void mtk_npu_mirror_online(bool reload, unsigned long hz);
 void mtk_npu_mirror_offline(void);

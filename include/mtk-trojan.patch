@@ -1,0 +1,372 @@
+--- a/common/ktls/ktls.go
++++ b/common/ktls/ktls.go
+@@ -31,6 +31,7 @@
+ 	rawSyscallConn  syscall.RawConn
+ 	readWaitOptions N.ReadWaitOptions
+ 	kernelTx        bool
++	mtkTX           bool
+ 	kernelRx        bool
+ 	pendingRxSplice bool
+ }
+--- a/common/ktls/ktls_read.go
++++ b/common/ktls/ktls_read.go
+@@ -16,6 +16,9 @@
+ )
+ 
+ func (c *Conn) Read(b []byte) (int, error) {
++	if c.mtkTX {
++		return c.readTXOnly(b)
++	}
+ 	if !c.kernelRx {
+ 		return c.Conn.Read(b)
+ 	}
+--- a/common/ktls/ktls_read_wait.go
++++ b/common/ktls/ktls_read_wait.go
+@@ -17,6 +17,17 @@
+ }
+ 
+ func (c *Conn) WaitReadBuffer() (buffer *buf.Buffer, err error) {
++	if c.mtkTX {
++		buffer = c.readWaitOptions.NewBuffer()
++		n, err := c.readTXOnly(buffer.FreeBytes())
++		if err != nil {
++			buffer.Release()
++			return nil, err
++		}
++		buffer.Truncate(n)
++		c.readWaitOptions.PostReturn(buffer)
++		return buffer, nil
++	}
+ 	c.rawConn.In.Lock()
+ 	defer c.rawConn.In.Unlock()
+ 	for c.rawConn.Input.Len() == 0 {
+--- /dev/null
++++ b/common/ktls/mtk_tx.go
+@@ -0,0 +1,115 @@
++//go:build linux && go1.25 && badlinkname
++
++package ktls
++
++import (
++	"context"
++	"crypto/tls"
++	"net"
++	"os"
++	"syscall"
++
++	"github.com/sagernet/sing-box/common/badtls"
++	"github.com/sagernet/sing/common/logger"
++	N "github.com/sagernet/sing/common/network"
++	aTLS "github.com/sagernet/sing/common/tls"
++	"golang.org/x/sys/unix"
++)
++
++// TryTX runs after certificate verification and before any application write.
++// Never resend a Trojan request. No fallible socket operation follows TLS_TX.
++func TryTX(ctx context.Context, log logger.ContextLogger, c aTLS.Conn, managed bool) (aTLS.Conn, error) {
++	state := c.ConnectionState()
++	if !state.HandshakeComplete || state.Version != tls.VersionTLS13 ||
++		(state.CipherSuite != tls.TLS_AES_128_GCM_SHA256 && state.CipherSuite != tls.TLS_AES_256_GCM_SHA384) {
++		return c, os.ErrInvalid
++	}
++	tcp, ok := N.CastWriter[*net.TCPConn](c.NetConn())
++	if !ok {
++		return c, os.ErrInvalid
++	}
++	raw, err := tcp.SyscallConn()
++	if err != nil {
++		return c, err
++	}
++	if _, err = os.Stat("/proc/net/tls_stat"); err != nil {
++		return c, err
++	}
++	hc, err := badtls.NewRawConn(c)
++	if err != nil {
++		return c, err
++	}
++	hc.Out.Lock()
++	defer hc.Out.Unlock()
++	if *hc.Vers != state.Version || *hc.CipherSuite != state.CipherSuite ||
++		!*hc.IsClient || !hc.IsHandshakeComplete.Load() || len(*hc.Out.TrafficSecret) == 0 {
++		return c, os.ErrInvalid
++	}
++	// Use the existing sing-box record ABI and the negotiated next sequence.
++	// Leave pending receive data untouched. The receiver still uses Go.
++	tx := kernelCipher(&Support{TLS: true, TLS_Version13: true, TLS_AES_256_GCM: true}, hc.Out, state.CipherSuite, false)
++	if tx == nil {
++		return c, os.ErrInvalid
++	}
++	var setup error
++	err = raw.Control(func(fd uintptr) {
++		if setup = syscall.SetsockoptString(int(fd), unix.SOL_TCP, unix.TCP_ULP, "tls"); setup != nil {
++			return
++		}
++		if managed {
++			// Missing driver or older kernel uses ordinary kTLS.
++			_ = syscall.SetsockoptInt(int(fd), unix.SOL_TLS, 0x4d54, 1)
++		}
++		setup = syscall.SetsockoptString(int(fd), unix.SOL_TLS, TLS_TX, tx.String())
++	})
++	if err != nil {
++		return c, err
++	}
++	if setup != nil {
++		return c, setup
++	}
++	return &txConn{&Conn{Conn: c, ctx: ctx, logger: log, conn: c.NetConn(), rawConn: hc, syscallConn: tcp, rawSyscallConn: raw, kernelTx: true, mtkTX: true}}, nil
++}
++
++// Preserve TCP half-close without dispatching a Go-encrypted alert to TLS_TX.
++type txConn struct{ *Conn }
++
++func (c *txConn) CloseWrite() error { return c.closeNotify() }
++
++// A peer-requested write-key change needs kernel rekey support. Neither
++// target kernel can do this. Close without writing under the old keys.
++func (c *Conn) readTXOnly(p []byte) (int, error) {
++	if len(p) == 0 {
++		return 0, nil
++	}
++	r := c.rawConn
++	r.In.Lock()
++	defer r.In.Unlock()
++	for r.Input.Len() == 0 {
++		if err := r.ReadRecord(); err != nil {
++			return 0, err
++		}
++		for r.Hand.Len() > 0 {
++			h := r.Hand.Bytes()
++			if len(h) < 4 {
++				break
++			}
++			size := 4 + int(h[1])<<16 + int(h[2])<<8 + int(h[3])
++			if size > 65540 {
++				c.conn.Close()
++				return 0, os.ErrInvalid
++			}
++			if len(h) < size {
++				break
++			}
++			if h[0] == typeKeyUpdate && (size != 5 || h[4] != 0) {
++				c.conn.Close()
++				return 0, syscall.EOPNOTSUPP
++			}
++			if err := r.HandlePostHandshakeMessage(); err != nil {
++				return 0, err
++			}
++		}
++	}
++	return r.Input.Read(p)
++}
+--- /dev/null
++++ b/protocol/trojan/mtk_tx.go
+@@ -0,0 +1,119 @@
++//go:build linux && go1.25 && badlinkname
++
++package trojan
++
++import (
++	"context"
++	"io"
++	"net"
++	"os"
++	"sync"
++	"syscall"
++
++	"github.com/sagernet/sing-box/common/ktls"
++	"github.com/sagernet/sing-box/common/tls"
++	"github.com/sagernet/sing/common/buf"
++	"github.com/sagernet/sing/common/logger"
++)
++
++// Volatile, root-owned policy. PassWall and its generated JSON are read-only.
++func txMode() string {
++	f, err := os.OpenFile("/var/run/mtk-trojan-tx", os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
++	if err != nil {
++		return ""
++	}
++	defer f.Close()
++	info, err := f.Stat()
++	if err != nil || !info.Mode().IsRegular() || info.Mode().Perm()&022 != 0 ||
++		info.Sys().(*syscall.Stat_t).Uid != 0 || info.Size() > 16 {
++		return ""
++	}
++	b, err := io.ReadAll(io.LimitReader(f, 17))
++	if err != nil {
++		return ""
++	}
++	return string(b)
++}
++
++func mtkClient(ctx context.Context, log logger.ContextLogger, c tls.Conn) net.Conn {
++	mode := txMode()
++	switch mode {
++	case "ktls\n", "eip\n":
++		k, err := ktls.TryTX(ctx, log, c, mode == "eip\n")
++		if err == nil {
++			log.DebugContext(ctx, "Trojan kTLS TX active")
++			return k
++		}
++		log.DebugContext(ctx, "Trojan TX using Go: ", err)
++	case "batch\n":
++	default:
++		return c
++	}
++	return &batchConn{Conn: c, ctx: ctx, log: log}
++}
++
++// Only merge already buffered data. The first Trojan write, interactive
++// writes and the transport's deadlines pass through without timers.
++type batchConn struct {
++	net.Conn
++	ctx    context.Context
++	log    logger.ContextLogger
++	logged sync.Once
++}
++
++func (c *batchConn) CloseWrite() error {
++	if w, ok := c.Conn.(interface{ CloseWrite() error }); ok {
++		return w.CloseWrite()
++	}
++	return nil
++}
++
++// sing allocates 65535-byte readv buffers once the stream warms up.
++// Bound scratch to a pair, shared across bursts rather than held per connection.
++const maxBurst = 2 * 65535
++
++var burstPool = sync.Pool{New: func() any { return new([maxBurst]byte) }}
++
++func (c *batchConn) WriteVectorised(v []*buf.Buffer) error {
++	defer buf.ReleaseMulti(v)
++	if len(v) == 0 {
++		return nil
++	}
++	var merged *[maxBurst]byte
++	defer func() {
++		if merged != nil {
++			clear(merged[:])
++			burstPool.Put(merged)
++		}
++	}()
++	for len(v) > 0 {
++		total := v[0].Len()
++		end := 1
++		for end < len(v) && total+v[end].Len() <= maxBurst {
++			total += v[end].Len()
++			end++
++		}
++		data := v[0].Bytes()
++		if end > 1 {
++			if merged == nil {
++				merged = burstPool.Get().(*[maxBurst]byte)
++			}
++			data = merged[:total]
++			buf.CopyMulti(data, v[:end])
++			if c.log != nil {
++				c.logged.Do(func() { c.log.DebugContext(c.ctx, "Trojan TX merged ", end, " buffers") })
++			}
++		}
++		if total > 0 {
++			n, err := c.Conn.Write(data)
++			if err != nil {
++				return err
++			}
++			if n != total {
++				return io.ErrShortWrite
++			}
++		}
++		v = v[end:]
++	}
++	return nil
++}
+--- /dev/null
++++ b/protocol/trojan/mtk_tx_stub.go
+@@ -0,0 +1,13 @@
++//go:build !linux || !go1.25 || !badlinkname
++
++package trojan
++
++import (
++	"context"
++	"net"
++
++	"github.com/sagernet/sing-box/common/tls"
++	"github.com/sagernet/sing/common/logger"
++)
++
++func mtkClient(_ context.Context, _ logger.ContextLogger, c tls.Conn) net.Conn { return c }
+--- /dev/null
++++ b/protocol/trojan/mtk_tx_test.go
+@@ -0,0 +1,38 @@
++//go:build linux && go1.25 && badlinkname
++
++package trojan
++
++import (
++	"bytes"
++	"github.com/sagernet/sing/common/buf"
++	"io"
++	"net"
++	"testing"
++)
++
++type batchSink struct {
++	net.Conn
++	data  bytes.Buffer
++	calls int
++	short bool
++}
++
++func (s *batchSink) Write(p []byte) (int, error) {
++	s.calls++
++	if s.short {
++		return 0, nil
++	}
++	return s.data.Write(p)
++}
++func TestMTKBatch(t *testing.T) {
++	var sink batchSink
++	c := &batchConn{Conn: &sink}
++	a, b, d := bytes.Repeat([]byte{1}, 65535), bytes.Repeat([]byte{2}, 65535), bytes.Repeat([]byte{3}, 16000)
++	if err := c.WriteVectorised([]*buf.Buffer{buf.As(a), buf.As(b), buf.As(d)}); err != nil || sink.calls != 2 || !bytes.Equal(sink.data.Bytes(), bytes.Join([][]byte{a, b, d}, nil)) {
++		t.Fatalf("order or batching: %d %v", sink.calls, err)
++	}
++	sink.short = true
++	if err := c.WriteVectorised([]*buf.Buffer{buf.As(a), buf.As(b)}); err != io.ErrShortWrite || sink.calls != 3 {
++		t.Fatalf("short write replay: %d %v", sink.calls, err)
++	}
++}
+--- a/protocol/trojan/outbound.go
++++ b/protocol/trojan/outbound.go
+@@ -41,6 +41,7 @@
+ 	multiplexDialer *mux.Client
+ 	tlsConfig       tls.Config
+ 	tlsDialer       tls.Dialer
++	mtkEligible     bool
+ 	transport       adapter.V2RayClientTransport
+ }
+ 
+@@ -57,6 +58,10 @@
+ 		key:        trojan.Key(options.Password),
+ 	}
+ 	if options.TLS != nil {
++		t := options.TLS
++		outbound.mtkEligible = t.Enabled && options.Transport == nil && !common.PtrValueOrDefault(options.Multiplex).Enabled &&
++			!t.KernelTx && !t.KernelRx && !t.Fragment && !t.RecordFragment && t.Spoof == "" &&
++			!common.PtrValueOrDefault(t.Reality).Enabled && options.Detour == ""
+ 		outbound.tlsConfig, err = tls.NewClientWithOptions(tls.ClientOptions{
+ 			Context:        ctx,
+ 			Logger:         logger,
+@@ -187,6 +192,11 @@
+ 	}
+ 	switch N.NetworkName(network) {
+ 	case N.NetworkTCP:
++		if h.mtkEligible && h.tlsDialer != nil {
++			if c, ok := conn.(tls.Conn); ok {
++				conn = mtkClient(ctx, h.logger, c)
++			}
++		}
+ 		return trojan.NewClientConn(conn, h.key, destination), nil
+ 	case N.NetworkUDP:
+ 		return bufio.NewBindPacketConn(trojan.NewClientPacketConn(conn, h.key), destination), nil

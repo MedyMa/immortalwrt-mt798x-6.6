@@ -8,7 +8,7 @@
 _Static_assert(sizeof(unsigned int) == 4, "TOPS mailbox word");
 
 /* CX0 reads a bounded 192-byte rule bank then one 40-byte tuple per
- * cache miss. No persistent pointers or policy state in shared SRAM.
+ * cache miss. Cache tags include all 40 bytes and require an exact rule bank match.
  * Compute the receipt from the same local copy used for classification.
  */
 static inline __attribute__((always_inline)) unsigned int
@@ -52,34 +52,58 @@ int mirror_net(volatile unsigned char *page, volatile unsigned int words[4])
 	 */
 	__asm__ volatile("rsr.ccount %0" : "=a"(start) : : "memory");
 	if (flow) {
-		/* Keep the ISR stack within the v4 budget. CX0 alone owns two
-		 * cache lines after the AP input window [0,3072). The dispatcher
-		 * never invalidates these lines and the cookie is on line 31.
-		 * Overwrite all bytes before use, even after a failed exchange.
+		/* Only CX0 writes lines 24..28. AP input ends at byte 3072.
+		 * Eight exact-match slots of 42 bytes start at 3328. The
+		 * cookie on line 31 and the dispatcher's input stay untouched.
+		 * Input checksumming is unchanged, including on cache hits.
 		 */
 		volatile unsigned char *rules = page + DPDK_HEADERS * DPDK_STRIDE;
 		volatile unsigned char *tuple = rules + 8 * 24;
-		unsigned int j;
+		volatile unsigned char *cache = rules + 256;
+		unsigned int j, changed = 0;
 
 		check ^= 0x35464c57u;
 		result = 0;
-		for (i = 0; i < 8; i++)
-			for (j = 0; j < 24; j++) {
-				unsigned char b = *page++;
-				rules[i * 24 + j] = b;
-				check = (check ^ b) * 16777619u;
-			}
+		for (i = 0; i < 8 * 24; i++) {
+			unsigned char b = *page++;
+			changed |= rules[i] ^ b;
+			rules[i] = b;
+			check = (check ^ b) * 16777619u;
+		}
+		if (changed)
+			for (i = 0; i < 8; i++)
+				cache[42 * i + 41] = 0;
 		for (i = 0; i < count; i++) {
+			volatile unsigned char *slot;
+			unsigned int hash = 0, id;
+
 			for (j = 0; j < 40; j++) {
 				unsigned char b = *page++;
 				tuple[j] = b;
+				hash = hash * 33 + b;
 				check = (check ^ b) * 16777619u;
 			}
-			for (j = 0; j < 8; j++)
-				if (flow_match(rules + j * 24, tuple)) {
-					result |= (j + 1u) << (4 * i);
-					break;
-				}
+			slot = cache + 42 * ((hash ^ (hash >> 16)) & 7);
+			j = 0;
+			if (slot[41] == 1)
+				while (j < 40 && tuple[j] == slot[j])
+					j++;
+			if (j == 40 && slot[40] <= 8) {
+				id = slot[40];
+			} else {
+				id = 0;
+				for (j = 0; j < 8; j++)
+					if (flow_match(rules + j * 24, tuple)) {
+						id = j + 1;
+						break;
+					}
+				slot[41] = 0;
+				for (j = 0; j < 40; j++)
+					slot[j] = tuple[j];
+				slot[40] = id;
+				slot[41] = 1;
+			}
+			result |= id << (4 * i);
 		}
 		goto done;
 	}

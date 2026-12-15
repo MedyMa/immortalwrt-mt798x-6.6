@@ -8,6 +8,12 @@ all: $(if $(DUMP),dumpinfo,$(if $(CHECK),check,compile))
 
 include $(INCLUDE_DIR)/download.mk
 
+ifeq ($(PKG_NAME):$(PKG_VERSION):$(filter y,$(CONFIG_TARGET_mediatek_filogic) $(CONFIG_TARGET_mediatek_filogic_a73)),sing-box:1.14.9:y)
+  ifneq ($(BUILD_VARIANT),tiny)
+    include $(INCLUDE_DIR)/mtk-trojan.mk
+  endif
+endif
+
 PKG_BUILD_DIR ?= $(BUILD_DIR)/$(if $(BUILD_VARIANT),$(PKG_NAME)-$(BUILD_VARIANT)/)$(PKG_NAME)$(if $(PKG_VERSION),-$(PKG_VERSION))
 PKG_INSTALL_DIR ?= $(PKG_BUILD_DIR)/ipkg-install
 PKG_BUILD_PARALLEL ?=

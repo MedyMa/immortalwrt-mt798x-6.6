@@ -75,6 +75,22 @@ static inline u32 tdma_read(u32 reg)
 	return readl(tdma.base + reg);
 }
 
+/* The observer only supports the cold-boot BPI-R4 ReBB layout. */
+bool mtk_npu_tdma_rx_layout(void)
+{
+	unsigned int i;
+
+	if (!tdma.base || !(tdma_read(TDMA_GLO_CFG0) & RX_DMA_EN))
+		return false;
+	for (i = 0; i < TDMA_RING_NUM; ++i)
+		if (tdma_read(TDMA_RX_BASE_X(i)) != 0x09818000 + i * 0x3250 ||
+		    tdma_read(TDMA_RX_MAX_CNT_X(i)) != 52 ||
+		    tdma_read(TDMA_RX_CRX_IDX_X(i)) >= 52 ||
+		    tdma_read(TDMA_RX_DRX_IDX_X(i)) >= 52)
+			return false;
+	return true;
+}
+
 static int tdma_trm_hw_dump(void *dst, u32 start_addr, u32 len)
 {
 	u32 ofs;

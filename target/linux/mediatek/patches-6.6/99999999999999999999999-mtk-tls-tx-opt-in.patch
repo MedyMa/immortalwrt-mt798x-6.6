@@ -1,0 +1,62 @@
+--- a/include/net/tls.h
++++ b/include/net/tls.h
+@@ -186,6 +186,8 @@
+ 	 * tls_dev_del call in tls_device_down if it happens simultaneously.
+ 	 */
+ 	TLS_RX_DEV_CLOSED = 2,
++	/* Private, per-socket preference. Never inherited from other sockets. */
++	TLS_MTK_MANAGED_TX = 3,
+ };
+ 
+ struct cipher_context {
+--- a/net/tls/tls_main.c
++++ b/net/tls/tls_main.c
+@@ -778,6 +778,27 @@
+ 	int rc = 0;
+ 
+ 	switch (optname) {
++	/* MT7988 userspace requests this before TLS_TX. No global change
++	 * to the AEAD priority or to receive-side crypto selection.
++	 */
++	case 0x4d54: {
++		struct tls_context *ctx = tls_get_ctx(sk);
++		unsigned int enable;
++
++		if (sockptr_is_null(optval) || optlen != sizeof(enable))
++			return -EINVAL;
++		if (copy_from_sockptr(&enable, optval, sizeof(enable)))
++			return -EFAULT;
++		if (enable > 1)
++			return -EINVAL;
++		lock_sock(sk);
++		if (TLS_CRYPTO_INFO_READY(&ctx->crypto_send.info))
++			rc = -EBUSY;
++		else
++			assign_bit(TLS_MTK_MANAGED_TX, &ctx->flags, enable);
++		release_sock(sk);
++		break;
++	}
+ 	case TLS_TX:
+ 	case TLS_RX:
+ 		lock_sock(sk);
+--- a/net/tls/tls_sw.c
++++ b/net/tls/tls_sw.c
+@@ -2876,7 +2876,17 @@
+ 	}
+ 
+ 	if (!*aead) {
+-		*aead = crypto_alloc_aead(cipher_desc->cipher_name, 0, 0);
++		/* The separately registered TX algorithm refuses allocation
++		 * unless manually enabled and healthy. Never auto-load EIP.
++		 */
++		if (tx && test_bit(TLS_MTK_MANAGED_TX, &ctx->flags) &&
++		    crypto_info->version == TLS_1_3_VERSION &&
++		    (crypto_info->cipher_type == TLS_CIPHER_AES_GCM_128 ||
++		     crypto_info->cipher_type == TLS_CIPHER_AES_GCM_256))
++			*aead = crypto_alloc_aead("mtk-tls13-tx-gcm", CRYPTO_ALG_INTERNAL,
++						  CRYPTO_ALG_INTERNAL | CRYPTO_NOLOAD);
++		if (IS_ERR_OR_NULL(*aead))
++			*aead = crypto_alloc_aead(cipher_desc->cipher_name, 0, 0);
+ 		if (IS_ERR(*aead)) {
+ 			rc = PTR_ERR(*aead);
+ 			*aead = NULL;
