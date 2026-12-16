@@ -42,8 +42,18 @@ typedef struct _RT_802_11_MAC_ENTRY_FIX {
 	unsigned int            ConnectedTime;
 	HTTRANSMIT_SETTING      TxRate;
 	HTTRANSMIT_SETTING      LastRxRate;
-	short                   StreamSnr[3];
-	short                   SoundingRespSnr[3];
+	/* 0x4d3a only. Same 12 bytes as the two unused SNR arrays. */
+	union {
+		struct {
+			short StreamSnr[3];
+			short SoundingRespSnr[3];
+		};
+		struct {
+			unsigned int TxStatsTag;
+			unsigned int TxFailed;
+			unsigned int TxRetries;
+		};
+	};
 	unsigned int            InactiveTime;
 	unsigned int            EncryMode;
 	unsigned int            AuthMode;

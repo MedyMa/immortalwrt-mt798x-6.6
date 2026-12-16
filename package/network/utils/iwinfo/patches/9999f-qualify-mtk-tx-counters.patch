@@ -1,0 +1,10 @@
+--- a/include/iwinfo.h
++++ b/include/iwinfo.h
+@@ -304,4 +304,7 @@
+ 	uint8_t is_mfp:1;
+ 	uint8_t is_tdls:1;
++	/* Two spare bits. Only interpreted for the MTK WEXT backend. */
++	uint8_t mtk_tx_failed_valid:1;
++	uint8_t mtk_tx_retries_valid:1;
+ 	uint32_t thr;
+ 	uint16_t llid;

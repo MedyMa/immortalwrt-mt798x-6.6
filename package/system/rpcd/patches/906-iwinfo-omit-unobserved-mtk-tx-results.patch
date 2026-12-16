@@ -1,0 +1,14 @@
+--- a/iwinfo.c
++++ b/iwinfo.c
+@@ -590,6 +590,9 @@
+ 
+ 			e = blobmsg_open_table(&buf, "tx");
+-			blobmsg_add_u32(&buf, "failed", a->tx_failed);
+-			blobmsg_add_u32(&buf, "retries", a->tx_retries);
++			/* MTK firmware delivers the two samples independently. */
++			if (strcmp(iw->name, "mtk") || a->mtk_tx_failed_valid)
++				blobmsg_add_u32(&buf, "failed", a->tx_failed);
++			if (strcmp(iw->name, "mtk") || a->mtk_tx_retries_valid)
++				blobmsg_add_u32(&buf, "retries", a->tx_retries);
+ 			blobmsg_add_u32(&buf, "packets", a->tx_packets);
+ 			blobmsg_add_u64(&buf, "bytes", a->tx_bytes);

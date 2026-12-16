@@ -1068,7 +1068,9 @@ static void mtk_parse_rateinfo(const char *dev, int *band, RT_802_11_MAC_ENTRY *
 	}
 }
 
-static RT_802_11_MAC_TABLE *mtk_get_mac_table(const char *dev)
+#define BE14_TX_STATS_FLAG 0x4d3a
+
+static RT_802_11_MAC_TABLE *mtk_get_mac_table(const char *dev, int *tx_stats)
 {
 	int rc;
 	struct iwreq wrq = {};
@@ -1084,20 +1086,27 @@ static RT_802_11_MAC_TABLE *mtk_get_mac_table(const char *dev)
 
 	wrq.u.data.pointer = (caddr_t)table;
 	wrq.u.data.length  = sizeof(RT_802_11_MAC_TABLE);
-	/* Keep the first directional samples on both ordinary and MLO links.
-	 * 0x4d37 retains scoped RX vectors without polling for a different
-	 * PPDU. Older drivers only know the 0x4d34 snapshot. */
+	/* Both newer snapshots preserve the first PPDU. Only request link
+	 * counters for assoclist. Never retry a stale association (EAGAIN). */
 	wrq.u.data.flags = !access("/sys/module/mt_wifi/parameters/be14_rate_retry_abi", F_OK)
 		? 0x4d37 : 0x4d34;
+	if (tx_stats && !access("/sys/module/mt_wifi/parameters/be14_tx_stats_abi", F_OK))
+		wrq.u.data.flags = BE14_TX_STATS_FLAG;
 
-	rc = mtk_ioctl(ifname, RTPRIV_IOCTL_GET_MAC_TABLE_STRUCT, &wrq);
-	if (rc < 0 && (errno == EINVAL || errno == EOPNOTSUPP)) {
-		/* Some WEXT implementations reject unknown flags. */
+	for (;;) {
+		unsigned int requested = wrq.u.data.flags;
+
+		rc = mtk_ioctl(ifname, RTPRIV_IOCTL_GET_MAC_TABLE_STRUCT, &wrq);
+		if (rc >= 0 || !requested || (errno != EINVAL && errno != EOPNOTSUPP)) {
+			if (tx_stats)
+				*tx_stats = requested == BE14_TX_STATS_FLAG &&
+					wrq.u.data.flags == BE14_TX_STATS_FLAG;
+			break;
+		}
 		memset(table, 0, sizeof(*table));
 		wrq.u.data.pointer = (caddr_t)table;
 		wrq.u.data.length = sizeof(*table);
-		wrq.u.data.flags = 0;
-		rc = mtk_ioctl(ifname, RTPRIV_IOCTL_GET_MAC_TABLE_STRUCT, &wrq);
+		wrq.u.data.flags = requested == BE14_TX_STATS_FLAG ? 0x4d37 : 0;
 	}
 	if (rc < 0 ||
 	    wrq.u.data.length < offsetof(RT_802_11_MAC_TABLE, Entry) ||
@@ -1109,7 +1118,8 @@ static RT_802_11_MAC_TABLE *mtk_get_mac_table(const char *dev)
 	}
 
 	/* Never interpret legacy padding as allocation evidence. */
-	if (wrq.u.data.flags != 0x4d34 && wrq.u.data.flags != 0x4d37) {
+	if (wrq.u.data.flags != 0x4d34 && wrq.u.data.flags != 0x4d37 &&
+	    wrq.u.data.flags != BE14_TX_STATS_FLAG) {
 		size_t i;
 
 		for (i = 0; i < table->Num; i++)
@@ -1155,8 +1165,10 @@ static int mtk_get_assoclist(const char *dev, char *buf, int *len)
 	size_t count;
 	size_t max_entries;
 	size_t i;
+	int tx_stats = 0;
 
-	table = mtk_get_mac_table(dev);
+	*len = 0;
+	table = mtk_get_mac_table(dev, &tx_stats);
 	if (!table)
 		return -1;
 
@@ -1178,6 +1190,18 @@ static int mtk_get_assoclist(const char *dev, char *buf, int *len)
 		e->tx_packets = pe->TxPackets;
 		e->rx_bytes = pe->RxBytes;
 		e->tx_bytes = pe->TxBytes;
+		/* The driver may echo an unknown flag. Require the per-row
+		 * version tag and independent sample bits, including real zeros. */
+		if (tx_stats && (pe->TxStatsTag & ~3U) == 0x54580100U) {
+			if (pe->TxStatsTag & 1) {
+				e->tx_failed = pe->TxFailed;
+				e->mtk_tx_failed_valid = 1;
+			}
+			if (pe->TxStatsTag & 2) {
+				e->tx_retries = pe->TxRetries;
+				e->mtk_tx_retries_valid = 1;
+			}
+		}
 		mtk_parse_rateinfo(dev, &band, pe, &e->rx_rate, &e->tx_rate);
 	}
 
@@ -1196,7 +1220,7 @@ static int mtk_get_assoc_bitrate(const char *dev, int *buf)
 	size_t count;
 	size_t i;
 
-	table = mtk_get_mac_table(dev);
+	table = mtk_get_mac_table(dev, NULL);
 	if (!table)
 		return -1;
 
