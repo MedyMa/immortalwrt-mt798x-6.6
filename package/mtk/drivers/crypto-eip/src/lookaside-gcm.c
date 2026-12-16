@@ -148,7 +148,7 @@ static int transform(struct aead_request *req, bool decrypt)
 	ret = run_record(key, req->iv, buf, aad, len, decrypt);
 	if (ret == -EBADMSG) {
 		atomic64_inc(&bad_tag);
-	} else if (ret && ret != -ENOMEM) {
+	} else if (ret && ret != -ENOMEM && ret != -EAGAIN) {
 		atomic64_inc(&faults);
 		if (ret == -ETIMEDOUT)
 			atomic_set(&state, QUARANTINE);
@@ -431,6 +431,27 @@ static struct aead_alg tls_alg = {
 	},
 };
 
+static int kat_failed(const struct mtk_gcm_key *key, const char *stage, int err)
+{
+	pr_warn("EIP GCM: selftest AES-%u stage=%s error=%d\n",
+		key->size * 8, stage, err ?: -EIO);
+	return err ?: -EIO;
+}
+
+static int kat_encrypt(struct mtk_gcm_key *key, const u8 *seq, u8 *buf,
+		       unsigned int aad, const u8 *expected, bool tls)
+{
+	int ret = run_record(key, seq, buf, aad, 17, false);
+
+	if (ret)
+		return kat_failed(key, tls ? "tls-encrypt" : "encrypt", ret);
+	if (memcmp(buf + aad, expected, 17))
+		return kat_failed(key, tls ? "tls-ciphertext" : "ciphertext", -EIO);
+	if (memcmp(buf + aad + 17, expected + 17, TAG_SIZE))
+		return kat_failed(key, tls ? "tls-tag" : "tag", -EIO);
+	return 0;
+}
+
 /* Independent vectors. Key, IV, AAD and plaintext each count from zero. */
 static int selftest(void)
 {
@@ -450,6 +471,7 @@ static int selftest(void)
 		"\x94\x73\xbe\x13\xf3\x46\x7d\xe7\x45\x66\xa5\x03\x71\x99\x74\x6d"
 		"\x3b",
 	};
+	static const u8 tls_aad[] = { 0x17, 3, 3, 0, 33 };
 	struct mtk_gcm_key key;
 	u8 seq[32], buf[13 + 33];
 	int i, ret;
@@ -457,29 +479,47 @@ static int selftest(void)
 	for (i = 0; i < sizeof(seq); i++)
 		seq[i] = i;
 	for (i = 0; i < ARRAY_SIZE(expect); i++) {
-		if (expand(&key, seq, 16 + 8 * i))
-			return -EINVAL;
+		ret = expand(&key, seq, 16 + 8 * i);
+		if (ret) {
+			pr_warn("EIP GCM: selftest AES-%d key expansion failed (%d)\n",
+				128 + 64 * i, ret);
+			return ret;
+		}
 		memcpy(buf, seq, 13);
 		memcpy(buf + 13, seq, 17);
-		ret = run_record(&key, seq, buf, 13, 17, false);
-		if (ret || memcmp(buf, seq, 13) || memcmp(buf + 13, expect[i], 33))
-			return ret ?: -EIO;
+		ret = kat_encrypt(&key, seq, buf, 13, expect[i], false);
+		if (ret)
+			return ret;
+		if (memcmp(buf, seq, 13))
+			return kat_failed(&key, "aad", -EIO);
 		ret = run_record(&key, seq, buf, 13, 17, true);
-		if (ret || memcmp(buf + 13, seq, 17))
-			return ret ?: -EIO;
+		if (ret)
+			return kat_failed(&key, "decrypt", ret);
+		if (memcmp(buf, seq, 13) || memcmp(buf + 13, seq, 17))
+			return kat_failed(&key, "plaintext", -EIO);
 		memcpy(buf + 13, expect[i], 33);
 		buf[45] ^= 1;
 		ret = run_record(&key, seq, buf, 13, 17, true);
 		if (ret != -EBADMSG)
-			return ret ?: -EIO;
+			return kat_failed(&key, ret ? "bad-tag-error" : "bad-tag-accepted", ret);
+		/* AAD is authenticated even though the engine no longer echoes
+		 * it in the output. A valid tag for a different header must fail.
+		 */
+		memcpy(buf + 13, expect[i], 33);
+		buf[0] ^= 1;
+		ret = run_record(&key, seq, buf, 13, 17, true);
+		if (ret != -EBADMSG)
+			return kat_failed(&key, ret ? "bad-aad-error" : "bad-aad-accepted", ret);
 		if (i == 1)
 			continue;
-		memcpy(buf, "\x17\x03\x03\x00\x21", 5);
+		memcpy(buf, tls_aad, sizeof(tls_aad));
 		memcpy(buf + 5, seq, 16);
 		buf[21] = 0x17;
-		ret = run_record(&key, seq, buf, 5, 17, false);
-		if (ret || memcmp(buf + 5, tls_expected[i / 2], 33))
-			return ret ?: -EIO;
+		ret = kat_encrypt(&key, seq, buf, sizeof(tls_aad), tls_expected[i / 2], true);
+		if (ret)
+			return ret;
+		if (memcmp(buf, tls_aad, sizeof(tls_aad)))
+			return kat_failed(&key, "tls-aad", -EIO);
 	}
 	return 0;
 }
@@ -491,13 +531,22 @@ void mtk_gcm_start(void)
 	if (!lookaside || atomic_cmpxchg(&state, OFF, TESTING) != OFF)
 		return;
 	queue = alloc_ordered_workqueue("eip-gcm", 0);
-	ret = queue ? selftest() : -ENOMEM;
+	if (!queue) {
+		pr_warn("EIP GCM: workqueue allocation failed\n");
+		ret = -ENOMEM;
+	} else {
+		ret = selftest();
+	}
 	if (!ret && atomic_cmpxchg(&state, TESTING, READY) == TESTING) {
 		ret = crypto_register_aead(&alg);
 		if (!ret) {
 			registered = true;
 			goto setup_managed;
 		}
+		pr_warn("EIP GCM: hardware AEAD registration failed (%d)\n", ret);
+	} else if (!ret) {
+		ret = -EIO;
+		pr_warn("EIP GCM: device reset during selftest\n");
 	}
 	atomic64_inc(&faults);
 	if (ret == -ETIMEDOUT)
@@ -508,10 +557,20 @@ void mtk_gcm_start(void)
 	}
 	pr_warn("EIP GCM unavailable (%d)\n", ret);
 setup_managed:
-	if (queue && !crypto_register_aead(&managed_alg))
-		WRITE_ONCE(managed_registered, true);
-	if (managed_registered && atomic_read(&state) == READY &&
-	    !crypto_register_aead(&tls_alg))
+	if (!queue)
+		return;
+	ret = crypto_register_aead(&managed_alg);
+	if (ret) {
+		pr_warn("EIP GCM: managed AEAD registration failed (%d)\n", ret);
+		return;
+	}
+	WRITE_ONCE(managed_registered, true);
+	if (atomic_read(&state) != READY)
+		return;
+	ret = crypto_register_aead(&tls_alg);
+	if (ret)
+		pr_warn("EIP GCM: TLS TX registration failed (%d)\n", ret);
+	else
 		WRITE_ONCE(tls_registered, true);
 }
 
