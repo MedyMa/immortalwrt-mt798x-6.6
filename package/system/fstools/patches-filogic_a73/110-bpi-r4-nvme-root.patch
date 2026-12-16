@@ -1,6 +1,6 @@
 --- a/block.c
 +++ b/block.c
-@@ -1555,4 +1555,65 @@
+@@ -1555,4 +1555,70 @@
  }
  
 +/* The FIT overlay holds the activation record. Never pivot to a raw
@@ -31,6 +31,11 @@
 +	int status;
 +	pid_t pid;
 +
++	if (m->label && !m->uuid && !m->device) {
++		ULOG_ERR("BPI-R4: label-only NVMe / disabled. Set option uuid '%s' in /etc/config/fstab instead of label\n",
++			 pr->uuid ? pr->uuid : "<filesystem UUID>");
++		return -1;
++	}
 +	if (!cfg || strcmp(cfg, "/tmp/overlay") || !pr->uuid ||
 +	    strcmp(pr->type, "ext4") || (m->flags & (MS_RDONLY | MS_NOEXEC | MS_NOSUID | MS_NODEV)) ||
 +	    (m->uuid && strcasecmp(m->uuid, pr->uuid)) ||
@@ -66,7 +71,7 @@
 +
  /*
   * Read info about extroot from UCI (using prefix) and mount it.
-@@ -1593,4 +1654,7 @@
+@@ -1593,4 +1659,7 @@
  	}
  	if (pr) {
 +		if (r4_nvme_root(pr, m))
@@ -74,7 +79,7 @@
 +
  		if (strncmp(pr->type, "ext", 3) &&
  		    strncmp(pr->type, "f2fs", 4) &&
-@@ -1665,5 +1729,5 @@
+@@ -1665,5 +1734,5 @@
  	/* try the currently mounted overlay if exists */
  	err = mount_extroot("/tmp/overlay");
 -	if (!err)

@@ -31,12 +31,20 @@ r4_fit_write() {
 		cmp -s -n "$bytes" "$file"
 }
 
+r4_check_archive() {
+	[ -s "$1" ] && [ -f "$1" ] && gzip -t "$1" &&
+		tar -tzf "$1" > /dev/null || {
+		echo "BPI-R4: invalid configuration backup" >&2
+		return 1
+	}
+}
+
 r4_mmc_fit() (
 	# Keep pipefail local. In particular fwtool may emit bytes before
 	# discovering a bad CRC, and wc would otherwise hide its failure.
 	set -o pipefail
 	local image="$1" action="$2" dev="$3" sectors bytes start node
-	local backup="${4:-/dev/zero}" size=4096 meta
+	local backup="${4:-/dev/zero}" size=4096 meta normalized
 
 	sectors=$(r4_fit_sectors "$dev") || {
 		echo "BPI-R4: invalid or read-only production partition ($dev)" >&2
@@ -71,12 +79,22 @@ r4_mmc_fit() (
 	start=$(((bytes + 511) / 512 * 512))
 
 	if [ -n "$4" ]; then
-		[ -f "$backup" ] && size=$(wc -c < "$backup") &&
-			[ "$size" -gt 0 ] && gzip -t "$backup" &&
-			tar -tzf "$backup" > /dev/null || {
-			echo "BPI-R4: invalid configuration backup" >&2
-			return 1
-		}
+		r4_check_archive "$backup" || return 1
+		# fstools identifies FS_TARGZ by all four bytes, including FLG.
+		# Recompress optional-header archives from stdin, never in place.
+		# Both the space check and the verified write use the new stream.
+		if [ "$(hexdump -v -n 4 -e '1/1 "%02x"' "$backup")" != 1f8b0800 ]; then
+			normalized=$(mktemp /tmp/r4-config.XXXXXX) || return 1
+			trap 'rm -f "$normalized"' EXIT
+			gzip -dc < "$backup" | gzip -c > "$normalized" &&
+				r4_check_archive "$normalized" &&
+				[ "$(hexdump -v -n 4 -e '1/1 "%02x"' "$normalized")" = 1f8b0800 ] || {
+				echo "BPI-R4: cannot prepare fstools-compatible backup" >&2
+				return 1
+			}
+			backup="$normalized"
+		fi
+		size=$(wc -c < "$backup") && [ "$size" -gt 0 ] || return 1
 	fi
 	# fitblk needs more than 16 free sectors after the FIT to map fitrw.
 	[ $((start / 512 + 16)) -le "$sectors" ] &&
@@ -102,6 +120,39 @@ r4_mmc_fit() (
 	}
 )
 
+# nand_do_upgrade reboots even after errors and default_do_upgrade may
+# exit the stage2 shell. Only the caller should decide when to reboot.
+r4_flash_fit() (
+	set -o pipefail
+	local image="$1" action="$2" backup="$3" node
+
+	[ -f "$image" ] && [ "$(hexdump -v -n 4 -e '1/1 "%02x"' "$image")" = d00dfeed ] ||
+		return 1
+	[ -z "$backup" ] || r4_check_archive "$backup" || return 1
+	[ "$action" = install ] || return 0
+	sync || return 1
+	for node in /dev/fit0 /dev/fitrw; do
+		[ -e "$node" ] || continue
+		fitblk "$node" || return 1
+	done
+	case "$CI_METHOD" in
+	ubi)
+		nand_do_flash_file "$image" cat || return 1
+		[ -z "$backup" ] || nand_restore_config "$backup" || return 1
+		;;
+	default)
+		echo 3 > /proc/sys/vm/drop_caches || return 1
+		if [ -n "$backup" ]; then
+			cat "$image" | mtd $MTD_ARGS $MTD_CONFIG_ARGS -j "$backup" write - "$PART_NAME" || return 1
+		else
+			cat "$image" | mtd $MTD_ARGS write - "$PART_NAME" || return 1
+		fi
+		;;
+	*) return 1 ;;
+	esac
+	sync
+)
+
 r4_fit_upgrade() {
 	local CI_METHOD= EMMC_KERN_DEV=
 
@@ -111,8 +162,7 @@ r4_fit_upgrade() {
 		r4_mmc_fit "$1" "$2" "$EMMC_KERN_DEV" "$3"
 		;;
 	ubi|default)
-		[ "$2" = install ] || return 0
-		fit_do_upgrade "$1"
+		r4_flash_fit "$1" "$2" "$3"
 		;;
 	*)
 		echo "BPI-R4: cannot identify the boot device" >&2

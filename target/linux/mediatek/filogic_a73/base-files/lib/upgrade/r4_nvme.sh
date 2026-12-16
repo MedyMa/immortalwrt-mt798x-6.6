@@ -15,16 +15,25 @@ r4_nvme_id() {
 		[ -d "lib/modules/$(uname -r)" ] && [ ! -L lib/modules ] &&
 			[ -f "lib/modules/$(uname -r)/nvme.ko" ] &&
 			grep -qx "DISTRIB_TARGET='mediatek/filogic_a73'" etc/openwrt_release || exit 1
-		for file in bin/busybox bin/sh sbin/init sbin/procd sbin/block sbin/mount_root etc/init.d/boot etc/init.d/r4-nvme; do
-			[ -x "$file" ] || exit 1
-		done
-		for dir in bin sbin etc lib dev proc sys tmp rom; do
+		# Include the actual musl interpreter and libc, not just the
+		# executables that depend on them. Hash symlinks and their backing
+		# libraries separately, without executing the candidate system.
+		for dir in bin sbin etc etc/init.d etc/rc.d lib lib/upgrade dev proc sys tmp rom; do
 			[ -d "$dir" ] && [ ! -L "$dir" ] || exit 1
 		done
-		LC_ALL=C tar --sort=name --format=gnu --numeric-owner --mtime=@0 -cf - \
-			etc/openwrt_release etc/openwrt_version lib/modules bin/busybox bin/sh \
-			sbin/init sbin/procd sbin/block sbin/mount_root etc/init.d/boot \
-			etc/init.d/r4-nvme lib/upgrade/mtk_fit.sh lib/upgrade/r4_nvme.sh | sha256sum
+		set -- bin/busybox bin/sh sbin/init sbin/procd sbin/block sbin/mount_root \
+			sbin/ubusd sbin/kmodloader \
+			etc/preinit etc/rc.common etc/init.d/boot etc/init.d/done etc/init.d/r4-nvme \
+			etc/rc.d/S10boot etc/rc.d/S95done etc/rc.d/S96r4-nvme
+		for file in "$@" lib/ld-musl-aarch64.so.1 lib/libc.so; do
+			[ -f "$file" ] && [ -x "$file" ] || exit 1
+		done
+		LC_ALL=C
+		export LC_ALL
+		tar --sort=name --format=gnu --numeric-owner --mtime=@0 -cf - \
+			"$@" etc/openwrt_release etc/openwrt_version etc/inittab lib/modules \
+			lib/*.so* lib/functions.sh lib/functions lib/preinit \
+			lib/upgrade/mtk_fit.sh lib/upgrade/r4_nvme.sh | sha256sum
 	)
 }
 
