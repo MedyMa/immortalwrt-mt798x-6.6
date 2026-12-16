@@ -3,6 +3,7 @@
  * only actual MIB drains, including the final drain before slot retirement.
  * A window owns no conntrack references and never drives the MIB itself. */
 #include <linux/hash.h>
+#include <linux/of.h>
 #include <linux/file.h>
 #include <linux/uaccess.h>
 #include <linux/capability.h>
@@ -19,9 +20,10 @@ struct flow_delta {
 struct delta_window {
 	unsigned long expires;
 	u64 start, ms, bytes, packets, skipped, missed, reads, skipped_packets;
-	bool sealed;
+	bool sealed, has_bridge, allow_bridge;
 	u32 (*rx_generation)(struct file *);
-	u32 rx_epoch;
+	u32 rx_epoch, ps_state, ps_ppe, ps_copies;
+	bool once;
 	unsigned long probe_until;
 	struct flow_delta row[DELTA_BUCKETS][DELTA_WAYS];
 };
@@ -30,11 +32,13 @@ static DEFINE_SPINLOCK(delta_lock);
 static struct delta_window *observing;
 
 /* Already under the PPE lock. No allocation, device access or messaging. */
-static void delta_note(const struct hnat_owner *o, const struct hnat_accounting *d)
+static void delta_note(const struct hnat_slot *slot, const struct hnat_accounting *d)
 {
 	const struct nf_conntrack_tuple *t;
 	struct delta_window *w;
 	struct flow_delta *r;
+	const struct hnat_owner *o = slot->owner;
+	u8 dir;
 	unsigned int j;
 	u32 id;
 
@@ -49,21 +53,34 @@ static void delta_note(const struct hnat_owner *o, const struct hnat_accounting 
 		goto out;
 	w->bytes += d->bytes;
 	w->packets += d->packets;
-	if (!o || o->prefill || !o->ct || o->net != &init_net || o->zone.id ||
-	    o->dir >= IP_CT_DIR_MAX)
-		goto skip;
-	t = &o->ct->tuplehash[IP_CT_DIR_ORIGINAL].tuple;
+	if (slot->bridge) {
+		/* Direction 2 is a wire tuple, never an original CT tuple. */
+		if (!w->allow_bridge)
+			goto skip;
+		t = &slot->bridge->tuple;
+		dir = 2;
+		id = (u32)slot->generation ^ (__force u32)t->src.u3.all[0] ^
+		     (__force u32)t->dst.u3.all[0] ^ ((u32)(__force u16)t->src.u.all << 16) ^
+		     (__force u16)t->dst.u.all;
+		w->has_bridge = true;
+	} else {
+		if (!o || o->prefill || !o->ct || o->net != &init_net || o->zone.id ||
+		    o->dir >= IP_CT_DIR_MAX)
+			goto skip;
+		t = &o->ct->tuplehash[IP_CT_DIR_ORIGINAL].tuple;
+		id = nf_ct_get_id(o->ct);
+		dir = o->dir;
+	}
 	if ((t->src.l3num != AF_INET && t->src.l3num != AF_INET6) ||
 	    (t->dst.protonum != IPPROTO_TCP && t->dst.protonum != IPPROTO_UDP))
 		goto skip;
-	id = nf_ct_get_id(o->ct);
-	r = w->row[hash_32(id ^ o->dir, 8)];
+	r = w->row[hash_32(id ^ dir, 8)];
 	for (j = 0; j < DELTA_WAYS; j++, r++) {
 		if (!r->tuple.src.l3num) {
 			r->tuple = *t;
-			r->dir = o->dir;
+			r->dir = dir;
 			r->id = id;
-		} else if (r->id != id || r->dir != o->dir ||
+		} else if (r->id != id || r->dir != dir ||
 			   !nf_ct_tuple_equal(&r->tuple, t)) {
 			continue;
 		}
@@ -79,10 +96,14 @@ out:
 	spin_unlock_bh(&delta_lock);
 }
 
+static bool ps_selecting;
+
 static void delta_detach(struct delta_window *w)
 {
-	if (observing == w)
+	if (observing == w) {
+		WRITE_ONCE(ps_selecting, false);
 		WRITE_ONCE(observing, NULL);
+	}
 }
 
 static int delta_show(struct seq_file *s, void *unused)
@@ -107,8 +128,8 @@ static int delta_show(struct seq_file *s, void *unused)
 	if (!w->reads)
 		return -ENODATA;
 	/* seq_file can repeat show() on buffer growth. The view is immutable. */
-	seq_printf(s, "ppe-delta-v1 %llu %llu %llu %llu %llu %llu %llu\n",
-		   w->ms, w->bytes, w->packets, w->skipped, w->missed,
+	seq_printf(s, "ppe-delta-v%u %llu %llu %llu %llu %llu %llu %llu\n",
+		   w->has_bridge ? 2 : 1, w->ms, w->bytes, w->packets, w->skipped, w->missed,
 		   w->reads, w->skipped_packets);
 	for (i = 0; i < DELTA_BUCKETS; i++) {
 		for (j = 0; j < DELTA_WAYS; j++) {
@@ -153,6 +174,7 @@ static int delta_open(struct inode *inode, struct file *file)
 	}
 	w->expires = jiffies + 5 * HZ;
 	w->start = ktime_to_ms(ktime_get());
+	WRITE_ONCE(ps_selecting, false);
 	WRITE_ONCE(observing, w);
 	spin_unlock_bh(&delta_lock);
 	return 0;
@@ -167,6 +189,75 @@ free:
 extern u32 mtk_npu_mirror_rx_generation(struct file *file);
 extern unsigned int hnat_ps_flow_stride;
 
+/* A runtime grant belongs to one open ledger, for one RX epoch. No
+ * writable global parameter, no deferred retry, no routing or DMA changes.
+ * Lock order is PPE -> delta_lock. Never retain a reader after detach. */
+static bool ps_busy, ps_blocked;
+static unsigned long ps_next;
+static bool ps_cooling;
+
+static bool ps_runtime_ok(struct mtk_hnat *h)
+{
+#if defined(CONFIG_MEDIATEK_NETSYS_V3)
+	return hnat_account_enabled(h) && !READ_ONCE(h->account->stopping) &&
+	       of_machine_is_compatible("mediatek,mt7988a") &&
+	       h->data->version == MTK_HNAT_V3 && READ_ONCE(h->nf_stat_en) &&
+	       !hnat_ps_flow_stride && account_poll_interval_ms == 100;
+#else
+	return false;
+#endif
+}
+
+/* RX validation has already executed in process context. Only the
+ * non-sleeping epoch comparison is allowed with delta_lock held. */
+static int ps_grant(struct delta_window *w, u32 (*query)(struct file *),
+		    u32 epoch, bool once)
+{
+	lockdep_assert_held(&delta_lock);
+	if (!epoch || observing != w || w->rx_generation || w->sealed ||
+	    time_after_eq(jiffies, w->expires) ||
+	    ktime_to_ms(ktime_get()) - w->start >= 500 || query(NULL) != epoch)
+		return -ESTALE;
+	if (once) {
+		if (ps_busy || ps_blocked || (ps_cooling && time_before(jiffies, ps_next)))
+			return -EBUSY;
+		ps_next = jiffies + 10 * HZ;
+		ps_cooling = true;
+		w->once = true;
+	}
+	w->rx_generation = query;
+	w->rx_epoch = epoch;
+	w->probe_until = jiffies + msecs_to_jiffies(500);
+	WRITE_ONCE(ps_selecting, true);
+	return 0;
+}
+
+static bool ps_current(u32 epoch)
+{
+	return observing && observing->rx_generation && observing->rx_epoch == epoch &&
+	       observing->rx_generation(NULL) == epoch;
+}
+
+/* Return only this reader's observation. Code 1: waiting, 2: no flow,
+ * 3: PS set, 4: PS cleared, 5: binding changed, 6: cleanup uncertain. */
+static long ps_result(struct delta_window *w, unsigned long arg)
+{
+	u32 result[4];
+
+	spin_lock_bh(&delta_lock);
+	if (!w->once) {
+		spin_unlock_bh(&delta_lock);
+		return -ENODATA;
+	}
+	result[0] = w->rx_epoch;
+	result[1] = w->ps_state ?: ((time_before(jiffies, w->probe_until) &&
+					 ps_current(w->rx_epoch)) ? 1 : 2);
+	result[2] = w->ps_ppe;
+	result[3] = w->ps_copies;
+	spin_unlock_bh(&delta_lock);
+	return copy_to_user((void __user *)arg, result, sizeof(result)) ? -EFAULT : 0;
+}
+
 static long delta_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
 {
 	struct seq_file *s = file->private_data;
@@ -174,13 +265,29 @@ static long delta_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
 	u32 (*query)(struct file *);
 	struct file *rx;
 	u32 request[2], epoch;
+	bool once = cmd == _IOW('R', 0x78, __u32[2]);
 	int ret = -ESTALE;
 
-	if (cmd != _IOW('R', 0x75, __u32[2]))
-		return -ENOTTY;
+	/* A v1 reader must never see a direction it cannot parse. Opt in
+	 * before the first read. This command cannot enable hardware PS. */
+	if (cmd == _IO('R', 0x77)) {
+		if (!capable(CAP_NET_ADMIN))
+			return -EPERM;
+		spin_lock_bh(&delta_lock);
+		if (observing == w && !w->sealed && time_before(jiffies, w->expires)) {
+			w->allow_bridge = true;
+			ret = 0;
+		}
+		spin_unlock_bh(&delta_lock);
+		return ret;
+	}
 	if (!capable(CAP_NET_ADMIN))
 		return -EPERM;
-	if (!hnat_ps_flow_stride)
+	if (cmd == _IOR('R', 0x79, __u32[4]))
+		return ps_result(w, arg);
+	if (!once && cmd != _IOW('R', 0x75, __u32[2]))
+		return -ENOTTY;
+	if (once ? !ps_runtime_ok(file_inode(file)->i_private) : !hnat_ps_flow_stride)
 		return -EOPNOTSUPP;
 	if (copy_from_user(request, (void __user *)arg, sizeof(request)))
 		return -EFAULT;
@@ -197,13 +304,7 @@ static long delta_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
 	epoch = query(rx);
 	fput(rx);
 	spin_lock_bh(&delta_lock);
-	if (epoch && observing == w && !w->rx_generation &&
-	    ktime_to_ms(ktime_get()) - w->start < 500 && query(NULL) == epoch) {
-		w->rx_generation = query;
-		w->rx_epoch = epoch;
-		w->probe_until = jiffies + msecs_to_jiffies(500);
-		ret = 0;
-	}
+	ret = ps_grant(w, query, epoch, once);
 	spin_unlock_bh(&delta_lock);
 	if (ret)
 		symbol_put(mtk_npu_mirror_rx_generation);

@@ -292,6 +292,8 @@ static int rx_show(struct seq_file *s, void *unused)
 		    r->wifi_arp > r->frames - r->wdma)
 			goto out;
 	}
+	/* Only this file may request the cursor evidence for this seal. */
+	s->private = (void *)(unsigned long)rx_generation;
 	memcpy(rx_sealed, row, sizeof(row));
 	rx_end_ns = ktime_get_ns();
 	seq_printf(s, "# tdma-rx-v%u ring attempts frames bytes qdma wdma ipv4 ipv6 arp vlan rejected cycles "
@@ -358,7 +360,41 @@ static int rx_open(struct inode *inode, struct file *file)
 	return ret;
 }
 
+/* Return CRX/DRX movement masks for the same sealed observation only.
+ * A full wrap can look stationary. Neither index is a frame counter.
+ * Use cached mandatory layout checks, never touch a live DMA register. */
+static long rx_progress_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
+{
+	struct seq_file *seq = file->private_data;
+	u32 result[3] = {};
+	unsigned int i;
+	int ret = -ENODATA;
+
+	if (cmd != _IOR('R', 0x76, __u32[3]))
+		return -ENOTTY;
+	if (!capable(CAP_NET_ADMIN))
+		return -EPERM;
+	mutex_lock(&mirror_lock);
+	if (rx_end_ns && running && !fault && !rx_owner &&
+	    (unsigned long)seq->private == rx_generation &&
+	    ktime_get_ns() - rx_end_ns <= 5 * NSEC_PER_SEC) {
+		result[0] = rx_generation;
+		for (i = 0; i < TDMA_RING_NUM; i++) {
+			if (rx_begin.crx[i] != rx_finish.crx[i])
+				result[1] |= BIT(i);
+			if (rx_begin.drx[i] != rx_finish.drx[i])
+				result[2] |= BIT(i);
+		}
+		ret = 0;
+	}
+	mutex_unlock(&mirror_lock);
+	if (ret)
+		return ret;
+	return copy_to_user((void __user *)arg, result, sizeof(result)) ? -EFAULT : 0;
+}
+
 static const struct proc_ops rx_ops = {
+	.proc_ioctl = rx_progress_ioctl,
 	.proc_open = rx_open,
 	.proc_read = seq_read,
 	.proc_release = rx_release,

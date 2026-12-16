@@ -1,0 +1,400 @@
+--- a/drivers/net/ethernet/mediatek/mtk_hnat/hnat_account.c
++++ b/drivers/net/ethernet/mediatek/mtk_hnat/hnat_account.c
+@@ -76,7 +76,7 @@
+ 	struct hnat_owner *owner;
+ 	struct hnat_accounting pending;
+ 	struct hnat_accounting pending_ct;
+-	bool bridge_prepared;
++	bool bridge_prepared, ps_seen;
+ 	bool prepared;	/* includes a WHNAT prefill without a CT owner */
+ 	u64 generation;
+ };
+@@ -91,7 +91,8 @@
+ 	bool paused;
+ 	bool clearing;
+ 	bool quarantined;
+-	bool ps_armed, ps_pending;
++	bool ps_armed, ps_pending, ps_once;
++	u32 ps_epoch;
+ 	u32 ps_slot;
+ 	u64 ps_generation;
+ 	unsigned long ps_until;
+@@ -296,11 +297,15 @@
+ 	p->discarded_packets += delta->packets;
+ }
+ 
++static void ps_finish_locked(struct hnat_account_ppe *p);
++
+ /* Never execute conntrack destruction recursively under accounting/entry locks. */
+ static void retire_locked(struct hnat_account_ppe *p, struct hnat_slot *s)
+ {
+ 	struct hnat_accounting d = hnat_ledger_take(&s->pending);
+ 
++	if (unlikely(p->ps_pending && s == &p->slots[p->ps_slot]))
++		ps_finish_locked(p);
+ 	bridge_forget(p, s);
+ 	s->bridge_prepared = false;
+ 	s->prepared = false;
+@@ -615,6 +620,11 @@
+ 		err = -ESTALE;
+ 		goto out;
+ 	}
++	/* A metadata setter may have snapshotted PS before expiry. */
++	if (before->bfib1.ps != entry->bfib1.ps || updated->bfib1.ps != entry->bfib1.ps) {
++		err = -ESTALE;
++		goto out;
++	}
+ 	wmb();
+ 	memcpy(entry, updated, sizeof(*entry));
+ 	dma_wmb();
+@@ -733,14 +743,41 @@
+ 	return false;
+ }
+ 
+-/* MT7988 exposes PS on a bound FOE descriptor. This is a one-shot
+- * observation of selected flows, not a packet-rate or clone-port register.
+- * No change of DP, TPORT, PCE, multicast membership or default CPU port. */
+-#include <linux/of.h>
+-
++/* No control-plane MMIO. Only set PS in an about-to-be-published,
++ * already approved unicast binding. Never change its destination. */
+ unsigned int hnat_ps_flow_stride __read_mostly;
+ module_param_named(ps_flow_stride, hnat_ps_flow_stride, uint, 0444);
+-MODULE_PARM_DESC(ps_flow_stride, "MT7988 PS probe: 0 off, one of N new flows (power of two 16..65536), once per PPE");
++MODULE_PARM_DESC(ps_flow_stride, "MT7988 legacy PS: 0 off, one of N flows (16..65536), once per PPE");
++bool hnat_ps_seen __read_mostly;
++
++#if defined(CONFIG_MEDIATEK_NETSYS_V3)
++static bool ps_eligible(const struct foe_entry *e, const struct hnat_owner *o)
++{
++	const struct nf_conntrack_tuple *tuple;
++	const struct hnat_info_blk2 *ib;
++
++	if (!o || !o->routed || o->prefill || o->net != &init_net || o->zone.id ||
++	    o->rx_cookie || o->tx_cookie || nf_ct_is_dying(o->ct) ||
++	    e->bfib1.sta || e->bfib1.ps || e->bfib1.psn || e->bfib1.mc ||
++	    e->bfib1.rmt || e->bfib1.state != BIND)
++		return false;
++	if (IS_IPV4_HNAPT(e) && !e->ipv4_hnapt.tport_id)
++		ib = &e->ipv4_hnapt.iblk2;
++	else if (IS_IPV6_5T_ROUTE(e) && !e->ipv6_5t_route.tport_id)
++		ib = &e->ipv6_5t_route.iblk2;
++	else
++		return false;
++	if (ib->fqos || ib->mcast || !ib->mibf ||
++	    (ib->dp != NR_GMAC1_PORT && ib->dp != NR_GMAC2_PORT &&
++	     ib->dp != NR_GMAC3_PORT && ib->dp != NR_WDMA0_PORT &&
++	     ib->dp != NR_WDMA1_PORT && ib->dp != NR_WDMA2_PORT))
++		return false;
++	tuple = &o->ct->tuplehash[IP_CT_DIR_ORIGINAL].tuple;
++	return (tuple->dst.protonum == IPPROTO_TCP || tuple->dst.protonum == IPPROTO_UDP) &&
++	       tuple->dst.u.all != htons(53) && tuple->dst.u.all != htons(22) &&
++	       !(READ_ONCE(o->ct->status) & IPS_DST_NAT);
++}
++#endif
+ 
+ static void delta_publish(struct mtk_hnat *h, u32 ppe, u32 slot,
+ 			  const struct foe_entry *entry, struct foe_entry *foe)
+@@ -749,31 +786,43 @@
+ #if defined(CONFIG_MEDIATEK_NETSYS_V3)
+ 	struct hnat_account_ppe *p = &h->account->ppe[ppe];
+ 	struct hnat_owner *o = p->slots[slot].owner;
+-	u32 n = hnat_ps_flow_stride;
++	u32 n = hnat_ps_flow_stride ?: 16;
+ 
+ 	lockdep_assert_held(&p->lock);
+-	if (unlikely(n) && !p->ps_armed && !p->quarantined &&
++	if (unlikely(READ_ONCE(ps_selecting)) && !p->ps_pending && !p->quarantined &&
++	    !p->paused && !p->clearing && !READ_ONCE(h->account->stopping) &&
+ 	    n >= 16 && n <= 65536 && is_power_of_2(n) &&
+ 	    h->data->version == MTK_HNAT_V3 && READ_ONCE(h->nf_stat_en) &&
+-	    account_poll_interval_ms && account_poll_interval_ms <= 100 &&
+-	    o && o->routed && !o->prefill && o->net == &init_net && !o->zone.id &&
+-	    !o->rx_cookie && !o->tx_cookie && !first.sta && !first.ps && !first.psn &&
+-	    !first.mc && !first.rmt && first.state == BIND &&
+-	    ((IS_IPV4_HNAPT(entry) && !entry->ipv4_hnapt.iblk2.fqos &&
+-	      !entry->ipv4_hnapt.tport_id) ||
+-	     (IS_IPV6_5T_ROUTE(entry) && !entry->ipv6_5t_route.iblk2.fqos &&
+-	      !entry->ipv6_5t_route.tport_id)) &&
++	    account_poll_interval_ms == 100 && ps_eligible(entry, o) &&
+ 	    !(hash_32(nf_ct_get_id(o->ct), 32) & (n - 1))) {
++		struct delta_window *w;
++
+ 		spin_lock(&delta_lock);
+-		if (observing && observing->rx_generation &&
+-		    time_before(jiffies, observing->probe_until) &&
+-		    observing->rx_generation(NULL) == observing->rx_epoch) {
++		w = observing;
++		if (w && time_before(jiffies, w->probe_until) &&
++		    time_before(jiffies, w->expires) && ps_current(w->rx_epoch) &&
++		    (w->once ? (!w->ps_state && !ps_busy && !ps_blocked) :
++			       (hnat_ps_flow_stride && !p->ps_armed))) {
++			if (w->once) {
++				ps_busy = true;
++				w->ps_state = 3;
++				w->ps_ppe = ppe;
++				WRITE_ONCE(ps_selecting, false);
++			}
+ 			first.ps = 1;
+-			p->ps_pending = true;
++			p->ps_once = w->once;
++			p->ps_epoch = w->rx_epoch;
++			WRITE_ONCE(p->ps_pending, true);
++			atomic_set(&p->ps_returned, 0);
+ 			WRITE_ONCE(p->ps_slot, slot);
+ 			p->ps_generation = o->generation;
+ 			p->ps_until = jiffies + msecs_to_jiffies(250);
++			smp_store_release(&p->slots[slot].ps_seen, true);
+ 			smp_store_release(&p->ps_armed, true);
++			WRITE_ONCE(hnat_ps_seen, true);
++			memcpy(&foe->bfib1, &first, sizeof(first));
++			spin_unlock(&delta_lock);
++			return;
+ 		}
+ 		spin_unlock(&delta_lock);
+ 	}
+@@ -781,57 +830,99 @@
+ 	memcpy(&foe->bfib1, &first, sizeof(first));
+ }
+ 
+-/* On NETSYS v3 PS is bit 19. Only touch its byte, never rewrite the
+- * timestamp (byte 0), state (byte 3), owner or accounting ledgers.
+- * DMA memory is not suitable for CPU atomic read-modify-write ops. */
++/* The descriptor may age independently. Never retire a flow as a
++ * sampling side effect, or rewrite its timestamp, state or destination. */
++static void ps_finish_locked(struct hnat_account_ppe *p)
++{
++	struct mtk_hnat *h = p->h;
++	u32 ppe = p - h->account->ppe, slot = p->ps_slot;
++	struct hnat_slot *s = &p->slots[slot];
++	struct foe_entry *foe = &h->foe_table_cpu[ppe][slot];
++	u8 *flags = (u8 *)&foe->bfib1 + 2;
++	u32 info, state = 5;
++
++	lockdep_assert_held(&p->lock);
++	WRITE_ONCE(p->ps_pending, false);
++	info = READ_ONCE(foe->ipv4_hnapt.info_blk1);
++	dma_rmb();
++	if (s->generation == p->ps_generation && s->owner && !s->owner->prefill &&
++	    s->owner->identity.bfib1.ps && (info & BIT(19)) &&
++	    !((info ^ s->owner->identity.ipv4_hnapt.info_blk1) & GENMASK(31, 8)) &&
++	    owner_matches(h, ppe, slot)) {
++		dma_rmb();
++		if (!((info ^ READ_ONCE(foe->ipv4_hnapt.info_blk1)) & GENMASK(31, 8))) {
++			WRITE_ONCE(*flags, (u8)((info >> 16) & ~BIT(3)));
++			dma_wmb();
++			hnat_cache_invalidate(ppe);
++			s->owner->identity.bfib1.ps = 0;
++			state = 4;
++		}
++	}
++	info = READ_ONCE(foe->ipv4_hnapt.info_blk1);
++	if (((info >> 28) & 3) == BIND && (info & BIT(19)))
++		state = 6;
++	if (!p->ps_once)
++		return;
++	spin_lock(&delta_lock);
++	ps_busy = false;
++	if (state == 6)
++		ps_blocked = true;
++	if (observing && observing->once && observing->rx_epoch == p->ps_epoch &&
++	    observing->ps_state == 3)
++		observing->ps_state = state;
++	spin_unlock(&delta_lock);
++}
++
+ static void ps_expire(struct mtk_hnat *h, u32 ppe)
+ {
+ 	struct hnat_account_ppe *p = &h->account->ppe[ppe];
+-	struct hnat_slot *s;
+-	struct foe_entry *foe;
+-	u8 *flags, before;
+-	bool invalidate = false;
+-
++	bool expired;
++
++	if (!READ_ONCE(p->ps_pending))
++		return;
+ 	spin_lock_bh(&p->lock);
+-	if (!p->ps_pending || p->paused || p->clearing ||
+-	    (time_before(jiffies, p->ps_until) && !atomic_read(&p->ps_returned)))
+-		goto out;
+-	p->ps_pending = false;
+-	if (!account_valid(h, ppe, p->ps_slot))
+-		goto out;
+-	s = &p->slots[p->ps_slot];
+-	foe = &h->foe_table_cpu[ppe][p->ps_slot];
+-	flags = (u8 *)&foe->bfib1 + 2;
+-	before = READ_ONCE(*flags);
+-	if (s->generation != p->ps_generation || !s->owner || s->owner->prefill ||
+-	    !s->owner->identity.bfib1.ps || !(before & BIT(3)) ||
+-	    !owner_matches(h, ppe, p->ps_slot) || READ_ONCE(*flags) != before)
+-		goto out;
+-	WRITE_ONCE(*flags, (u8)(before & ~BIT(3)));
+-	dma_wmb();
+-	s->owner->identity.bfib1.ps = 0;
+-	invalidate = true;
+-out:
++	if (p->ps_pending && !p->paused && !p->clearing && account_valid(h, ppe, p->ps_slot)) {
++		spin_lock(&delta_lock);
++		expired = !ps_current(p->ps_epoch);
++		spin_unlock(&delta_lock);
++		if (expired || time_after_eq(jiffies, p->ps_until) ||
++		    atomic_read(&p->ps_returned))
++			ps_finish_locked(p);
++	}
+ 	spin_unlock_bh(&p->lock);
+-	if (invalidate)
+-		hnat_cache_invalidate(ppe);
+-}
+-
+-bool hnat_ps_sample(struct mtk_hnat *h, u32 ppe, u32 slot)
++}
++
++bool hnat_ps_sample(struct mtk_hnat *h, u32 ppe, u32 slot, const struct sk_buff *skb)
+ {
+ 	struct hnat_account_ppe *p;
+-
+-	if (!hnat_ps_flow_stride || !account_valid(h, ppe, slot))
++#if defined(CONFIG_MEDIATEK_NETSYS_V3)
++	u32 dp, tport;
++#endif
++
++	if (!account_valid(h, ppe, slot))
+ 		return false;
+ 	p = &h->account->ppe[ppe];
+-	if (!smp_load_acquire(&p->ps_armed) || READ_ONCE(p->ps_slot) != slot)
+-		return false;
+-	/* Discard late PS copies, but do not credit them to a reused slot. */
++	if (!smp_load_acquire(&p->slots[slot].ps_seen))
++		return false;
++	/* Quarantine only synthetic indications from a previously selected
++	 * slot. Never credit an expired generation or a different tuple. */
++#if defined(CONFIG_MEDIATEK_NETSYS_V3)
+ 	spin_lock_bh(&p->lock);
+-	if (p->ps_pending && p->slots[slot].generation == p->ps_generation &&
+-	    owner_matches(h, ppe, slot) && h->foe_table_cpu[ppe][slot].bfib1.ps)
++	if (p->ps_pending && p->ps_slot == slot && !p->paused && !p->clearing &&
++	    p->slots[slot].generation == p->ps_generation && p->slots[slot].owner &&
++	    !p->slots[slot].owner->prefill &&
++	    owner_matches(h, ppe, slot) && h->foe_table_cpu[ppe][slot].bfib1.ps &&
++	    hnat_copy_tuple(skb, &p->slots[slot].owner->identity, &dp, &tport)) {
+ 		atomic_inc(&p->ps_returned);
++		if (p->ps_once) {
++			spin_lock(&delta_lock);
++			if (ps_current(p->ps_epoch) && observing->once && observing->ps_state == 3)
++				observing->ps_copies++;
++			spin_unlock(&delta_lock);
++		}
++	}
+ 	spin_unlock_bh(&p->lock);
++#endif
+ 	return true;
+ }
+ 
+@@ -1582,7 +1673,14 @@
+ 	ppe_count = min_t(u32, h->ppe_num,
+ 		min_t(u32, ctx->ppe_num, min_t(u32, MAX_PPE_NUM, CFG_PPE_NUM)));
+ 	slot_count = min(h->foe_etry_num, ctx->slot_count);
+-	if (unlikely(hnat_ps_flow_stride))
++	if (unlikely(READ_ONCE(ps_selecting))) {
++		spin_lock_bh(&delta_lock);
++		if (!observing || time_after_eq(jiffies, observing->probe_until) ||
++		    !ps_current(observing->rx_epoch))
++			WRITE_ONCE(ps_selecting, false);
++		spin_unlock_bh(&delta_lock);
++	}
++	if (unlikely(READ_ONCE(hnat_ps_seen)))
+ 		for (n = 0; n < ppe_count; n++)
+ 			ps_expire(h, n);
+ 	if (!ppe_count || !slot_count || !READ_ONCE(h->nf_stat_en))
+@@ -1935,6 +2033,17 @@
+ 	seq_printf(m, "poll_interval_ms=%u poll_slot_budget=%u poll_service_budget_ns=%llu\n",
+ 		   account_poll_interval_ms, account_poll_budget,
+ 		   HNAT_ACCOUNT_POLL_TIME_NS);
++	if (ps_runtime_ok(h)) {
++		bool busy, blocked;
++
++		spin_lock_bh(&delta_lock);
++		busy = ps_busy || (ps_selecting && observing &&
++				       time_before(jiffies, observing->probe_until)) ||
++		       (ps_cooling && time_before(jiffies, ps_next));
++		blocked = ps_blocked;
++		spin_unlock_bh(&delta_lock);
++		seq_printf(m, "ps_runtime=1 busy=%u blocked=%u\n", busy, blocked);
++	}
+ 	seq_puts(m, "coverage=software_epochs; hardware_same_tuple_reuse_and_final_tail_unproven\n");
+ 	seq_puts(m, "rule_diff=packet_snapshot; early_raw_zero; keepalive_rule_attribution_estimate\n");
+ 	for (ppe = 0; ppe < min_t(u32, h->ppe_num,
+@@ -1946,9 +2055,9 @@
+ 		snap = *p;
+ 		active = bitmap_weight(p->poll_active, h->account->slot_count);
+ 		spin_unlock_bh(&p->lock);
+-		if (hnat_ps_flow_stride)
++		if (hnat_ps_flow_stride || snap.ps_armed)
+ 			seq_printf(m, "ps_ppe=%u stride=%u armed=%u pending=%u returned=%d\n",
+-				   ppe, hnat_ps_flow_stride, snap.ps_armed, snap.ps_pending,
++				   ppe, snap.ps_once ? 16 : hnat_ps_flow_stride, snap.ps_armed, snap.ps_pending,
+ 				   atomic_read(&p->ps_returned));
+ 		seq_printf(m, "ppe=%u paused=%u quarantine=%u reads=%llu read_error=%llu unknown_loss_events=%llu untracked=%llu mismatch=%llu retired=%llu no_acct=%llu discarded_bytes=%llu discarded_packets=%llu retire_rule_unpublished_bytes=%llu retire_rule_unpublished_packets=%llu\n",
+ 			   ppe, snap.paused, snap.quarantined, snap.reads,
+--- a/drivers/net/ethernet/mediatek/mtk_hnat/hnat_account.h
++++ b/drivers/net/ethernet/mediatek/mtk_hnat/hnat_account.h
+@@ -60,7 +60,10 @@
+ bool hnat_account_publish_delta(struct mtk_hnat *h, u32 ppe, u32 slot,
+ 				struct sk_buff *skb);
+ extern unsigned int hnat_ps_flow_stride;
+-bool hnat_ps_sample(struct mtk_hnat *h, u32 ppe, u32 slot);
++extern bool hnat_ps_seen;
++bool hnat_copy_tuple(const struct sk_buff *skb, const struct foe_entry *e,
++		     u32 *dp, u32 *tport);
++bool hnat_ps_sample(struct mtk_hnat *h, u32 ppe, u32 slot, const struct sk_buff *skb);
+ extern const struct file_operations hnat_delta_fops;
+ int hnat_account_show(struct seq_file *m, void *unused);
+ #endif
+--- a/drivers/net/ethernet/mediatek/mtk_hnat/hnat_nf_hook.c
++++ b/drivers/net/ethernet/mediatek/mtk_hnat/hnat_nf_hook.c
+@@ -1513,9 +1513,9 @@
+ 		goto drop;
+ 	mtk_hnat_account_mark_keepalive(skb);
+ 	/* A PS indication is a synthetic copy. Never forward it again. */
+-	if (unlikely(hnat_ps_flow_stride && skb_hnat_is_hashed(skb) &&
++	if (unlikely(READ_ONCE(hnat_ps_seen) && skb_hnat_is_hashed(skb) &&
+ 		     skb_hnat_reason(skb) == HIT_BIND_PACKET_SAMPLING &&
+-		     hnat_ps_sample(hnat_priv, skb_hnat_ppe(skb), skb_hnat_entry(skb))))
++		     hnat_ps_sample(hnat_priv, skb_hnat_ppe(skb), skb_hnat_entry(skb), skb)))
+ 		return NF_DROP;
+ 	if (!IS_WHNAT(state->in) && IS_EXT(state->in)) {
+ 		if (unlikely(skb_shinfo(skb)->frag_list))
+@@ -1647,9 +1647,9 @@
+ 		goto drop;
+ 	mtk_hnat_account_mark_keepalive(skb);
+ 	/* A PS indication is a synthetic copy. Never forward it again. */
+-	if (unlikely(hnat_ps_flow_stride && skb_hnat_is_hashed(skb) &&
++	if (unlikely(READ_ONCE(hnat_ps_seen) && skb_hnat_is_hashed(skb) &&
+ 		     skb_hnat_reason(skb) == HIT_BIND_PACKET_SAMPLING &&
+-		     hnat_ps_sample(hnat_priv, skb_hnat_ppe(skb), skb_hnat_entry(skb))))
++		     hnat_ps_sample(hnat_priv, skb_hnat_ppe(skb), skb_hnat_entry(skb), skb)))
+ 		return NF_DROP;
+ 		
+ 	if (!IS_WHNAT(state->in) && IS_EXT(state->in)) {
+--- a/drivers/net/ethernet/mediatek/mtk_hnat/hnat_diag.c
++++ b/drivers/net/ethernet/mediatek/mtk_hnat/hnat_diag.c
+@@ -613,7 +613,7 @@
+ 	return n >= 8 && n <= len;
+ }
+ 
+-static bool copy_tuple(const struct sk_buff *skb, const struct foe_entry *e,
++bool hnat_copy_tuple(const struct sk_buff *skb, const struct foe_entry *e,
+ 		       u32 *dp, u32 *tport)
+ {
+ 	const struct hnat_ipv6_5t_route *v6 = &e->ipv6_5t_route;
+@@ -686,7 +686,7 @@
+ 	live = &hnat_priv->foe_table_cpu[skb_hnat_ppe(skb)][skb_hnat_entry(skb)];
+ 	memcpy(&e, live, sizeof(e));
+ 	dma_rmb();
+-	if (e.bfib1.state != BIND || !copy_tuple(skb, &e, &dp, &tport) ||
++	if (e.bfib1.state != BIND || !hnat_copy_tuple(skb, &e, &dp, &tport) ||
+ 	    memcmp(&e, live, sizeof(e))) {
+ 		copies.unmatched++;
+ 		goto out;
