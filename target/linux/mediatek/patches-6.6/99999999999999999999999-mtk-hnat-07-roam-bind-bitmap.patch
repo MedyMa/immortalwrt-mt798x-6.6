@@ -1,0 +1,230 @@
+Subject: [PATCH] net: mediatek: index accounted HNATv3 bindings for roaming
+
+Adapt the per-PPE bitmap idea from MediaTek mtk-openwrt-feeds 80305a5.
+Keep the existing generation fence and owner accounting. Avoid walking
+empty FOE slots after the first conservative scan. No change to legacy
+mode, hardware learning, traffic policy, or the MIB polling index.
+
+---
+diff --git a/drivers/net/ethernet/mediatek/mtk_hnat/hnat.c b/drivers/net/ethernet/mediatek/mtk_hnat/hnat.c
+index c55521b..ce8db9b 100644
+--- a/drivers/net/ethernet/mediatek/mtk_hnat/hnat.c
++++ b/drivers/net/ethernet/mediatek/mtk_hnat/hnat.c
+@@ -480,27 +480,33 @@ static int entry_mac_cmp(struct foe_entry *entry, u8 *mac)
+ 
+ static int entry_delete_by_mac_body(u8 *mac)
+ {
+-	struct foe_entry *entry = NULL, *match, snapshot;
++	struct foe_entry *match, snapshot;
++	bool accounted = hnat_account_enabled(hnat_priv);
+ 	u64 account_generation = 0;
+-	int index, i, ret = 0;
++	u32 index, i;
++	int ret = 0;
+ 
+ 	for (i = 0; i < CFG_PPE_NUM; i++) {
+-		entry = hnat_priv->foe_table_cpu[i];
+-		for (index = 0; index < hnat_priv->foe_etry_num; entry++, index++) {
+-			if (hnat_account_enabled(hnat_priv)) {
+-				if (!hnat_account_clear_snapshot(hnat_priv, i, index,
+-							 &snapshot, &account_generation))
+-					continue;
++		for (index = 0; index < hnat_priv->foe_etry_num; index++) {
++			if (accounted) {
++				index = hnat_account_roam_snapshot(hnat_priv, i, index,
++								   &snapshot, &account_generation);
++				if (index >= hnat_priv->foe_etry_num)
++					break;
+ 				match = &snapshot;
+-			} else
+-				match = entry;
++			} else {
++				match = &hnat_priv->foe_table_cpu[i][index];
++			}
+ 			if (match->bfib1.state == BIND && entry_mac_cmp(match, mac)) {
+-				if (!hnat_account_clear_if_generation(hnat_priv, i, index,
+-							      true, account_generation))
+-					memset(entry, 0, sizeof(*entry));
++				/* Count MAC matches as before; a raced rebind is not erased. */
++				if (accounted)
++					hnat_account_clear_if_generation(hnat_priv, i, index,
++									 true, account_generation);
++				else
++					memset(match, 0, sizeof(*match));
+ 				hnat_cache_ebl(1);
+ 				if (debug_level >= 2)
+-					pr_info("matched entry idx = %d\n", index);
++					pr_info("matched entry idx = %u\n", index);
+ 				ret++;
+ 			}
+ 		}
+diff --git a/drivers/net/ethernet/mediatek/mtk_hnat/hnat_account.c b/drivers/net/ethernet/mediatek/mtk_hnat/hnat_account.c
+index dc095d9..33d70f5 100644
+--- a/drivers/net/ethernet/mediatek/mtk_hnat/hnat_account.c
++++ b/drivers/net/ethernet/mediatek/mtk_hnat/hnat_account.c
+@@ -44,6 +44,9 @@ void hnat_account_admin_unlock(void)
+ }
+ module_param(experimental_accounting, bool, 0444);
+ MODULE_PARM_DESC(experimental_accounting, "HNAT owner accounting (default on with packet accounting built)");
++static bool roam_bind_bitmap = true;
++module_param(roam_bind_bitmap, bool, 0444);
++MODULE_PARM_DESC(roam_bind_bitmap, "Index HNATv3 accounting bindings for roaming (0=linear scan)");
+ static unsigned int account_poll_budget = 64;
+ module_param(account_poll_interval_ms, uint, 0444);
+ module_param(account_poll_budget, uint, 0444);
+@@ -79,6 +82,7 @@ struct hnat_account_ppe {
+ 	struct mtk_hnat *h;
+ 	spinlock_t lock; /* entry_lock -> this lock; never acquire entry_lock here */
+ 	struct hnat_slot *slots;
++	unsigned long *roam_bind; /* possible BINDs, including unowned; protected by lock */
+ 	unsigned long *poll_active; /* bound, owned epochs only; protected by lock */
+ 	u32 poll_cursor;
+ 	u32 cursor;
+@@ -470,6 +474,52 @@ static void drain_final_locked(struct mtk_hnat *h, u32 ppe, u32 slot)
+ 	p->paused = paused;
+ }
+ 
++/* Do not reuse poll_active: retirement of a CT owner does not necessarily
++ * invalidate the descriptor. Unowned, multicast and tunnel entries count too.
++ * This optional index is updated only under the same lock as publication.
++ */
++static void roam_mark_locked(struct hnat_account_ppe *p, u32 slot)
++{
++	lockdep_assert_held(&p->lock);
++	if (p->roam_bind)
++		__set_bit(slot, p->roam_bind);
++}
++
++static void roam_forget_locked(struct hnat_account_ppe *p, u32 slot)
++{
++	lockdep_assert_held(&p->lock);
++	if (p->roam_bind)
++		__clear_bit(slot, p->roam_bind);
++}
++
++/* Return the table size at end or U32_MAX on invalid input. Lock one
++ * candidate at a time. The generation check protects a later rebind.
++ * Hardware can age entries without a callback: prune only an observed
++ * non-BIND under the publication lock, never merely on owner retirement.
++ */
++u32 hnat_account_roam_snapshot(struct mtk_hnat *h, u32 ppe, u32 start,
++			       struct foe_entry *entry, u64 *generation)
++{
++	struct hnat_account_ppe *p;
++	u32 slot = start;
++
++	if (!entry || !generation || !account_valid(h, ppe, start))
++		return U32_MAX;
++	p = &h->account->ppe[ppe];
++	spin_lock_bh(&p->lock);
++	if (p->roam_bind && !p->paused && !p->clearing &&
++	    h->account->slot_count == h->foe_etry_num)
++		slot = find_next_bit(p->roam_bind, h->foe_etry_num, start);
++	if (slot < h->foe_etry_num) {
++		*entry = h->foe_table_cpu[ppe][slot];
++		*generation = p->slots[slot].generation;
++		if (entry->bfib1.state != BIND)
++			roam_forget_locked(p, slot);
++	}
++	spin_unlock_bh(&p->lock);
++	return slot;
++}
++
+ static bool retire_dying_locked(struct mtk_hnat *h, u32 ppe, u32 slot)
+ {
+ 	struct hnat_account_ppe *p = &h->account->ppe[ppe];
+@@ -483,6 +533,7 @@ static bool retire_dying_locked(struct mtk_hnat *h, u32 ppe, u32 slot)
+ 
+ 		WRITE_ONCE(foe->ipv4_hnapt.info_blk1, info & ~GENMASK(29, 28));
+ 		dma_wmb();
++		roam_forget_locked(p, slot);
+ 		invalidated = true;
+ 	}
+ 	/* A stale owner found during the final read already counted its tail. */
+@@ -545,6 +596,7 @@ int hnat_account_update_metadata(struct mtk_hnat *h, u32 ppe, u32 slot,
+ 	wmb();
+ 	memcpy(entry, updated, sizeof(*entry));
+ 	dma_wmb();
++	roam_mark_locked(p, slot);
+ 	if (p->slots[slot].owner)
+ 		p->slots[slot].owner->identity = *updated;
+ out:
+@@ -871,6 +923,8 @@ static bool account_commit(struct mtk_hnat *h, u32 ppe, u32 slot,
+ 		wmb();
+ 		memcpy(&foe->bfib1, &entry->bfib1, sizeof(entry->bfib1));
+ 		dma_wmb();
++		if (entry->bfib1.state == BIND)
++			roam_mark_locked(p, slot);
+ 	}
+ 	if (s->owner) {
+ 		s->owner->identity = prefill ? *entry : *foe;
+@@ -1036,6 +1090,7 @@ bool hnat_account_tunnel_invalidate(struct mtk_hnat *h, u32 ppe, u32 slot)
+ 	info1 = READ_ONCE(foe->ipv4_hnapt.info_blk1);
+ 	WRITE_ONCE(foe->ipv4_hnapt.info_blk1, info1 & ~GENMASK(29, 28));
+ 	dma_wmb();
++	roam_forget_locked(p, slot);
+ 	retire_locked(p, &p->slots[slot]);
+ 	p->slots[slot].generation++;
+ 	/* PPE may finish an in-flight packet after the last MIB read.  Keep that
+@@ -1077,6 +1132,7 @@ static void account_clear_locked(struct mtk_hnat *h, u32 ppe, u32 slot,
+ 		}
+ 	}
+ 	dma_wmb();
++	roam_forget_locked(p, slot);
+ }
+ 
+ static bool account_clear(struct mtk_hnat *h, u32 ppe, u32 slot, bool erase,
+@@ -1633,6 +1689,15 @@ int hnat_account_init(struct mtk_hnat *h)
+ 			err = -ENOMEM;
+ 			goto fail;
+ 		}
++		/* Missing memory or unsupported backend retains the linear walk.
++		 * Start with a conservative superset, including pre-existing slots.
++		 * The first walk also seeds the index for hardware-aged entries.
++		 */
++		if (roam_bind_bitmap && h->data->version == MTK_HNAT_V3) {
++			ctx->ppe[ppe].roam_bind = bitmap_zalloc(ctx->slot_count, GFP_KERNEL);
++			if (ctx->ppe[ppe].roam_bind)
++				bitmap_fill(ctx->ppe[ppe].roam_bind, ctx->slot_count);
++		}
+ 	}
+ 	INIT_DELAYED_WORK(&ctx->gc, account_gc);
+ 	INIT_DELAYED_WORK(&ctx->poll, account_poll);
+@@ -1658,6 +1723,7 @@ int hnat_account_init(struct mtk_hnat *h)
+ 	return 0;
+ fail:
+ 	for (ppe = 0; ppe < ctx->ppe_num; ppe++) {
++		bitmap_free(ctx->ppe[ppe].roam_bind);
+ 		bitmap_free(ctx->ppe[ppe].poll_active);
+ 		kvfree(ctx->ppe[ppe].slots);
+ 	}
+@@ -1696,6 +1762,7 @@ void hnat_account_cleanup(struct mtk_hnat *h)
+ 	rcu_barrier(); /* callbacks contain module text; unload must wait */
+ 	h->account = NULL;
+ 	for (ppe = 0; ppe < ctx->ppe_num; ppe++) {
++		bitmap_free(ctx->ppe[ppe].roam_bind);
+ 		bitmap_free(ctx->ppe[ppe].poll_active);
+ 		kvfree(ctx->ppe[ppe].slots);
+ 	}
+@@ -1746,6 +1813,8 @@ int hnat_account_show(struct seq_file *m, void *unused)
+ 			   ppe, snap.final_reads, snap.final_errors);
+ 		seq_printf(m, "ppe=%u pppoe_retired=%llu pppoe_unclassified=%llu pppoe_rejected=%llu\n",
+ 			   ppe, snap.pppoe_retired, snap.pppoe_unknown, snap.pppoe_rejected);
++		seq_printf(m, "ppe=%u roam_scan=%s\n", ppe,
++			   snap.roam_bind ? "bind_bitmap" : "linear");
+ 		seq_printf(m, "ppe=%u poll_active_owned_slots=%u poll_selection=owned_bitmap\n",
+ 			   ppe, active);
+ 	}
+diff --git a/drivers/net/ethernet/mediatek/mtk_hnat/hnat_account.h b/drivers/net/ethernet/mediatek/mtk_hnat/hnat_account.h
+index d279094..02d0793 100644
+--- a/drivers/net/ethernet/mediatek/mtk_hnat/hnat_account.h
++++ b/drivers/net/ethernet/mediatek/mtk_hnat/hnat_account.h
+@@ -46,6 +46,8 @@ bool hnat_account_clear_if_generation(struct mtk_hnat *h, u32 ppe, u32 slot,
+ 				      bool erase, u64 generation);
+ void hnat_account_retire_pppoe(u64 cookie);
+ bool hnat_account_clear_all_bindings(struct mtk_hnat *h, u32 ppe);
++u32 hnat_account_roam_snapshot(struct mtk_hnat *h, u32 ppe, u32 start,
++			       struct foe_entry *entry, u64 *generation);
+ bool hnat_account_clear_snapshot(struct mtk_hnat *h, u32 ppe, u32 slot,
+ 				 struct foe_entry *entry, u64 *generation);
+ bool hnat_account_clear_entry(struct mtk_hnat *h, struct foe_entry *entry);
