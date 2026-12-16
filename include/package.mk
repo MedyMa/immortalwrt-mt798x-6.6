@@ -8,7 +8,7 @@ all: $(if $(DUMP),dumpinfo,$(if $(CHECK),check,compile))
 
 include $(INCLUDE_DIR)/download.mk
 
-ifeq ($(PKG_NAME):$(PKG_VERSION):$(filter y,$(CONFIG_TARGET_mediatek_filogic) $(CONFIG_TARGET_mediatek_filogic_a73)),sing-box:1.14.9:y)
+ifeq ($(PKG_NAME):$(firstword $(filter y,$(CONFIG_TARGET_mediatek_filogic) $(CONFIG_TARGET_mediatek_filogic_a73))),sing-box:y)
   ifneq ($(BUILD_VARIANT),tiny)
     include $(INCLUDE_DIR)/mtk-trojan.mk
   endif
