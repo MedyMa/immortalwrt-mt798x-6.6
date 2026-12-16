@@ -717,6 +717,7 @@ MODULE_PARM_DESC(mirror_fw, "Try CX0 mirror firmware on first boot only");
 #endif
 
 #define NPU_MIRROR_IMG "mediatek/tops-offload-mirror.img"
+#define NPU_RX_IMG "mediatek/tops-offload-rx.img"
 
 static bool image_matches(const struct firmware *fw, const char *hex)
 {
@@ -728,33 +729,44 @@ static bool image_matches(const struct firmware *fw, const char *hex)
 	return !memcmp(digest, expected, sizeof(expected));
 }
 
-/* Check the actual objects returned by the firmware loader, including
- * the stock pair, before allowing a different dispatch routine.
- */
-static bool select_mirror(const char *path, const struct firmware **fw)
+/* Only try another image before programming the offload cores. Once
+ * running, never swap firmware in response to a monitor start/stop. */
+static bool try_extension(const struct firmware **fw, const char *path,
+			  const char *digest)
 {
 	const struct firmware *alt;
 
-	if (!strcmp(path, NPU_MGMT_IMG))
-		return image_matches(*fw, "06e851c7f7c8fb42b797cfbaeca7a60ebbe94b23df6010c6d0efa2b5bf43fee0");
-
-	/* An absent optional image must not wait for the userspace FW helper
-	 * beyond the MCU cold-boot deadline.
-	 */
-	if (strcmp(path, NPU_OFFLOAD_IMG) ||
-	    !image_matches(*fw, "029354b8e39d655e4d272efc965d423912d6e5f8c6a4dce13b6eaba6cd60f955") ||
-	    request_firmware_direct(&alt, rx_observer ? "mediatek/tops-offload-rx.img" :
-				    NPU_MIRROR_IMG, npu.dev))
+	if (request_firmware_direct(&alt, path, npu.dev))
 		return false;
-	if (!image_matches(alt, rx_observer ?
-			   "9fb10279ba6a9be3f4625934f31f3c7766c1259204b3555e377902b993ae6dc6" :
-			   "84af56b7ce349a57a360a8f637a697a5b2ae836396c2d6bc5fcb343abe1cf890")) {
+	if (!image_matches(alt, digest)) {
 		release_firmware(alt);
 		return false;
 	}
 	release_firmware(*fw);
 	*fw = alt;
 	return true;
+}
+
+/* Verify both vendor images before substituting the offload image. */
+static bool select_mirror(const char *path, const struct firmware **fw)
+{
+	if (!strcmp(path, NPU_MGMT_IMG))
+		return image_matches(*fw, "06e851c7f7c8fb42b797cfbaeca7a60ebbe94b23df6010c6d0efa2b5bf43fee0");
+
+	if (strcmp(path, NPU_OFFLOAD_IMG) ||
+	    !image_matches(*fw, "029354b8e39d655e4d272efc965d423912d6e5f8c6a4dce13b6eaba6cd60f955"))
+		return false;
+
+	if (rx_observer) {
+		if (try_extension(fw, NPU_RX_IMG,
+				  "9fb10279ba6a9be3f4625934f31f3c7766c1259204b3555e377902b993ae6dc6"))
+			return true;
+		/* Contract and capability checks must follow the selected image. */
+		rx_observer = false;
+		NPU_NOTICE("RX observer unavailable or mismatched, trying CX0 only\n");
+	}
+	return try_extension(fw, NPU_MIRROR_IMG,
+			     "84af56b7ce349a57a360a8f637a697a5b2ae836396c2d6bc5fcb343abe1cf890");
 }
 
 static int mtk_npu_fw_bring_up_core(const char *fw_path, bool *use_mirror,
@@ -778,7 +790,7 @@ static int mtk_npu_fw_bring_up_core(const char *fw_path, bool *use_mirror,
 			NPU_NOTICE("CX0 mirror image unavailable or mismatched, using stock ReBB\n");
 		else if (!strcmp(fw_path, NPU_OFFLOAD_IMG)) {
 			*mirror_attempted = true;
-			fw_path = rx_observer ? "mediatek/tops-offload-rx.img" : NPU_MIRROR_IMG;
+			fw_path = rx_observer ? NPU_RX_IMG : NPU_MIRROR_IMG;
 		}
 	}
 	tfw = (const void *)fw->data;

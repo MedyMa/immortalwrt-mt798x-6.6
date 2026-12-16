@@ -77,9 +77,10 @@ config MTK_NPU_MIRROR_BUNDLE
 	default n
 	help
 	  Install a separate classifier image alongside the factory ReBB pair.
-	  With DPDK in the image, the BPI-R4 autoloader requests CX0 once at
-	  cold boot. The monitor submits headers only while sampling. No live
-	  NPU unload is needed. Missing or incompatible images use stock ReBB.
+	  With DPDK built in, BPI-R4 requests the combined CX0 and RX
+	  image at cold boot. Only an open observation window arms RX.
+	  Missing or invalid images fall back to CX0 only, then stock ReBB.
+	  No live NPU unload is needed.
 
 config MTK_NPU_MEM_TEST
 	bool "NPU Memory Test"
