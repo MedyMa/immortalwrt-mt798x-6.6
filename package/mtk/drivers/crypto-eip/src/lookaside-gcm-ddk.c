@@ -43,6 +43,20 @@ static void dma_drop(struct gcm_dma *buf)
 	}
 }
 
+/* The DDK strips E14 and its low-byte detail when decoding the primary
+ * errors. Require E9 alone, and only the extended detail observed for a
+ * rejected GCM tag on MT7988. Unknown details remain device errors.
+ */
+static bool gcm_auth_error(const u32 *token, unsigned int raw, unsigned int detail)
+{
+	unsigned int code;
+
+	if (IOToken_ErrorCode_Get(token, &code) <= 0 || code != BIT(9))
+		return false;
+
+	return (raw & BIT(14)) ? detail == 0x4f : !detail;
+}
+
 /* -ETIMEDOUT means DMA ownership is uncertain. Invalidation must itself
  * complete before a submitted SA can be returned to the shared TR pool.
  * -EAGAIN is reserved for a busy ring with zero descriptors accepted.
@@ -62,7 +76,7 @@ static int execute(PEC_CommandDescriptor_t *cmd, u32 header, bool invalidate,
 	u32 input[IOTOKEN_IN_WORD_COUNT_IL] = {}, output[IOTOKEN_OUT_WORD_COUNT_IL] = {};
 	PEC_ResultDescriptor_t result = { .OutputToken_p = output };
 	PEC_Status_t status;
-	unsigned int count = 0;
+	unsigned int count = 0, overflow;
 	ktime_t deadline;
 	static unsigned long sequence;
 	const char *op = invalidate ? "invalidate" : decrypt ? "decrypt" : "encrypt";
@@ -111,15 +125,13 @@ static int execute(PEC_CommandDescriptor_t *cmd, u32 header, bool invalidate,
 		pr_warn_ratelimited("EIP GCM: %s output token parse failed\n", op);
 		return -EIO;
 	}
-	if ((result.Status1 & (BIT(20) | BIT(21))) || out_ext.CfyErrors ||
-	    out_ext.ExtErrors || out.ErrorCode) {
-		/* Only an isolated authentication failure is an expected
-		 * negative test. Never accept a combined engine error. */
-		if (decrypt && out.ErrorCode == BIT(9) && !out_ext.CfyErrors &&
-		    !out_ext.ExtErrors && !(result.Status1 & (BIT(20) | BIT(21))))
+	overflow = (result.Status1 >> 20) & 3;
+	if (overflow || out_ext.CfyErrors || out_ext.ExtErrors || out.ErrorCode) {
+		if (decrypt && !invalidate && !overflow && !out_ext.CfyErrors &&
+		    gcm_auth_error(output, out.ErrorCode, out_ext.ExtErrors))
 			return -EBADMSG;
 		pr_warn_ratelimited("EIP GCM: %s result overflow=%x engine=%x cfy=%x ext=%x\n",
-				    op, (result.Status1 >> 20) & 3, out.ErrorCode,
+				    op, overflow, out.ErrorCode,
 				    out_ext.CfyErrors, out_ext.ExtErrors);
 		return -EIO;
 	}
