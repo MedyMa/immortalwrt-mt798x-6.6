@@ -86,7 +86,7 @@ platform_check_image() {
 		}
 
 		if [ "$board" = bananapi,bpi-r4 ]; then
-			r4_fit_upgrade "$1" check || {
+			r4_nvme_check_running && r4_fit_upgrade "$1" check || {
 				notify_firmware_broken
 				return 74
 			}

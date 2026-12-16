@@ -80,6 +80,7 @@ define Device/bananapi_bpi-r4
   DEVICE_DTS := mt7988a-bananapi-bpi-r4
   DEVICE_DTS_CONFIG := config-mt7988a-bananapi-bpi-r4
   $(call Device/bananapi_bpi-r4-common,$(CONFIG_TARGET_ROOTFS_INITRAMFS))
+  DEVICE_PACKAGES += kmod-nvme kmod-fs-ext4 block-mount tar
 endef
 TARGET_DEVICES += bananapi_bpi-r4
 

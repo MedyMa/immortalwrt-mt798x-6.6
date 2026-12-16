@@ -8,7 +8,7 @@
 include $(TOPDIR)/rules.mk
 
 PKG_NAME:=fstools
-PKG_RELEASE:=1
+PKG_RELEASE:=$(if $(CONFIG_TARGET_mediatek_filogic_a73),2,1)
 
 PKG_SOURCE_PROTO:=git
 PKG_SOURCE_URL=$(PROJECT_GIT)/project/fstools.git
@@ -30,6 +30,13 @@ PKG_MAINTAINER:=John Crispin <john@phrozen.org>
 
 include $(INCLUDE_DIR)/package.mk
 include $(INCLUDE_DIR)/cmake.mk
+
+ifeq ($(CONFIG_TARGET_mediatek_filogic_a73),y)
+  define ApplyR4Extroot
+	$(call PatchDir,$(PKG_BUILD_DIR),$(CURDIR)/patches-filogic_a73,filogic_a73/)
+  endef
+  Hooks/Prepare/Post += ApplyR4Extroot
+endif
 
 CMAKE_OPTIONS += $(if $(CONFIG_FSTOOLS_UBIFS_EXTROOT),-DCMAKE_UBIFS_EXTROOT=y)
 CMAKE_OPTIONS += $(if $(CONFIG_FSTOOLS_OVL_MOUNT_FULL_ACCESS_TIME),-DCMAKE_OVL_MOUNT_FULL_ACCESS_TIME=y)

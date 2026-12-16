@@ -1,0 +1,11 @@
+#!/bin/sh /etc/rc.common
+# SPDX-License-Identifier: GPL-2.0-only
+START=96
+
+boot() {
+	# Only acknowledge a boot after pivot_root and S95done. A reset before
+	# this point leaves the trial marker and forces internal fallback.
+	[ -f /tmp/r4-nvme-trial ] && [ -f /.r4-nvme-trial ] || return 0
+	cmp -s /tmp/r4-nvme-trial /.r4-nvme-trial || return 1
+	rm -f /.r4-nvme-trial /tmp/r4-nvme-trial && sync
+}
