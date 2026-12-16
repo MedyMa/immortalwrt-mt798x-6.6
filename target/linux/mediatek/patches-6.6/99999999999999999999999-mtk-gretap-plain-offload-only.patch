@@ -1,0 +1,24 @@
+Subject: [PATCH] net: keep unsupported GRETAP templates on the software path
+
+Adapt the GRETAP eligibility checks from MediaTek mtk-openwrt-feeds
+d8e75a58a6765674945b4d440c0cc426cfca23cc to the existing HNAT path.
+Only an unwrapped, flagless GRE header with a fixed remote is representable.
+Leave local address selection to routing. Do not enable the FLOW backend.
+
+--- a/net/ipv4/ip_gre.c
++++ b/net/ipv4/ip_gre.c
+@@ -951,6 +951,14 @@
+ 
+ 	if (path->flags & BIT(DEV_PATH_TNL))
+ 		return -EEXIST;
++
++	/* TOPS has only a fixed, flagless GRETAP template. This check is
++	 * shared by the encap and decap paths; leave other forms to Linux.
++	 */
++	if (READ_ONCE(tunnel->collect_md) || !READ_ONCE(tunnel->parms.iph.daddr) ||
++	    READ_ONCE(tunnel->encap.type) != TUNNEL_ENCAP_NONE ||
++	    READ_ONCE(tunnel->parms.i_flags) || READ_ONCE(tunnel->parms.o_flags))
++		return -EOPNOTSUPP;
+ 
+ 	path->flags |= BIT(DEV_PATH_TNL);
+ 	path->tnl_type = FLOW_OFFLOAD_TNL_GRETAP;
