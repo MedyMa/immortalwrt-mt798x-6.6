@@ -1,10 +1,25 @@
 REQUIRE_IMAGE_METADATA=1
-RAMFS_COPY_BIN='fitblk blkid dmsetup'
+RAMFS_COPY_BIN='fitblk blkid dmsetup cmp jsonfilter'
 
 platform_do_upgrade() {
 	local board=$(board_name)
 
 	case "$board" in
+	bananapi,bpi-r4)
+		# Backup is part of the verified write below. do_stage2 ignores
+		# errors and upgraded reboots when its child exits. On failure,
+		# stay in RAM so we never announce success or boot a partial FIT.
+		r4_fit_upgrade "$1" install "$UPGRADE_BACKUP" || {
+			echo "<2>BPI-R4: sysupgrade failed. Automatic reboot stopped. Use recovery." > /dev/kmsg
+			# Distinguish a stopped upgrade from the normal 200 ms blink.
+			(
+				. /lib/functions/leds.sh
+				local led="$(get_dt_led upgrade)"
+				[ -n "$led" ] && led_timer "$led" 100 1900
+			)
+			while :; do sleep 60; done
+		}
+		;;
 	mediatek,mt7988a-rfb)
 		[ -e /dev/dm-0 ] && dmsetup remove_all
 		[ -e /dev/fit0 ] && fitblk /dev/fit0
@@ -28,7 +43,6 @@ platform_do_upgrade() {
 			;;
 		esac
 		;;
-	bananapi,bpi-r4|\
 	bananapi,bpi-r4-poe|\
 	bananapi,bpi-r4-pro|\
 	mediatek,mt7988a-rfb|\
@@ -67,9 +81,16 @@ platform_check_image() {
 	tplink,tl-7dr7299-v1)
 		[ "$(identify_magic_long "$magic")" != "fit" ] && {
 			echo "Invalid image type."
+			[ "$board" = bananapi,bpi-r4 ] && notify_firmware_broken
 			return 1
 		}
 
+		if [ "$board" = bananapi,bpi-r4 ]; then
+			r4_fit_upgrade "$1" check || {
+				notify_firmware_broken
+				return 74
+			}
+		fi
 		return 0
 		;;
 
@@ -82,10 +103,14 @@ platform_check_image() {
 	return 0
 }
 
+platform_check_backup() {
+	[ "$(board_name)" = bananapi,bpi-r4 ] || return 0
+	r4_fit_upgrade "$1" check "$2"
+}
+
 platform_copy_config() {
 	case "$(board_name)" in
 	mediatek,mt7988a-rfb|\
-	bananapi,bpi-r4|\
 	bananapi,bpi-r4-poe|\
 	bananapi,bpi-r4-pro)
 		if [ "$CI_METHOD" = "emmc" ]; then
