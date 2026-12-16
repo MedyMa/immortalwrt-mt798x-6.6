@@ -27,6 +27,18 @@ def parse(text):
     return gen, rows
 
 
+def describe(gen, rows):
+    crx, drx, checks, frames, wifi = map(sum, zip(*rows))
+    checked = sum(row[2] > 0 for row in rows)
+    # v1 lacks rejection/partial counters. Even a moving cursor does not
+    # prove reception; only a sealed, classified frame is positive evidence.
+    state = ('wdma-seen' if wifi else 'rx-seen' if frames else
+             'no-frame-confirmed' if checks else 'unobserved')
+    return (f'window={gen} CRX_changed_rings={crx} DRX_changed_rings={drx} '
+            f'attempts={checks} checked_rings={checked}/4 state={state} '
+            f'frames={frames if checks else "NA"} WDMA={wifi if checks else "NA"}')
+
+
 def main():
     seen = set()
     for _ in range(240):
@@ -39,9 +51,7 @@ def main():
         else:
             if gen not in seen:
                 seen.add(gen)
-                c, d, checks, frames, wifi = map(sum, zip(*rows))
-                print(f'window={gen} CRX_changed_rings={c} DRX_changed_rings={d} '
-                      f'attempts={checks} frames={frames} WDMA={wifi}', flush=True)
+                print(describe(gen, rows), flush=True)
         time.sleep(0.25)
     if not seen:
         raise SystemExit('No sealed RX windows available. Packet count unknown.')

@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: GPL-2.0-only
 """Replay the driver's RX window and progress proc handlers with fake MMIO."""
 from pathlib import Path
+import runpy
 import subprocess
 import tempfile
 
@@ -122,3 +123,15 @@ with tempfile.TemporaryDirectory() as tmp:
                     '-fno-sanitize-recover=all', '-x', 'c', '-', '-o', prog],
                    input=code, text=True, check=True)
     subprocess.run([prog], check=True)
+
+reader = runpy.run_path(str(root.parent / 'tests/read_tdma_progress.py'))
+for counts, evidence in [
+        ('0 0 0', 'state=unobserved frames=NA WDMA=NA'),
+        ('1 0 0', 'state=no-frame-confirmed frames=0 WDMA=0'),
+        ('2 1 0', 'state=rx-seen frames=1 WDMA=0'),
+        ('2 2 1', 'state=wdma-seen frames=2 WDMA=1')]:
+    rows = [f'69 205 {i} 51 51 0 0 0 0 0' for i in range(4)]
+    rows[0] = f'69 205 0 51 0 0 1 {counts}'
+    gen, data = reader['parse'](reader['HEADER'] + '\n' + '\n'.join(rows))
+    assert reader['describe'](gen, data).endswith(evidence)
+print("PASS cursor change alone does not imply TDMA or Wi-Fi reception")
