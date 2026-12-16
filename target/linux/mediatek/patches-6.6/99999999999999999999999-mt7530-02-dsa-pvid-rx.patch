@@ -1,0 +1,92 @@
+Subject: [PATCH] net: dsa: support software PVID untagging for VLAN-aware bridges
+
+Backport the VLAN-aware RX behavior from Linux 93e4649efa964201c73b0a03c35c04a0d6fc809f
+and 16f027cd40eeedd2325f7e720689462ca8d9d13e. Keep the 6.6 slave API and
+existing VLAN-unaware path (including the CPU switch opt-in and VLAN upper
+exception). Only move a matching in-band protocol into hwaccel; never pass
+plain traffic to skb_vlan_untag(). Only strip a matching protocol and
+ingress PVID on an opted-in switch. Append the bit after existing flags.
+
+Take only the untag-helper ownership hunk from upstream
+d4be5f6f9094c7c7e96b2fef6d030e23ce9211f3: skb_vlan_untag() consumes
+its input on error. The tagger callbacks retain the 6.6 conventions.
+
+--- a/net/dsa/tag.c
++++ b/net/dsa/tag.c
+@@ -105,12 +105,12 @@
+ 
+ 	p = netdev_priv(skb->dev);
+ 
+-	if (unlikely(cpu_dp->ds->untag_bridge_pvid)) {
+-		nskb = dsa_untag_bridge_pvid(skb);
+-		if (!nskb) {
+-			kfree_skb(skb);
++	if (unlikely(cpu_dp->ds->untag_bridge_pvid ||
++		     p->dp->ds->untag_vlan_aware_bridge_pvid)) {
++		/* skb_vlan_untag() consumes the skb on failure. */
++		nskb = dsa_untag_bridge_pvid(skb, cpu_dp->ds->untag_bridge_pvid);
++		if (!nskb)
+ 			return 0;
+-		}
+ 		skb = nskb;
+ 	}
+ 
+--- a/net/dsa/tag.h
++++ b/net/dsa/tag.h
+@@ -44,19 +44,25 @@
+ 	return NULL;
+ }
+ 
+-/* If under a bridge with vlan_filtering=0, make sure to send pvid-tagged
+- * frames as untagged, since the bridge will not untag them.
+- */
+-static inline struct sk_buff *dsa_untag_bridge_pvid(struct sk_buff *skb)
++/* Keep the original CPU switch opt-in for VLAN-unaware bridges separate
++ * from the VLAN-aware ingress switch opt-in.
++ */
++static inline struct sk_buff *dsa_untag_bridge_pvid(struct sk_buff *skb,
++						     bool untag_unaware)
+ {
+ 	struct dsa_port *dp = dsa_slave_to_port(skb->dev);
+ 	struct net_device *br = dsa_port_bridge_dev_get(dp);
+ 	struct net_device *dev = skb->dev;
+ 	struct net_device *upper_dev;
+ 	u16 vid, pvid, proto;
++	bool vlan_aware;
+ 	int err;
+ 
+-	if (!br || br_vlan_enabled(br))
++	if (!br)
++		return skb;
++
++	vlan_aware = br_vlan_enabled(br);
++	if (vlan_aware ? !dp->ds->untag_vlan_aware_bridge_pvid : !untag_unaware)
+ 		return skb;
+ 
+ 	err = br_vlan_get_proto(br, &proto);
+@@ -84,6 +90,13 @@
+ 
+ 	if (vid != pvid)
+ 		return skb;
++
++	/* The bridge can classify an untagged frame by its ingress PVID. */
++	if (vlan_aware) {
++		if (skb->vlan_proto == htons(proto))
++			__vlan_hwaccel_clear_tag(skb);
++		return skb;
++	}
+ 
+ 	/* The sad part about attempting to untag from DSA is that we
+ 	 * don't know, unless we check, if the skb will end up in
+--- a/include/net/dsa.h
++++ b/include/net/dsa.h
+@@ -440,6 +440,9 @@
+ 	 * passed as zero.
+ 	 */
+ 	u32			fdb_isolation:1;
++
++	/* Pop a VLAN-aware port's PVID if the switch adds it on CPU RX. */
++	u32			untag_vlan_aware_bridge_pvid:1;
+ 
+ 	/* Listener for switch fabric events */
+ 	struct notifier_block	nb;
