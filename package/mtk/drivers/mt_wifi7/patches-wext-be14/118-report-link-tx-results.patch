@@ -1,0 +1,95 @@
+Subject: [PATCH] wifi7: expose cached link TX results through an opt-in station snapshot
+
+0x4d3a inherits the 0x4d37 rate semantics. The two counters arrive in
+separate firmware events. Publish each only for the accepted association
+whose sample we observed. Keep all legacy tables and BML replies intact.
+No new firmware queries or changes to transmission or retry policy.
+
+--- a/mt_wifi/common/cmm_info.c
++++ b/mt_wifi/common/cmm_info.c
+@@ -7531,6 +7531,16 @@
+ 	union _HTTRANSMIT_SETTING_FIX TxRate;
+ 	union _HTTRANSMIT_SETTING_FIX LastRxRate;
+-	SHORT StreamSnr[3];				/* BF SNR from RXWI. Units=0.25 dB. 22 dB offset removed */
+-	SHORT SoundingRespSnr[3];			/* SNR from Sounding Response. Units=0.25 dB. 22 dB offset removed */
++	/* 0x4d3a only. Same 12 bytes as the two unused SNR arrays. */
++	union {
++		struct {
++			SHORT StreamSnr[3];
++			SHORT SoundingRespSnr[3];
++		};
++		struct {
++			UINT32 TxStatsTag;
++			UINT32 TxFailed;
++			UINT32 TxRetries;
++		};
++	};
+ 	UINT32 InactiveTime;
+ 	UINT32 EncryMode;
+@@ -7971,4 +7981,25 @@
+ #endif
+ 
++#if defined(MT7990) && defined(HWIFI_SUPPORT) && defined(DOT11_EHT_BE)
++#define BE14_TX_STATS_FLAG 0x4d3a
++static void be14_link_tx_stats(MAC_TABLE_ENTRY *e, PRT_802_11_MAC_ENTRY_FIX row, u64 stamp)
++{
++	if (!IS_ENTRY_CLIENT(e) || !(stamp >> 2) ||
++	    ((stamp & 3) != 1 && (stamp & 3) != 2))
++		return;
++
++	/* iwinfo uses native 32-bit counters, as for TxPackets. */
++	row->TxStatsTag = 0x54580100;
++	if (smp_load_acquire(&e->be14_mpdu_sample) == stamp) {
++		row->TxFailed = (UINT32)READ_ONCE(e->TxFailCount);
++		row->TxStatsTag |= 1;
++	}
++	if (smp_load_acquire(&e->be14_retries_sample) == stamp) {
++		row->TxRetries = (UINT32)READ_ONCE(e->TxRetriedPktCount);
++		row->TxStatsTag |= 2;
++	}
++}
++#endif
++
+ static INT RTMPValidateMacTableStaInfoRequest(RTMP_IOCTL_INPUT_STRUCT *wrq)
+ {
+@@ -8003,5 +8034,6 @@
+ 
+ #if defined(MT7990) && defined(HWIFI_SUPPORT) && defined(DOT11_EHT_BE)
+-	scoped = IS_MT7990(pAd) && (wrq->u.data.flags == 0x4d34 || wrq->u.data.flags == 0x4d37);
++	scoped = IS_MT7990(pAd) && (wrq->u.data.flags == 0x4d34 || wrq->u.data.flags == 0x4d37 ||
++				    wrq->u.data.flags == BE14_TX_STATS_FLAG);
+ #endif
+ 	/* allocate memory */
+@@ -8120,4 +8152,6 @@
+ 			pDst->InactiveTime = (UINT32)(pEntry->StaIdleTimeout - pEntry->NoDataIdleCount); /* unit: ms */
+ #if defined(MT7990) && defined(HWIFI_SUPPORT) && defined(DOT11_EHT_BE)
++			if (scoped && wrq->u.data.flags == BE14_TX_STATS_FLAG)
++				be14_link_tx_stats(pEntry, pDst, stamp);
+ 			/* The MCU queries can sleep. Never publish a mixed generation
+ 			 * or turn a failed snapshot into a disconnect. */
+--- a/mt_wifi/chip/mcu/cmm_fw_uni_event.c
++++ b/mt_wifi/chip/mcu/cmm_fw_uni_event.c
+@@ -7552,10 +7552,10 @@
+ #endif
+ 			pEntry->mpdu_attempts.QuadPart += total;
++			pEntry->mpdu_retries.QuadPart += failed;
++			pEntry->one_sec_tx_mpdu_pkts = total;
++			pEntry->TxFailCount += failed;
+ #ifdef DOT11_EHT_BE
+ 			smp_store_release(&pEntry->be14_mpdu_sample, stamp);
+ #endif
+-			pEntry->mpdu_retries.QuadPart += failed;
+-			pEntry->one_sec_tx_mpdu_pkts = total;
+-			pEntry->TxFailCount += failed;
+ 			/* Preserve the raw FW counters, but never wrap the derived
+ 			 * success count or feed a PER above 100 to consumers. */
+--- a/mt_wifi/os/linux/rt_main_dev.c
++++ b/mt_wifi/os/linux/rt_main_dev.c
+@@ -66,4 +66,7 @@
+ MODULE_PARM_DESC(be14_uplink_abi, "Read-only recent station IPv4 observations");
+ #if defined(RACTRL_FW_OFFLOAD_SUPPORT) && defined(WIFI_UNIFIED_COMMAND)
++static unsigned int be14_tx_stats_abi = 1;
++module_param_cb(be14_tx_stats_abi, &be14_identity_abi_ops, &be14_tx_stats_abi, 0444);
++MODULE_PARM_DESC(be14_tx_stats_abi, "Association-scoped WEXT TX failures and retries");
+ static unsigned int be14_rate_retry_abi = 1;
+ module_param_cb(be14_rate_retry_abi, &be14_identity_abi_ops, &be14_rate_retry_abi, 0444);
