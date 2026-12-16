@@ -23,7 +23,7 @@
 +	delta_note(s->owner, delta);
  	p->mib_read.bytes += delta->bytes;
  	p->mib_read.packets += delta->packets;
-@@ -708,4 +716,94 @@
+@@ -708,4 +716,106 @@
  #endif
  	return false;
 +}
@@ -60,7 +60,9 @@
 +	      !entry->ipv6_5t_route.tport_id)) &&
 +	    !(hash_32(nf_ct_get_id(o->ct), 32) & (n - 1))) {
 +		spin_lock(&delta_lock);
-+		if (observing && time_before(jiffies + HZ / 2, observing->expires)) {
++		if (observing && observing->rx_generation &&
++		    time_before(jiffies, observing->probe_until) &&
++		    observing->rx_generation(NULL) == observing->rx_epoch) {
 +			first.ps = 1;
 +			p->ps_pending = true;
 +			WRITE_ONCE(p->ps_slot, slot);
@@ -74,12 +76,15 @@
 +	memcpy(&foe->bfib1, &first, sizeof(first));
 +}
 +
-+/* Run even if nf_stat_en was turned off since publication. Only retire
-+ * our exact epoch. Never rewrite a busy/reused descriptor in place. */
++/* On NETSYS v3 PS is bit 19. Only touch its byte, never rewrite the
++ * timestamp (byte 0), state (byte 3), owner or accounting ledgers.
++ * DMA memory is not suitable for CPU atomic read-modify-write ops. */
 +static void ps_expire(struct mtk_hnat *h, u32 ppe)
 +{
 +	struct hnat_account_ppe *p = &h->account->ppe[ppe];
 +	struct hnat_slot *s;
++	struct foe_entry *foe;
++	u8 *flags, before;
 +	bool invalidate = false;
 +
 +	spin_lock_bh(&p->lock);
@@ -90,10 +95,17 @@
 +	if (!account_valid(h, ppe, p->ps_slot))
 +		goto out;
 +	s = &p->slots[p->ps_slot];
-+	if (s->generation == p->ps_generation && s->owner && !s->owner->prefill &&
-+	    s->owner->identity.bfib1.ps && owner_matches(h, ppe, p->ps_slot) &&
-+	    h->foe_table_cpu[ppe][p->ps_slot].bfib1.ps)
-+		invalidate = retire_dying_locked(h, ppe, p->ps_slot);
++	foe = &h->foe_table_cpu[ppe][p->ps_slot];
++	flags = (u8 *)&foe->bfib1 + 2;
++	before = READ_ONCE(*flags);
++	if (s->generation != p->ps_generation || !s->owner || s->owner->prefill ||
++	    !s->owner->identity.bfib1.ps || !(before & BIT(3)) ||
++	    !owner_matches(h, ppe, p->ps_slot) || READ_ONCE(*flags) != before)
++		goto out;
++	WRITE_ONCE(*flags, (u8)(before & ~BIT(3)));
++	dma_wmb();
++	s->owner->identity.bfib1.ps = 0;
++	invalidate = true;
 +out:
 +	spin_unlock_bh(&p->lock);
 +	if (invalidate)
@@ -118,14 +130,14 @@
 +	return true;
  }
  
-@@ -922,5 +1020,5 @@
+@@ -922,5 +1032,5 @@
  		       sizeof(*entry) - sizeof(entry->bfib1));
  		wmb();
 -		memcpy(&foe->bfib1, &entry->bfib1, sizeof(entry->bfib1));
 +		delta_publish(h, ppe, slot, entry, foe);
  		dma_wmb();
  		if (entry->bfib1.state == BIND)
-@@ -1444,4 +1542,7 @@
+@@ -1444,4 +1554,7 @@
  		min_t(u32, ctx->ppe_num, min_t(u32, MAX_PPE_NUM, CFG_PPE_NUM)));
  	slot_count = min(h->foe_etry_num, ctx->slot_count);
 +	if (unlikely(hnat_ps_flow_stride))
@@ -133,14 +145,14 @@
 +			ps_expire(h, n);
  	if (!ppe_count || !slot_count || !READ_ONCE(h->nf_stat_en))
  		goto requeue;
-@@ -1672,4 +1773,6 @@
+@@ -1672,4 +1785,6 @@
  	if (!ctx)
  		return -ENOMEM;
 +	if (hnat_ps_flow_stride && !of_machine_is_compatible("mediatek,mt7988a"))
 +		hnat_ps_flow_stride = 0;
  	ctx->h = h;
  	ctx->ppe_num = h->ppe_num;
-@@ -1794,4 +1897,8 @@
+@@ -1794,4 +1909,8 @@
  		active = bitmap_weight(p->poll_active, h->account->slot_count);
  		spin_unlock_bh(&p->lock);
 +		if (hnat_ps_flow_stride)

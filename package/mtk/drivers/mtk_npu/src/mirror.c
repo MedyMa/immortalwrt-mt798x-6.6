@@ -134,8 +134,27 @@ static bool available(void);
 #define RX_LIMIT 512
 static struct proc_dir_entry *rx_endpoint, *rx_progress_endpoint;
 static struct file *rx_owner;
-static u32 rx_generation;
 static u64 rx_start;
+static u32 rx_generation, rx_active_generation;
+
+/* HNAT pins this optional symbol for the lifetime of a probe window.
+ * Registration checks the exact open file. The bind path only checks
+ * the generation, without sleeping or accessing the device. */
+u32 mtk_npu_mirror_rx_generation(struct file *file)
+{
+	u32 generation = 0;
+
+	if (!file)
+		return smp_load_acquire(&rx_active_generation);
+	mutex_lock(&mirror_lock);
+	if (file == rx_owner && available() && mtk_npu_fw_rx_capable() &&
+	    ktime_get_ns() - rx_start < NSEC_PER_SEC &&
+	    readl(npu.base + RX_CONTROL) == rx_generation)
+		generation = rx_generation;
+	mutex_unlock(&mirror_lock);
+	return generation;
+}
+EXPORT_SYMBOL_GPL(mtk_npu_mirror_rx_generation);
 static void rx_timeout(struct work_struct *work);
 static DECLARE_DELAYED_WORK(rx_watchdog, rx_timeout);
 
@@ -190,6 +209,7 @@ static void rx_stop(void)
 	lockdep_assert_held(&mirror_lock);
 	if (!rx_owner)
 		return;
+	smp_store_release(&rx_active_generation, 0);
 	writel(0, npu.base + RX_CONTROL);
 	readl(npu.base + RX_CONTROL);
 	rx_owner = NULL;
@@ -328,6 +348,8 @@ static int rx_open(struct inode *inode, struct file *file)
 		if (readl(npu.base + RX_CONTROL) != rx_generation) {
 			rx_stop();
 			ret = -EIO;
+		} else {
+			smp_store_release(&rx_active_generation, rx_generation);
 		}
 	}
 	mutex_unlock(&mirror_lock);

@@ -17,6 +17,7 @@ static struct {
     unsigned id;
 } cache[512];
 static int enabled, invalid;
+static unsigned rule_count;
 static unsigned pending[DPDK_FLOWS], copies[DPDK_FLOWS];
 static uint64_t next_try;
 
@@ -104,8 +105,14 @@ static int rules(FILE *f)
     unsigned n = 0;
     char line[160], ip[48], tail;
     while (fgets(line, sizeof(line), f)) {
+        if (*line == '#') {
+            int c;
+            if (!strchr(line, '\n'))
+                while ((c = fgetc(f)) != EOF && c != '\n') {}
+            continue;
+        }
         if (!strchr(line, '\n') && !feof(f)) return -1;
-        if (*line == '#' || *line == '\n') continue;
+        if (*line == '\n' || !strcmp(line, "\r\n")) continue;
         unsigned bits, proto, first, last;
         if (n == DPDK_RULES ||
             sscanf(line,"%47[0-9a-fA-F:.]/%3u %3u %5u %5u %c",
@@ -130,11 +137,12 @@ static int rules(FILE *f)
 void flow_init(void)
 {
     FILE *f = fopen("/etc/dpdk-flow.rules", "r");
-    if (!f) return;
+    if (!f) { invalid = 1; return; }
     int n = rules(f);
     fclose(f);
     invalid = n < 0;
     enabled = n > 0;
+    rule_count = enabled ? (unsigned)n : 0;
 }
 
 void flow_flush(int *fd)
@@ -215,5 +223,11 @@ void flow_report(void)
            stats.hits, stats.verified, stats.mismatch, stats.throttle, stats.batches,
            stats.host_ns, stats.roundtrip_ns);
     for (unsigned i = 0; i < DPDK_RULES; i++) printf("%s%u",i?",":"",stats.matched[i]);
-    printf("]},");
+    /* Pass this exact rule snapshot to the PPE reducer. The parent
+     * removes it before publishing the monitor JSON. */
+    printf("],\"rule_bank\":\"");
+    const unsigned char *bank = (const unsigned char *)batch.rule;
+    for (unsigned i = 0; i < rule_count * sizeof(batch.rule[0]); i++)
+        printf("%02x", bank[i]);
+    printf("\"},");
 }

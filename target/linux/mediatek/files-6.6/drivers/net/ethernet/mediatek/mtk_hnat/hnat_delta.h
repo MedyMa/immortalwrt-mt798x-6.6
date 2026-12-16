@@ -3,6 +3,8 @@
  * only actual MIB drains, including the final drain before slot retirement.
  * A window owns no conntrack references and never drives the MIB itself. */
 #include <linux/hash.h>
+#include <linux/file.h>
+#include <linux/uaccess.h>
 #include <linux/capability.h>
 
 #define DELTA_BUCKETS 256
@@ -18,6 +20,9 @@ struct delta_window {
 	unsigned long expires;
 	u64 start, ms, bytes, packets, skipped, missed, reads, skipped_packets;
 	bool sealed;
+	u32 (*rx_generation)(struct file *);
+	u32 rx_epoch;
+	unsigned long probe_until;
 	struct flow_delta row[DELTA_BUCKETS][DELTA_WAYS];
 };
 
@@ -156,6 +161,55 @@ free:
 	return ret;
 }
 
+/* Reading flow_deltas alone never authorizes PS. The optional ioctl
+ * binds this reader to a freshly opened TDMA observation, not a global
+ * ready flag. Stop, timeout and NPU faults revoke the RX epoch. */
+extern u32 mtk_npu_mirror_rx_generation(struct file *file);
+extern unsigned int hnat_ps_flow_stride;
+
+static long delta_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
+{
+	struct seq_file *s = file->private_data;
+	struct delta_window *w = s->private;
+	u32 (*query)(struct file *);
+	struct file *rx;
+	u32 request[2], epoch;
+	int ret = -ESTALE;
+
+	if (cmd != _IOW('R', 0x75, __u32[2]))
+		return -ENOTTY;
+	if (!capable(CAP_NET_ADMIN))
+		return -EPERM;
+	if (!hnat_ps_flow_stride)
+		return -EOPNOTSUPP;
+	if (copy_from_user(request, (void __user *)arg, sizeof(request)))
+		return -EFAULT;
+	if (request[1] >= 95000)
+		return -EAGAIN;
+	rx = fget(request[0]);
+	if (!rx)
+		return -EBADF;
+	query = symbol_get(mtk_npu_mirror_rx_generation);
+	if (!query) {
+		fput(rx);
+		return -EOPNOTSUPP;
+	}
+	epoch = query(rx);
+	fput(rx);
+	spin_lock_bh(&delta_lock);
+	if (epoch && observing == w && !w->rx_generation &&
+	    ktime_to_ms(ktime_get()) - w->start < 500 && query(NULL) == epoch) {
+		w->rx_generation = query;
+		w->rx_epoch = epoch;
+		w->probe_until = jiffies + msecs_to_jiffies(500);
+		ret = 0;
+	}
+	spin_unlock_bh(&delta_lock);
+	if (ret)
+		symbol_put(mtk_npu_mirror_rx_generation);
+	return ret;
+}
+
 static int delta_release(struct inode *inode, struct file *file)
 {
 	struct seq_file *s = file->private_data;
@@ -164,6 +218,8 @@ static int delta_release(struct inode *inode, struct file *file)
 	spin_lock_bh(&delta_lock);
 	delta_detach(w);
 	spin_unlock_bh(&delta_lock);
+	if (w->rx_generation)
+		symbol_put(mtk_npu_mirror_rx_generation);
 	kvfree(w);
 	return single_release(inode, file);
 }
@@ -172,5 +228,6 @@ const struct file_operations hnat_delta_fops = {
 	.owner = THIS_MODULE,
 	.open = delta_open,
 	.read = seq_read,
+	.unlocked_ioctl = delta_ioctl,
 	.release = delta_release,
 };
