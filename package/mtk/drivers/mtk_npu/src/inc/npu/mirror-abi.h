@@ -38,4 +38,26 @@ struct dpdk_flow_batch {
 	struct dpdk_tuple tuple[DPDK_FLOWS];
 };
 #define DPDK_FLOW_CLASSIFY _IOWR('R', 0x73, struct dpdk_flow_batch)
+
+/* v6. The host assigns compact client indices for one batch. The final
+ * two tuple bytes are client index and CT direction. LE byte counters
+ * are pairs of 32-bit words on both sides, with no ABI alignment holes. */
+#define DPDK_DELTAS 32
+struct dpdk_delta {
+	struct dpdk_tuple tuple;
+	__u32 lo, hi;
+};
+struct dpdk_totals {
+	__u32 client[32][2], protocol[2][2], rule[9][2];
+	__u32 largest;
+	__u8 match[32];
+	__u32 reserved[1];
+};
+struct dpdk_delta_batch {
+	__u32 count;
+	struct dpdk_rule rule[DPDK_RULES];
+	struct dpdk_delta delta[DPDK_DELTAS];
+	struct dpdk_totals totals;
+};
+#define DPDK_ACCOUNT _IOWR('R', 0x74, struct dpdk_delta_batch)
 #endif

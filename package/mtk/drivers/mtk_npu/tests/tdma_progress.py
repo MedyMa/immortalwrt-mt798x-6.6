@@ -28,6 +28,11 @@ typedef uint64_t u64;
 #define NSEC_PER_SEC 1000000000ULL
 #define NSEC_PER_MSEC 1000000ULL
 #define U32_MAX UINT32_MAX
+#define module_param(...)
+#define MODULE_PARM_DESC(...)
+#define wmb() ((void)0)
+#define DIV_ROUND_UP(n,d) (((n)+(d)-1)/(d))
+#define seq_putc(s,c) seq_printf(s,"%c",c)
 #define div_u64(n,d) ((n)/(d))
 #define ARRAY_SIZE(x) (sizeof(x)/sizeof(*(x)))
 #define BIT(x) (1u<<(x))
@@ -95,7 +100,7 @@ int main(void)
  admin=1;
  assert(!rx_open(NULL,&f));
  assert(rx_progress_show(&s,NULL)==-ENODATA);
- *sample=(struct rx_sample){.generation=2,.end=~2u,.attempts=1,.frames=1,.bytes=60,
+ *sample=(struct rx_sample){.generation=2,.end=~2u,.attempts=1,.candidates=1,.frames=1,.bytes=60,
   .peak_pending=1,.wdma=1,.from_wdma=1,.wifi_bytes=60};
  regs[TDMA_RX_CRX_IDX_X(0)/4]=0;
  now+=NSEC_PER_SEC;
@@ -110,6 +115,14 @@ int main(void)
  assert(!rx_open(NULL,&f));
  now+=6*NSEC_PER_SEC;
  assert(rx_show(&s,NULL)==-ENODATA && rx_progress_show(&s,NULL)==-ENODATA);
+ now+=2*NSEC_PER_SEC;
+ rx_sample_shift=9; assert(rx_open(NULL,&f)==-EINVAL);
+ rx_sample_shift=2; assert(!rx_open(NULL,&f));
+ assert(memory[RX_CONTROL/4+1]==2);
+ *sample=(struct rx_sample){.generation=rx_generation,.end=~rx_generation,.attempts=5,
+  .candidates=5,.shift=2,.frames=2,.bytes=128,.peak_pending=5};
+ now+=NSEC_PER_SEC; s.buf[0]=0;
+ assert(!rx_show(&s,NULL) && strstr(s.buf,"tdma-rx-v4") && strstr(s.buf," 5 4\n"));
  puts("PASS 4 RX rings, concurrent reader, silent hook, single completion, stale/partial windows");
 }
 '''

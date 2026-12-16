@@ -759,14 +759,14 @@ static bool select_mirror(const char *path, const struct firmware **fw)
 
 	if (rx_observer) {
 		if (try_extension(fw, NPU_RX_IMG,
-				  "9fb10279ba6a9be3f4625934f31f3c7766c1259204b3555e377902b993ae6dc6"))
+				  "2e0a44d512aa963c46a4c9fbe20bace33473b0a5190d8bf2ae7964dad0f4ea23"))
 			return true;
 		/* Contract and capability checks must follow the selected image. */
 		rx_observer = false;
 		NPU_NOTICE("RX observer unavailable or mismatched, trying CX0 only\n");
 	}
 	return try_extension(fw, NPU_MIRROR_IMG,
-			     "84af56b7ce349a57a360a8f637a697a5b2ae836396c2d6bc5fcb343abe1cf890");
+			     "645ce39c15b84f74d78d39dba43618631e0bb461f9d0b6c5de4e7ea94b6e78a5");
 }
 
 static int mtk_npu_fw_bring_up_core(const char *fw_path, bool *use_mirror,
@@ -859,8 +859,8 @@ static bool has_mirror_contract(void)
 		const struct npu_fw_attr *a = &fw->attrs[i];
 
 		if (a->property && a->value && !strcmp(a->property, "r4-mirror") &&
-		    !strcmp(a->value, rx_observer ? "cx0-rxt-v5-clust-com-d000" :
-			     "cx0-net-v5-clust-com-d000"))
+		    !strcmp(a->value, rx_observer ? "cx0-rxt-v6-clust-com-d000" :
+			     "cx0-net-v6-clust-com-d000"))
 			return true;
 	}
 	return false;

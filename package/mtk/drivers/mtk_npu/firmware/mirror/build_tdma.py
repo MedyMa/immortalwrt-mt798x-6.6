@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: BSD-3-Clause
-"""Build an optional, independently pinned RX observer over the normal v5 image."""
+"""Build an optional, independently pinned RX observer over the normal v6 image."""
 import argparse
 import hashlib
 import os
@@ -13,8 +13,8 @@ import build
 
 ROOT = Path(__file__).resolve().parent
 SITE = 0x5b7f
-SOURCES = '8cfee9adee1ba7722aa3b341668b0d55575711d02386bb4f3ce8f4716d1a2136'
-EXPECTED = '9fb10279ba6a9be3f4625934f31f3c7766c1259204b3555e377902b993ae6dc6'
+SOURCES = '92ca0b5d740073518468a4ba00f00f527502a4e11731f5c323b8bbfd44610eef'
+EXPECTED = '2e0a44d512aa963c46a4c9fbe20bace33473b0a5190d8bf2ae7964dad0f4ea23'
 
 
 def assemble(prefix, tmp):
@@ -45,7 +45,7 @@ def image(original, code):
     payload = bytearray(original[112:off+0xe000])
     payload[off-112+SITE:off-112+SITE+3] = code[:3]
     payload += code[3:].ljust(4096, b'\0') + bytes(4096)
-    payload += original[off+0xe000:].replace(b'cx0-net-v5-', b'cx0-rxt-v5-')
+    payload += original[off+0xe000:].replace(b'cx0-net-v6-', b'cx0-rxt-v6-')
     struct.pack_into('<I', hdr, 84, 0x10000)
     struct.pack_into('<4I', hdr, 32, crc32(hdr[48:]), len(payload), crc32(payload), 112+len(payload))
     struct.pack_into('<I', hdr, 8, 0)

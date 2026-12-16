@@ -19,7 +19,7 @@ struct stats {
 	u32 from_wdma, to_wdma, both, wifi_bytes, wifi_ipv4, wifi_ipv6, wifi_arp, wifi_vlan;
 	u32 peak_pending, partial;
 	/* Private prefix of completed slots, relative to head. */
-	u32 head, seen;
+	u32 head, seen, candidates, shift;
 };
 struct header {
 	u32 words[6], len, ports;
@@ -103,7 +103,7 @@ consume(volatile struct header *h, volatile struct stats *s)
 void observe_rx(u32 ring, volatile u32 *control, u32 generation)
 {
 	u32 start = cycles(), r, base, head, slot, d, buf, flags, len, src, dst;
-	u32 i, j, drx, distance, pending, touched = 0;
+	u32 i, j, drx, distance, pending, touched = 0, take;
 	volatile struct stats *s;
 	volatile struct header *h;
 
@@ -114,6 +114,7 @@ void observe_rx(u32 ring, volatile u32 *control, u32 generation)
 	if (s->generation != generation) {
 		for (i = 0; i < sizeof(*s) / 4; i++)
 			((volatile u32 *)s)[i] = 0;
+		s->shift = control[1] <= 8 ? control[1] : 0;
 		s->generation = generation;
 	}
 	if (s->attempts >= LIMIT)
@@ -188,7 +189,10 @@ void observe_rx(u32 ring, volatile u32 *control, u32 generation)
 		dst = REG(d+8);
 		src = REG(d+16);
 		touched = 1;
-		if (!snapshot(h, buf, len, ((src >> 8) & 0xf00) | ((dst >> 8) & 15)))
+		/* Count stable completions, not interrupts. Skip packet memory
+		 * entirely for unselected slots. Ownership stays with ReBB. */
+		take = !(s->candidates & ((1u << s->shift) - 1));
+		if (take && !snapshot(h, buf, len, ((src >> 8) & 0xf00) | ((dst >> 8) & 15)))
 			goto reject;
 		FENCE();
 		drx = REG(r+12);
@@ -198,7 +202,9 @@ void observe_rx(u32 ring, volatile u32 *control, u32 generation)
 			goto reject;
 		if ((drx > head ? drx - head - 1 : SLOTS + drx - head - 1) < pending)
 			goto reject;
-		consume(h, s);
+		s->candidates++;
+		if (take)
+			consume(h, s);
 		s->seen = i + 1;
 	}
 	goto publish;

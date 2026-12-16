@@ -23,6 +23,7 @@
 #define MIRROR_PAGE 0xd000U
 #define MIRROR_OFFSET (CLUST_L2SRAM_COM + MIRROR_PAGE)
 #define MIRROR_COOKIE 0x52345031U
+#define ACCOUNT_TAG 0x36434341U
 #define FLOW_TAG 0x35464c57U
 #define MIRROR_MAGIC 0x52344d31U
 
@@ -138,11 +139,18 @@ static u64 rx_start;
 static void rx_timeout(struct work_struct *work);
 static DECLARE_DELAYED_WORK(rx_watchdog, rx_timeout);
 
+/* Immutable while the RX observer is installed. This controls only the
+ * private header sample, never the forwarding or the original DMA ring. */
+static unsigned int rx_sample_shift;
+module_param(rx_sample_shift, uint, 0444);
+MODULE_PARM_DESC(rx_sample_shift, "TDMA sample one in 2^n completions per ring (0..8)");
+
 struct rx_sample {
 	u32 generation, frames, bytes, qdma, wdma, ipv4, ipv6, arp, vlan;
 	u32 rejected, attempts, cycles, end;
 	u32 from_wdma, to_wdma, both, wifi_bytes, wifi_ipv4, wifi_ipv6, wifi_arp, wifi_vlan;
 	u32 peak_pending, partial;
+	u32 head, seen, candidates, shift;
 };
 
 /* Reuse the two mandatory layout checks. Index movement is evidence of
@@ -242,7 +250,9 @@ static int rx_show(struct seq_file *s, void *unused)
 			continue;
 		}
 		if (r->end != ~rx_generation || !r->attempts || r->attempts > RX_LIMIT ||
-		    r->frames > r->attempts || r->rejected > r->attempts - r->frames ||
+		    r->shift != rx_sample_shift || r->candidates > r->attempts ||
+		    r->rejected > r->attempts - r->candidates ||
+		    r->frames != DIV_ROUND_UP(r->candidates, 1U << r->shift) ||
 		    r->peak_pending >= 52 || (r->frames && !r->peak_pending) ||
 		    r->partial < r->rejected || r->partial > r->attempts ||
 		    r->qdma > r->frames || r->wdma > r->frames || r->vlan > r->frames ||
@@ -264,17 +274,21 @@ static int rx_show(struct seq_file *s, void *unused)
 	}
 	memcpy(rx_sealed, row, sizeof(row));
 	rx_end_ns = ktime_get_ns();
-	seq_puts(s, "# tdma-rx-v3 ring attempts frames bytes qdma wdma ipv4 ipv6 arp vlan rejected cycles "
-		    "from_wdma to_wdma both wifi_bytes wifi_ipv4 wifi_ipv6 wifi_arp wifi_vlan peak_pending partial\n");
+	seq_printf(s, "# tdma-rx-v%u ring attempts frames bytes qdma wdma ipv4 ipv6 arp vlan rejected cycles "
+		    "from_wdma to_wdma both wifi_bytes wifi_ipv4 wifi_ipv6 wifi_arp wifi_vlan peak_pending partial%s\n",
+		   rx_sample_shift ? 4 : 3, rx_sample_shift ? " candidates stride" : "");
 	for (i = 0; i < ARRAY_SIZE(row); ++i) {
 		struct rx_sample *r = row + i;
 
-		seq_printf(s, "%u %u %u %u %u %u %u %u %u %u %u %u %u %u %u %u %u %u %u %u %u %u\n",
+		seq_printf(s, "%u %u %u %u %u %u %u %u %u %u %u %u %u %u %u %u %u %u %u %u %u %u",
 			   i, r->attempts, r->frames, r->bytes, r->qdma, r->wdma,
 			   r->ipv4, r->ipv6, r->arp, r->vlan, r->rejected, r->cycles,
 			   r->from_wdma, r->to_wdma, r->both, r->wifi_bytes,
 			   r->wifi_ipv4, r->wifi_ipv6, r->wifi_arp, r->wifi_vlan,
 			   r->peak_pending, r->partial);
+		if (rx_sample_shift)
+			seq_printf(s, " %u %u", r->candidates, 1U << rx_sample_shift);
+		seq_putc(s, '\n');
 	}
 	ret = 0;
 out:
@@ -298,6 +312,8 @@ static int rx_open(struct inode *inode, struct file *file)
 		ret = -EOPNOTSUPP;
 	} else if (rx_owner || ktime_get_ns() - rx_start < NSEC_PER_SEC) {
 		ret = -EBUSY;
+	} else if (rx_sample_shift > 8) {
+		ret = -EINVAL;
 	} else if (rx_generation >= U32_MAX - 1) {
 		ret = -EOVERFLOW;
 	} else {
@@ -305,6 +321,8 @@ static int rx_open(struct inode *inode, struct file *file)
 		rx_begin = cursor;
 		rx_start = ktime_get_ns();
 		rx_owner = file;
+		writel(rx_sample_shift, npu.base + RX_CONTROL + 4);
+		wmb();
 		writel(++rx_generation, npu.base + RX_CONTROL);
 		mod_delayed_work(system_wq, &rx_watchdog, 5 * HZ);
 		if (readl(npu.base + RX_CONTROL) != rx_generation) {
@@ -388,19 +406,20 @@ static int negotiate(void)
 	if (ret)
 		return ret;
 	if (ack.msg1 != ~MIRROR_MAGIC || ack.msg2 || ack.msg3 != sequence ||
-	    ack.msg4 != (0x00050000U | MIRROR_PAGE))
+	    ack.msg4 != (0x00060000U | MIRROR_PAGE))
 		return -EPROTO;
 	negotiated = true;
 	return 0;
 }
 
-static int exchange(const void *frames, u32 count, u32 *result, bool flow)
+static int exchange(const void *frames, u32 count, u32 *result, bool flow,
+		    struct dpdk_totals *totals)
 {
 	struct mailbox_msg ack = {};
 	struct mailbox_msg req = { .msg1 = MIRROR_MAGIC, .msg2 = count };
 	const u8 *bytes = frames;
-	u32 size = flow ? sizeof_field(struct dpdk_flow_batch, rule) +
-			  count * sizeof(struct dpdk_tuple) :
+	u32 size = (flow || totals) ? sizeof_field(struct dpdk_flow_batch, rule) +
+			  count * (totals ? sizeof(struct dpdk_delta) : sizeof(struct dpdk_tuple)) :
 			  count * sizeof(struct dpdk_header);
 	u32 check, elapsed;
 	unsigned int i;
@@ -421,7 +440,7 @@ static int exchange(const void *frames, u32 count, u32 *result, bool flow)
 	 * Match CX0's FNV-1a over the exact slots, including unused bytes.
 	 * Compute outside the IRQ-disabled mailbox transaction.
 	 */
-	req.msg4 = flow ? FLOW_TAG : 0;
+	req.msg4 = totals ? ACCOUNT_TAG : flow ? FLOW_TAG : 0;
 	check = 2166136261U ^ sequence ^ count ^ req.msg4;
 	for (i = 0; i < size; i++)
 		check = (check ^ bytes[i]) * 16777619U;
@@ -442,6 +461,19 @@ static int exchange(const void *frames, u32 count, u32 *result, bool flow)
 	 * timeout (allow one extra millisecond for clock granularity).
 	 */
 	elapsed = ack.msg1 ^ ~MIRROR_MAGIC;
+	if (totals) {
+		u32 *data = (u32 *)totals;
+
+		BUILD_BUG_ON(sizeof(*totals) != 384);
+		BUILD_BUG_ON(offsetof(struct dpdk_delta_batch, totals) != 1732);
+		if (ack.msg4 != ACCOUNT_TAG || ack.msg3 != sequence)
+			return -EPROTO;
+		for (i = 0; i < sizeof(*totals); i += sizeof(u32))
+			data[i / 4] = readl(npu.base + MIRROR_OFFSET + 2048 + i);
+		bytes = (const u8 *)totals;
+		for (i = 0; i < sizeof(*totals); i++)
+			check = (check ^ bytes[i]) * 16777619U;
+	}
 	if (!elapsed || (clock_hz && elapsed > 3 * (clock_hz / 1000)) ||
 	    ack.msg3 != sequence ||
 	    ack.msg2 != (((check ^ elapsed) * 16777619U) ^ ack.msg4) ||
@@ -492,16 +524,16 @@ int mtk_npu_mirror_selftest(void)
 	if (running || !mtk_npu_fw_mirror_capable() || npu.size < MIRROR_OFFSET + 4096)
 		goto out;
 	negotiated = false;
-	ret = exchange(frames, ARRAY_SIZE(frames), &result, false);
+	ret = exchange(frames, ARRAY_SIZE(frames), &result, false, NULL);
 	if (!ret && result != 0x04030201)
 		ret = -EPROTO;
 	if (!ret) {
-		ret = exchange(replacement, ARRAY_SIZE(replacement), &result, false);
+		ret = exchange(replacement, ARRAY_SIZE(replacement), &result, false, NULL);
 		if (!ret && result != (ARRAY_SIZE(replacement) << 8))
 			ret = -EPROTO;
 	}
 	if (!ret) {
-		ret = exchange((const u8 *)&probe + offsetof(struct dpdk_flow_batch, rule), 3, &result, true);
+		ret = exchange((const u8 *)&probe + offsetof(struct dpdk_flow_batch, rule), 3, &result, true, NULL);
 		if (!ret && result != 0x021)
 			ret = -EPROTO;
 	}
@@ -512,7 +544,8 @@ out:
 	return ret;
 }
 
-static int classify(struct dpdk_batch *b, struct dpdk_flow_batch *f, const u32 *expected)
+static int classify(struct dpdk_batch *b, struct dpdk_flow_batch *f, const u32 *expected,
+		    struct dpdk_delta_batch *a)
 {
 	u32 result;
 	u64 now;
@@ -531,11 +564,17 @@ static int classify(struct dpdk_batch *b, struct dpdk_flow_batch *f, const u32 *
 	}
 	/* Bound mailbox traffic even if several clients sample concurrently. */
 	next_ns = now + 4 * NSEC_PER_MSEC;
+	if (a) {
+		ret = exchange(a->rule, a->count, &result, false, &a->totals);
+		if (ret)
+			goto quarantine;
+		goto out;
+	}
 	if (f) {
 		unsigned int i;
 
 		ret = exchange((const u8 *)f + offsetof(struct dpdk_flow_batch, rule),
-			       f->count, &result, true);
+			       f->count, &result, true, NULL);
 		if (ret)
 			goto quarantine;
 		for (i = 0; i < DPDK_FLOWS; i++) {
@@ -549,7 +588,7 @@ static int classify(struct dpdk_batch *b, struct dpdk_flow_batch *f, const u32 *
 		f->result = result;
 		goto out;
 	}
-	ret = exchange(b->frame, b->count, &result, false);
+	ret = exchange(b->frame, b->count, &result, false, NULL);
 	if (ret)
 		goto quarantine;
 	/* Independently known L2 totals must agree before releasing the lock. */
@@ -576,6 +615,51 @@ out:
 	return ret;
 }
 
+static bool valid_rules(const struct dpdk_rule *rule)
+{
+	unsigned int i;
+
+	for (i = 0; i < DPDK_RULES; i++) {
+		const struct dpdk_rule *r = &rule[i];
+
+		if ((r->family && r->family != 4 && r->family != 6) ||
+		    r->bits > (r->family == 4 ? 32 : 128) || r->pad ||
+		    (r->proto && r->proto != IPPROTO_TCP && r->proto != IPPROTO_UDP) ||
+		    memcmp(r->first, r->last, 2) > 0)
+			return false;
+	}
+	return true;
+}
+
+static long account_ioctl(void __user *ptr)
+{
+	struct dpdk_delta_batch *a;
+	unsigned int i;
+	int ret = -EINVAL;
+
+	a = memdup_user(ptr, sizeof(*a));
+	if (IS_ERR(a))
+		return PTR_ERR(a);
+	if (!a->count || a->count > DPDK_DELTAS || !valid_rules(a->rule))
+		goto out;
+	for (i = 0; i < a->count; i++) {
+		const struct dpdk_tuple *t = &a->delta[i].tuple;
+
+		if ((t->family != 4 && t->family != 6) ||
+		    (t->proto != IPPROTO_TCP && t->proto != IPPROTO_UDP) ||
+		    t->pad[0] >= a->count || t->pad[1] > 1 ||
+		    a->delta[i].hi >= BIT(16))
+			goto out;
+	}
+	ret = classify(NULL, NULL, NULL, a);
+	if (!ret && copy_to_user((u8 __user *)ptr + offsetof(struct dpdk_delta_batch, totals),
+				 &a->totals, sizeof(a->totals)))
+		ret = -EFAULT;
+out:
+	kfree_sensitive(a);
+	return ret;
+}
+
 static long flow_ioctl(void __user *ptr)
 {
 	struct dpdk_flow_batch f;
@@ -586,15 +670,8 @@ static long flow_ioctl(void __user *ptr)
 		return -EFAULT;
 	if (!f.count || f.count > DPDK_FLOWS)
 		return -EINVAL;
-	for (i = 0; i < DPDK_RULES; i++) {
-		const struct dpdk_rule *r = &f.rule[i];
-
-		if ((r->family && r->family != 4 && r->family != 6) ||
-		    r->bits > (r->family == 4 ? 32 : 128) || r->pad ||
-		    (r->proto && r->proto != IPPROTO_TCP && r->proto != IPPROTO_UDP) ||
-		    memcmp(r->first, r->last, 2) > 0)
-			return -EINVAL;
-	}
+	if (!valid_rules(f.rule))
+		return -EINVAL;
 	for (i = 0; i < f.count; i++) {
 		const struct dpdk_tuple *t = &f.tuple[i];
 
@@ -603,7 +680,7 @@ static long flow_ioctl(void __user *ptr)
 		    t->pad[0] || t->pad[1])
 			return -EINVAL;
 	}
-	ret = classify(NULL, &f, NULL);
+	ret = classify(NULL, &f, NULL, NULL);
 	if (!ret && copy_to_user(ptr, &f, offsetof(struct dpdk_flow_batch, rule)))
 		ret = -EFAULT;
 	return ret;
@@ -644,7 +721,7 @@ int mtk_npu_mirror_l2_v1(const __be16 (*l2)[2], u32 count)
 		v4 += type == ETH_P_IP;
 	}
 	expected = v4 | ((count - v4) << 8) | (tagged << 24);
-	ret = classify(b, NULL, &expected);
+	ret = classify(b, NULL, &expected, NULL);
 out:
 	kfree_sensitive(b);
 	return ret;
@@ -658,10 +735,13 @@ static long mirror_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
 	unsigned int i;
 	int ret = -EINVAL;
 
-	if (cmd != DPDK_CLASSIFY && cmd != DPDK_CLASSIFY_VERIFIED && cmd != DPDK_FLOW_CLASSIFY)
+	if (cmd != DPDK_CLASSIFY && cmd != DPDK_CLASSIFY_VERIFIED &&
+	    cmd != DPDK_FLOW_CLASSIFY && cmd != DPDK_ACCOUNT)
 		return -ENOTTY;
 	if (!capable(CAP_NET_ADMIN))
 		return -EPERM;
+	if (cmd == DPDK_ACCOUNT)
+		return account_ioctl(ptr);
 	if (cmd == DPDK_FLOW_CLASSIFY)
 		return flow_ioctl(ptr);
 	b = memdup_user(ptr, sizeof(*b));
@@ -672,7 +752,7 @@ static long mirror_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
 	for (i = 0; i < b->count; i++)
 		if (b->frame[i].len > sizeof(b->frame[i].data) || b->frame[i].reserved)
 			goto out;
-	ret = classify(b, NULL, NULL);
+	ret = classify(b, NULL, NULL, NULL);
 	if (!ret && copy_to_user(ptr, b, offsetof(struct dpdk_batch, frame)))
 		ret = -EFAULT;
 out:

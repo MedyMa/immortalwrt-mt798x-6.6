@@ -29,10 +29,67 @@ flow_match(const volatile unsigned char *rule, const volatile unsigned char *tup
 	return !bits || !((rule[8+i] ^ tuple[22+i]) >> (8-bits));
 }
 
+#define ACCOUNT 0x36434341u
+#define TOTALS 2048u
+#define TOTAL_SIZE 384u
+typedef unsigned int word;
+
+static inline __attribute__((always_inline)) void
+add(volatile word *out, word index, word lo, word hi)
+{
+	volatile word *p = out + index * 2;
+	word sum = p[0] + lo;
+
+	p[0] = sum;
+	p[1] += hi + (sum < lo);
+}
+
+/* AP input ends at 1728, output uses three private 128-byte lines.
+ * A bounded reduction with no dynamic addressing outside this batch. */
+static inline __attribute__((always_inline)) word
+account(volatile unsigned char *page, word count, word check)
+{
+	volatile word *out = (volatile word *)(page + TOTALS);
+	volatile unsigned char *ids = page + TOTALS + 348;
+	word i, j, best = 0;
+
+	for (i = 0; i < 192 + count * 48; i++)
+		check = (check ^ page[i]) * 16777619u;
+	for (i = 0; i < TOTAL_SIZE / 4; i++)
+		out[i] = 0;
+	for (i = 0; i < count; i++) {
+		volatile unsigned char *t = page + 192 + i * 48;
+		volatile word *bytes = (volatile word *)(t + 40);
+		word id = 0, client = t[38] & 31;
+		word lo = bytes[0], hi = bytes[1];
+
+		for (j = 0; j < 8; j++)
+			if (flow_match(page + j * 24, t)) {
+				id = j + 1;
+				break;
+			}
+		ids[i] = id;
+		add(out, client, lo, hi);
+		add(out, 32 + (t[1] == 17), lo, hi);
+		add(out, 34 + id, lo, hi);
+	}
+	for (i = 1; i < 32; i++)
+		if (out[i*2+1] > out[best*2+1] ||
+		    (out[i*2+1] == out[best*2+1] && out[i*2] > out[best*2]))
+			best = i;
+	out[86] = best;
+	for (i = 0; i < TOTAL_SIZE; i++)
+		check = (check ^ page[TOTALS + i]) * 16777619u;
+	for (i = 0; i < TOTAL_SIZE; i += 128)
+		__asm__ volatile("memw; dhwb %0, 0; memw" :: "a"(page + TOTALS + i) : "memory");
+	return check;
+}
+
 int mirror_net(volatile unsigned char *page, volatile unsigned int words[4])
 {
 	unsigned int i, count = words[1], ipv4 = 0, ipv6 = 0, arp = 0, vlan = 0;
 	unsigned int start, end, elapsed;
+	unsigned int delta = words[3] == ACCOUNT;
 	unsigned int flow = words[3] == 0x35464c57u;
 	unsigned int result, check = 2166136261u ^ words[2] ^ count;
 
@@ -40,17 +97,23 @@ int mirror_net(volatile unsigned char *page, volatile unsigned int words[4])
 		return 0;
 	/* Count zero with the page cookie is a read-only discovery request. */
 	if (!count && words[3] == 0x52345031u) {
-		words[3] = 0x0005d000; /* v5, offset 0xd000 */
+		words[3] = 0x0006d000; /* v6, offset 0xd000 */
 		words[0] = ~DPDK_MAGIC;
 		return 1;
 	}
 	words[0] = 0;
-	if (!page || !count || count > (flow ? 8 : DPDK_HEADERS) || (!flow && words[3]))
+	if (!page || !count || count > (delta ? 32 : flow ? 8 : DPDK_HEADERS) ||
+	    (!delta && !flow && words[3]))
 		return 1;
 	/* Unsigned subtraction covers one CCOUNT wrap. Measure only the
 	 * header scan, including the integrity check, not AP mailbox latency.
 	 */
 	__asm__ volatile("rsr.ccount %0" : "=a"(start) : : "memory");
+	if (delta) {
+		check = account(page, count, check ^ ACCOUNT);
+		result = ACCOUNT;
+		goto done;
+	}
 	if (flow) {
 		/* Only CX0 writes lines 24..28. AP input ends at byte 3072.
 		 * Eight exact-match slots of 42 bytes start at 3328. The
