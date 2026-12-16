@@ -32,8 +32,8 @@ r4_fit_write() {
 }
 
 r4_check_archive() {
-	[ -s "$1" ] && [ -f "$1" ] && gzip -t "$1" &&
-		tar -tzf "$1" > /dev/null || {
+	[ -s "$1" ] && [ -f "$1" ] &&
+		/usr/libexec/r4-archive < "$1" > /dev/null || {
 		echo "BPI-R4: invalid configuration backup" >&2
 		return 1
 	}

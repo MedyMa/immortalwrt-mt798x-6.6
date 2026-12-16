@@ -245,6 +245,15 @@ fi
 
 include /lib/upgrade
 
+r4_backup=
+scratch=
+if [ -f /lib/upgrade/r4_nvme.sh ] && [ "$(board_name)" = bananapi,bpi-r4 ]; then
+	r4_backup=/sbin/r4-backup
+	if [ -n "$CONF_BACKUP" ] || [ "$CONF_BACKUP_LIST" = 1 ]; then
+		CONFFILES=$(mktemp /tmp/r4-list.XXXXXX) || exit 1
+	fi
+fi
+
 create_backup_archive() {
 	local conf_tar="$1"
 	local disabled
@@ -269,7 +278,7 @@ create_backup_archive() {
 
 		if [ $ret -eq 0 ]; then
 			for service in /etc/init.d/*; do
-				if ! $service enabled; then
+				if ! "$service" enabled >/dev/null 2>&1; then
 				disabled="$disabled$service disable\n"
 				fi
 			done
@@ -301,11 +310,19 @@ create_backup_archive() {
 	set +o pipefail
 
 	if [ "$err" -ne 0 ]; then
-		echo "Failed to create the configuration backup."
+		echo "Failed to create the configuration backup." >&2
 		[ -f "$conf_tar" ] && rm -f "$conf_tar"
 	fi
 
-	rm -f "$CONFFILES"
+	if [ -n "$scratch" ] && [ "$err" = 0 ]; then
+		echo etc/uci-defaults/10_disable_services >> "$CONFFILES" || return 1
+		if [ "$SAVE_INSTALLED_PKGS" = 1 ]; then
+			echo "${INSTALLED_PACKAGES#/}" >> "$CONFFILES" || return 1
+		fi
+		mv "$CONFFILES" "$scratch/list" || return 1
+	else
+		rm -f "$CONFFILES"
+	fi
 
 	return "$err"
 }
@@ -319,11 +336,25 @@ if [ $CONF_BACKUP_LIST -eq 1 ]; then
 fi
 
 if [ -n "$CONF_BACKUP" ]; then
+	if [ -n "$r4_backup" ] && [ "$SAVE_OVERLAY$SKIP_UNCHANGED" = 00 ]; then
+		umask 077
+		scratch=$(mktemp -d /tmp/r4-export.XXXXXX) || exit 1
+		trap 'rm -rf "$scratch"; rm -f "$CONFFILES"' EXIT
+		create_backup_archive "$scratch/backup" >&2 || exit 1
+		"$r4_backup" verify "$scratch/backup" "$scratch/list" || exit 1
+		if [ "$CONF_BACKUP" = - ]; then
+			cat "$scratch/backup"
+		else
+			mv -f "$scratch/backup" "$CONF_BACKUP"
+		fi
+		exit $?
+	fi
 	create_backup_archive "$CONF_BACKUP"
 	exit
 fi
 
 if [ -n "$CONF_RESTORE" ]; then
+	[ -z "$r4_backup" ] || exec "$r4_backup" restore "$CONF_RESTORE"
 	if [ "$CONF_RESTORE" != "-" ] && [ ! -f "$CONF_RESTORE" ]; then
 		echo "Backup archive '$CONF_RESTORE' not found." >&2
 		exit 1
@@ -391,7 +422,15 @@ if [ -n "$CONF_IMAGE" ]; then
 			exit 1
 		;;
 	esac
-	get_image "$CONF_IMAGE" "cat" > "$CONF_TAR"
+	if [ -n "$r4_backup" ]; then
+		staged=$(mktemp /tmp/r4-upgrade.XXXXXX) || exit 1
+		"$r4_backup" upgrade "$CONF_IMAGE" > "$staged" && mv "$staged" "$CONF_TAR" || {
+			rm -f "$staged"
+			exit 1
+		}
+	else
+		get_image "$CONF_IMAGE" "cat" > "$CONF_TAR" || exit 1
+	fi
 	export SAVE_CONFIG=1
 elif ask_bool $SAVE_CONFIG "Keep config files over reflash"; then
 	[ $TEST -eq 1 ] || create_backup_archive "$CONF_TAR" || exit

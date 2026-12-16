@@ -1,0 +1,162 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-only
+# Only preview/apply are exposed via rpcd. Never extract the input into /.
+set -o pipefail
+umask 077
+die() {
+	echo "备份操作失败。$*" >&2
+	exit 1
+}
+
+[ "$(cat /tmp/sysinfo/board_name)" = bananapi,bpi-r4 ] || die "不支持此设备"
+. /lib/upgrade/r4_nvme.sh
+op=$1
+case "$op" in
+	preview|apply)
+		[ "$#" = 2 ] && [ "${#2}" = 64 ] || die "缺少上传摘要"
+		case "$2" in *[!0-9a-f]*) die "上传摘要无效" ;; esac
+		input=/tmp/backup.tar.gz ;;
+	restore|verify|upgrade) input=$2 ;;
+	*) exit 1 ;;
+esac
+work=$(mktemp -d /tmp/r4-backup.XXXXXX) || die "临时目录不可用"
+lock=/tmp/.r4-restore
+state=/overlay/.r4-nvme-root
+locked=0
+writing=0
+
+cleanup() {
+	trap '' HUP INT TERM
+	if [ "$writing" = 1 ]; then
+		echo "恢复未完成，正在撤销写入。" >&2
+		ok=1
+		(while IFS= read -r name; do
+			rm -f "/$name" || exit 1
+		done < "$work/new") || ok=0
+		if ! tar -C / -xpf "$work/undo" --unlink-first || [ "$ok" = 0 ]; then
+			echo "撤销失败，禁止重启。原始配置暂存于 $work/undo" >&2
+			return
+		fi
+	fi
+	rm -rf "$work"
+	[ "$locked" = 0 ] || rmdir "$lock"
+}
+trap cleanup EXIT
+trap 'exit 1' HUP INT TERM
+
+if [ "$input" = - ]; then
+	head -c 67108865 > "$work/input" || die "读取备份失败"
+else
+	[ -f "$input" ] && [ ! -L "$input" ] &&
+		head -c 67108865 < "$input" > "$work/input" || die "备份不存在或读取失败"
+fi
+[ -s "$work/input" ] && [ "$(wc -c < "$work/input")" -le 67108864 ] ||
+	die "备份为空或超过 64 MiB"
+case "$op" in
+	preview|apply)
+		hash=$(sha256sum "$work/input") && [ "${hash%% *}" = "$2" ] ||
+			die "上传文件已改变，请重新上传并核对" ;;
+esac
+
+cd "$work" || exit 1
+/usr/libexec/r4-archive < input > archive || die "原始数据缺失、损坏或不受支持，未执行恢复"
+mkdir data uci && tar -C data -xpf archive && tar -tf archive > list ||
+	die "无法完整展开归档，未执行恢复"
+rm -f archive input
+for item in network system; do
+	file=data/etc/config/$item
+	[ -s "$file" ] && [ ! -L "$file" ] || die "缺少原始配置 /etc/config/$item，未执行恢复"
+	type=$item
+	[ "$item" != network ] || type=interface
+	uci -q -c "$work/data/etc/config" -P "$work/uci" show "$item" > config &&
+		grep -q "^$item\.[^.=]*=$type$" config ||
+		die "配置 /etc/config/$item 不完整或无法解析，未执行恢复"
+done
+
+# Reject files outside the configuration tree and boot manager inputs.
+: > files
+while IFS= read -r name; do
+	case "$name" in
+		etc/init.d/*|etc/rc.d/*|etc/preinit|etc/rc.common|etc/openwrt_*|etc/modules.d/*|etc/modules-boot.d/*)
+			die "包含受保护的启动文件 /$name" ;;
+		etc/*|www/luci-static/argon/*|usr/libexec/softethervpn/lang.config) ;;
+		*) die "不支持的配置路径 /$name" ;;
+	esac
+	[ -f "data/$name" ] || [ -L "data/$name" ] || die "归档清单与文件不符"
+	case "$name" in
+		etc/inittab|etc/config/fstab)
+			[ ! -L "data/$name" ] || die "启动配置不能是链接"
+			if ! cmp -s "data/$name" "/$name"; then
+				echo "保留当前 /$name，避免改变启动或挂载设置。" >&2
+			fi
+			continue ;;
+	esac
+	printf '%s\n' "$name" >> files || exit 1
+done < list
+
+if [ "$op" = verify ]; then
+	sort -u list > actual && sort -u "$3" > expected &&
+		cmp -s actual expected || die "归档清单与应备份文件不一致，已取消下载"
+	exit 0
+fi
+if [ "$op" = upgrade ]; then
+	# Keep the current boot configuration through a manual sysupgrade -f.
+	for name in etc/inittab etc/config/fstab; do
+		[ -f "/$name" ] || continue
+		cp -a "/$name" "data/$name" && echo "$name" >> files || exit 1
+	done
+	tar -C data -cf - -T files | gzip -c || die "无法重新生成升级配置"
+	exit 0
+fi
+
+if [ "$op" != preview ]; then
+	mkdir "$lock" || die "另一次恢复未结束"
+	locked=1
+fi
+r4_nvme_check_running || die "当前外置根校验失败，请从内置系统启动"
+refresh=0
+if [ -e "$state" ] || [ -L "$state" ]; then
+	grep -q '^/dev/fitrw /overlay ' /proc/mounts || die "无法确认内置配置分区"
+	[ -f "$state" ] && [ ! -L "$state" ] &&
+		[ ! -e "$state.pending" ] && [ ! -L "$state.pending" ] &&
+		[ ! -d "$state.previous" ] && [ ! -L "$state.previous" ] ||
+		die "NVMe 根状态未确认，已停止恢复"
+	refresh=1
+	echo "恢复后将从内置配置重新生成 NVMe 根，原目录保留。" >&2
+fi
+: > old
+: > new
+while IFS= read -r name; do
+	dir=${name%/*}
+	while [ -n "$dir" ]; do
+		[ ! -L "/$dir" ] && { [ ! -e "/$dir" ] || [ -d "/$dir" ]; } ||
+			die "目标目录冲突 /$dir"
+		case "$dir" in */*) dir=${dir%/*} ;; *) break ;; esac
+	done
+	if [ -L "/$name" ] || [ -f "/$name" ]; then
+		echo "$name" >> old || exit 1
+	elif [ ! -e "/$name" ]; then
+		echo "$name" >> new || exit 1
+	else
+		die "目标文件冲突 /$name"
+	fi
+done < files
+if [ "$op" = preview ]; then
+	cat files
+	exit $?
+fi
+
+tar -C / -cf undo -T old && tar -C data -cf ready -T files ||
+	die "无法暂存原始配置或恢复数据"
+writing=1
+tar -C / -xpf ready --unlink-first && tar -C / -df ready && r4_nvme_check_running && sync ||
+	die "写入或回读校验失败"
+if [ "$refresh" = 1 ]; then
+	# Invalidate the old selection only after verification. The existing
+	# boot path copies into a fresh slot or stays on internal storage.
+	mv "$state" "$state.previous" || die "无法更新 NVMe 根选择"
+fi
+writing=0
+sync
+[ "$op" != apply ] || echo "restored $2"
+exit 0

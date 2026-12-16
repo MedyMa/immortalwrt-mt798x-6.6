@@ -1,0 +1,71 @@
+--- a/modules/luci-mod-system/htdocs/luci-static/resources/view/system/flash.js
++++ b/modules/luci-mod-system/htdocs/luci-static/resources/view/system/flash.js
+@@ -109,14 +109,26 @@
+ 			.then(L.bind(function(btn, res) {
+ 				btn.firstChild.data = _('Checking archive…');
+-				return fs.exec('/bin/tar', [ '-tzf', '/tmp/backup.tar.gz' ]);
++				return fs.trimmed('/tmp/sysinfo/board_name').then(function(board) {
++					if (!board)
++						throw new Error(_('无法确认恢复目标，未执行恢复'));
++					if (board !== 'bananapi,bpi-r4')
++						return fs.exec('/bin/tar', [ '-tzf', '/tmp/backup.tar.gz' ]);
++					if (!res || !/^[a-f0-9]{64}$/.test(res.sha256sum))
++						throw new Error(_('缺少上传文件摘要，请重新上传'));
++					return fs.exec('/sbin/r4-backup', [ 'preview', res.sha256sum ]).then(function(check) {
++						check.digest = res.sha256sum;
++						return check;
++					});
++				});
+ 			}, this, ev.target))
+ 			.then(L.bind(function(btn, res) {
+-				if (res.code != 0) {
+-					ui.addNotification(null, E('p', _('The uploaded backup archive is not readable')));
+-					return fs.remove('/tmp/backup.tar.gz');
++				if (res.code !== 0 || !res.stdout || !res.stdout.trim()) {
++					ui.addNotification(null, E('pre', {}, [ res.stderr || _('The uploaded backup archive is not readable') ]));
++					return;
+ 				}
+ 
+ 				ui.showModal(_('Apply backup?'), [
+ 					E('p', _('The uploaded backup archive appears to be valid and contains the files listed below. Press "Continue" to restore the backup and reboot, or "Cancel" to abort the operation.')),
++					res.stderr ? E('pre', {}, [ res.stderr ]) : '',
+ 					E('pre', {}, [ res.stdout ]),
+ 					E('div', { 'class': 'right' }, [
+@@ -129,5 +141,5 @@
+ 						E('button', {
+ 							'class': 'btn cbi-button-action important',
+-							'click': ui.createHandlerFn(this, 'handleRestoreConfirm', btn)
++							'click': ui.createHandlerFn(this, 'handleRestoreConfirm', btn, res.digest)
+ 						}, [ _('Continue') ])
+ 					])
+@@ -140,8 +152,11 @@
+ 	},
+ 
+-	handleRestoreConfirm: function(btn, ev) {
+-		return fs.exec('/sbin/sysupgrade', [ '--restore-backup', '/tmp/backup.tar.gz' ])
+-			.then(L.bind(function(btn, res) {
+-				if (res.code != 0) {
++	handleRestoreConfirm: function(btn, digest, ev) {
++		var task = digest
++			? fs.exec('/sbin/r4-backup', [ 'apply', digest ])
++			: fs.exec('/sbin/sysupgrade', [ '--restore-backup', '/tmp/backup.tar.gz' ]);
++		return task.then(L.bind(function(btn, res) {
++				if (res.code !== 0 || (digest && (res.stdout || '').trim() !== 'restored ' + digest)) {
++					ui.hideModal();
+ 					ui.addNotification(null, [
+ 						E('p', _('The restore command failed with code %d').format(res.code)),
+--- a/modules/luci-mod-system/root/usr/share/rpcd/acl.d/luci-mod-system.json
++++ b/modules/luci-mod-system/root/usr/share/rpcd/acl.d/luci-mod-system.json
+@@ -152,4 +152,5 @@
+ 				"/etc/sysupgrade.conf": [ "read" ],
+ 				"/lib/upgrade/platform.sh": [ "list" ],
++				"/tmp/sysinfo/board_name": [ "read" ],
+ 				"/proc/mounts": [ "read" ],
+ 				"/proc/*/mounts": [ "read" ],
+@@ -167,4 +168,6 @@
+ 			"file": {
+ 				"/bin/tar -tzf /tmp/backup.tar.gz": [ "exec" ],
++				"/sbin/r4-backup preview *": [ "exec" ],
++				"/sbin/r4-backup apply *": [ "exec" ],
+ 				"/etc/sysupgrade.conf": [ "write" ],
+ 				"/sbin/firstboot -r -y": [ "exec" ],

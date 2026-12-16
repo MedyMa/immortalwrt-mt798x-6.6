@@ -1,5 +1,5 @@
 REQUIRE_IMAGE_METADATA=1
-RAMFS_COPY_BIN='fitblk blkid dmsetup cmp jsonfilter mktemp'
+RAMFS_COPY_BIN='fitblk blkid dmsetup cmp jsonfilter mktemp /usr/libexec/r4-archive'
 
 platform_do_upgrade() {
 	local board=$(board_name)
