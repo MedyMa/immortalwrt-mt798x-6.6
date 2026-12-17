@@ -14,7 +14,8 @@ endef
 
 define KernelPackage/npu-unicast/description
   Exclusive inline TOPS forwarding and HPDMA copies of eligible new HNAT
-  connections. Requires a dedicated non-secure BPI-R4 build without the
+  connections. Opt in with existing_flows=1 for one incremental pass
+  over eligible existing bindings. Requires a dedicated non-secure BPI-R4 build without the
   stock NPU driver. Manual load only. Hardware validation pending.
 endef
 

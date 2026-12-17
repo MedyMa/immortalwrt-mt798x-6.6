@@ -13,8 +13,8 @@ import build
 
 ROOT = Path(__file__).resolve().parent
 SITE = 0x5b7f
-SOURCES = '9059b04c4b1e82d610237fc80abd334fe0d33c65acea99afd160815cc3d1d68a'
-EXPECTED = '3d55d2fd23bb85e4c13d5ed3b04f56ac0763e5a7534965528e872e9c7fced703'
+SOURCES = 'ab9b09dfe8fb640a17845f0aea719e0a6a347e82c8cb16f5bc3577a77d6257a5'
+EXPECTED = 'd6b50f32f90250a384c1a5d397b851db17623fd7bb18cab3d937cba84757529b'
 
 
 def assemble(prefix, tmp):
@@ -22,8 +22,8 @@ def assemble(prefix, tmp):
         subprocess.run([prefix + tool, *args], cwd=tmp, check=True)
 
     for src in ('tdma.S', 'tdma.c'):
-        # Keep the RX stack at the original 96 bytes with dc233c SDK 0.17.
-        run('gcc', '-Os', '-fno-cse-follow-jumps', '-fno-if-conversion',
+        # Keep the RX entry at the previous 112 bytes with dc233c SDK 0.17.
+        run('gcc', '-Os', '-fno-tree-dominator-opts',
             '-mabi=windowed', '-mtext-section-literals', '-mno-longcalls',
             '-ffreestanding', '-fno-builtin', '-fno-jump-tables', '-nostdlib',
             '-Wall', '-Wframe-larger-than=96', '-Werror', '-c', ROOT / src, '-o', src + '.o')

@@ -38,6 +38,10 @@ static unsigned int token;
 module_param(token, uint, 0);
 MODULE_PARM_DESC(token, "Optional one-session UDP observation cookie, zero disables");
 
+static bool existing_flows;
+module_param(existing_flows, bool, 0);
+MODULE_PARM_DESC(existing_flows, "One bounded pass over eligible existing bindings after startup");
+
 static unsigned int arm;
 module_param(arm, uint, 0);
 MODULE_PARM_DESC(arm, "Explicit single-use ABI confirmation for exclusive TOPS");
@@ -406,7 +410,8 @@ static void watch(struct work_struct *work)
 		return;
 	if (READ_ONCE(c->failed) || c->misses >= 3 ||
 	    (readl(c->tdma + TDMA_GLO_CFG0) & ENABLED) != ENABLED ||
-	    mtk_hnat_unicast_control(ABI, -1, &bindings)) {
+	    mtk_hnat_unicast_control(ABI, existing_flows && !c->misses ? -2 : -1,
+				      &bindings)) {
 		WRITE_ONCE(c->failed, true);
 		withdraw(c);
 		mutex_lock(&c->reader);
@@ -571,6 +576,7 @@ static int copy_probe(struct platform_device *pdev)
 			device_remove_file(dev, &dev_attr_stats);
 		else {
 			c->steering = true;
+			c->last_hb = readl(c->base + DM(126));
 			WRITE_ONCE(c->running, true);
 		}
 	}

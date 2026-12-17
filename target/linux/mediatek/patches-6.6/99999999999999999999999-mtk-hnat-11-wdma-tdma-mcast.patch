@@ -1,0 +1,721 @@
+--- /dev/null
++++ b/drivers/net/ethernet/mediatek/mtk_hnat/hnat_wdma_mcast.h
+@@ -0,0 +1,169 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/* MT7988 NETSYS v3 multicast. See MTK hnat_mcast_mcport_ppse_map_init(),
++ * set_hnat_mtbl() and hnat_mcast_mtbl_setup(). The legacy table bitfield
++ * and extended bank offsets in this tree describe a different generation.
++ * All access serialized by entry_lock. Only the first slot is writable.
++ */
++#ifndef HNAT_WDMA_MCAST_H
++#define HNAT_WDMA_MCAST_H
++
++#define WM_GROUP	0xefff4f58U	/* 239.255.79.88 */
++#define WM_MAC		(0x5e000000U | (WM_GROUP & 0x7fffff))
++#define WM_SPORT	47987
++#define WM_DPORT	47988
++#define WM_P3		BIT(19)		/* TDMA */
++#define WM_P2		BIT(18)		/* GDM2 */
++#define WM_P4		BIT(15)		/* GDM3 */
++#define WM_MAP_MASK	GENMASK(19, 0)
++#define WM_MAP		((NR_GMAC3_PORT << 16) | (NPU_MC_PORT << 12) | \
++			 (NR_GMAC2_PORT << 8) | (NR_GMAC1_PORT << 4) | NR_PDMA_PORT)
++
++struct wm_table {
++	u32 saved, map, mask;
++	bool owned, fault;
++};
++
++static bool wm_enabled(void __iomem *base)
++{
++	u32 need = PPE_EN | MCAST_TB_EN | SP_CMP_EN;
++	u32 cfg = readl(base + PPE_GLO_CFG);
++
++	return cfg != ~0U && (cfg & need) == need;
++}
++
++static bool wm_vacant(void __iomem *base, int first)
++{
++	int i;
++
++	for (i = first; i < 64; i++) {
++		void __iomem *lo = i < 16 ? base + PPE_MCAST_L_0 + i * 8 :
++					   base - 0x200 + (i - 16) * 8;
++
++		if (readl(lo + 4) || readl(lo))
++			return false;
++	}
++	return true;
++}
++
++static bool wm_matches(struct wm_table *t, void __iomem *base)
++{
++	return t->owned && !t->fault && wm_enabled(base) &&
++		readl(base + PPE_MCAST_PPSE) == t->map &&
++		readl(base + PPE_MCAST_L_0) == WM_MAC &&
++		readl(base + PPE_MCAST_H_0) == t->mask;
++}
++
++/* Never restore a global port mapping over a new table user. A reset or
++ * unrecognised readback latches the diagnostic off until re-registration.
++ */
++static bool wm_release(struct wm_table *t, void __iomem *base)
++{
++	u32 hi, lo, map;
++
++	if (!t->owned)
++		return !t->fault;
++	t->owned = false;
++	hi = readl(base + PPE_MCAST_H_0);
++	lo = readl(base + PPE_MCAST_L_0);
++	map = readl(base + PPE_MCAST_PPSE);
++	if ((hi && (hi != t->mask || lo != WM_MAC)) || (lo && lo != WM_MAC))
++		goto fault;
++	if (hi) {
++		writel(0, base + PPE_MCAST_H_0);
++		if (readl(base + PPE_MCAST_H_0))
++			goto fault;
++	}
++	if (lo) {
++		writel(0, base + PPE_MCAST_L_0);
++		if (readl(base + PPE_MCAST_L_0))
++			goto fault;
++	}
++	if (map != t->saved) {
++		if (map != t->map || !wm_vacant(base, 0) ||
++		    readl(base + PPE_MCAST_PPSE) != map)
++			goto fault;
++		writel(t->saved, base + PPE_MCAST_PPSE);
++		if (readl(base + PPE_MCAST_PPSE) != t->saved)
++			goto fault;
++	}
++	return !t->fault;
++fault:
++	t->fault = true;
++	return false;
++}
++
++static int wm_reserve(struct wm_table *t, void __iomem *base, u32 direct)
++{
++	if ((direct != WM_P2 && direct != WM_P4) || !base || !wm_enabled(base))
++		return -EINVAL;
++	if (t->fault || t->owned || !wm_vacant(base, 0))
++		return -EBUSY;
++	t->saved = readl(base + PPE_MCAST_PPSE);
++	if (t->saved == ~0U || readl(base + PPE_MCAST_PPSE) != t->saved)
++		return -EIO;
++	t->map = (t->saved & ~WM_MAP_MASK) | WM_MAP;
++	t->mask = direct | WM_P3;
++	t->owned = true;
++	if (t->map != t->saved)
++		writel(t->map, base + PPE_MCAST_PPSE);
++	if (readl(base + PPE_MCAST_PPSE) != t->map)
++		goto fail;
++	writel(WM_MAC, base + PPE_MCAST_L_0);
++	if (readl(base + PPE_MCAST_L_0) != WM_MAC)
++		goto fail;
++	/* Enable the two destinations last. No FOE is published yet. */
++	writel(t->mask, base + PPE_MCAST_H_0);
++	if (wm_matches(t, base))
++		return 0;
++fail:
++	wm_release(t, base);
++	t->fault = true;
++	return -EIO;
++}
++
++/* Firmware ABI destinations SWITCH, LAN (GDM3), WAN (GDM2). Keep exactly
++ * one DSA client in TOPS and emit the SFP copy in PPE only.
++ */
++static u32 wm_split(struct mcast_offload_info *clients, u32 n)
++{
++	u32 direct, idx;
++
++	if (n != 2)
++		return 0;
++	idx = clients[0].dest == 1 ? 0 : 1;
++	if (clients[idx].dest != 1)
++		return 0;
++	switch (clients[1 - idx].dest) {
++	case 2:
++		direct = WM_P4;
++		break;
++	case 3:
++		direct = WM_P2;
++		break;
++	default:
++		return 0;
++	}
++	clients[0] = clients[idx];
++	return direct;
++}
++
++static bool wm_tuple(const struct foe_entry *e, u32 iface, u32 sp, u32 direct)
++{
++	const struct hnat_ipv4_hnapt *v = &e->ipv4_hnapt;
++
++	if (!((iface == FOE_MAGIC_WED0 && sp == NR_WDMA0_PORT) ||
++	      (iface == FOE_MAGIC_WED1 && sp == NR_WDMA1_PORT) ||
++	      (iface == FOE_MAGIC_WED2 && sp == NR_WDMA2_PORT)))
++		return false;
++	return IS_IPV4_HNAPT(e) && e->bfib1.sp == sp && e->bfib1.udp &&
++		!e->bfib1.vlan_layer && !e->bfib1.psn && !e->bfib1.ps &&
++		!e->bfib1.rmt && !v->pppoe_id && !v->tport_id && !v->cdrt_id &&
++		!v->tops_entry && !v->iblk2.fqos && !v->iblk2.winfoi &&
++		((direct == WM_P2 && v->iblk2.dp == NR_GMAC2_PORT) ||
++		 (direct == WM_P4 && v->iblk2.dp == NR_GMAC3_PORT)) &&
++		v->sip == v->new_sip && v->dip == WM_GROUP && v->new_dip == v->dip &&
++		v->sport == WM_SPORT && v->new_sport == v->sport &&
++		v->dport == WM_DPORT && v->new_dport == v->dport &&
++		v->dmac_hi == (0x01000000 | (WM_MAC >> 16)) && v->dmac_lo == (WM_MAC & 0xffff);
++}
++#endif
+--- a/drivers/net/ethernet/mediatek/mtk_hnat/hnat_npu_mcast.c
++++ b/drivers/net/ethernet/mediatek/mtk_hnat/hnat_npu_mcast.c
+@@ -8,6 +8,9 @@
+ #include <linux/inetdevice.h>
+ #include <linux/ktime.h>
+ #include <linux/mutex.h>
++#include <linux/moduleparam.h>
++#include <linux/of.h>
++#include <linux/netfilter_bridge.h>
+ #include <linux/netlink.h>
+ #include <linux/rcupdate.h>
+ #include <linux/rtnetlink.h>
+@@ -31,10 +34,21 @@
+ #define NPU_MC_LOST 0
+ #define NPU_MC_RETRY (HZ / 5 + 1)
+ 
++#include "hnat_wdma_mcast.h"
++
++struct wm_session {
++	struct wm_table table;
++	unsigned long until;
++	u64 foe_gen;
++	u32 serial, source, generation, owner, ppe, slot, sp;
++	int error;
++	bool armed, restore;
++};
++
+ struct npu_mc_group {
+ 	__be16 proto;
+ 	union { __be32 ip; struct in6_addr ip6; } dst;
+-	u32 bridge;
++	u32 bridge, direct, sfp;
+ 	u32 member[NPU_MC_MEMBERS];
+ 	u32 generation;
+ 	unsigned long retry_at;
+@@ -51,6 +65,7 @@
+ 	struct workqueue_struct *queue;
+ 	struct delayed_work work;
+ 	struct notifier_block netdev_nb, switchdev_nb;
++	struct wm_session wm;
+ 	struct npu_mc_group groups[NPU_MC_GROUPS];
+ 	u8 *lease[MAX_PPE_NUM];
+ 	u32 lease_count[NPU_MC_GROUPS], lease_total;
+@@ -74,6 +89,9 @@
+ 	return false;
+ }
+ 
++static void wm_clear(struct npu_mc_ctx *ctx);
++static void wm_retire(struct npu_mc_ctx *ctx, int group);
++
+ /* The owner ledger is retired through the normal deletion path. Split scans
+  * into bounded critical sections; no MCU callback runs under entry_lock.
+  */
+@@ -83,6 +101,8 @@
+ 	u64 start;
+ 
+ 	spin_lock_bh(&ctx->h->entry_lock);
++	if (ctx->wm.table.owned && (group < 0 || group == ctx->wm.owner))
++		wm_clear(ctx);
+ 	if (!(group < 0 ? ctx->lease_total : ctx->lease_count[group])) {
+ 		spin_unlock_bh(&ctx->h->entry_lock);
+ 		return;
+@@ -119,6 +139,282 @@
+ 	g->ready = false;
+ 	g->dirty = true;
+ 	g->generation++;
++}
++
++/* An arm request covers one live MDB generation and one source. It cannot
++ * be supplied at boot. There is no packet capture or register-write ABI.
++ */
++static bool wm_target(const struct npu_mc_group *g)
++{
++	return g->used && g->proto == htons(ETH_P_IP) && g->dst.ip == htonl(WM_GROUP);
++}
++
++static bool wm_alias(struct npu_mc_ctx *ctx, const struct npu_mc_group *g)
++{
++	int i;
++
++	for (i = 0; i < NPU_MC_GROUPS; i++) {
++		const struct npu_mc_group *other = &ctx->groups[i];
++
++		if (other != g && other->used && other->proto == htons(ETH_P_IP) &&
++		    !((ntohl(other->dst.ip) ^ WM_GROUP) & 0x7fffff))
++			return true;
++	}
++	return false;
++}
++
++static bool wm_live(struct npu_mc_ctx *ctx)
++{
++	struct wm_session *w = &ctx->wm;
++	struct npu_mc_group *g;
++
++	if (!w->armed || time_after_eq(jiffies, w->until) || READ_ONCE(ctx->paused) ||
++	    READ_ONCE(ctx->stopping) || READ_ONCE(ctx->dumping) || ctx->overflow ||
++	    test_bit(NPU_MC_LOST, &ctx->flags) || !READ_ONCE(hook_toggle) ||
++	    ctx->h->pmcast || ctx->h->data->mcast || !ctx->ops->ready())
++		return false;
++	g = &ctx->groups[w->owner];
++	return wm_target(g) && !g->unsupported && !g->vid &&
++		w->generation == g->generation && !wm_alias(ctx, g) &&
++		(!w->table.owned || wm_matches(&w->table, ctx->h->ppe_base[w->ppe]));
++}
++
++static bool wm_bound(struct npu_mc_ctx *ctx, bool teardown)
++{
++	struct wm_session *w = &ctx->wm;
++	struct foe_entry e;
++	u64 gen, after;
++
++	if (!w->table.owned ||
++	    !hnat_account_entry_snapshot(ctx->h, w->ppe, w->slot, &e, &gen) ||
++	    gen != w->foe_gen ||
++	    (!teardown && (!hnat_account_generation_snapshot(ctx->h, w->ppe, w->slot, &after) ||
++			   after != gen)))
++		return false;
++	return npu_mc_entry(&e) && IS_IPV4_HNAPT(&e) && e.bfib1.sp == w->sp &&
++		e.bfib1.udp && e.ipv4_hnapt.iblk2.mcast && !e.ipv4_hnapt.iblk2.dp &&
++		e.ipv4_hnapt.sip == w->source && e.ipv4_hnapt.dip == WM_GROUP &&
++		e.ipv4_hnapt.sport == WM_SPORT && e.ipv4_hnapt.dport == WM_DPORT;
++}
++
++/* Close admission before retiring a lease, including manual shutdown. */
++static void wm_cancel(struct npu_mc_ctx *ctx)
++{
++	struct wm_session *w = &ctx->wm;
++
++	if (w->armed) {
++		w->armed = false;
++		npu_mc_dirty(&ctx->groups[w->owner]);
++	}
++}
++
++/* No unconditional delete on a reused slot. Consume only the lease that
++ * belonged to our exact generation; a later bind owns its own ledger.
++ */
++static void wm_clear(struct npu_mc_ctx *ctx)
++{
++	struct wm_session *w = &ctx->wm;
++	u8 *lease;
++
++	if (!w->table.owned)
++		return;
++	lease = &ctx->lease[w->ppe][w->slot];
++	if (*lease == w->owner) {
++		if (wm_bound(ctx, true))
++			hnat_account_clear_if_generation(ctx->h, w->ppe, w->slot,
++							 true, w->foe_gen);
++		hnat_cache_invalidate(w->ppe);
++		*lease = NPU_MC_INVALID;
++		ctx->lease_count[w->owner]--;
++		ctx->lease_total--;
++	}
++	wm_retire(ctx, w->owner);
++}
++
++static void wm_retire(struct npu_mc_ctx *ctx, int group)
++{
++	struct wm_session *w = &ctx->wm;
++
++	if (!w->table.owned || (group >= 0 && group != w->owner))
++		return;
++	if (!wm_release(&w->table, ctx->h->ppe_base[w->ppe]))
++		w->error = -EIO;
++}
++
++/* Runs in the existing ordered MDB worker even when TOPS stops responding. */
++static void wm_watch(struct npu_mc_ctx *ctx)
++{
++	struct wm_session *w = &ctx->wm;
++
++	spin_lock_bh(&ctx->h->entry_lock);
++	if (w->armed && (!wm_live(ctx) || (w->table.owned && !wm_bound(ctx, false)))) {
++		w->error = time_after_eq(jiffies, w->until) ? -ETIMEDOUT : -ESTALE;
++		wm_cancel(ctx);
++	}
++	if (!w->armed)
++		wm_clear(ctx);
++	spin_unlock_bh(&ctx->h->entry_lock);
++}
++
++/* The reset path holds the HNAT admin mutex. Never wait for the MDB
++ * worker or take npu_mc_admin here. All packet publishers have drained.
++ */
++void hnat_npu_mcast_abort(void)
++{
++	struct npu_mc_ctx *ctx;
++
++	rcu_read_lock();
++	ctx = rcu_dereference(npu_mc_active);
++	if (ctx) {
++		spin_lock_bh(&ctx->h->entry_lock);
++		wm_cancel(ctx);
++		wm_clear(ctx);
++		spin_unlock_bh(&ctx->h->entry_lock);
++	}
++	rcu_read_unlock();
++}
++
++static int wm_arm(struct npu_mc_ctx *ctx, u32 source)
++{
++	struct wm_session *w = &ctx->wm;
++	int i;
++
++	if (w->armed || w->table.owned || w->restore || READ_ONCE(hnat_ps_flow_stride))
++		return -EBUSY;
++	if (w->table.fault)
++		return -EIO;
++	if (!hnat_account_enabled(ctx->h) || ctx->h->data->version != MTK_HNAT_V3 ||
++	    ctx->h->data->mcast || ctx->h->pmcast)
++		return -EOPNOTSUPP;
++	for (i = 0; i < NPU_MC_GROUPS; i++) {
++		struct npu_mc_group *g = &ctx->groups[i];
++
++		u32 j, members = 0;
++
++		if (!wm_target(g))
++			continue;
++		for (j = 0; j < NPU_MC_MEMBERS; j++)
++			members += !!g->member[j];
++		if (members != 2 || wm_alias(ctx, g) || !g->ready || g->dirty || g->unsupported ||
++		    g->vid || g->direct || g->npu_index == NPU_MC_INVALID)
++			return -EBUSY;
++		w->source = source;
++		w->serial++;
++		w->owner = i;
++		w->generation = g->generation;
++		w->armed = true;
++		w->until = jiffies + 30 * HZ;
++		if (!wm_live(ctx)) {
++			w->armed = false;
++			return -EAGAIN;
++		}
++		w->error = 0;
++		npu_mc_dirty(g);
++		w->generation = g->generation;
++		g->retry_at = jiffies;
++		return 0;
++	}
++	return -ENOENT;
++}
++
++static int wm_set(const char *val, const struct kernel_param *kp)
++{
++	struct npu_mc_ctx *ctx;
++	__be32 addr = 0;
++	const char *end;
++	int ret = -ENODEV;
++
++	if (!ns_capable(&init_user_ns, CAP_NET_ADMIN))
++		return -EPERM;
++	if (!val)
++		return -EINVAL;
++	if (!sysfs_streq(val, "off") &&
++	    (!in4_pton(val, -1, (u8 *)&addr, '\n', &end) ||
++	     (*end && !sysfs_streq(end, "")) || !addr || ipv4_is_zeronet(addr) ||
++	     ipv4_is_multicast(addr) || ipv4_is_loopback(addr) || ipv4_is_lbcast(addr) ||
++	     (ntohl(addr) >> 28) == 15))
++		return -EINVAL;
++	if (!of_machine_is_compatible("bananapi,bpi-r4") ||
++	    !of_machine_is_compatible("mediatek,mt7988a"))
++		return -ENODEV;
++	mutex_lock(&npu_mc_admin);
++	ctx = rcu_dereference_protected(npu_mc_active, lockdep_is_held(&npu_mc_admin));
++	if (ctx) {
++		spin_lock_bh(&ctx->h->entry_lock);
++		if (addr) {
++			ret = wm_arm(ctx, ntohl(addr));
++		} else {
++			wm_cancel(ctx);
++			wm_clear(ctx);
++			ret = 0;
++		}
++		spin_unlock_bh(&ctx->h->entry_lock);
++		if (!ret && !READ_ONCE(ctx->paused))
++			mod_delayed_work(ctx->queue, &ctx->work, 0);
++	}
++	mutex_unlock(&npu_mc_admin);
++	return ret;
++}
++
++static int wm_get(char *buf, const struct kernel_param *kp)
++{
++	struct npu_mc_ctx *ctx;
++	struct wm_session *w;
++	int len;
++
++	mutex_lock(&npu_mc_admin);
++	ctx = rcu_dereference_protected(npu_mc_active, lockdep_is_held(&npu_mc_admin));
++	if (!ctx) {
++		len = scnprintf(buf, PAGE_SIZE, "backend=0\n");
++	} else {
++		spin_lock_bh(&ctx->h->entry_lock);
++		w = &ctx->wm;
++		len = scnprintf(buf, PAGE_SIZE,
++			"backend=1 armed=%u split=%u restore=%u owned=%u bound=%u ppe=%u slot=%u sp=%u mask=%x source=%08x epoch=%u error=%d fault=%u\n",
++			w->armed, !!ctx->groups[w->owner].direct, w->restore, w->table.owned,
++			wm_live(ctx) && wm_bound(ctx, false), w->ppe, w->slot, w->sp,
++			w->table.mask, w->source, w->serial, w->error, w->table.fault);
++		spin_unlock_bh(&ctx->h->entry_lock);
++	}
++	mutex_unlock(&npu_mc_admin);
++	return len;
++}
++
++static const struct kernel_param_ops wm_ops = { .set = wm_set, .get = wm_get };
++module_param_cb(wdma_tdma_mcast, &wm_ops, NULL, 0600);
++MODULE_PARM_DESC(wdma_tdma_mcast, "MT7988 isolated multicast split: sender IPv4 or off (30 s)");
++
++static bool wm_prepare(struct npu_mc_ctx *ctx, struct npu_mc_group *g,
++		       struct sk_buff *skb, const struct net_device *out,
++		       struct net_device *br, const struct foe_entry *e, u32 ppe, u32 slot, u32 iif)
++{
++	struct wm_session *w = &ctx->wm;
++	struct net_device *in;
++	u64 generation;
++
++	if (w->owner != g - ctx->groups || !wm_live(ctx) || w->table.owned ||
++	    skb->mark || skb->sk || skb->encapsulation || skb->protocol != htons(ETH_P_IP) ||
++	    !wm_tuple(e, skb_hnat_iface(skb), skb_hnat_sport(skb), g->direct) ||
++	    e->ipv4_hnapt.sip != w->source || out->ifindex != g->sfp ||
++	    !hnat_account_generation_snapshot(ctx->h, ppe, slot, &generation))
++		return false;
++	in = dev_get_by_index_rcu(&init_net, iif);
++	if (!in || in == out || netdev_master_upper_dev_get_rcu(in) != br ||
++	    !netif_carrier_ok(in) || !netif_carrier_ok(out) ||
++	    br_port_get_stp_state(in) != BR_STATE_FORWARDING ||
++	    br_port_get_stp_state(out) != BR_STATE_FORWARDING)
++		return false;
++	w->ppe = ppe;
++	w->slot = slot;
++	/* account_commit() advances exactly once on a fresh publication. */
++	w->foe_gen = generation + 1;
++	w->sp = e->bfib1.sp;
++	w->error = wm_reserve(&w->table, ctx->h->ppe_base[ppe], g->direct);
++	if (w->error) {
++		wm_cancel(ctx);
++		return false;
++	}
++	return true;
+ }
+ 
+ static bool npu_mc_address_equal(const struct npu_mc_group *a,
+@@ -408,12 +704,15 @@
+ 	struct npu_mc_group snapshot;
+ 	struct net_device *dev, *master;
+ 	u32 i, n = 0, new_index = NPU_MC_INVALID;
+-	bool usable;
++	bool usable, split;
++	u32 direct = 0, sfp = 0;
+ 	bool members = false;
+ 	int ret = 0;
+ 
+ 	spin_lock_bh(&ctx->h->entry_lock);
+ 	snapshot = ctx->groups[index];
++	split = ctx->wm.owner == index && wm_live(ctx);
++	ctx->groups[index].direct = 0;
+ 	usable = !ctx->paused && !ctx->overflow && !ctx->dumping &&
+ 		!snapshot.unsupported && !npu_mc_conflict(ctx, index);
+ 	ctx->groups[index].ready = false;
+@@ -456,6 +755,8 @@
+ 		dev_put(dev);
+ 		if (ret)
+ 			break;
++		if (split && (info->dest == 2 || info->dest == 3))
++			sfp = snapshot.member[i];
+ 		info->is_ipv6 = snapshot.proto == htons(ETH_P_IPV6);
+ 		if (info->is_ipv6) {
+ 			info->dst.ipv6 = snapshot.dst.ip6;
+@@ -468,6 +769,14 @@
+ 	}
+ 	if (ret || !n)
+ 		goto publish;
++	if (split) {
++		direct = wm_split(clients, n);
++		if (!direct || !sfp) {
++			ret = -EOPNOTSUPP;
++			goto publish;
++		}
++		n = 1;
++	}
+ 	for (i = 0; i < n; i++) {
+ 		clients[i].npu_grp_idx = NPU_MC_INVALID;
+ 		ret = ctx->ops->npu_mcast_client_insert(&clients[i]);
+@@ -476,9 +785,9 @@
+ 		 */
+ 		if (clients[i].npu_grp_idx < NPU_MC_GROUPS)
+ 			new_index = clients[i].npu_grp_idx;
+-		if (ret == -EEXIST)
++		if (ret == -EEXIST && !split)
+ 			ret = 0;
+-		if (ret && ret != -EEXIST)
++		if (ret)
+ 			break;
+ 		if (clients[i].npu_grp_idx >= NPU_MC_GROUPS) {
+ 			ret = -ERANGE;
+@@ -497,8 +806,19 @@
+ 	 * firmware slot, so the next pass can delete it before rebuilding.
+ 	 */
+ 	ctx->groups[index].npu_index = new_index;
++	if (ctx->wm.owner == index && split && new_index != NPU_MC_INVALID)
++		ctx->wm.restore = true;
++	if (split && (ret || new_index == NPU_MC_INVALID || !wm_live(ctx))) {
++		ctx->wm.error = ret ?: -EAGAIN;
++		wm_cancel(ctx);
++	} else if (split) {
++		ctx->groups[index].direct = direct;
++		ctx->groups[index].sfp = sfp;
++	}
+ 	if (ctx->groups[index].generation == snapshot.generation && !ctx->paused) {
+ 		ctx->groups[index].ready = !ret && new_index != NPU_MC_INVALID;
++		if (!split && !ret && index == ctx->wm.owner)
++			ctx->wm.restore = false;
+ 		if (ret) {
+ 			ctx->groups[index].dirty = true;
+ 			ctx->groups[index].retry_at = jiffies + HZ;
+@@ -526,6 +846,7 @@
+ 	if (READ_ONCE(ctx->stopping) || READ_ONCE(ctx->paused))
+ 		return;
+ 	npu_mc_receive(ctx);
++	wm_watch(ctx);
+ 	if (READ_ONCE(ctx->dumping) && time_after_eq(jiffies, ctx->dump_deadline))
+ 		set_bit(NPU_MC_LOST, &ctx->flags);
+ 	if (time_after_eq(jiffies, ctx->refresh_at) && !READ_ONCE(ctx->dumping)) {
+@@ -541,6 +862,7 @@
+ 	}
+ 	if (test_and_clear_bit(NPU_MC_LOST, &ctx->flags)) {
+ 		spin_lock_bh(&ctx->h->entry_lock);
++		wm_cancel(ctx);
+ 		for (i = 0; i < NPU_MC_GROUPS; i++)
+ 			ctx->groups[i].ready = false;
+ 		spin_unlock_bh(&ctx->h->entry_lock);
+@@ -559,6 +881,7 @@
+ 			ctx->groups[i].npu_index = NPU_MC_INVALID;
+ 		}
+ 		spin_lock_bh(&ctx->h->entry_lock);
++		ctx->wm.restore = false;
+ 		memset(ctx->groups, 0, sizeof(ctx->groups));
+ 		ctx->overflow = false;
+ 		spin_unlock_bh(&ctx->h->entry_lock);
+@@ -790,6 +1113,8 @@
+ 		WRITE_ONCE(ctx->paused, true);
+ 		cancel_delayed_work_sync(&ctx->work);
+ 		spin_lock_bh(&ctx->h->entry_lock);
++		wm_cancel(ctx);
++		ctx->wm.restore = false;
+ 		for (i = 0; i < NPU_MC_GROUPS; i++) {
+ 			npu_mc_dirty(&ctx->groups[i]);
+ 			ctx->groups[i].npu_index = NPU_MC_INVALID;
+@@ -822,12 +1147,12 @@
+ 
+ /* entry_lock serializes cache validation and the caller's BIND publication. */
+ int hnat_npu_mcast_prepare(struct sk_buff *skb, const struct net_device *out,
+-			 struct foe_entry *entry, u32 ppe, u32 slot)
++			 struct foe_entry *entry, u32 ppe, u32 slot, bool routed)
+ {
+ 	struct npu_mc_group key = {}, *g;
+ 	struct npu_mc_ctx *ctx;
+ 	struct net_device *br;
+-	u32 j;
++	u32 j, iif;
+ 	int ret = -EOPNOTSUPP;
+ 
+ 	lockdep_assert_held(&hnat_priv->entry_lock);
+@@ -859,14 +1184,25 @@
+ 	/* The firmware group is shared by all sources. Decline a sender which
+ 	 * is itself a listener: per-ingress split horizon needs a separate ABI.
+ 	 */
++	iif = skb->skb_iif;
++#if IS_ENABLED(CONFIG_BRIDGE_NETFILTER)
++	if (g->direct) {
++		struct net_device *phys = nf_bridge_get_physindev(skb, &init_net);
++
++		if (phys)
++			iif = phys->ifindex;
++	}
++#endif
+ 	for (j = 0; j < NPU_MC_MEMBERS; j++)
+-		if (g->member[j] && g->member[j] == skb->skb_iif)
++		if (g->member[j] && g->member[j] == iif)
+ 			goto unlock;
+-	if (!skb->skb_iif || skb->skb_iif == br->ifindex)
++	if (!iif || iif == br->ifindex)
++		goto unlock;
++	if (g->direct && (routed || !wm_prepare(ctx, g, skb, out, br, entry, ppe, slot, iif)))
+ 		goto unlock;
+ 	if (key.proto == htons(ETH_P_IP)) {
+-		entry->ipv4_hnapt.iblk2.dp = NPU_MC_PORT;
+-		entry->ipv4_hnapt.iblk2.mcast = 0;
++		entry->ipv4_hnapt.iblk2.dp = g->direct ? 0 : NPU_MC_PORT;
++		entry->ipv4_hnapt.iblk2.mcast = !!g->direct;
+ 		entry->ipv4_hnapt.iblk2.fqos = 0;
+ 		entry->ipv4_hnapt.tport_id = 0;
+ 		entry->ipv4_hnapt.tops_entry = NPU_MC_TAG;
+--- a/drivers/net/ethernet/mediatek/mtk_hnat/hnat_npu_mcast.h
++++ b/drivers/net/ethernet/mediatek/mtk_hnat/hnat_npu_mcast.h
+@@ -40,17 +40,19 @@
+ int mtk_npu_hnat_mcast_ops_unregister(const struct npu_hnat_mcast_ops *ops);
+ void hnat_npu_mcast_pause(const struct npu_hnat_mcast_ops *ops);
+ void hnat_npu_mcast_resume(const struct npu_hnat_mcast_ops *ops);
++void hnat_npu_mcast_abort(void);
+ void hnat_npu_mcast_remove(struct mtk_hnat *h);
+ bool hnat_npu_mcast_active(void);
+ int hnat_npu_mcast_prepare(struct sk_buff *skb, const struct net_device *out,
+-			 struct foe_entry *entry, u32 ppe, u32 slot);
++			 struct foe_entry *entry, u32 ppe, u32 slot, bool routed);
+ void hnat_notify_mcast_sw_path(int index);
+ void hnat_notify_mcast_hw_path(int index);
+ #else
++static inline void hnat_npu_mcast_abort(void) { }
+ static inline void hnat_npu_mcast_remove(struct mtk_hnat *h) { }
+ static inline bool hnat_npu_mcast_active(void) { return false; }
+ static inline int hnat_npu_mcast_prepare(struct sk_buff *skb,
+-	const struct net_device *out, struct foe_entry *entry, u32 ppe, u32 slot)
++	const struct net_device *out, struct foe_entry *entry, u32 ppe, u32 slot, bool routed)
+ {
+ 	return -EOPNOTSUPP;
+ }
+--- a/drivers/net/ethernet/mediatek/mtk_hnat/hnat_nf_hook.c
++++ b/drivers/net/ethernet/mediatek/mtk_hnat/hnat_nf_hook.c
+@@ -3386,7 +3386,7 @@
+ 			return hnat_diag_skip(skb, HNAT_DIAG_UNSUPPORTED_PROTOCOL);
+ 		lockdep_assert_held(&hnat_priv->entry_lock);
+ 		if (!hnat_npu_mcast_prepare(skb, dev, &entry, skb_hnat_ppe(skb),
+-					    skb_hnat_entry(skb))) {
++					    skb_hnat_entry(skb), frame->routed)) {
+ 			entry.bfib1.ttl = 1;
+ 			entry.bfib1.state = BIND;
+ 			hnat_account_commit_vif(hnat_priv, skb_hnat_ppe(skb),
+--- a/drivers/net/ethernet/mediatek/mtk_hnat/hnat.c
++++ b/drivers/net/ethernet/mediatek/mtk_hnat/hnat.c
+@@ -1079,6 +1079,7 @@
+ 	if (hook_toggle)
+ 		hnat_unregister_nf_hooks();
+ 	synchronize_net(); /* wait networking users of the cleared raw hooks */
++	hnat_npu_mcast_abort();
+ 	for (i = 0; i < CFG_PPE_NUM; i++)
+ 		hnat_account_pause(hnat_priv, i);
+ 
+@@ -1136,6 +1137,7 @@
+ 		hnat_unregister_nf_hooks();
+ 	synchronize_net();
+ 	hook_toggle = 0;
++	hnat_npu_mcast_abort();
+ 
+ 	if (had_netevent) {
+ 		unregister_netevent_notifier(&nf_hnat_netevent_nb);

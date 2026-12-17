@@ -1,0 +1,94 @@
+--- a/drivers/net/ethernet/mediatek/mtk_hnat/hnat_delta.h
++++ b/drivers/net/ethernet/mediatek/mtk_hnat/hnat_delta.h
+@@ -20,7 +20,7 @@
+ struct delta_window {
+ 	unsigned long expires;
+ 	u64 start, ms, bytes, packets, skipped, missed, reads, skipped_packets;
+-	bool sealed, has_bridge, allow_bridge;
++	bool sealed, has_bridge, allow_bridge, local_tuples;
+ 	u32 (*rx_generation)(struct file *);
+ 	u32 rx_epoch, ps_state, ps_ppe, ps_copies;
+ 	bool once;
+@@ -70,6 +70,15 @@
+ 		t = &o->ct->tuplehash[IP_CT_DIR_ORIGINAL].tuple;
+ 		id = nf_ct_get_id(o->ct);
+ 		dir = o->dir;
++		/* A port forward's original destination is the router. The
++		 * reply tuple names the actual LAN endpoint. Never infer it
++		 * from the WAN address or merge both sides of a hairpin. */
++		if (w->local_tuples && (READ_ONCE(o->ct->status) & IPS_DST_NAT)) {
++			if (READ_ONCE(o->ct->status) & IPS_SRC_NAT)
++				goto skip;
++			t = &o->ct->tuplehash[IP_CT_DIR_REPLY].tuple;
++			dir ^= 1;
++		}
+ 	}
+ 	if ((t->src.l3num != AF_INET && t->src.l3num != AF_INET6) ||
+ 	    (t->dst.protonum != IPPROTO_TCP && t->dst.protonum != IPPROTO_UDP))
+@@ -150,7 +159,7 @@
+ 	return 0;
+ }
+ 
+-static int delta_open(struct inode *inode, struct file *file)
++static int delta_begin(struct inode *inode, struct file *file, bool local)
+ {
+ 	struct delta_window *w;
+ 	int ret;
+@@ -162,6 +171,9 @@
+ 	w = kvzalloc(sizeof(*w), GFP_KERNEL);
+ 	if (!w)
+ 		return -ENOMEM;
++	/* Select the tuple convention before any MIB read can race open. */
++	w->local_tuples = local;
++	w->allow_bridge = local;
+ 	ret = single_open(file, delta_show, w);
+ 	if (ret)
+ 		goto free;
+@@ -325,6 +337,16 @@
+ 	return single_release(inode, file);
+ }
+ 
++static int delta_open(struct inode *inode, struct file *file)
++{
++	return delta_begin(inode, file, false);
++}
++
++static int delta_local_open(struct inode *inode, struct file *file)
++{
++	return delta_begin(inode, file, true);
++}
++
+ const struct file_operations hnat_delta_fops = {
+ 	.owner = THIS_MODULE,
+ 	.open = delta_open,
+@@ -332,3 +354,11 @@
+ 	.unlocked_ioctl = delta_ioctl,
+ 	.release = delta_release,
+ };
++
++const struct file_operations hnat_local_delta_fops = {
++	.owner = THIS_MODULE,
++	.open = delta_local_open,
++	.read = seq_read,
++	.unlocked_ioctl = delta_ioctl,
++	.release = delta_release,
++};
+--- a/drivers/net/ethernet/mediatek/mtk_hnat/hnat_account.h
++++ b/drivers/net/ethernet/mediatek/mtk_hnat/hnat_account.h
+@@ -70,5 +70,6 @@
+ 		     u32 *dp, u32 *tport);
+ bool hnat_ps_sample(struct mtk_hnat *h, u32 ppe, u32 slot, const struct sk_buff *skb);
+ extern const struct file_operations hnat_delta_fops;
++extern const struct file_operations hnat_local_delta_fops;
+ int hnat_account_show(struct seq_file *m, void *unused);
+ #endif
+--- a/drivers/net/ethernet/mediatek/mtk_hnat/hnat_debugfs.c
++++ b/drivers/net/ethernet/mediatek/mtk_hnat/hnat_debugfs.c
+@@ -3319,6 +3319,7 @@
+ 
+ 	debugfs_create_file("all_entry", 0444, root, h, &hnat_debug_fops);
+ 	debugfs_create_file("flow_deltas", 0400, root, h, &hnat_delta_fops);
++	debugfs_create_file("local_flow_deltas", 0400, root, h, &hnat_local_delta_fops);
+ 	debugfs_create_file("accounting", 0444, root, h, &hnat_account_fops);
+ 	debugfs_create_file("tunnel_events", 0444, root, h, &hnat_tunnel_fops);
+ 	debugfs_create_file("roaming", 0444, root, h, &hnat_roaming_fops);
