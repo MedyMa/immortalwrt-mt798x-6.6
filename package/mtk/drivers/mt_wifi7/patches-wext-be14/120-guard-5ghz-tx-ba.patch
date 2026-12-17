@@ -1,0 +1,204 @@
+Subject: [PATCH] wifi7: guard 5 GHz AP TX Block Ack negotiation across doze and stale responses
+
+Bound power-save deferral by the existing retry budget. Verify peer,
+slot, TID, pending state and dialog before allowing even a refusal
+to affect a negotiation. Keep MLO dialog selection and TX accounting.
+
+--- a/mt_wifi/include/tr_ba.h
++++ b/mt_wifi/include/tr_ba.h
+@@ -105,4 +105,5 @@
+ 	struct _MAC_TABLE_ENTRY *pEntry;
+ 	UCHAR TID;
++	UCHAR TxDialog; /* last outstanding ADDBA, zero until issued */
+ 	UINT16 BAWinSize;
+ 	UCHAR Token;
+--- a/mt_wifi/common/ba_action.c
++++ b/mt_wifi/common/ba_action.c
+@@ -401,4 +401,54 @@
+ 
+ 
++/* Only the single-link 5 GHz AP path owns this per-peer state. MLD
++ * negotiation can legitimately move the response to another WCID. */
++static BOOLEAN ba_guard_tx_dialog(RTMP_ADAPTER *ad, MAC_TABLE_ENTRY *peer)
++{
++#if defined(MT7990) && defined(DOT11_EHT_BE) && defined(CONFIG_AP_SUPPORT) && defined(HWIFI_SUPPORT)
++	return ad && peer && IS_MT7990(ad) && IS_ENTRY_CLIENT(peer) && !IS_ENTRY_MLO(peer) &&
++		peer->wdev && peer->wdev->wdev_type == WDEV_TYPE_AP &&
++		wlan_config_get_ch_band(peer->wdev) == CMD_CH_BAND_5G;
++#else
++	return FALSE;
++#endif
++}
++
++static BOOLEAN ba_tx_pending(struct ba_control *ctl, MAC_TABLE_ENTRY *peer,
++			    UCHAR tid, struct BA_ORI_ENTRY *ori)
++{
++	USHORT idx;
++
++	if (tid >= NUM_OF_TID)
++		return FALSE;
++	idx = READ_ONCE(peer->ba_info.OriWcidArray[tid]);
++	return idx && idx < MAX_LEN_OF_BA_ORI_TABLE &&
++		ori == &ctl->BAOriEntry[idx] && READ_ONCE(ori->pEntry) == peer &&
++		READ_ONCE(ori->TID) == tid &&
++		READ_ONCE(ori->ORI_BA_Status) == Originator_WaitRes;
++}
++
++/* Validate before the sanity parser can update PolicyNotSupBitmap.
++ * The wire TID occupies bits 2..5 of the little-endian BA parameters. */
++static BOOLEAN ba_tx_response_matches(struct ba_control *ctl, MAC_TABLE_ENTRY *peer,
++				     PFRAME_ADDBA_RSP rsp, ULONG len)
++{
++	UCHAR tid;
++	USHORT idx;
++	struct BA_ORI_ENTRY *ori;
++
++	if (len < sizeof(*rsp) || !rsp->Token || peer->Sst != SST_ASSOC ||
++	    !MAC_ADDR_EQUAL(rsp->Hdr.Addr2, peer->Addr))
++		return FALSE;
++	tid = (get_unaligned_le16((const u8 *)&rsp->BaParm) >> 2) & 0xf;
++	if (tid >= NUM_OF_TID)
++		return FALSE;
++	idx = READ_ONCE(peer->ba_info.OriWcidArray[tid]);
++	if (!idx || idx >= MAX_LEN_OF_BA_ORI_TABLE)
++		return FALSE;
++	ori = &ctl->BAOriEntry[idx];
++	return ba_tx_pending(ctl, peer, tid, ori) &&
++		READ_ONCE(ori->TxDialog) == rsp->Token;
++}
++
+ static VOID ba_ori_session_setup_timeout(
+ 	PVOID SystemSpecific1,
+@@ -411,4 +461,6 @@
+ 	struct BA_INFO *ba_info;
+ 	RTMP_ADAPTER *pAd;
++	BOOLEAN guarded;
++	struct ba_control *ctl;
+ 	BOOLEAN sta_is_ps = FALSE;
+ 
+@@ -470,8 +522,24 @@
+ 	}
+ 
++	guarded = ba_guard_tx_dialog(pAd, pEntry);
++	ctl = PD_GET_BA_CTRL_PTR(pAd->physical_dev);
++	if (guarded) {
++		if (!ba_tx_pending(ctl, pEntry, pBAEntry->TID, pBAEntry))
++			goto end;
++		/* Doze between setup and the timer is not a rejection.
++		 * Charge each deferral to the existing finite retry budget. */
++		if (sta_is_ps && pBAEntry->Token < ORI_SESSION_MAX_RETRY &&
++		    !(ba_info->PolicyNotSupBitmap & (1 << pBAEntry->TID))) {
++			pBAEntry->Token++;
++			RTMPSetTimer(&pBAEntry->ORIBATimer, 250);
++			goto end;
++		}
++	}
++
+ 	if ((pBAEntry->ORI_BA_Status == Originator_WaitRes)
+ 		&& (pBAEntry->Token < ORI_SESSION_MAX_RETRY)
+ 		&& !(ba_info->PolicyNotSupBitmap & (1 << pBAEntry->TID)) && !sta_is_ps) {
+ 		MLME_ADDBA_REQ_STRUCT AddbaReq;
++		BOOLEAN queued;
+ #ifdef CONFIG_STA_SUPPORT
+ 		IF_DEV_CONFIG_OPMODE_ON_STA(pAd)
+@@ -497,9 +565,28 @@
+ 		AddbaReq.TimeOutValue = pBAEntry->TimeOutValue;
+ 		AddbaReq.Token = pBAEntry->Token;
++		if (guarded) {
++			static atomic_t dialog = ATOMIC_INIT(0);
++
++			/* Do not restart at one after every teardown. */
++			AddbaReq.Token = 1 + (u32)atomic_inc_return(&dialog) % 255;
++			WRITE_ONCE(pBAEntry->TxDialog, AddbaReq.Token);
++		}
+ 		AddbaReq.amsdu_support = pBAEntry->amsdu_cap;
+ 
+-		MlmeEnqueueWithWdev(pAd, ACTION_STATE_MACHINE, MT2_MLME_ADD_BA_CATE,
++		queued = MlmeEnqueueWithWdev(pAd, ACTION_STATE_MACHINE, MT2_MLME_ADD_BA_CATE,
+ 			sizeof(MLME_ADDBA_REQ_STRUCT), (PVOID)&AddbaReq, 0, pEntry->wdev, FALSE, NULL);
++		if (guarded && !queued) {
++			if (ba_tx_pending(ctl, pEntry, AddbaReq.TID, pBAEntry) &&
++			    READ_ONCE(pBAEntry->TxDialog) == AddbaReq.Token) {
++				WRITE_ONCE(pBAEntry->TxDialog, 0);
++				pBAEntry->Token++;
++				RTMPSetTimer(&pBAEntry->ORIBATimer, ORI_BA_SESSION_TIMEOUT);
++			}
++			goto end;
++		}
+ 		RTMP_MLME_HANDLER(pAd);
++		if (guarded && (!ba_tx_pending(ctl, pEntry, AddbaReq.TID, pBAEntry) ||
++		    READ_ONCE(pBAEntry->TxDialog) != AddbaReq.Token))
++			goto end;
+ 
+ 		MTWF_DBG(pAd, DBG_CAT_PROTO, CATPROTO_BA, DBG_LVL_INFO,
+@@ -509,5 +596,7 @@
+ 		RTMPSetTimer(&pBAEntry->ORIBATimer, ORI_BA_SESSION_TIMEOUT);
+ 	} else {
+-		/* either not in the right state or exceed retry count */
++		/* Do not remove a session completed during timer dispatch. */
++		if (guarded && !ba_tx_pending(ctl, pEntry, pBAEntry->TID, pBAEntry))
++			goto end;
+ 		ba_resrc_ori_del(pAd, pEntry->wcid, pBAEntry->TID);
+ 	}
+@@ -1786,8 +1875,4 @@
+ 	amsdu_en = wlan_config_get_amsdu_en(wdev) && ppdu->tx_amsdu_support;
+ 
+-	/* resource management */
+-	if (!ba_resrc_ori_prep(pAd, wcid, TID, ori_ba_wsize, amsdu_en, TimeOut))
+-		goto end;
+-
+ 	/* Don't Support DELAY_BA */
+ 	if (ba_info->PolicyNotSupBitmap & (1 << TID)) {
+@@ -1796,4 +1881,8 @@
+ 		goto end;
+ 	}
++
++	/* resource management */
++	if (!ba_resrc_ori_prep(pAd, wcid, TID, ori_ba_wsize, amsdu_en, TimeOut))
++		goto end;
+ 
+ 	/* set timer to send add ba request */
+@@ -1886,4 +1975,5 @@
+ 	}
+ 
++	WRITE_ONCE(pBAEntry->TxDialog, 0);
+ 	ba_info->OriWcidArray[TID] = Idx;
+ 	pBAEntry->ORI_BA_Status = Originator_WaitRes;
+@@ -1957,8 +2047,17 @@
+ 
+ 	Idx = ba_info->OriWcidArray[TID];
+-	pBAEntry = &ba_ctl->BAOriEntry[Idx];
+-	if (Idx == 0) {
++	if (!Idx || Idx >= MAX_LEN_OF_BA_ORI_TABLE) {
+ 		Status = FALSE;
+ 		goto end;
++	}
++	pBAEntry = &ba_ctl->BAOriEntry[Idx];
++	if (ba_guard_tx_dialog(pAd, pEntry)) {
++		if (!ba_tx_pending(ba_ctl, pEntry, TID, pBAEntry)) {
++			Status = FALSE;
++			goto end;
++		}
++		/* Even a valid response cannot enlarge our original offer. */
++		ba_wsize = min(ba_wsize, pBAEntry->BAWinSize);
++		amsdu_en = amsdu_en && pBAEntry->amsdu_cap;
+ 	}
+ 
+@@ -2017,5 +2116,6 @@
+ 		if (pBAEntry->ORIBATimer.TimerValue)
+ 			RTMPSetTimer(&pBAEntry->ORIBATimer, pBAEntry->ORIBATimer.TimerValue); /* in mSec */
+-	}
++	} else if (ba_guard_tx_dialog(pAd, pEntry))
++		Status = FALSE;
+ 
+ end:
+@@ -2957,4 +3057,9 @@
+ #endif /* DOT11_EHT_BE */
+ 
++	if (ba_guard_tx_dialog(pAd, pEntry) &&
++	    !ba_tx_response_matches(PD_GET_BA_CTRL_PTR(pAd->physical_dev), pEntry,
++				    (PFRAME_ADDBA_RSP)Elem->Msg, Elem->MsgLen))
++		goto end;
++
+ 	if (!PeerAddBARspActionSanity(pAd, Elem->Msg, Elem->MsgLen, wcid, &addba_option_info))
+ 		goto end;
