@@ -30,6 +30,18 @@ nvme_id() {
 		done
 		LC_ALL=C
 		export LC_ALL
+		# Some early userspace dependencies are installed in /usr/lib.
+		# Include the symlink and its versioned target when present.
+		for dir in usr usr/lib usr/libexec; do
+			[ ! -L "$dir" ] || exit 1
+		done
+		for file in bin/ash bin/mount bin/tar sbin/uci sbin/sysupgrade sbin/mtk-backup \
+			usr/libexec/mtk-archive usr/libexec/tar-gnu lib/upgrade/platform.sh \
+			lib/upgrade/tar.sh usr/lib/libjson-c.so* usr/lib/libblkid*.so* \
+			usr/lib/libz.so* usr/lib/libacl.so* usr/lib/libattr.so*; do
+			[ -e "$file" ] || [ -L "$file" ] || continue
+			set -- "$@" "$file"
+		done
 		tar --sort=name --format=gnu --numeric-owner --mtime=@0 -cf - \
 			"$@" etc/openwrt_release etc/openwrt_version etc/inittab lib/modules \
 			lib/*.so* lib/functions.sh lib/functions lib/preinit \

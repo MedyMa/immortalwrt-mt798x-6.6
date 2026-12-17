@@ -8,7 +8,7 @@
 include $(TOPDIR)/rules.mk
 
 PKG_NAME:=fstools
-PKG_RELEASE:=$(if $(CONFIG_TARGET_mediatek_filogic_a73),4,1)
+PKG_RELEASE:=$(if $(CONFIG_TARGET_mediatek_filogic_a73),5,1)
 
 PKG_SOURCE_PROTO:=git
 PKG_SOURCE_URL=$(PROJECT_GIT)/project/fstools.git
@@ -32,10 +32,10 @@ include $(INCLUDE_DIR)/package.mk
 include $(INCLUDE_DIR)/cmake.mk
 
 ifeq ($(CONFIG_TARGET_mediatek_filogic_a73),y)
-  define ApplyR4Extroot
+  define ApplyFilogicPatches
 	$(call PatchDir,$(PKG_BUILD_DIR),$(CURDIR)/patches-filogic_a73,filogic_a73/)
   endef
-  Hooks/Prepare/Post += ApplyR4Extroot
+  Hooks/Prepare/Post += ApplyFilogicPatches
 endif
 
 CMAKE_OPTIONS += $(if $(CONFIG_FSTOOLS_UBIFS_EXTROOT),-DCMAKE_UBIFS_EXTROOT=y)
@@ -45,7 +45,7 @@ CMAKE_OPTIONS += $(if $(CONFIG_FSTOOLS_OVL_MOUNT_COMPRESS_ZLIB),-DCMAKE_OVL_MOUN
 define Package/fstools
   SECTION:=base
   CATEGORY:=Base system
-  DEPENDS:=+ubox +NAND_SUPPORT:ubi-utils
+  DEPENDS:=+ubox +NAND_SUPPORT:ubi-utils +TARGET_mediatek_filogic_a73:zlib
   TITLE:=OpenWrt filesystem tools
   MENU:=1
 endef

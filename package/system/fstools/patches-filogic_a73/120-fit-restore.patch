@@ -1,0 +1,264 @@
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -18,7 +18,7 @@
+ 		libfstools/rootdisk.c
+ 		libfstools/partname.c
+ 		libfstools/find.c)
+-TARGET_LINK_LIBRARIES(fstools ubox)
++TARGET_LINK_LIBRARIES(fstools ubox z)
+ INSTALL(TARGETS fstools LIBRARY DESTINATION lib)
+ 
+ ADD_LIBRARY(blkid-tiny SHARED
+--- a/libfstools/volume.h
++++ b/libfstools/volume.h
+@@ -17,6 +17,7 @@
+ #include <asm/byteorder.h>
+ 
+ struct volume;
++int fit_managed_overlay(const struct volume *v);
+ 
+ typedef int (*volume_probe_t)(void);
+ typedef int (*volume_init_t)(struct volume *v);
+--- a/libfstools/fit.c
++++ b/libfstools/fit.c
+@@ -23,10 +23,19 @@
+ 
+ static struct driver fit_driver;
+ 
++int fit_managed_overlay(const struct volume *v)
++{
++	char board[64];
++
++	return v && v->blk && !strcmp(v->blk, fitrw) &&
++		read_string_from_file("/tmp/sysinfo", "board_name", board, sizeof(board)) &&
++		!strcmp(board, "bananapi,bpi-r4");
++}
++
+ static int fit_volume_identify(struct volume *v)
+ {
+ 	struct fit_volume *p = container_of(v, struct fit_volume, v);
+-	int ret = FS_NONE;
++	int ret = -1;
+ 	FILE *f;
+ 
+ 	f = fopen(p->dev.devpathstr, "r");
+@@ -34,6 +43,15 @@
+ 		return ret;
+ 
+ 	ret = block_file_identify(f, 0);
++	if (fit_managed_overlay(v)) {
++		unsigned char header[3];
++
++		rewind(f);
++		if (fread(header, 1, sizeof(header), f) != sizeof(header))
++			ret = -1;
++		else if (!memcmp(header, "\x1f\x8b\x08", sizeof(header)))
++			ret = FS_TARGZ;
++	}
+ 
+ 	fclose(f);
+ 
+@@ -52,7 +70,7 @@
+ 		return -1;
+ 
+ 	v->type = BLOCKDEV;
+-	v->size = volsize << 9; /* size is returned in sectors of 512 bytes */
++	v->size = (uint64_t)volsize << 9; /* size is returned in sectors of 512 bytes */
+ 	v->blk = p->dev.devpathstr;
+ 
+ 	return block_volume_format(v, 0, p->dev.devpathstr);
+--- a/libfstools/common.c
++++ b/libfstools/common.c
+@@ -1,6 +1,7 @@
+ // SPDX-License-Identifier: GPL-2.0-or-later
+ 
+ #include "common.h"
++#include <zlib.h>
+ #define BUFLEN 128
+ 
+ int
+@@ -108,6 +109,64 @@
+ 
+ 	close(fd);
+ 
++	return ret;
++}
++
++/* The backup occupies the first gzip member. The rest of the raw
++ * partition is not part of the archive and can contain old data. */
++static int stage_fit_config(const char *dev, unsigned int skip)
++{
++	unsigned char in[8192], out[8192];
++	char tmp[] = "/tmp/sysupgrade.tar.XXXXXX";
++	char cmd[96];
++	z_stream z = {0};
++	FILE *src, *dst;
++	int fd, status, ret = -1;
++
++	src = fopen(dev, "rb");
++	if (!src)
++		return -1;
++	if (fseeko(src, (off_t)skip * 512, SEEK_SET) || inflateInit2(&z, 31) != Z_OK)
++		goto close_src;
++	fd = mkstemp(tmp);
++	if (fd < 0)
++		goto finish;
++	dst = fdopen(fd, "wb");
++	if (!dst) {
++		close(fd);
++		goto cleanup;
++	}
++	do {
++		size_t len;
++
++		if (!z.avail_in) {
++			z.next_in = in;
++			z.avail_in = fread(in, 1, sizeof(in), src);
++			if (!z.avail_in)
++				break;
++		}
++		z.next_out = out;
++		z.avail_out = sizeof(out);
++		status = inflate(&z, Z_NO_FLUSH);
++		len = sizeof(out) - z.avail_out;
++		if (fwrite(out, 1, len, dst) != len)
++			break;
++		if (status == Z_STREAM_END && z.total_out)
++			ret = 0;
++	} while (status == Z_OK);
++	if (fclose(dst))
++		ret = -1;
++	/* Do not expose partial output to preinit or erase its source. */
++	snprintf(cmd, sizeof(cmd), "tar -tf %s >/dev/null", tmp);
++	if (!ret && (system(cmd) || rename(tmp, "/tmp/sysupgrade.tar")))
++		ret = -1;
++cleanup:
++	if (ret)
++		unlink(tmp);
++finish:
++	inflateEnd(&z);
++close_src:
++	fclose(src);
+ 	return ret;
+ }
+ 
+@@ -119,8 +178,12 @@
+ 	int fd;
+ 	__u32 deadc0de;
+ 	size_t sz;
+-
+-	switch (volume_identify(v)) {
++	bool managed = fit_managed_overlay(v);
++	int type = volume_identify(v);
++
++	if (managed && type < 0)
++		return EIO;
++	switch (type) {
+ 	case FS_DEADCODE:
+ 	case FS_NONE:
+ 		/* skip padding */
+@@ -147,11 +210,19 @@
+ 			break;
+ 
+ 		/* only try extracting in case gzip header is present */
+-		if (deadc0de != cpu_to_le32(0x88b1f))
++		if (deadc0de != cpu_to_le32(0x88b1f) &&
++		    !(managed && (le32_to_cpu(deadc0de) & 0xffffff) == 0x88b1f))
+ 			goto do_format;
+ 
+ 		/* fall-through */
+ 	case FS_TARGZ:
++		if (managed) {
++			if (stage_fit_config(v->blk, skip_blocks)) {
++				ULOG_ERR("FIT backup incomplete, keeping %s intact\n", v->blk);
++				return EIO;
++			}
++			goto do_format;
++		}
+ 		snprintf(str, sizeof(str),
+ 			 "dd if=%s bs=512 skip=%u 2>/dev/null | gzip -cd > /tmp/sysupgrade.tar 2>/dev/null",
+ 			 v->blk, skip_blocks);
+--- a/block.c
++++ b/block.c
+@@ -1610,11 +1610,12 @@
+ 	}
+ 	while (waitpid(pid, &status, 0) < 0) {
+ 		if (errno != EINTR)
+-			return -1;
++			goto fail;
+ 	}
+ 	if (WIFEXITED(status) && !WEXITSTATUS(status))
+ 		return 0;
+ 
++fail:
+ 	umount2(path, MNT_DETACH);
+ 	ULOG_INFO("extroot: keeping the internal FIT root\n");
+ 	return -1;
+@@ -1789,7 +1790,9 @@
+ 	/* Find volume using libfstools */
+ 	struct volume *data = volume_find("rootfs_data");
+ 	if (data) {
+-		volume_init(data);
++		/* Discovery must never format the FIT overlay. mount_root owns it. */
++		if (!fit_managed_overlay(data))
++			volume_init(data);
+ 
+ 		switch (volume_identify(data)) {
+ 			case FS_EXT4: {
+--- a/mount_root.c
++++ b/mount_root.c
+@@ -60,7 +60,10 @@
+ 	}
+ 
+ 	/* There isn't extroot, so just try to mount "rootfs_data" */
+-	volume_init(data);
++	if (volume_init(data) && fit_managed_overlay(data)) {
++		ULOG_ERR("FIT overlay unavailable, using tmpfs overlay\n");
++		return ramoverlay();
++	}
+ 	switch (volume_identify(data)) {
+ 	case FS_NONE:
+ 		ULOG_WARN("no usable overlay filesystem found, using tmpfs overlay\n");
+@@ -110,6 +113,14 @@
+ 	if (!v)
+ 		return -1;
+ 
++	/* Do not retry a failed FIT format late in the same boot. */
++	if (fit_managed_overlay(v)) {
++		int type = volume_identify(v);
++
++		if (type == FS_NONE || type == FS_DEADCODE || type == FS_TARGZ)
++			return -1;
++	}
++
+ 	switch (volume_identify(v)) {
+ 	case FS_NONE:
+ 	case FS_DEADCODE:
+--- a/libfstools/extroot.c
++++ b/libfstools/extroot.c
+@@ -11,6 +11,7 @@
+  * GNU General Public License for more details.
+  */
+ 
++#include <errno.h>
+ #include <unistd.h>
+ #include <stdlib.h>
+ #include <stdio.h>
+@@ -71,7 +72,16 @@
+ 	} else if (pid > 0) {
+ 		int status;
+ 
+-		waitpid(pid, &status, 0);
++		pid_t waited;
++
++		do {
++			waited = waitpid(pid, &status, 0);
++		} while (waited < 0 && errno == EINTR);
++		if (waited != pid || !WIFEXITED(status)) {
++			umount2("/tmp/extroot/mnt", MNT_DETACH);
++			umount2("/tmp/extroot/overlay", MNT_DETACH);
++			return -1;
++		}
+ 		if (!WEXITSTATUS(status)) {
+ 			if (find_mount("/tmp/extroot/mnt")) {
+ 				mount("/dev/root", "/", NULL, MS_NOATIME | MS_REMOUNT | MS_RDONLY, 0);
