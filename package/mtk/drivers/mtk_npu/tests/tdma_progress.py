@@ -21,6 +21,8 @@ stub = r'''
 #include <sys/ioctl.h>
 #include <linux/types.h>
 #define __user
+#define hweight32(x) ((unsigned)__builtin_popcount(x))
+#define copy_from_user(p,s,n) ((s) ? (memcpy(p,s,n),0) : 1)
 #define EXPORT_SYMBOL_GPL(sym)
 #define smp_load_acquire(p) __atomic_load_n(p,__ATOMIC_ACQUIRE)
 #define smp_store_release(p,v) __atomic_store_n(p,v,__ATOMIC_RELEASE)
@@ -150,6 +152,50 @@ int main(void)
   .candidates=5,.shift=2,.frames=2,.bytes=128,.peak_pending=5};
  now+=NSEC_PER_SEC; s.buf[0]=0;
  assert(!rx_show(&s,NULL) && strstr(s.buf,"tdma-rx-v4") && strstr(s.buf," 5 4\n"));
+ /* Token is only set on the observing FD. Legacy snapshots keep their size. */
+ u32 req[2]={0x12345678,94999}, reply[7]={};
+ unsigned long set=(unsigned long)req, get=(unsigned long)reply;
+ assert(rx_progress_ioctl(&f,RX_TRAIN_GET,get)==-ENODATA);
+ now+=2*NSEC_PER_SEC;
+ rx_sample_shift=0;
+ assert(!rx_open(NULL,&f));
+ assert(!memory[RX_CONTROL/4+2]);
+ assert(rx_progress_ioctl(&f,RX_TRAIN_SET,0)==-EFAULT);
+ admin=0; assert(rx_progress_ioctl(&f,RX_TRAIN_SET,set)==-EPERM); admin=1;
+ assert(rx_progress_ioctl(&other,RX_TRAIN_SET,set)==-ENODATA);
+ req[1]=95000; assert(rx_progress_ioctl(&f,RX_TRAIN_SET,set)==-EINVAL); req[1]=94999;
+ assert(!rx_progress_ioctl(&f,RX_TRAIN_SET,set));
+ assert(memory[RX_CONTROL/4+2]==req[0]);
+ assert(rx_progress_ioctl(&f,RX_TRAIN_SET,set)==-ENODATA);
+ assert(rx_progress_ioctl(&f,RX_TRAIN_GET,get)==-ENODATA);
+ for(unsigned i=0;i<4;i++)
+  sample[i]=(struct rx_sample){.generation=rx_generation,.end=~rx_generation,
+   .attempts=2,.candidates=2,.frames=2,.bytes=128,.peak_pending=2,.wdma=2,
+   .from_wdma=2,.to_wdma=1,.both=1,.wifi_bytes=128,.marked=2,
+   .upstream=1U<<i,.peer=1U<<31};
+ now+=2*NSEC_PER_SEC; s.buf[0]=0;
+ assert(!rx_show(&s,NULL));
+ assert(rx_progress_ioctl(&f,RX_TRAIN_GET,0)==-EFAULT);
+ before=reads;
+ assert(!rx_progress_ioctl(&f,RX_TRAIN_GET,get));
+ assert(rx_generation==reply[0] && reply[1]==req[0] && reply[2]==8 && !reply[3]);
+ assert(reply[4]==15 && !reply[5] && reply[6]==0x80000000 && reads==before);
+ assert(!rx_progress_ioctl(&f,cmd,arg) && masks[0]==reply[0]);
+ now+=6*NSEC_PER_SEC;
+ assert(rx_progress_ioctl(&f,RX_TRAIN_GET,get)==-ENODATA);
+ assert(!rx_open(NULL,&f) && !memory[RX_CONTROL/4+2]);
+ assert(!rx_progress_ioctl(&f,RX_TRAIN_SET,set));
+ sample->generation=rx_generation; sample->end=~rx_generation;
+ sample->downstream=4;
+ assert(rx_show(&s,NULL)==-ENODATA);
+ assert(rx_progress_ioctl(&f,RX_TRAIN_GET,get)==-ENODATA);
+ now+=NSEC_PER_SEC;
+ assert(!rx_open(NULL,&f));
+ now+=NSEC_PER_SEC;
+ assert(rx_progress_ioctl(&f,RX_TRAIN_SET,set)==-ENODATA);
+ assert(!rx_show(&s,NULL));
+ assert(rx_progress_ioctl(&f,RX_TRAIN_GET,get)==-ENODATA);
+ puts("PASS train limits, FD, deadline, generation, load, duplicate bits across rings and malformed masks");
  puts("PASS 4 RX rings, concurrent reader, silent hook, single completion, stale/partial windows");
 }
 '''

@@ -20,11 +20,13 @@ struct stats {
 	u32 peak_pending, partial;
 	/* Private prefix of completed slots, relative to head. */
 	u32 head, seen, candidates, shift;
+	/* Controlled datagrams only. Three disjoint directions, 32 IDs. */
+	u32 marked, corrupt, upstream, downstream, peer;
 };
 struct header {
 	u32 words[6], len, ports;
 };
-_Static_assert(sizeof(struct stats) <= 128, "one private line per ring");
+_Static_assert(sizeof(struct stats) == 128, "one private line per ring");
 _Static_assert(sizeof(struct header) <= 128, "one scratch line per ring");
 
 static inline __attribute__((always_inline)) u32 cycles(void)
@@ -95,6 +97,68 @@ consume(volatile struct header *h, volatile struct stats *s)
 	}
 }
 
+/* One explicitly requested test train. No addresses or packet data are
+ * exported by the observer. Parse Ethernet + 0..2 tags + direct UDP over IPv4/IPv6.
+ * UDP payload: "TD", LE cookie, LE sequence, LE payload length and
+ * deterministic LE words. The first word after "TD" is 4-byte aligned.
+ * Return 0 for unrelated traffic, 1..32 for a verified sequence and
+ * 33 for a corrupt marked datagram. Ignore L2 padding beyond IP length. */
+static inline __attribute__((always_inline)) u32 net16(u32 v)
+{
+	return ((v & 255) << 8) | ((v >> 8) & 255);
+}
+
+static inline __attribute__((always_inline)) u32
+check_train(volatile struct header *h, u32 buf, u32 len, u32 token)
+{
+	u32 src = h->ports >> 8, dst = h->ports & 15;
+	u32 i, t, p, end, size, n, seq, word;
+
+	if (!wireless(src) && !wireless(dst))
+		return 0;
+	for (i = 3; i < 6; ++i) {
+		t = h->words[i] & 65535;
+		if (t != 0x0081 && t != 0xa888)
+			break;
+	}
+	/* p is two bytes before the start of the IP header. */
+	p = i * 4;
+	if (t == 0x0008 && p + 44 <= len) {
+		if (((REG(buf+p) >> 16) & 255) != 0x45 ||
+		    (REG(buf+p+8) >> 24) != 17 || (net16(REG(buf+p+8)) & 0xbfff))
+			return 0;
+		end = p + 2 + net16(REG(buf+p+4));
+		p += 20;
+	} else if (t == 0xdd86 && p + 64 <= len) {
+		if (((REG(buf+p) >> 20) & 15) != 6 || (REG(buf+p+8) & 255) != 17)
+			return 0;
+		end = p + 42 + net16(REG(buf+p+4) >> 16);
+		p += 40;
+	} else {
+		return 0;
+	}
+	/* p now precedes UDP by two bytes. Never trust network lengths
+	 * for accesses before checking against the owned descriptor. */
+	word = REG(buf+p+4);
+	if (net16(word) != 47988 || (REG(buf+p+8) >> 16) != 0x4454 ||
+	    REG(buf+p+12) != token)
+		return 0;
+	size = net16(word >> 16);
+	seq = REG(buf+p+16);
+	/* Bind length to the sequence, not a sender-supplied claim. */
+	if (seq >= 32 || size != ((seq & 3) == 0 ? 58u : (seq & 3) == 1 ? 134u :
+				(seq & 3) == 2 ? 518u : 1410u) || p+2+size != end ||
+	    end > len || REG(buf+p+20) != size-8)
+		return 33;
+	word = token ^ (seq * 0x01010101u);
+	for (n = p+24; n < end; n += 4) {
+		word += 0x9e3779b9u;
+		if (REG(buf+n) != word)
+			return 33;
+	}
+	return seq + 1;
+}
+
 /* At most SLOTS - 1 completions can be pending. Process the entire
  * initial DRX snapshot, never chase the producer. With a single consumer
  * the completed slots we have already seen form one contiguous prefix.
@@ -104,6 +168,7 @@ void observe_rx(u32 ring, volatile u32 *control, u32 generation)
 {
 	u32 start = cycles(), r, base, head, slot, d, buf, flags, len, src, dst;
 	u32 i, j, drx, distance, pending, touched = 0, take;
+	u32 id;
 	volatile struct stats *s;
 	volatile struct header *h;
 
@@ -166,6 +231,8 @@ void observe_rx(u32 ring, volatile u32 *control, u32 generation)
 			goto reject;
 	}
 	for (; i < pending; i++) {
+		u32 token;
+
 		if (touched) {
 			if (s->attempts >= LIMIT || cycles() - start >= MAX_TICKS)
 				goto partial;
@@ -194,6 +261,15 @@ void observe_rx(u32 ring, volatile u32 *control, u32 generation)
 		take = !(s->candidates & ((1u << s->shift) - 1));
 		if (take && !snapshot(h, buf, len, ((src >> 8) & 0xf00) | ((dst >> 8) & 15)))
 			goto reject;
+		token = s->shift ? 0 : control[2];
+
+		id = take && token ? check_train(h, buf, len, token) : 0;
+		if (token) {
+			__asm__ volatile("dhi %0, 0; memw" :: "a"(control) : "memory");
+			if (control[0] != generation || control[2] != token ||
+			    cycles() - start >= MAX_TICKS)
+				goto partial;
+		}
 		FENCE();
 		drx = REG(r+12);
 		if (drx >= SLOTS || drx == slot || REG(d+8) != dst || REG(d+16) != src ||
@@ -205,6 +281,18 @@ void observe_rx(u32 ring, volatile u32 *control, u32 generation)
 		s->candidates++;
 		if (take)
 			consume(h, s);
+		/* Publish ID evidence only after the descriptor recheck. */
+		if (id) {
+			s->marked++;
+			if (id > 32)
+				s->corrupt++;
+			else if (!wireless((src >> 16) & 15))
+				s->downstream |= 1u << (id - 1);
+			else if (!wireless((dst >> 8) & 15))
+				s->upstream |= 1u << (id - 1);
+			else
+				s->peer |= 1u << (id - 1);
+		}
 		s->seen = i + 1;
 	}
 	goto publish;

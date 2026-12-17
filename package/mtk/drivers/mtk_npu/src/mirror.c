@@ -132,6 +132,11 @@ static bool available(void);
 #define RX_CONTROL (CLUST_L2SRAM_COM + 0xf000)
 #define RX_LINE 128
 #define RX_LIMIT 512
+/* Diagnostic only. A nonzero random cookie enables the UDP test train
+ * in an already opened 1:1 RX window. Never program forwarding here. */
+#define RX_TRAIN_SET _IOW('R', 0x7a, __u32[2])
+#define RX_TRAIN_GET _IOR('R', 0x7b, __u32[7])
+static u32 rx_token;
 static struct proc_dir_entry *rx_endpoint, *rx_progress_endpoint;
 static struct file *rx_owner;
 static u64 rx_start;
@@ -175,6 +180,7 @@ struct rx_sample {
 	u32 from_wdma, to_wdma, both, wifi_bytes, wifi_ipv4, wifi_ipv6, wifi_arp, wifi_vlan;
 	u32 peak_pending, partial;
 	u32 head, seen, candidates, shift;
+	u32 marked, corrupt, upstream, downstream, peer;
 };
 
 /* Reuse the two mandatory layout checks. Index movement is evidence of
@@ -276,6 +282,16 @@ static int rx_show(struct seq_file *s, void *unused)
 		}
 		if (r->end != ~rx_generation || !r->attempts || r->attempts > RX_LIMIT ||
 		    r->shift != rx_sample_shift || r->candidates > r->attempts ||
+		    (!rx_token && r->marked) || r->marked > r->wdma ||
+		    r->corrupt > r->marked || r->both > r->from_wdma ||
+		    r->both > r->to_wdma ||
+		    hweight32(r->upstream) > r->from_wdma - r->both ||
+		    hweight32(r->downstream) > r->to_wdma - r->both ||
+		    hweight32(r->peer) > r->both ||
+		    hweight32(r->upstream) + hweight32(r->downstream) +
+		    hweight32(r->peer) > r->marked - r->corrupt ||
+		    (!!(r->upstream | r->downstream | r->peer) !=
+		     (r->marked != r->corrupt)) ||
 		    r->rejected > r->attempts - r->candidates ||
 		    r->frames != DIV_ROUND_UP(r->candidates, 1U << r->shift) ||
 		    r->peak_pending >= 52 || (r->frames && !r->peak_pending) ||
@@ -284,7 +300,6 @@ static int rx_show(struct seq_file *s, void *unused)
 		    (u64)r->ipv4 + r->ipv6 + r->arp > r->frames ||
 		    r->bytes < 16 * r->frames || r->bytes > 1600 * r->frames ||
 		    r->from_wdma > r->wdma || r->to_wdma > r->wdma ||
-		    r->both > min(r->from_wdma, r->to_wdma) ||
 		    r->from_wdma + r->to_wdma != r->both + r->wdma ||
 		    r->wifi_bytes < 16 * r->wdma || r->wifi_bytes > 1600 * r->wdma ||
 		    r->wifi_bytes + 16 * (r->frames - r->wdma) > r->bytes ||
@@ -348,11 +363,14 @@ static int rx_open(struct inode *inode, struct file *file)
 		rx_begin = cursor;
 		rx_start = ktime_get_ns();
 		rx_owner = file;
+		rx_token = 0;
+		writel(0, npu.base + RX_CONTROL + 8);
 		writel(rx_sample_shift, npu.base + RX_CONTROL + 4);
 		wmb();
 		writel(++rx_generation, npu.base + RX_CONTROL);
 		mod_delayed_work(system_wq, &rx_watchdog, 5 * HZ);
-		if (readl(npu.base + RX_CONTROL) != rx_generation) {
+		if (readl(npu.base + RX_CONTROL) != rx_generation ||
+		    readl(npu.base + RX_CONTROL + 8)) {
 			rx_stop();
 			ret = -EIO;
 		} else {
@@ -365,26 +383,67 @@ static int rx_open(struct inode *inode, struct file *file)
 	return ret;
 }
 
+/* Late opt-in leaves ordinary monitoring and the old ABI unchanged.
+ * The activation instant is the verified store, not the earlier open.
+ * The sender must wait for the ACK and use this cookie only once. */
+static long rx_train_start(struct file *file, void __user *arg)
+{
+	u32 request[2];
+	int ret = -ENODATA;
+
+	if (copy_from_user(request, arg, sizeof(request)))
+		return -EFAULT;
+	if (!request[0] || request[1] >= 95000 || rx_sample_shift)
+		return -EINVAL;
+	mutex_lock(&mirror_lock);
+	if (file == rx_owner && !rx_token && available() && mtk_npu_fw_rx_capable() &&
+	    ktime_get_ns() - rx_start < NSEC_PER_SEC &&
+	    readl(npu.base + RX_CONTROL) == rx_generation) {
+		writel(request[0], npu.base + RX_CONTROL + 8);
+		if (readl(npu.base + RX_CONTROL + 8) == request[0]) {
+			rx_token = request[0];
+			ret = 0;
+		} else {
+			rx_stop();
+			ret = -EIO;
+		}
+	}
+	mutex_unlock(&mirror_lock);
+	return ret;
+}
+
 /* Return CRX/DRX movement masks for the same sealed observation only.
  * A full wrap can look stationary. Neither index is a frame counter.
  * Use cached mandatory layout checks, never touch a live DMA register. */
 static long rx_progress_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
 {
 	struct seq_file *seq = file->private_data;
-	u32 result[3] = {};
+	u32 result[7] = {};
 	unsigned int i;
 	int ret = -ENODATA;
 
-	if (cmd != _IOR('R', 0x76, __u32[3]))
+	if (cmd != _IOR('R', 0x76, __u32[3]) && cmd != RX_TRAIN_GET && cmd != RX_TRAIN_SET)
 		return -ENOTTY;
 	if (!capable(CAP_NET_ADMIN))
 		return -EPERM;
+	if (cmd == RX_TRAIN_SET)
+		return rx_train_start(file, (void __user *)arg);
 	mutex_lock(&mirror_lock);
-	if (rx_end_ns && running && !fault && !rx_owner &&
+	if (rx_end_ns && available() && mtk_npu_fw_rx_capable() && !rx_owner &&
+	    (cmd != RX_TRAIN_GET || rx_token) &&
 	    (unsigned long)seq->private == rx_generation &&
 	    ktime_get_ns() - rx_end_ns <= 5 * NSEC_PER_SEC) {
 		result[0] = rx_generation;
 		for (i = 0; i < TDMA_RING_NUM; i++) {
+			if (cmd == RX_TRAIN_GET) {
+				result[1] = rx_token;
+				result[2] += rx_sealed[i].marked;
+				result[3] += rx_sealed[i].corrupt;
+				result[4] |= rx_sealed[i].upstream;
+				result[5] |= rx_sealed[i].downstream;
+				result[6] |= rx_sealed[i].peer;
+				continue;
+			}
 			if (rx_begin.crx[i] != rx_finish.crx[i])
 				result[1] |= BIT(i);
 			if (rx_begin.drx[i] != rx_finish.drx[i])
@@ -395,11 +454,14 @@ static long rx_progress_ioctl(struct file *file, unsigned int cmd, unsigned long
 	mutex_unlock(&mirror_lock);
 	if (ret)
 		return ret;
-	return copy_to_user((void __user *)arg, result, sizeof(result)) ? -EFAULT : 0;
+	return copy_to_user((void __user *)arg, result, _IOC_SIZE(cmd)) ? -EFAULT : 0;
 }
 
 static const struct proc_ops rx_ops = {
 	.proc_ioctl = rx_progress_ioctl,
+#ifdef CONFIG_COMPAT
+	.proc_compat_ioctl = compat_ptr_ioctl,
+#endif
 	.proc_open = rx_open,
 	.proc_read = seq_read,
 	.proc_release = rx_release,
@@ -833,6 +895,8 @@ static const struct proc_ops mirror_ops = {
 
 void mtk_npu_mirror_init(void)
 {
+	BUILD_BUG_ON(sizeof(struct rx_sample) != RX_LINE);
+	BUILD_BUG_ON(RX_CONTROL + 4096 > CLUST_L2SRAM_COM + L2SRAM_COM_LEN);
 	BUILD_BUG_ON(MIRROR_PAGE + 4096 > L2SRAM_COM_LEN);
 	BUILD_BUG_ON(sizeof(struct dpdk_rule) != 24 || sizeof(struct dpdk_tuple) != 40);
 	BUILD_BUG_ON(offsetof(struct dpdk_tuple, dst) != 22);
