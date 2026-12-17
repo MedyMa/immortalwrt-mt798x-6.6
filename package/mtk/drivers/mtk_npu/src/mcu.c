@@ -1162,8 +1162,8 @@ static int mcu_ctrl_task(void *data)
 
 bool mtk_npu_mcu_alive(void)
 {
-	return !READ_ONCE(mcu.stopping) && mcu.mcu_bring_up_done &&
-	       !mcu.in_reset && !mcu.state_trans_fail;
+	return !READ_ONCE(mcu.stopping) && READ_ONCE(mcu.mcu_bring_up_done) &&
+	       !READ_ONCE(mcu.in_reset) && !READ_ONCE(mcu.state_trans_fail);
 }
 EXPORT_SYMBOL(mtk_npu_mcu_alive);
 

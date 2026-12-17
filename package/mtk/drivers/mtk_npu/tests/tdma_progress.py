@@ -18,6 +18,16 @@ def section(src, begin, end):
 
 stub = r'''
 #include <stdint.h>
+#include <sys/ioctl.h>
+#include <linux/types.h>
+#define __user
+#define EXPORT_SYMBOL_GPL(sym)
+#define smp_load_acquire(p) __atomic_load_n(p,__ATOMIC_ACQUIRE)
+#define smp_store_release(p,v) __atomic_store_n(p,v,__ATOMIC_RELEASE)
+#define copy_to_user(p,s,n) ((p) ? (memcpy(p,s,n),0) : 1)
+static int ready=1, alive=1;
+#define mtk_npu_is_ready() ready
+#define mtk_npu_mcu_alive() alive
 #include <stdbool.h>
 #include <assert.h>
 #include <stdio.h>
@@ -57,9 +67,9 @@ static u64 now=2*NSEC_PER_SEC;
 #define ktime_get_ns() now
 static int running=1, fault, admin=1, clock_hz=1, reads;
 struct work_struct;
-struct file {int id;};
+struct file {int id; void *private_data;};
 struct inode {int id;};
-struct seq_file {struct file *file; char buf[2048];};
+struct seq_file {struct file *file; void *private; char buf[2048];};
 #define seq_puts(s,str) strcpy((s)->buf,str)
 #define seq_printf(s,...) sprintf((s)->buf+strlen((s)->buf),__VA_ARGS__)
 static u32 memory[16384], regs[1024];
@@ -71,6 +81,10 @@ int main(void)
 {
  struct file f={1}, other={2};
  struct seq_file s={.file=&f};
+ f.private_data=&s;
+ u32 masks[3]={};
+ unsigned int cmd=_IOR('R', 0x76, __u32[3]);
+ unsigned long arg=(unsigned long)masks;
  struct rx_sample *sample=(void *)((char *)memory+RX_CONTROL+RX_LINE);
  assert(rx_progress_show(&s,NULL)==-ENODATA);
  assert(rx_open(NULL,&f)==-EOPNOTSUPP);
@@ -87,15 +101,27 @@ int main(void)
   *idx=0;
  }
  assert(rx_open(NULL,&f)==0);
+ assert(mtk_npu_mirror_rx_generation(&f)==1);
+ assert(!mtk_npu_mirror_rx_generation(&other));
+ assert(mtk_npu_mirror_rx_generation(NULL)==1);
+ alive=0; assert(!mtk_npu_mirror_rx_generation(NULL)); alive=1;
+ ready=0; assert(!mtk_npu_mirror_rx_generation(NULL)); ready=1;
+ assert(rx_progress_ioctl(&f,cmd,arg)==-ENODATA);
  regs[TDMA_RX_DRX_IDX_X(0)/4]=1;
  assert(rx_open(NULL,&other)==-EBUSY);
  assert(rx_progress_show(&s,NULL)==-ENODATA);
  now+=2*NSEC_PER_SEC;
  assert(rx_show(&s,NULL)==0 && strstr(s.buf,"tdma-rx-v3"));
  int before=reads;
+ assert(!mtk_npu_mirror_rx_generation(NULL));
+ assert(rx_progress_ioctl(&f,cmd,arg)==0);
+ assert(masks[0]==1 && masks[1]==0 && masks[2]==1);
+ assert(rx_progress_ioctl(&f,0,arg)==-ENOTTY);
+ assert(rx_progress_ioctl(&f,cmd,0)==-EFAULT);
  assert(rx_progress_show(&s,NULL)==0 && strstr(s.buf,"\n1 0 0 51 51 0 1 0 0 0\n"));
  assert(reads==before);
  admin=0;
+ assert(rx_progress_ioctl(&f,cmd,arg)==-EPERM);
  assert(rx_progress_show(&s,NULL)==-EPERM);
  admin=1;
  assert(!rx_open(NULL,&f));
@@ -109,6 +135,7 @@ int main(void)
  now+=6*NSEC_PER_SEC;
  assert(rx_progress_show(&s,NULL)==-ENODATA);
  assert(!rx_open(NULL,&f));
+ assert(rx_progress_ioctl(&f,cmd,arg)==-ENODATA);
  sample->generation=3;
  assert(rx_show(&s,NULL)==-ENODATA && rx_progress_show(&s,NULL)==-ENODATA);
  now+=2*NSEC_PER_SEC;

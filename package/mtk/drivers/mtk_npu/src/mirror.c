@@ -139,13 +139,18 @@ static u32 rx_generation, rx_active_generation;
 
 /* HNAT pins this optional symbol for the lifetime of a probe window.
  * Registration checks the exact open file. The bind path only checks
- * the generation, without sleeping or accessing the device. */
+ * the generation and MCU state, without sleeping or accessing MMIO. */
 u32 mtk_npu_mirror_rx_generation(struct file *file)
 {
 	u32 generation = 0;
 
-	if (!file)
-		return smp_load_acquire(&rx_active_generation);
+	if (!file) {
+		/* Reset/shutdown can begin before rx_stop() gets the mutex. */
+		generation = smp_load_acquire(&rx_active_generation);
+		if (!mtk_npu_is_ready() || !mtk_npu_mcu_alive())
+			return 0;
+		return generation;
+	}
 	mutex_lock(&mirror_lock);
 	if (file == rx_owner && available() && mtk_npu_fw_rx_capable() &&
 	    ktime_get_ns() - rx_start < NSEC_PER_SEC &&

@@ -70,7 +70,7 @@
 +	const struct nf_conntrack_tuple *tuple;
 +	const struct hnat_info_blk2 *ib;
 +
-+	if (!o || !o->routed || o->prefill || o->net != &init_net || o->zone.id ||
++	if (!o || !o->ct || !o->routed || o->prefill || o->net != &init_net || o->zone.id ||
 +	    o->rx_cookie || o->tx_cookie || nf_ct_is_dying(o->ct) ||
 +	    e->bfib1.sta || e->bfib1.ps || e->bfib1.psn || e->bfib1.mc ||
 +	    e->bfib1.rmt || e->bfib1.state != BIND)
