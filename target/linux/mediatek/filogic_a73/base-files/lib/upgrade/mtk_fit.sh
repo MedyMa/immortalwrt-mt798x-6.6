@@ -31,13 +31,17 @@ r4_fit_write() {
 		cmp -s -n "$bytes" "$file"
 }
 
-r4_check_archive() {
+# The local sysupgrade tar may contain absolute service links. Verify
+# stream integrity here, leaving import policy to r4-backup.
+r4_check_archive() (
+	# GNU tar can return success for a short input with no entries.
+	set -o pipefail
 	[ -s "$1" ] && [ -f "$1" ] &&
-		/usr/libexec/r4-archive < "$1" > /dev/null || {
-		echo "BPI-R4: invalid configuration backup" >&2
+		gzip -t "$1" && tar -tzf "$1" | grep . > /dev/null || {
+		echo "BPI-R4: unreadable configuration archive" >&2
 		return 1
 	}
-}
+)
 
 r4_mmc_fit() (
 	# Keep pipefail local. In particular fwtool may emit bytes before

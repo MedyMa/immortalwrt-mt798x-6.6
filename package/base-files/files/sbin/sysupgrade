@@ -413,6 +413,7 @@ json_get_var forceable "forceable"
 	fi
 }
 
+r4_staged_config=
 if [ -n "$CONF_IMAGE" ]; then
 	case "$(get_magic_word $CONF_IMAGE cat)" in
 		# .gz files
@@ -423,11 +424,11 @@ if [ -n "$CONF_IMAGE" ]; then
 		;;
 	esac
 	if [ -n "$r4_backup" ]; then
-		staged=$(mktemp /tmp/r4-upgrade.XXXXXX) || exit 1
-		"$r4_backup" upgrade "$CONF_IMAGE" > "$staged" && mv "$staged" "$CONF_TAR" || {
-			rm -f "$staged"
-			exit 1
-		}
+		# Keep the supplied archive and any previous backup intact on
+		# dry runs and failed preflights, including -f /tmp/sysupgrade.tgz.
+		r4_staged_config=$(mktemp /tmp/sysupgrade-config.XXXXXX) || exit 1
+		trap 'rm -f "$r4_staged_config"' EXIT
+		"$r4_backup" upgrade "$CONF_IMAGE" > "$r4_staged_config" || exit 1
 	else
 		get_image "$CONF_IMAGE" "cat" > "$CONF_TAR" || exit 1
 	fi
@@ -443,11 +444,16 @@ fi
 # A dry run only has an archive to validate when -f supplied one.
 if [ "$SAVE_CONFIG" -eq 1 ] && { [ $TEST -eq 0 ] || [ -n "$CONF_IMAGE" ]; } &&
    type platform_check_backup >/dev/null 2>&1; then
-	platform_check_backup "$IMAGE" "$CONF_TAR" || exit 1
+	platform_check_backup "$IMAGE" "${r4_staged_config:-$CONF_TAR}" || exit 1
 fi
 
 if [ $TEST -eq 1 ]; then
 	exit 0
+fi
+
+if [ -n "$r4_staged_config" ]; then
+	mv -f "$r4_staged_config" "$CONF_TAR" || exit 1
+	trap - EXIT
 fi
 
 install_bin /sbin/upgraded
