@@ -6,7 +6,7 @@ import sys
 import os
 base=Path(sys.argv[1])
 smp=base/'package/mtk/applications'/('smp_util' if (base/'package/mtk/applications/smp_util').exists() else 'mtk-smp')
-src=base/'target/linux/mediatek/filogic_a73/base-files/etc/hotplug.d/net/90-r4-rx-backlog'
+src=base/'target/linux/mediatek/filogic_a73/base-files/etc/hotplug.d/net/90-rx-backlog'
 with TemporaryDirectory() as d:
  d=Path(d)
  ctl=d/'ctl'
@@ -16,7 +16,7 @@ with TemporaryDirectory() as d:
  sh=(d/'hook')
  sh.write_text(src.read_text().replace('/sys/class/net/eth2',str(dev)).replace('/proc/sys/net/core/netdev_max_backlog',str(ctl)).replace('/etc/sysctl.d/',str(d)+'/').replace('/etc/sysctl.conf',str(d)+'/etc.conf'))
  boot=d/'mtk_smp'
- boot.write_text((smp/'files/mtk_smp.init').read_text().replace('/etc/hotplug.d/net/90-r4-rx-backlog',str(sh)))
+ boot.write_text((smp/'files/mtk_smp.init').read_text().replace('/etc/hotplug.d/net/90-rx-backlog',str(sh)))
  def call(value,expect,action='add',interface='eth2',board='bananapi,bpi-r4',policy='',late=False):
   ctl.write_text(str(value)+'\n')
   config.write_text(policy)

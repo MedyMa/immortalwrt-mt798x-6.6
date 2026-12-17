@@ -10,7 +10,7 @@ start_service() {
 # Replay once after early net hotplug, when board_name and sysctl policy exist.
 boot() {
     start "$@" || return $?
-    local hook=/etc/hotplug.d/net/90-r4-rx-backlog
+    local hook=/etc/hotplug.d/net/90-rx-backlog
     if [ -f "$hook" ]; then
         ( ACTION=add; INTERFACE=eth2; . "$hook" )
     fi
