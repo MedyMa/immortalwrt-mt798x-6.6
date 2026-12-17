@@ -40,12 +40,12 @@ static int bss_open(struct inode *inode, struct file *file)
 
 static int group_show(struct seq_file *s, void *private)
 {
-	u32 i;
+	u32 i, selected = READ_ONCE(group_show_id);
 
 	seq_puts(s, FONT_YELLOW_BOLD "Multicast Group Info\n" FONT_RESET);
 
-	if (group_show_id < NPU_MCAST_TBL_IDX_MAX) {
-		mtk_npu_mcast_grp_show(s, group_show_id);
+	if (selected < NPU_MCAST_TBL_IDX_MAX) {
+		mtk_npu_mcast_grp_show(s, selected);
 	} else {
 		for (i = 0; i < NPU_MCAST_TBL_IDX_MAX; i++)
 			mtk_npu_mcast_grp_show(s, i);
@@ -67,10 +67,11 @@ static ssize_t group_write(struct file *file, const char __user *ubuf,
 	if (kstrtou32_from_user(ubuf, count, 10, &idx))
 		return -EINVAL;
 
-	if (idx >= NPU_MCAST_TBL_IDX_MAX)
+	/* The one-past-last value restores the full table view. */
+	if (idx > NPU_MCAST_TBL_IDX_MAX)
 		return -EINVAL;
 
-	group_show_id = idx;
+	WRITE_ONCE(group_show_id, idx);
 
 	return count;
 }
@@ -159,6 +160,7 @@ int mtk_npu_mcast_procfs_init(void)
 {
 	struct proc_dir_entry *entry;
 
+	WRITE_ONCE(group_show_id, NPU_MCAST_TBL_IDX_MAX);
 	mcast_proc_root = proc_mkdir("multicast", npu_proc_root);
 	if (!mcast_proc_root)
 		return -ENOMEM;
@@ -185,7 +187,8 @@ err_rm_group:
 	remove_proc_entry("group", mcast_proc_root);
 
 err_rm_mcast_dir:
-	remove_proc_entry("mcast", npu_proc_root);
+	proc_remove(mcast_proc_root);
+	mcast_proc_root = NULL;
 
 	return -ENOMEM;
 }
@@ -195,5 +198,6 @@ void mtk_npu_mcast_procfs_deinit(void)
 	remove_proc_entry("statistic", mcast_proc_root);
 	remove_proc_entry("bss", mcast_proc_root);
 	remove_proc_entry("group", mcast_proc_root);
-	remove_proc_entry("multicast", npu_proc_root);
+	proc_remove(mcast_proc_root);
+	mcast_proc_root = NULL;
 }

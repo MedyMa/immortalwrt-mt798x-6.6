@@ -194,7 +194,8 @@ struct rx_sample {
 /* Reuse the two mandatory layout checks. Index movement is evidence of
  * queue activity, never a packet count (wraps and non-Wi-Fi are possible).
  * Publish only the latest successfully sealed window. No MMIO on reads. */
-static struct mtk_tdma_rx_cursor rx_begin, rx_finish;
+static struct mtk_tdma_rx_cursor rx_pending, rx_begin, rx_finish;
+static u32 rx_sealed_generation;
 static struct rx_sample rx_sealed[TDMA_RING_NUM];
 static u64 rx_end_ns;
 
@@ -208,12 +209,13 @@ static int rx_progress_show(struct seq_file *s, void *unused)
 		return -EPERM;
 	mutex_lock(&mirror_lock);
 	age = ktime_get_ns() - rx_end_ns;
-	if (!rx_end_ns || !running || fault || age > 5 * NSEC_PER_SEC)
+	if (!rx_end_ns || !running || fault || !mtk_npu_is_ready() ||
+	    !mtk_npu_mcu_alive() || age > 5 * NSEC_PER_SEC)
 		goto out;
 	seq_puts(s, "# tdma-progress-v1 generation age_ms ring crx_start crx_end drx_start drx_end attempts frames wdma\n");
 	for (i = 0; i < TDMA_RING_NUM; i++)
 		seq_printf(s, "%u %u %u %u %u %u %u %u %u %u\n",
-			   rx_generation, (u32)div_u64(age, NSEC_PER_MSEC), i,
+			   rx_sealed_generation, (u32)div_u64(age, NSEC_PER_MSEC), i,
 			   rx_begin.crx[i], rx_finish.crx[i],
 			   rx_begin.drx[i], rx_finish.drx[i],
 			   rx_sealed[i].attempts, rx_sealed[i].frames, rx_sealed[i].wdma);
@@ -260,6 +262,7 @@ static void rx_stop(void)
 	writel(0, npu.base + RX_CONTROL + 12);
 	readl(npu.base + RX_CONTROL);
 	rx_owner = NULL;
+	rx_end_ns = 0;
 	cancel_delayed_work(&rx_watchdog);
 }
 
@@ -292,6 +295,7 @@ static int rx_release(struct inode *inode, struct file *file)
 static int rx_show(struct seq_file *s, void *unused)
 {
 	struct rx_sample row[TDMA_RING_NUM] = {};
+	struct mtk_tdma_rx_cursor finish;
 	unsigned int i;
 	int ret = -ENODATA;
 
@@ -299,7 +303,7 @@ static int rx_show(struct seq_file *s, void *unused)
 	if (!rx_owner || s->file != rx_owner)
 		goto out;
 	rx_stop();
-	if (!available() || !mtk_npu_fw_rx_capable() || !mtk_npu_tdma_rx_layout(&rx_finish) ||
+	if (!available() || !mtk_npu_fw_rx_capable() || !mtk_npu_tdma_rx_layout(&finish) ||
 	    ktime_get_ns() - rx_start > 5 * NSEC_PER_SEC)
 		goto out;
 	/* A writer can still be finishing the last cache line. Fail closed
@@ -342,6 +346,11 @@ static int rx_show(struct seq_file *s, void *unused)
 	}
 	/* Only this file may request the cursor evidence for this seal. */
 	s->private = (void *)(unsigned long)rx_generation;
+	/* Publish cursors, counters and generation together under mirror_lock.
+	 * The next open must not overwrite this read-only progress snapshot. */
+	rx_begin = rx_pending;
+	rx_finish = finish;
+	rx_sealed_generation = rx_generation;
 	memcpy(rx_sealed, row, sizeof(row));
 	rx_end_ns = ktime_get_ns();
 	seq_printf(s, "# tdma-rx-v%u ring attempts frames bytes qdma wdma ipv4 ipv6 arp vlan rejected cycles "
@@ -387,8 +396,7 @@ static int rx_open(struct inode *inode, struct file *file)
 	} else if (rx_generation >= U32_MAX - 1) {
 		ret = -EOVERFLOW;
 	} else {
-		rx_end_ns = 0;
-		rx_begin = cursor;
+		rx_pending = cursor;
 		rx_start = ktime_get_ns();
 		rx_owner = file;
 		rx_token = 0;
@@ -467,7 +475,9 @@ static long rx_progress_ioctl(struct file *file, unsigned int cmd, unsigned long
 	if (cmd == RX_TRAIN_SET || cmd == RX_UNICAST_SET)
 		return rx_arm(file, (void __user *)arg, cmd == RX_UNICAST_SET);
 	mutex_lock(&mirror_lock);
-	if (rx_end_ns && available() && mtk_npu_fw_rx_capable() && !rx_owner &&
+	/* Neither a new request nor an aborted one can inherit old evidence. */
+	if (rx_end_ns && rx_sealed_generation == rx_generation &&
+	    available() && mtk_npu_fw_rx_capable() && !rx_owner &&
 	    (cmd != RX_TRAIN_GET || rx_token) && (cmd != RX_UNICAST_GET || rx_unicast) &&
 	    (unsigned long)seq->private == rx_generation &&
 	    ktime_get_ns() - rx_end_ns <= 5 * NSEC_PER_SEC) {
@@ -524,6 +534,7 @@ static const struct proc_ops rx_ops = {
 void mtk_npu_mirror_online(bool reload, unsigned long hz)
 {
 	mutex_lock(&mirror_lock);
+	rx_end_ns = 0;
 	/* Only a successful boot self-test can lift quarantine. */
 	if (reload)
 		negotiated = false;
@@ -783,6 +794,7 @@ static int classify(struct dpdk_batch *b, struct dpdk_flow_batch *f, const u32 *
 	goto out;
 quarantine:
 	rx_stop();
+	rx_end_ns = 0;
 	fault = true;
 	negotiated = false;
 	pr_warn("mtk-npu: mirror disabled until firmware reload (%d)\n", ret);

@@ -127,18 +127,30 @@ int main(void)
  assert(rx_progress_show(&s,NULL)==-EPERM);
  admin=1;
  assert(!rx_open(NULL,&f));
- assert(rx_progress_show(&s,NULL)==-ENODATA);
+ /* The public reader still sees exactly the last sealed generation.
+  * The new owner must not get those counts through a private ioctl. */
+ before=reads;
+ assert(!rx_progress_show(&s,NULL) && strstr(s.buf,"\n1 0 0 51 51 0 1 0 0 0\n"));
+ assert(rx_progress_ioctl(&f,cmd,arg)==-ENODATA && reads==before);
+ alive=0; assert(rx_progress_show(&s,NULL)==-ENODATA); alive=1;
+ ready=0; assert(rx_progress_show(&s,NULL)==-ENODATA); ready=1;
  *sample=(struct rx_sample){.generation=2,.end=~2u,.attempts=1,.candidates=1,.frames=1,.bytes=60,
   .peak_pending=1,.wdma=1,.from_wdma=1,.wifi_bytes=60};
  regs[TDMA_RX_CRX_IDX_X(0)/4]=0;
  now+=NSEC_PER_SEC;
  assert(!rx_show(&s,NULL));
  assert(!rx_progress_show(&s,NULL) && strstr(s.buf,"\n2 0 0 51 0 1 1 1 1 1\n"));
- now+=6*NSEC_PER_SEC;
+ now+=NSEC_PER_SEC;
+ assert(!rx_open(NULL,&f));
+ assert(!rx_progress_show(&s,NULL) && strstr(s.buf,"\n2 1000 0 51 0 1 1 1 1 1\n"));
+ assert(rx_progress_ioctl(&f,cmd,arg)==-ENODATA);
+ now+=5*NSEC_PER_SEC;
+ assert(rx_progress_show(&s,NULL)==-ENODATA);
+ rx_stop();
  assert(rx_progress_show(&s,NULL)==-ENODATA);
  assert(!rx_open(NULL,&f));
  assert(rx_progress_ioctl(&f,cmd,arg)==-ENODATA);
- sample->generation=3;
+ sample->generation=rx_generation;
  assert(rx_show(&s,NULL)==-ENODATA && rx_progress_show(&s,NULL)==-ENODATA);
  now+=2*NSEC_PER_SEC;
  assert(!rx_open(NULL,&f));
