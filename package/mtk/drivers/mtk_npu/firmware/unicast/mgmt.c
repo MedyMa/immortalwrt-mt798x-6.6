@@ -8,7 +8,7 @@
 struct state {
 	u32 requested, active, started, fault, chunks[2];
 	u32 submit[NRX], retire[NRX], sent, done, last, notified;
-	u32 owner[TXN], pulse[NRX], checked;
+	u32 owner[TXN], pulse[NRX], checked, first;
 };
 
 static void post(u32 r, u32 n)
@@ -161,7 +161,10 @@ static u32 forward(struct state *m)
 		m->done++;
 		m->last = ccount();
 	}
-	for (u32 r = 0; r < NRX; ++r) {
+	/* Rotate the first service opportunity; preserve per-ring FIFO,
+	 * QID and all existing HNAT policy decisions. */
+	for (u32 step = 0; step < NRX; ++step) {
+		u32 r = (step + m->first) % NRX;
 		u32 count = rd(PRODUCED(r));
 
 		memw();
@@ -176,6 +179,7 @@ static u32 forward(struct state *m)
 				return ret;
 		}
 	}
+	m->first = (m->first + 1) % NRX;
 	return 0;
 }
 
@@ -183,7 +187,7 @@ static u32 forward(struct state *m)
  * 126/127 are reserved for the host heartbeat and recovery counter. */
 static u32 status(struct state *m)
 {
-	u32 tmp[NRX][16], gen;
+	u32 tmp[NRX][16 + REPORT_WORDS], gen;
 
 	for (u32 r = 0; r < NRX; ++r) {
 		u32 base = STATS(r);
@@ -192,7 +196,7 @@ static u32 status(struct state *m)
 		memw();
 		if (!gen || (gen & 1))
 			return 0x10;
-		for (u32 i = 1; i < 16; ++i)
+		for (u32 i = 1; i < 16 + REPORT_WORDS; ++i)
 			tmp[r][i] = rd(base + i * 4);
 		memw();
 		if (rd(base) != gen)
@@ -209,9 +213,12 @@ static u32 status(struct state *m)
 	wr(DTCM_WORD(3), m->fault);
 	wr(DTCM_WORD(4), m->sent);
 	wr(DTCM_WORD(5), m->done);
+	wr(DTCM_WORD(6), REPORT_ABI);
 	for (u32 r = 0; r < NRX; ++r) {
 		for (u32 i = 0; i < 16; ++i)
 			wr(DTCM_WORD(8 + 16 * r + i), tmp[r][i]);
+		for (u32 i = 0; i < REPORT_WORDS; ++i)
+			wr(DTCM_WORD(REPORT_BASE(r) + i), tmp[r][16 + i]);
 	}
 	memw();
 	wr(DTCM_WORD(72), gen + 1);

@@ -2,13 +2,16 @@
 /* The DMA source is derived from the ring, never a pointer from a packet.
  * These channels belong exclusively to this cluster image. */
 #include "unicast.h"
+#include "flow.h"
 
 struct counters {
 	u32 rx, multicast, wired, copied, bytes_lo, bytes_hi;
 	u32 from_wifi, to_wifi, peer, ipv4, ipv6, other, tagged;
 	u32 fault, digest;
+	struct report flow;
+	struct classifier local;
 };
-_Static_assert(sizeof(struct counters) == 60, "stats ABI");
+_Static_assert(__builtin_offsetof(struct counters, flow) == 60, "stats ABI");
 
 /* START can clear before BUSY. Wait for both, then check AXI responses
  * before acknowledging. Do not clear or retry an in-flight job on timeout. */
@@ -47,6 +50,9 @@ static void consume(u32 buf, u32 len, u32 from, u32 to, struct counters *s)
 
 	for (i = 0; i < 2 && (type == 0x0081 || type == 0xa888); ++i)
 		type = rd(buf + 16 + i * 4) & 65535;
+	if (s->flow.token && !s->local.limited && !s->local.pressure)
+		observe(&s->flow, buf + 14 + 4 * i, len - (14 + 4 * i), type, from, to);
+	classify(&s->local, &s->flow, buf, len, 14 + 4 * i, type, to);
 	s->tagged += i != 0;
 	s->ipv4 += type == 0x0008;
 	s->ipv6 += type == 0xdd86;
@@ -120,7 +126,7 @@ static void publish(u32 r, const struct counters *s)
 		gen = 1;
 	wr(base, gen | 1);
 	memw();
-	for (u32 i = 0; i < sizeof(*s) / 4; ++i)
+	for (u32 i = 0; i < 15 + REPORT_WORDS; ++i)
 		wr(base + 4 + 4 * i, v[i]);
 	memw();
 	wr(base, (gen | 1) + 1);
@@ -169,6 +175,10 @@ void tops_main(void)
 		else
 			s.fault = check_path(r);
 	}
+	for (u32 i = 0; i < 48; ++i)
+		s.local.bank[i] = be32(RULES + i * 4);
+	s.flow.token = rd(COOKIE);
+	s.local.start = pulse = ccount();
 	publish(r, &s);
 	if (!s.fault) {
 		memw();
@@ -180,6 +190,8 @@ void tops_main(void)
 		wdt_kick(r, &wl);
 		if (ccount() - pulse >= 1000 * MHZ) {
 			pulse = ccount();
+			window(&s.local, &s.flow, pulse);
+			publish(r, &s);
 			wr(PULSE(r), rd(PULSE(r)) + 1);
 		}
 		if (outstanding > RXN) {
@@ -188,12 +200,19 @@ void tops_main(void)
 		}
 		if (outstanding == RXN || !(rd(descriptor(r, head) + 4) & D_DDONE))
 			continue;
+		u32 begin = ccount();
+		if (outstanding + 1 > s.flow.depth)
+			s.flow.depth = outstanding + 1;
+		s.local.pressure = outstanding >= RXN * 3 / 4;
 		s.fault = receive(r, head, &s);
 		if (!s.fault) {
 			memw();
 			wr(PRODUCED(r), ++head);
 		}
-		publish(r, &s);
+		u32 cost = ccount() - begin;
+		s.local.busy += cost;
+		if (cost > s.flow.peak)
+			s.flow.peak = cost;
 	}
 	if (s.fault) {
 		publish(r, &s);

@@ -15,7 +15,12 @@
 #define RETIRED(r)      (CTL + 0x300 + 64 * (r))
 #define FAULT(r)        (CTL + 0x400 + 64 * (r))
 #define PULSE(r)        (CTL + 0x500 + 64 * (r))
-#define STATS(r)        (0x0983c000u + 256 * (r))
+#define RULES           (CTL + 0x800)
+#define COOKIE          (RULES + 192)
+#define REPORT_WORDS    54u
+#define REPORT_BASE(r)  (128 + REPORT_WORDS * (r))
+#define REPORT_ABI      0x464c5701u
+#define STATS(r)        (0x0983c000u + 512 * (r))
 #define COPY(r)         (0x09700000u + 2048 * (r))
 #define CHSIZE          0x20000u
 #define BUFSZ           1536u
@@ -30,6 +35,7 @@
 #define HP_CH(r)        (HP_CLUST + 0x100 * (r))
 #define TIMEOUT         (100000u * MHZ)
 
+_Static_assert((16 + REPORT_WORDS) * 4 <= 512 && STATS(NRX) <= 0x09840000u, "reports");
 _Static_assert(RXRING(NRX) <= TXRING && TXRING + TXN * 32 <= CTL, "rings");
 _Static_assert(NRX * RXN < TXN && COPY(NRX) <= 0x09800000u, "pool");
 _Static_assert((NRX / 2) * RXN * 2048 <= CHSIZE, "DRAM");

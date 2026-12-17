@@ -21,6 +21,9 @@
 #include "unicast_code.h"
 
 #define ABI 0x57444301u
+#define REPORT_ABI 0x464c5701u
+#define REPORT_WORDS 54
+#define BANK_OFFSET (CLUST_L2SRAM_COM + 0x18800)
 #define DRAM_SIZE SZ_128K
 #define WDT_STATUS 0x140b0
 #define WDT_MODE(i) ((i) == CORE_MGMT ? 0x12000 : 0x512000 + 0x100 * (i))
@@ -31,9 +34,44 @@
 
 extern int mtk_hnat_unicast_control(u32 abi, int enable, u64 *bindings);
 
+static unsigned int token;
+module_param(token, uint, 0);
+MODULE_PARM_DESC(token, "Optional one-session UDP observation cookie, zero disables");
+
 static unsigned int arm;
 module_param(arm, uint, 0);
 MODULE_PARM_DESC(arm, "Explicit single-use ABI confirmation for exclusive TOPS");
+
+/* Optional, immutable destination rules. Never install forwarding policy. */
+static u8 bank[8 * 24];
+static char rules[sizeof(bank) * 2 + 1];
+module_param_string(rules, rules, sizeof(rules), 0);
+MODULE_PARM_DESC(rules, "Eight network-order rule slots encoded as 384 hex digits");
+
+static int parse_bank(void)
+{
+	unsigned int i;
+	bool end = false;
+
+	if (!rules[0])
+		return 0;
+	if (strlen(rules) != sizeof(bank) * 2 || hex2bin(bank, rules, sizeof(bank)))
+		return -EINVAL;
+	for (i = 0; i < sizeof(bank); i += 24) {
+		const u8 *b = &bank[i];
+
+		if (!memchr_inv(b, 0, 24)) {
+			end = true;
+			continue;
+		}
+		if (end || (b[0] != 4 && b[0] != 6) || b[1] > (b[0] == 4 ? 32 : 128) ||
+		    (b[2] && b[2] != 6 && b[2] != 17) || b[3] ||
+		    memcmp(b + 4, b + 6, 2) > 0 ||
+		    (b[0] == 4 && memchr_inv(b + 12, 0, 12)))
+			return -EINVAL;
+	}
+	return 0;
+}
 
 struct copy_dev {
 	struct device *dev, *pd[2];
@@ -315,6 +353,17 @@ static int startup(struct copy_dev *c, struct platform_device *pdev)
 	c->owned = true;
 	/* Clear retained cluster state before starting the management core. */
 	writel(0, c->base + CLUST_L2SRAM_COM + 0x18000);
+	for (i = 0; i < sizeof(bank); i += 4) {
+		u32 word;
+
+		memcpy(&word, bank + i, 4);
+		writel(word, c->base + BANK_OFFSET + i);
+		if (readl(c->base + BANK_OFFSET + i) != word)
+			return -EIO;
+	}
+	writel(token, c->base + BANK_OFFSET + sizeof(bank));
+	if (readl(c->base + BANK_OFFSET + sizeof(bank)) != token)
+		return -EIO;
 	writel(~0u, c->base + NPU_TOP_AP_TO_CM_CMD_CLR);
 	writel(~0u, c->base + NPU_TOP_CM_TO_AP_CMD_CLR);
 	for (i = 0; i < CORE_OFFLOAD_NUM; ++i)
@@ -332,7 +381,14 @@ static int startup(struct copy_dev *c, struct platform_device *pdev)
 		return -EIO;
 	seq = readl(c->base + DM(126));
 	ret = readl_poll_timeout(c->base + DM(126), v, v != seq, 50, 10000);
-	if (ret || command(c, 0x22, 0) || readl(c->base + DM(0)) != ABI ||
+	if (ret)
+		return ret;
+	for (i = 0; i < 3; ++i) {
+		ret = command(c, 0x22, 0);
+		if (ret != -EAGAIN)
+			break;
+	}
+	if (ret || readl(c->base + DM(0)) != ABI || readl(c->base + DM(6)) != REPORT_ABI ||
 	    readl(c->base + DM(2)) != 1 || readl(c->base + DM(3)))
 		return -EPROTO;
 	return 0;
@@ -368,7 +424,7 @@ static void watch(struct work_struct *work)
 static ssize_t stats_show(struct device *dev, struct device_attribute *attr, char *buf)
 {
 	struct copy_dev *c = dev_get_drvdata(dev);
-	u32 i, gen, v[73];
+	u32 i, j, gen, v[73], flow[4][REPORT_WORDS];
 	ssize_t n;
 	int ret;
 
@@ -388,7 +444,10 @@ static ssize_t stats_show(struct device *dev, struct device_attribute *attr, cha
 	gen = readl(c->base + DM(1));
 	for (i = 0; i < ARRAY_SIZE(v); ++i)
 		v[i] = readl(c->base + DM(i));
-	if (!gen || (gen & 1) || gen != v[72] || gen != v[1] || v[0] != ABI ||
+	for (i = 0; i < ARRAY_SIZE(flow); ++i)
+		for (j = 0; j < REPORT_WORDS; ++j)
+			flow[i][j] = readl(c->base + DM(128 + i * REPORT_WORDS + j));
+	if (v[6] != REPORT_ABI || !gen || (gen & 1) || gen != v[72] || gen != v[1] || v[0] != ABI ||
 	    gen != readl(c->base + DM(1)) || READ_ONCE(c->failed)) {
 		n = -EAGAIN;
 		goto out;
@@ -403,11 +462,23 @@ static ssize_t stats_show(struct device *dev, struct device_attribute *attr, cha
 			i, r[1], r[2], r[3], r[4], ((u64)r[6] << 32) | r[5],
 			r[7], r[8], r[9], r[10], r[11], r[12], r[13], r[14]);
 	}
+	/* Fixed-width report keeps all rings and the exact loaded bank in
+	 * one generation, within PAGE_SIZE even for maximum counter values. */
+	n += sysfs_emit_at(buf, n, "flow_v1=%*phN", 64, bank);
+	n += sysfs_emit_at(buf, n, "%*phN", 64, bank + 64);
+	n += sysfs_emit_at(buf, n, "%*phN\n", 64, bank + 128);
+	for (i = 0; i < ARRAY_SIZE(flow); ++i) {
+		n += sysfs_emit_at(buf, n, "report%u=", i);
+		for (j = 0; j < REPORT_WORDS; ++j)
+			n += sysfs_emit_at(buf, n, "%08x", flow[i][j]);
+		n += sysfs_emit_at(buf, n, "\n");
+	}
 out:
 	mutex_unlock(&c->reader);
 	return n;
 }
-static DEVICE_ATTR_RO(stats);
+/* Destination MACs and rule prefixes are restricted to root. */
+static DEVICE_ATTR(stats, 0400, stats_show, NULL);
 
 /* Adapted from mtk_npu/init.c, Copyright (c) 2025 MediaTek Inc.
  * Author Ren-Ting Wang. Stop before either supplier. */
@@ -548,7 +619,9 @@ static struct platform_driver copy_driver = {
  * bound. No deferred probing, autoload alias or automatic retry. */
 static int __init copy_init(void)
 {
-	return arm == ABI ? platform_driver_probe(&copy_driver, copy_probe) : -EINVAL;
+	if (arm != ABI || parse_bank())
+		return -EINVAL;
+	return platform_driver_probe(&copy_driver, copy_probe);
 }
 module_init(copy_init);
 

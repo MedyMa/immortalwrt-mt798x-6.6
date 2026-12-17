@@ -10,7 +10,7 @@ import subprocess
 import tempfile
 
 ROOT = Path(__file__).resolve().parent
-SOURCES = ('start.S', 'link.ld', 'platform.h', 'unicast.h', 'mgmt.c', 'offload.c')
+SOURCES = ('start.S', 'link.ld', 'platform.h', 'unicast.h', 'flow.h', 'mgmt.c', 'offload.c')
 IMAGES = ('mgmt', 'offload')
 FLAGS = ('-O2 -mabi=call0 -mtext-section-literals -ffreestanding -fno-builtin '
          '-fno-jump-tables -fno-tree-loop-distribute-patterns -fno-strict-aliasing '
