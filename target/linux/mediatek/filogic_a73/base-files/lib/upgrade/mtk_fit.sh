@@ -32,7 +32,7 @@ r4_fit_write() {
 }
 
 # The local sysupgrade tar may contain absolute service links. Verify
-# stream integrity here, leaving import policy to r4-backup.
+# stream integrity here, leaving import policy to mtk-backup.
 r4_check_archive() (
 	# GNU tar can return success for a short input with no entries.
 	set -o pipefail
@@ -88,7 +88,7 @@ r4_mmc_fit() (
 		# Recompress optional-header archives from stdin, never in place.
 		# Both the space check and the verified write use the new stream.
 		if [ "$(hexdump -v -n 4 -e '1/1 "%02x"' "$backup")" != 1f8b0800 ]; then
-			normalized=$(mktemp /tmp/r4-config.XXXXXX) || return 1
+			normalized=$(mktemp /tmp/mtk-config.XXXXXX) || return 1
 			trap 'rm -f "$normalized"' EXIT
 			gzip -dc < "$backup" | gzip -c > "$normalized" &&
 				r4_check_archive "$normalized" &&

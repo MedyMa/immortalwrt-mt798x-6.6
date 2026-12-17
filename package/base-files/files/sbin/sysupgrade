@@ -245,12 +245,12 @@ fi
 
 include /lib/upgrade
 
-r4_backup=
+mtk_backup=
 scratch=
 if [ -f /lib/upgrade/nvme.sh ] && [ "$(board_name)" = bananapi,bpi-r4 ]; then
-	r4_backup=/sbin/r4-backup
+	mtk_backup=/sbin/mtk-backup
 	if [ -n "$CONF_BACKUP" ] || [ "$CONF_BACKUP_LIST" = 1 ]; then
-		CONFFILES=$(mktemp /tmp/r4-list.XXXXXX) || exit 1
+		CONFFILES=$(mktemp /tmp/mtk-list.XXXXXX) || exit 1
 	fi
 fi
 
@@ -336,12 +336,12 @@ if [ $CONF_BACKUP_LIST -eq 1 ]; then
 fi
 
 if [ -n "$CONF_BACKUP" ]; then
-	if [ -n "$r4_backup" ] && [ "$SAVE_OVERLAY$SKIP_UNCHANGED" = 00 ]; then
+	if [ -n "$mtk_backup" ] && [ "$SAVE_OVERLAY$SKIP_UNCHANGED" = 00 ]; then
 		umask 077
-		scratch=$(mktemp -d /tmp/r4-export.XXXXXX) || exit 1
+		scratch=$(mktemp -d /tmp/mtk-export.XXXXXX) || exit 1
 		trap 'rm -rf "$scratch"; rm -f "$CONFFILES"' EXIT
 		create_backup_archive "$scratch/backup" >&2 || exit 1
-		"$r4_backup" verify "$scratch/backup" "$scratch/list" || exit 1
+		"$mtk_backup" verify "$scratch/backup" "$scratch/list" || exit 1
 		if [ "$CONF_BACKUP" = - ]; then
 			cat "$scratch/backup"
 		else
@@ -354,7 +354,7 @@ if [ -n "$CONF_BACKUP" ]; then
 fi
 
 if [ -n "$CONF_RESTORE" ]; then
-	[ -z "$r4_backup" ] || exec "$r4_backup" restore "$CONF_RESTORE"
+	[ -z "$mtk_backup" ] || exec "$mtk_backup" restore "$CONF_RESTORE"
 	if [ "$CONF_RESTORE" != "-" ] && [ ! -f "$CONF_RESTORE" ]; then
 		echo "Backup archive '$CONF_RESTORE' not found." >&2
 		exit 1
@@ -413,7 +413,7 @@ json_get_var forceable "forceable"
 	fi
 }
 
-r4_staged_config=
+mtk_staged_config=
 if [ -n "$CONF_IMAGE" ]; then
 	case "$(get_magic_word $CONF_IMAGE cat)" in
 		# .gz files
@@ -423,12 +423,12 @@ if [ -n "$CONF_IMAGE" ]; then
 			exit 1
 		;;
 	esac
-	if [ -n "$r4_backup" ]; then
+	if [ -n "$mtk_backup" ]; then
 		# Keep the supplied archive and any previous backup intact on
 		# dry runs and failed preflights, including -f /tmp/sysupgrade.tgz.
-		r4_staged_config=$(mktemp /tmp/sysupgrade-config.XXXXXX) || exit 1
-		trap 'rm -f "$r4_staged_config"' EXIT
-		"$r4_backup" upgrade "$CONF_IMAGE" > "$r4_staged_config" || exit 1
+		mtk_staged_config=$(mktemp /tmp/sysupgrade-config.XXXXXX) || exit 1
+		trap 'rm -f "$mtk_staged_config"' EXIT
+		"$mtk_backup" upgrade "$CONF_IMAGE" > "$mtk_staged_config" || exit 1
 	else
 		get_image "$CONF_IMAGE" "cat" > "$CONF_TAR" || exit 1
 	fi
@@ -444,15 +444,15 @@ fi
 # A dry run only has an archive to validate when -f supplied one.
 if [ "$SAVE_CONFIG" -eq 1 ] && { [ $TEST -eq 0 ] || [ -n "$CONF_IMAGE" ]; } &&
    type platform_check_backup >/dev/null 2>&1; then
-	platform_check_backup "$IMAGE" "${r4_staged_config:-$CONF_TAR}" || exit 1
+	platform_check_backup "$IMAGE" "${mtk_staged_config:-$CONF_TAR}" || exit 1
 fi
 
 if [ $TEST -eq 1 ]; then
 	exit 0
 fi
 
-if [ -n "$r4_staged_config" ]; then
-	mv -f "$r4_staged_config" "$CONF_TAR" || exit 1
+if [ -n "$mtk_staged_config" ]; then
+	mv -f "$mtk_staged_config" "$CONF_TAR" || exit 1
 	trap - EXIT
 fi
 

@@ -11,7 +11,7 @@
 +						return fs.exec('/bin/tar', [ '-tzf', '/tmp/backup.tar.gz' ]);
 +					if (!res || !/^[a-f0-9]{64}$/.test(res.sha256sum))
 +						throw new Error(_('缺少上传文件摘要，请重新上传'));
-+					return fs.exec('/sbin/r4-backup', [ 'preview', res.sha256sum ]).then(function(check) {
++					return fs.exec('/sbin/mtk-backup', [ 'preview', res.sha256sum ]).then(function(check) {
 +						check.digest = res.sha256sum;
 +						return check;
 +					});
@@ -47,7 +47,7 @@
 -				if (res.code != 0) {
 +	handleRestoreConfirm: function(btn, digest, ev) {
 +		var task = digest
-+			? fs.exec('/sbin/r4-backup', [ 'apply', digest ])
++			? fs.exec('/sbin/mtk-backup', [ 'apply', digest ])
 +			: fs.exec('/sbin/sysupgrade', [ '--restore-backup', '/tmp/backup.tar.gz' ]);
 +		return task.then(L.bind(function(btn, res) {
 +				if (res.code !== 0 || (digest && (res.stdout || '').trim() !== 'restored ' + digest)) {
@@ -65,7 +65,7 @@
 @@ -167,4 +168,6 @@
  			"file": {
  				"/bin/tar -tzf /tmp/backup.tar.gz": [ "exec" ],
-+				"/sbin/r4-backup preview *": [ "exec" ],
-+				"/sbin/r4-backup apply *": [ "exec" ],
++				"/sbin/mtk-backup preview *": [ "exec" ],
++				"/sbin/mtk-backup apply *": [ "exec" ],
  				"/etc/sysupgrade.conf": [ "write" ],
  				"/sbin/firstboot -r -y": [ "exec" ],
