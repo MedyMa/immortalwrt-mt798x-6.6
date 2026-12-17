@@ -18,7 +18,7 @@ static size_t count;
 
 static void fail(const char *msg)
 {
-	fprintf(stderr, "备份校验失败，未执行恢复。%s\n", msg);
+	fprintf(stderr, "配置备份校验失败。%s\n", msg);
 	exit(1);
 }
 
@@ -87,6 +87,27 @@ static int safe(const char *s)
 		}
 	}
 	return 1;
+}
+
+/* Preserve these application-owned links as links, even if their
+ * runtime targets do not exist yet. Never resolve against the host. */
+static int known_link(const char *name, const char *target)
+{
+	static const char history[] = "/etc/openclash/history/";
+
+	if (!strcmp(name, "etc/samba/smb.conf"))
+		return !strcmp(target, "/var/etc/smb.conf");
+	if (!strcmp(name, "etc/openclash/clash"))
+		return !strcmp(target, "/etc/openclash/core/clash_meta");
+	if (!strcmp(name, "etc/openclash/cache.db") &&
+	    !strncmp(target, history, sizeof(history) - 1)) {
+		const char *file = target + sizeof(history) - 1;
+		size_t len = strlen(file);
+
+		return len > 3 && *file != '.' && !strchr(file, '/') &&
+			safe(file) && !strcmp(file + len - 3, ".db");
+	}
+	return 0;
 }
 
 static int cmp(const void *a, const void *b)
@@ -165,10 +186,12 @@ int main(void)
 			fail("路径异常或条目过多");
 		if (type == '2') {
 			snprintf(link, sizeof(link), "%.100s", block+157);
-			if (size || !safe(link))
-				fail("不支持此符号链接");
+			if (size || (!safe(link) && !known_link(name, link))) {
+				fprintf(stderr, "配置备份校验失败。不支持的符号链接 /%s\n", name);
+				return 1;
+			}
 		} else if (type && type != '0') {
-			fail("仅支持配置文件和相对符号链接");
+			fail("仅支持配置文件和允许的符号链接");
 		}
 		if (!(names[count++] = strdup(name)))
 			fail("内存不足");
