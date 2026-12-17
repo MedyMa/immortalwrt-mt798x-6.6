@@ -249,9 +249,8 @@ err:
         return ret;
 }
 
-static void mtk_crypto_hw_deinit(void)
+static void mtk_crypto_restore_clocks(void)
 {
-        mtk_ddk_pec_deinit();
         writel(saved_clock_force[0], mcrypto.crypto_base + EIP197_FORCE_CLK_ON);
         writel(saved_clock_force[1], mcrypto.crypto_base + EIP197_FORCE_CLK_ON2);
 }
@@ -303,10 +302,9 @@ err_notifier:
 err_nf:
         mtk_crypto_unregister_nf_hooks();
 err_hw:
-        mtk_crypto_hw_deinit();
+        mtk_ddk_pec_deinit();
 err_maps:
-        writel(saved_clock_force[0], mcrypto.crypto_base + EIP197_FORCE_CLK_ON);
-        writel(saved_clock_force[1], mcrypto.crypto_base + EIP197_FORCE_CLK_ON2);
+        mtk_crypto_restore_clocks();
         mtk_crypto_dts_deinit();
         return ret < 0 ? ret : -EIO;
 }
@@ -329,7 +327,8 @@ static void __exit mtk_crypto_eip_exit(void)
         mtk_pce_unregister_cls_notifier(&mtk_crypto_cls_notifier);
         mtk_crypto_debugfs_exit();
         mtk_crypto_unregister_nf_hooks();
-        mtk_crypto_hw_deinit();
+        mtk_ddk_pec_deinit();
+        mtk_crypto_restore_clocks();
         mtk_crypto_dts_deinit();
 }
 
