@@ -2,11 +2,11 @@
 # Standard BPI-R4, filogic_a73. Sourced by sysupgrade, also run by block
 # extroot before pivot_root. Never use binaries from the candidate root.
 
-r4_nvme_log() {
+nvme_log() {
 	echo "BPI-R4 NVMe: $*" >&2
 }
 
-r4_nvme_id() {
+nvme_id() {
 	# Sort the module tree, including names, links and permissions. Compare
 	# against the immutable image even for two builds with the same uname.
 	(
@@ -23,8 +23,8 @@ r4_nvme_id() {
 		done
 		set -- bin/busybox bin/sh sbin/init sbin/procd sbin/block sbin/mount_root \
 			sbin/ubusd sbin/kmodloader \
-			etc/preinit etc/rc.common etc/init.d/boot etc/init.d/done etc/init.d/r4-nvme \
-			etc/rc.d/S10boot etc/rc.d/S95done etc/rc.d/S96r4-nvme
+			etc/preinit etc/rc.common etc/init.d/boot etc/init.d/done etc/init.d/nvme \
+			etc/rc.d/S10boot etc/rc.d/S95done etc/rc.d/S96nvme
 		for file in "$@" lib/ld-musl-aarch64.so.1 lib/libc.so; do
 			[ -f "$file" ] && [ -x "$file" ] || exit 1
 		done
@@ -33,11 +33,11 @@ r4_nvme_id() {
 		tar --sort=name --format=gnu --numeric-owner --mtime=@0 -cf - \
 			"$@" etc/openwrt_release etc/openwrt_version etc/inittab lib/modules \
 			lib/*.so* lib/functions.sh lib/functions lib/preinit \
-			lib/upgrade/mtk_fit.sh lib/upgrade/r4_nvme.sh | sha256sum
+			lib/upgrade/mtk_fit.sh lib/upgrade/nvme.sh | sha256sum
 	)
 }
 
-r4_nvme_check_running() {
+nvme_check_running() {
 	local dev expected actual name
 	dev=$(awk '$5=="/" {print $3}' /proc/self/mountinfo)
 	[ -n "$dev" ] || return 1
@@ -46,15 +46,15 @@ r4_nvme_check_running() {
 		nvme*n*p*) ;;
 		*) return 0 ;;
 	esac
-	r4_nvme_log "external root detected ($dev), checking against /rom"
-	expected=$(r4_nvme_id /rom) && actual=$(r4_nvme_id /) &&
+	nvme_log "external root detected ($dev), checking against /rom"
+	expected=$(nvme_id /rom) && actual=$(nvme_id /) &&
 		[ "$expected" = "$actual" ] || {
-		r4_nvme_log "kernel, firmware or modules differ. Boot the internal image before upgrading."
+		nvme_log "kernel, firmware or modules differ. Boot the internal image before upgrading."
 		return 1
 	}
 }
 
-r4_nvme_copy() (
+nvme_copy() (
 	# The internal upper is mounted by mount_root but has not yet been
 	# pivoted. Merge it with the new squashfs without copying live mounts.
 	set -o pipefail
@@ -62,7 +62,7 @@ r4_nvme_copy() (
 	mkdir "$source" || return 1
 	mount -t overlay -o ro,lowerdir=/tmp/overlay/upper:/ overlay "$source" || return 1
 	trap 'umount "$source"; rmdir "$source"' EXIT
-	[ "$(r4_nvme_id "$source")" = "$identity" ] || return 1
+	[ "$(nvme_id "$source")" = "$identity" ] || return 1
 	# Extract into a fresh directory. A failed or interrupted copy never
 	# modifies an earlier root or any files at the top of the partition.
 	tar --numeric-owner --one-file-system --xattrs --acls -C "$source" -cf - . |
@@ -73,9 +73,25 @@ r4_nvme_copy() (
 		[ "$before" = "$after" ] || return 1
 )
 
-r4_nvme_select() (
+# Honor older activation records without renaming anything on the disk.
+# A pending copy or conflicting records must not trigger a fresh install.
+nvme_state_path() {
+	local state="$1/.nvme-root" old="$1/.r4-nvme-root" path
+	for path in "$state" "$old"; do
+		[ ! -L "$path" ] && [ ! -L "$path.pending" ] &&
+			[ ! -e "$path.pending" ] &&
+			{ [ ! -e "$path" ] || [ -f "$path" ]; } || return 1
+	done
+	if [ -f "$old" ]; then
+		[ ! -e "$state" ] || return 1
+		state="$old"
+	fi
+	echo "$state"
+}
+
+nvme_select() (
 	set -o pipefail
-	local dev="$1" uuid="$2" target="$3" state=/tmp/overlay/.r4-nvme-root
+	local dev="$1" uuid="$2" target="$3" state
 	local disk=/tmp/extroot/disk identity active slot digest actual trial
 	[ "$(cat /tmp/sysinfo/board_name)" = bananapi,bpi-r4 ] &&
 		[ "$target" = /tmp/extroot/mnt ] && [ -b "$dev" ] &&
@@ -89,14 +105,14 @@ r4_nvme_select() (
 		[ ! -e /tmp/sysupgrade.tar ] && [ ! -e /tmp/overlay/sysupgrade.tgz ] &&
 		[ ! -e /tmp/overlay/upper/sysupgrade.tgz ] || return 1
 
-	identity=$(r4_nvme_id /) || return 1
+	identity=$(nvme_id /) || return 1
 	digest=${identity%% *}
 	[ "${#digest}" = 64 ] || return 1
-	[ ! -L "$state" ] && [ ! -L "$state.pending" ] && [ ! -e "$state.pending" ] || return 1
+	state=$(nvme_state_path /tmp/overlay) || return 1
 	if [ -f "$state" ]; then
 		read -r active slot < "$state" || return 1
 		[ "$active" = "$uuid-$digest" ] &&
-			echo "$slot" | grep -Eq '^\.r4-root\.[A-Za-z0-9]{6}$' || return 1
+			echo "$slot" | grep -Eq '^\.(nvme|r4)-root\.[A-Za-z0-9]{6}$' || return 1
 	fi
 
 	mkdir -p "$disk" || return 1
@@ -109,36 +125,37 @@ r4_nvme_select() (
 			[ -f "$disk/sbin/init" ] && [ -f "$disk/etc/openwrt_release" ] &&
 			grep -qx "DISTRIB_TARGET='mediatek/filogic_a73'" "$disk/etc/openwrt_release" ||
 			return 1
-		slot=$(mktemp -d "$disk/.r4-root.XXXXXX") || return 1
+		slot=$(mktemp -d "$disk/.nvme-root.XXXXXX") || return 1
 		slot=${slot##*/}
 		echo "$uuid-$digest $slot" > "$state.pending" && sync || return 1
-		r4_nvme_log "copying the verified internal system into $slot"
-		r4_nvme_copy /tmp/extroot/source "$disk/$slot" || {
-			r4_nvme_log "copy failed, keeping internal root"
+		nvme_log "copying the verified internal system into $slot"
+		nvme_copy /tmp/extroot/source "$disk/$slot" || {
+			nvme_log "copy failed, keeping internal root"
 			return 1
 		}
 	fi
 	[ -d "$disk/$slot" ] && [ ! -L "$disk/$slot" ] &&
-		actual=$(r4_nvme_id "$disk/$slot") && [ "$actual" = "$identity" ] || {
-		r4_nvme_log "root verification failed"
+		actual=$(nvme_id "$disk/$slot") && [ "$actual" = "$identity" ] || {
+		nvme_log "root verification failed"
 		return 1
 	}
-	trial="$disk/$slot/.r4-nvme-trial"
-	[ ! -e "$trial" ] && [ ! -L "$trial" ] || {
-		r4_nvme_log "previous boot not acknowledged, staying internal"
+	trial="$disk/$slot/.nvme-trial"
+	[ ! -e "$trial" ] && [ ! -L "$trial" ] &&
+		[ ! -e "$disk/$slot/.r4-nvme-trial" ] && [ ! -L "$disk/$slot/.r4-nvme-trial" ] || {
+		nvme_log "previous boot not acknowledged, staying internal"
 		return 1
 	}
-	echo "$uuid-$digest $slot" > /tmp/r4-nvme-trial &&
-		cp /tmp/r4-nvme-trial "$trial" && sync || return 1
+	echo "$uuid-$digest $slot" > /tmp/nvme-trial &&
+		cp /tmp/nvme-trial "$trial" && sync || return 1
 	mount --bind "$disk/$slot" "$target" || return 1
 	if [ -f "$state.pending" ]; then
 		mv "$state.pending" "$state" && sync || return 1
 	fi
-	r4_nvme_log "verified $dev/$slot for kernel $(uname -r)"
+	nvme_log "verified $dev/$slot for kernel $(uname -r)"
 )
 
 # Only block extroot invokes this file as a script.
-if [ "$0" = /lib/upgrade/r4_nvme.sh ] && [ "$1" = select ]; then
-	r4_nvme_select "$2" "$3" "$4"
+if [ "$0" = /lib/upgrade/nvme.sh ] && [ "$1" = select ]; then
+	nvme_select "$2" "$3" "$4"
 	exit $?
 fi

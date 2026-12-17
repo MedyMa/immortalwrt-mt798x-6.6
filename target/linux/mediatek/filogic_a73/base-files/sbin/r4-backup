@@ -9,7 +9,7 @@ die() {
 }
 
 [ "$(cat /tmp/sysinfo/board_name)" = bananapi,bpi-r4 ] || die "不支持此设备"
-. /lib/upgrade/r4_nvme.sh
+. /lib/upgrade/nvme.sh
 op=$1
 case "$op" in
 	preview|apply)
@@ -21,7 +21,6 @@ case "$op" in
 esac
 work=$(mktemp -d /tmp/r4-backup.XXXXXX) || die "临时目录不可用"
 lock=/tmp/.r4-restore
-state=/overlay/.r4-nvme-root
 locked=0
 writing=0
 
@@ -113,13 +112,13 @@ if [ "$op" != preview ]; then
 	mkdir "$lock" || die "另一次恢复未结束"
 	locked=1
 fi
-r4_nvme_check_running || die "当前外置根校验失败，请从内置系统启动"
+nvme_check_running || die "当前外置根校验失败，请从内置系统启动"
 refresh=0
-if [ -e "$state" ] || [ -L "$state" ]; then
+state=$(nvme_state_path /overlay) || die "NVMe 根状态未确认，已停止恢复"
+previous=/overlay/.nvme-root.previous
+if [ -f "$state" ]; then
 	grep -q '^/dev/fitrw /overlay ' /proc/mounts || die "无法确认内置配置分区"
-	[ -f "$state" ] && [ ! -L "$state" ] &&
-		[ ! -e "$state.pending" ] && [ ! -L "$state.pending" ] &&
-		[ ! -d "$state.previous" ] && [ ! -L "$state.previous" ] ||
+	[ ! -L "$previous" ] && { [ ! -e "$previous" ] || [ -f "$previous" ]; } ||
 		die "NVMe 根状态未确认，已停止恢复"
 	refresh=1
 	echo "恢复后将从内置配置重新生成 NVMe 根，原目录保留。" >&2
@@ -149,12 +148,12 @@ fi
 tar -C / -cf undo -T old && tar -C data -cf ready -T files ||
 	die "无法暂存原始配置或恢复数据"
 writing=1
-tar -C / -xpf ready --unlink-first && tar -C / -df ready && r4_nvme_check_running && sync ||
+tar -C / -xpf ready --unlink-first && tar -C / -df ready && nvme_check_running && sync ||
 	die "写入或回读校验失败"
 if [ "$refresh" = 1 ]; then
 	# Invalidate the old selection only after verification. The existing
 	# boot path copies into a fresh slot or stays on internal storage.
-	mv "$state" "$state.previous" || die "无法更新 NVMe 根选择"
+	mv "$state" "$previous" || die "无法更新 NVMe 根选择"
 fi
 writing=0
 sync

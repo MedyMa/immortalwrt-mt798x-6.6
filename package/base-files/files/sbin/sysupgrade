@@ -247,7 +247,7 @@ include /lib/upgrade
 
 r4_backup=
 scratch=
-if [ -f /lib/upgrade/r4_nvme.sh ] && [ "$(board_name)" = bananapi,bpi-r4 ]; then
+if [ -f /lib/upgrade/nvme.sh ] && [ "$(board_name)" = bananapi,bpi-r4 ]; then
 	r4_backup=/sbin/r4-backup
 	if [ -n "$CONF_BACKUP" ] || [ "$CONF_BACKUP_LIST" = 1 ]; then
 		CONFFILES=$(mktemp /tmp/r4-list.XXXXXX) || exit 1

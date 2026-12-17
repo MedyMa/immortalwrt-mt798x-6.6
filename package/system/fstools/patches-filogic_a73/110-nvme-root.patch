@@ -5,7 +5,7 @@
  
 +/* The FIT overlay holds the activation record. Never pivot to a raw
 + * NVMe tree, including on the earlier rootfs_data discovery pass. */
-+static bool r4_nvme_root(const struct probe_info *pr, const struct mount *m)
++static bool nvme_root(const struct probe_info *pr, const struct mount *m)
 +{
 +	char board[64];
 +	FILE *fp;
@@ -24,7 +24,7 @@
 +	return match;
 +}
 +
-+static int r4_select_root(const struct probe_info *pr, const struct mount *m,
++static int nvme_select_root(const struct probe_info *pr, const struct mount *m,
 +			  const char *cfg, char *path)
 +{
 +	struct probe_info *other;
@@ -53,7 +53,7 @@
 +	if (pid < 0)
 +		return -1;
 +	if (!pid) {
-+		execl("/bin/sh", "sh", "/lib/upgrade/r4_nvme.sh", "select",
++		execl("/bin/sh", "sh", "/lib/upgrade/nvme.sh", "select",
 +		      pr->dev, pr->uuid, path, (char *)NULL);
 +		_exit(127);
 +	}
@@ -74,8 +74,8 @@
 @@ -1593,4 +1659,7 @@
  	}
  	if (pr) {
-+		if (r4_nvme_root(pr, m))
-+			return r4_select_root(pr, m, cfg, path) ? -ECANCELED : 0;
++		if (nvme_root(pr, m))
++			return nvme_select_root(pr, m, cfg, path) ? -ECANCELED : 0;
 +
  		if (strncmp(pr->type, "ext", 3) &&
  		    strncmp(pr->type, "f2fs", 4) &&
