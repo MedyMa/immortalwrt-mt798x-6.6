@@ -41,7 +41,6 @@ static int valid_lldp(const uint8_t *p, size_t n)
     return 0;
 }
 
-#ifndef UNIT_TEST
 static time_t seconds(void)
 {
     struct timespec ts;
@@ -111,4 +110,3 @@ int main(void)
             invalid++;
     }
 }
-#endif
