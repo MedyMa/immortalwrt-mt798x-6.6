@@ -59,7 +59,7 @@ esac
 
 cd "$work" || exit 1
 /usr/libexec/mtk-archive < input > archive || die "原始数据缺失、损坏或不受支持，未执行恢复"
-mkdir data uci && tar -C data -xpf archive && tar -tf archive > list ||
+mkdir data uci && tar -C data -xpf archive && tar --quoting-style=literal -tf archive > list ||
 	die "无法完整展开归档，未执行恢复"
 rm -f archive input
 for item in network system; do
@@ -104,7 +104,7 @@ if [ "$op" = upgrade ]; then
 		[ -f "/$name" ] || continue
 		cp -a "/$name" "data/$name" && echo "$name" >> files || exit 1
 	done
-	tar -C data -cf - -T files | gzip -c || die "无法重新生成升级配置"
+	tar -C data -cf - --verbatim-files-from -T files | gzip -c || die "无法重新生成升级配置"
 	exit 0
 fi
 
@@ -133,9 +133,9 @@ while IFS= read -r name; do
 		case "$dir" in */*) dir=${dir%/*} ;; *) break ;; esac
 	done
 	if [ -L "/$name" ] || [ -f "/$name" ]; then
-		echo "$name" >> old || exit 1
+		printf '%s\n' "$name" >> old || exit 1
 	elif [ ! -e "/$name" ]; then
-		echo "$name" >> new || exit 1
+		printf '%s\n' "$name" >> new || exit 1
 	else
 		die "目标文件冲突 /$name"
 	fi
@@ -145,7 +145,8 @@ if [ "$op" = preview ]; then
 	exit $?
 fi
 
-tar -C / -cf undo -T old && tar -C data -cf ready -T files ||
+tar -C / -cf undo --verbatim-files-from -T old &&
+	tar -C data -cf ready --verbatim-files-from -T files ||
 	die "无法暂存原始配置或恢复数据"
 writing=1
 tar -C / -xpf ready --unlink-first && tar -C / -df ready && nvme_check_running && sync ||

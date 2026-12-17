@@ -171,14 +171,13 @@ build_list_of_backup_config_files() {
 
 	( list_static_conffiles "$find_filter"; list_changed_conffiles ) |
 		sort -u > "$file"
-	return 0
 }
 
 build_list_of_backup_overlay_files() {
-	local file="$1"
+	local file="$1" status
 
 	local packagesfiles=$1.packagesfiles
-	touch "$packagesfiles"
+	touch "$packagesfiles" || return 1
 
 	if [ "$SAVE_OVERLAY_PATH" = / ]; then
 		local conffiles=$1.conffiles
@@ -210,18 +209,24 @@ build_list_of_backup_overlay_files() {
 	# busybox grep bug when file is empty
 	[ -s "$packagesfiles" ] || echo > $packagesfiles
 
-	( cd /overlay/upper/; find .$SAVE_OVERLAY_PATH \( -type f -o -type l \) $find_filter | sed \
+	(
+		set -o pipefail
+		cd /overlay/upper/ || exit 1
+		find .$SAVE_OVERLAY_PATH \( -type f -o -type l \) $find_filter | sed \
 		-e 's,^\.,,' \
 		-e '\,^/etc/board.json$,d' \
 		-e '\,/[^/]*-opkg$,d' \
 		-e '\,^/etc/urandom.seed$,d' \
 		-e "\,^$INSTALLED_PACKAGES$,d" \
 		-e '\,^/usr/lib/opkg/.*,d' \
-	) | grep -v -x -F -f $packagesfiles > "$file"
-
+		| {
+			# No matches is an empty selection, not a read error.
+			grep -v -x -F -f "$packagesfiles" || [ "$?" -eq 1 ]
+		}
+	) > "$file"
+	status=$?
 	rm -f "$packagesfiles"
-
-	return 0
+	return "$status"
 }
 
 if [ $SAVE_OVERLAY = 1 ]; then
@@ -264,14 +269,22 @@ create_backup_archive() {
 		ask_bool 0 "Abort" && exit
 		return 0
 	}
-	run_hooks "$CONFFILES" $sysupgrade_init_conffiles
+	run_hooks "$CONFFILES" $sysupgrade_init_conffiles || exit 1
 	ask_bool 0 "Edit config file list" && vi "$CONFFILES"
 
 	[ "$conf_tar" != "-" ] || conf_tar=""
 
 	v "Saving config files..."
 	[ "$VERBOSE" -gt 1 ] && TAR_V="v" || TAR_V=""
-	sed -i -e 's,^/,,' "$CONFFILES"
+	sed -i -e 's,^/,,' "$CONFFILES" || return 1
+	if [ -n "$mtk_backup" ]; then
+		# These members are generated below, even if an older restore
+		# left copies in a directory selected by sysupgrade.conf.
+		sed -i '/^etc\/uci-defaults\/10_disable_services$/d' "$CONFFILES" || return 1
+		if [ "$SAVE_INSTALLED_PKGS" = 1 ]; then
+			sed -i '/^etc\/backup\/installed_packages\.txt$/d' "$CONFFILES" || return 1
+		fi
+	fi
 	set -o pipefail
 	{
 		local ret=0
@@ -301,7 +314,7 @@ create_backup_archive() {
 
 		# Rest of archive with config files and ending padding
 		if [ $ret -eq 0 ]; then
-			tar c${TAR_V} -C / -T "$CONFFILES" || ret=1
+			tar c${TAR_V} -C / ${mtk_backup:+--verbatim-files-from} -T "$CONFFILES" || ret=1
 		fi
 
 		[ $ret -eq 0 ]
@@ -328,7 +341,7 @@ create_backup_archive() {
 }
 
 if [ $CONF_BACKUP_LIST -eq 1 ]; then
-	run_hooks "$CONFFILES" $sysupgrade_init_conffiles
+	run_hooks "$CONFFILES" $sysupgrade_init_conffiles || exit 1
 	[ "$SAVE_INSTALLED_PKGS" -eq 1 ] && echo ${INSTALLED_PACKAGES} >> "$CONFFILES"
 	cat "$CONFFILES"
 	rm -f "$CONFFILES"
@@ -434,7 +447,14 @@ if [ -n "$CONF_IMAGE" ]; then
 	fi
 	export SAVE_CONFIG=1
 elif ask_bool $SAVE_CONFIG "Keep config files over reflash"; then
-	[ $TEST -eq 1 ] || create_backup_archive "$CONF_TAR" || exit
+	if [ "$TEST" -eq 0 ]; then
+		if [ -n "$mtk_backup" ]; then
+			# Never reuse a leftover archive if no new backup was produced.
+			mtk_staged_config=$(mktemp /tmp/sysupgrade-config.XXXXXX) || exit 1
+			trap 'rm -f "$mtk_staged_config"' EXIT
+		fi
+		create_backup_archive "${mtk_staged_config:-$CONF_TAR}" || exit 1
+	fi
 	export SAVE_CONFIG=1
 else
 	[ $TEST -eq 1 ] || rm -f "$CONF_TAR"
