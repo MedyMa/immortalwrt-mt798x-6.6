@@ -77,3 +77,7 @@ UCG 可按 SSID 下发 BSS 转换（802.11v）、UAPSD、DTIM、组密钥更新�
 1. 在 Cloud Gateway Fiber 的 UniFi Network 11.1.50 上，确认 R4 的管理 MAC 从「等待采用」变为「在线」。
 2. 重启 R4，确认相同设备记录自动在线，并显示 2.4、5、6 GHz 三个无线电。
 3. 在 UCG 修改绑定的测试 SSID。用另一台支持对应频段的终端扫描并连接新名称，核对 BSSID 和连接频段。R4 上可用 `ubus call network.wireless status` 确定接口，再用 `iwinfo <接口名> info` 交叉检查。
+
+## 统计字段核对
+
+已配对后用 `be14-ucg-status --report` 查看最近 120 秒内经保护的回执所对应的 AP 报告概况。测得链路数不等于终端数。最近一份带无线配置的回执特征最多保留 24 小时，缺测会省略。`dpi`、`flow`、`site` 仅说明配置键名含对应标记，不能证明功能已开启或控制器能接收统计。仅在本机受限的运行时文件中暂存桥、链路和 MLD 地址关系，供 Traffic 验证。上报格式与 WLAN 配置保持原样。

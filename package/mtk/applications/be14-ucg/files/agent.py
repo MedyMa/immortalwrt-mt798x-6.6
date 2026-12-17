@@ -640,6 +640,92 @@ def adoption_offer(msg):
     return mgmt.get("authkey"), mgmt
 
 
+# Only retain counts and the presence of recognized configuration *keys*.
+# No controller values, traffic records or changes to the outbound AP report.
+REPORT_INFO = Path("/var/run/be14-ucg-report.json")
+
+
+def report_scope(state, mac):
+    import hashlib
+    return hashlib.sha256((state["url"] + "|" + mac + "|" + state["key"]).encode()).hexdigest()
+
+
+def report_info(state):
+    try:
+        last = json.loads(REPORT_INFO.read_text())
+        if (state["key"] != FACTORY_KEY and last.pop("scope") == report_scope(state, state["adopted_mac"])
+                and 0 <= time.time() - last["at"] < 120):
+            if not 0 <= time.time() - last.get("configured_at", 0) <= 86400:
+                last.pop("configuration", None)
+                last.pop("configured_at", None)
+            last.pop("affiliations", None)
+            return last
+    except (OSError, ValueError, TypeError, KeyError, AttributeError, RecursionError):
+        pass
+    return {}
+
+
+def observe_report(msg, payload, state, domains):
+    if (state["key"] == FACTORY_KEY or payload.get("default") is not False or
+            state.get("adopted_mac") != payload.get("mac")):
+        return
+    typ = msg.get("_type")
+    if typ not in ("setparam", "setstate", "noop"):
+        return
+    vaps = payload.get("vap_table", [])
+    tables = [v["sta_table"] for v in vaps if isinstance(v.get("sta_table"), list)]
+
+    def counted(row):
+        return all(type(row.get(field)) is int and row[field] >= 0 for field in ("rx_bytes", "tx_bytes"))
+
+    data = dict(at=int(time.time()), vaps=len(vaps) if "vap_table" in payload else None,
+                station_tables=len(tables),
+                measured_links=sum(counted(r) for t in tables for r in t) if tables else None,
+                uplink_counters=any(counted(r) for r in payload.get("if_table", [])),
+                lldp_neighbors=len(payload["lldp_table"]) if "lldp_table" in payload else None)
+    # Only BML2-verified MLD links from the normalized payload. Traffic
+    # requires matching bridge, current STA evidence and two stable samples.
+    links = []
+    for vap in vaps:
+        dev = domains.get((vap.get("name"), vap.get("bssid")))
+        if not dev:
+            continue
+        for sta in vap.get("sta_table", ()):
+            if (sta.get("is_mlo") is True and unicast(sta.get("mac")) and
+                    unicast(sta.get("mld_mac"))):
+                links.append([dev, sta["mac"], sta["mld_mac"]])
+    if links and len(links) <= 512:
+        data["affiliations"] = links
+    if typ != "noop" and ("system_cfg" in msg or "vap_table" in msg):
+        keys = set(msg)
+        for key in ("system_cfg", "mgmt_cfg"):
+            text = msg.get(key)
+            if isinstance(text, str):
+                keys.update(line.partition("=")[0].strip() for line in text.splitlines()
+                            if "=" in line and not line.lstrip().startswith("#"))
+        tokens = {tok for name in keys for tok in re.split(r"[._-]", name.lower())}
+        data["configuration"] = dict(wlan=bool({"wireless", "radio"} & tokens or "vap_table" in msg),
+                                     dpi="dpi" in tokens, flow=bool({"ipfix", "netflow"} & tokens),
+                                     site=bool({"urlstats", "webstats", "domainstats"} & tokens))
+    # A heartbeat must not erase the last observed configuration. Scope both
+    # to this adoption without retaining its URL, key, MAC or SSIDs in tmpfs.
+    scope = report_scope(state, payload["mac"])
+    data["scope"] = scope
+    if "configuration" in data:
+        data["configured_at"] = data["at"]
+    else:
+        last = report_info(state)
+        if "configuration" in last:
+            data.update(configuration=last["configuration"], configured_at=last["configured_at"])
+    with tempfile.NamedTemporaryFile(dir=REPORT_INFO.parent, delete=False, mode="w") as marker:
+        try:
+            json.dump(data, marker)
+            marker.flush()
+            os.replace(marker.name, REPORT_INFO)
+        finally:
+            Path(marker.name).unlink(missing_ok=True)
+
+
 def handle(msg, state, snap, authenticated=False):
     typ = msg.get("_type")
     if typ == "noop":
@@ -872,6 +958,8 @@ def tick():
                 state["adopted_mac"] = receipt["mac"]
                 save(state)
     payload = report(snap, state)
+    domains = {(a.get("name"), a.get("bssid")): a.get("address_device")
+               for a in snap.get("aps", ()) if a.get("address_network")}
     mac = bytes.fromhex(payload["mac"].replace(":", ""))
     body = packet(payload, mac, state["key"], state["gcm"])
 
@@ -938,6 +1026,10 @@ def tick():
             return 10
         protected = bool(int.from_bytes(reply[14:16], "big") & 8) or endpoint(state["url"]).scheme == "https"
         interval = handle(msg, state, snap, protected)
+        if protected and replacement is None and msg.get("_type") in ("noop", "setparam", "setstate"):
+            # Never delay WLAN provisioning or invalidate a good reply on I/O errors.
+            with contextlib.suppress(OSError, ValueError, KeyError, TypeError, AttributeError):
+                observe_report(msg, payload, state, domains)
         return min(interval, 5) if state.get("schedule") else interval
 
 

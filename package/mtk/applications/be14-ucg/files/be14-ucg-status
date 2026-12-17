@@ -4,12 +4,16 @@ import json
 import sys
 
 sys.path.insert(0, "/usr/lib/be14-ucg")
-from agent import FACTORY_KEY, MODEL, local, state_for
+from agent import FACTORY_KEY, MODEL, local, report_info, state_for
 from telemetry import wireless_report
 from mlo_identity import runtime_abi
 
 
 def main():
+    if sys.argv[1:] == ["--report"]:
+        cfg = local("settings")
+        print(json.dumps(report_info(state_for(cfg["url"])) or {"status": "unavailable"}))
+        return
     snapshot = local("snapshot")
     state = state_for(snapshot["url"])
     learned = state.get("report_wlans", {})
