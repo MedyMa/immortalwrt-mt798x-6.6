@@ -1,0 +1,318 @@
+// SPDX-License-Identifier: GPL-2.0-only
+/* MT7988 single TX owner. Host ABI based on meehien/tops-aqm a0c4f8e.
+ * This is an exclusive forwarding image with no AQM scheduling. Only
+ * accept explicit mirror mode, never silently accept shaping or ECN. */
+#define MGMT
+#include "unicast.h"
+
+struct state {
+	u32 requested, active, started, fault, chunks[2];
+	u32 submit[NRX], retire[NRX], sent, done, last, notified;
+	u32 owner[TXN], pulse[NRX], checked;
+};
+
+static void post(u32 r, u32 n)
+{
+	u32 d = descriptor(r, n);
+
+	wr(d, packet(r, n));
+	for (u32 i = 8; i < 32; i += 4)
+		wr(d + i, 0);
+	memw();
+	wr(d + 4, D_LEN(BUFSZ));
+}
+
+static u32 setup(struct state *m)
+{
+	u32 now;
+
+	if (m->started || !m->requested || !valid_chunks(m->chunks[0], m->chunks[1]))
+		return START_ERROR;
+	/* The host must have exclusive control. Never stop an active engine. */
+	if (rd(GLO_CFG) & (GLO_TX_EN | GLO_RX_EN | GLO_TX_BUSY | GLO_RX_BUSY))
+		return START_ERROR;
+	m->started = 1;
+	if (tdma_stop())
+		return START_ERROR;
+	for (u32 i = 0; i < 2; ++i)
+		wr(CHUNK(i), m->chunks[i]);
+	for (u32 r = 0; r < NRX; ++r) {
+		wr(READY(r), 0);
+		wr(PULSE(r), 0);
+		wr(FAULT(r), 0);
+		wr(PRODUCED(r), 0);
+		wr(RETIRED(r), 0);
+		wr(STATS(r), 0);
+		for (u32 j = 0; j < RXN; ++j)
+			post(r, j);
+	}
+	for (u32 j = 0; j < TXN; ++j) {
+		for (u32 i = 0; i < 32; i += 4)
+			wr(TXRING + j * 32 + i, i == 4 ? D_DDONE : 0);
+	}
+	memw();
+	wr(TX_BASE, TXRING);
+	wr(TX_CNT, TXN);
+	wr(TX_CTX, 0);
+	for (u32 r = 0; r < NRX; ++r) {
+		wr(RX_BASE(r), RXRING(r));
+		wr(RX_CNT(r), RXN);
+		wr(RX_CRX(r), RXN - 1);
+	}
+	memw();
+	tdma_reset();
+	wr(STOP, 0);
+	memw();
+	wr(GO, ABI);
+	memw();
+	now = ccount();
+	for (u32 r = 0; r < NRX; ++r) {
+		while (rd(READY(r)) != ABI)
+			if (rd(FAULT(r)) || ccount() - now > TIMEOUT)
+				return START_ERROR;
+	}
+	wr(WRBK_TX, (rd(WRBK_TX) & 0xfff03fffu) | (1u << 14));
+	wr(WRBK_RX, (rd(WRBK_RX) & 0xfff03fffu) | (1u << 14));
+	wr(INT_STA, 0xffffffffu);
+	setb(PREF_TX, PREF_EN);
+	setb(PREF_RX, PREF_EN);
+	setb(GLO_CFG, GLO_TX_EN | GLO_RX_EN);
+	setb(WRBK_TX, WRBK_EN);
+	setb(WRBK_RX, WRBK_EN);
+	memw();
+	if ((rd(GLO_CFG) & (GLO_TX_EN | GLO_RX_EN)) != (GLO_TX_EN | GLO_RX_EN))
+		return START_ERROR;
+	m->active = 1;
+	m->checked = ccount();
+	m->last = ccount();
+	return to_host(0, MSG_TOPS_LIVE, 0) ? 0 : START_ERROR;
+}
+
+/* Hand the original directly to CDM6 -> QDMA. Never enqueue the scratch
+ * address. Preserve the PSE destination, QID and Wi-Fi info per the R4
+ * TX owner in tops-aqm. A write-back DONE bit must never enter TX. */
+static u32 submit(struct state *m, u32 r)
+{
+	u32 seq = m->submit[r], d = descriptor(r, seq);
+	u32 slot = m->sent % TXN, t = TXRING + 32 * slot;
+	u32 w1 = rd(d + 4), w2 = rd(d + 8), port = (w2 >> 8) & 15;
+	u32 len = D_GETLEN(w1), buf = packet(r, seq);
+
+	if ((w1 & (D_DDONE | D_LS0)) != (D_DDONE | D_LS0) ||
+	    len < 60 || len > BUFSZ || rd(d) != buf ||
+	    !(rd(t + 4) & D_DDONE) || !valid_port(port))
+		return INVALID_DESC;
+	wr(t, buf);
+	wr(t + 8, 5u << 24);
+	wr(t + 12, rd(d + 12) & 0xf00);
+	if ((WD_PORTS | 2u) & (1u << port)) {
+		wr(t + 16, (port << 16) | ((w2 & 255) << 8));
+		wr(t + 20, rd(d + 20));
+		wr(t + 24, rd(d + 24));
+		wr(t + 28, rd(d + 28) & ~D_DDONE);
+	} else {
+		wr(t + 16, port << 16);
+		wr(t + 20, 0);
+		wr(t + 24, 0);
+		wr(t + 28, 0);
+	}
+	m->owner[slot] = r;
+	memw();
+	wr(t + 4, D_LEN(len) | D_LS0);
+	m->submit[r]++;
+	if (m->sent++ == m->done)
+		m->last = ccount();
+	memw();
+	wr(TX_CTX, m->sent % TXN);
+	return 0;
+}
+
+static u32 forward(struct state *m)
+{
+	if (ccount() - m->checked > TIMEOUT / 2) {
+		m->checked = ccount();
+		for (u32 r = 0; r < NRX; ++r) {
+			u32 pulse = rd(PULSE(r));
+
+			if (pulse == m->pulse[r])
+				return RX_ERROR;
+			m->pulse[r] = pulse;
+		}
+	}
+	if ((rd(INT_STA) & (1u << 29)) || m->sent - m->done >= TXN)
+		return TX_ERROR;
+	while (m->done != m->sent) {
+		u32 slot = m->done % TXN, r = m->owner[slot], t = TXRING + 32 * slot;
+
+		if (!(rd(t + 4) & D_DDONE)) {
+			if (ccount() - m->last > TIMEOUT)
+				return TX_TIMEOUT;
+			break;
+		}
+		memw();
+		if (r >= NRX || m->submit[r] == m->retire[r] ||
+		    rd(t) != packet(r, m->retire[r]))
+			return BAD_INDEX;
+		post(r, m->retire[r]);
+		memw();
+		wr(RX_CRX(r), m->retire[r] % RXN);
+		memw();
+		wr(RETIRED(r), ++m->retire[r]);
+		m->done++;
+		m->last = ccount();
+	}
+	for (u32 r = 0; r < NRX; ++r) {
+		u32 count = rd(PRODUCED(r));
+
+		memw();
+		if (rd(FAULT(r)))
+			return RX_ERROR;
+		if (count - m->retire[r] > RXN || count - m->submit[r] > RXN)
+			return BAD_INDEX;
+		if (count != m->submit[r]) {
+			u32 ret = submit(m, r);
+
+			if (ret)
+				return ret;
+		}
+	}
+	return 0;
+}
+
+/* Host reads the management DTCM through the platform mapping. Words
+ * 126/127 are reserved for the host heartbeat and recovery counter. */
+static u32 status(struct state *m)
+{
+	u32 tmp[NRX][16], gen;
+
+	for (u32 r = 0; r < NRX; ++r) {
+		u32 base = STATS(r);
+
+		gen = rd(base);
+		memw();
+		if (!gen || (gen & 1))
+			return 0x10;
+		for (u32 i = 1; i < 16; ++i)
+			tmp[r][i] = rd(base + i * 4);
+		memw();
+		if (rd(base) != gen)
+			return 0x10;
+		tmp[r][0] = gen;
+	}
+	gen = rd(DTCM_WORD(1)) | 1;
+	if (gen == 0xffffffffu)
+		gen = 1;
+	wr(DTCM_WORD(1), gen);
+	memw();
+	wr(DTCM_WORD(0), ABI);
+	wr(DTCM_WORD(2), m->active);
+	wr(DTCM_WORD(3), m->fault);
+	wr(DTCM_WORD(4), m->sent);
+	wr(DTCM_WORD(5), m->done);
+	for (u32 r = 0; r < NRX; ++r) {
+		for (u32 i = 0; i < 16; ++i)
+			wr(DTCM_WORD(8 + 16 * r + i), tmp[r][i]);
+	}
+	memw();
+	wr(DTCM_WORD(72), gen + 1);
+	memw();
+	wr(DTCM_WORD(1), gen + 1);
+	return 0;
+}
+
+/* Steering has already been withdrawn by the host. Require an empty
+ * PSE queue, no outstanding TX and no occupied RX slot for 10 ms. */
+static u32 drain(struct state *m)
+{
+	u32 start = ccount(), quiet = start, kick = start;
+
+	for (;;) {
+		u32 ret = forward(m);
+		u32 busy = (rd(PSE_OQ_TDMA) & 0xfff) || m->sent != m->done;
+
+		if (ret)
+			return ret;
+		wdt_kick(4, &kick);
+		for (u32 r = 0; r < NRX; r++)
+			busy |= rd(PRODUCED(r)) != m->retire[r] ||
+				(rd(descriptor(r, m->retire[r]) + 4) & D_DDONE);
+		if (busy)
+			quiet = ccount();
+		if (ccount() - quiet > 10000u * MHZ)
+			break;
+		if (ccount() - start > 2 * TIMEOUT)
+			return TX_TIMEOUT;
+	}
+	wr(STOP, 1);
+	memw();
+	m->active = 0;
+	return tdma_stop() ? TX_ERROR : 0;
+}
+
+static u32 command(struct state *m, u32 cmd, u32 arg)
+{
+	if (cmd == 0x21 && m->active && !m->fault) {
+		m->fault = drain(m);
+		return m->fault;
+	}
+	if (cmd == 0x22 && m->started)
+		return status(m);
+	if (m->started || m->fault)
+		return 0x10;
+	switch (cmd) {
+	case 0x16:
+		m->requested = arg == ABI;
+		return m->requested ? 0 : 0x11;
+	case 0x1c:
+		m->chunks[arg & 1] = arg & ~1u;
+		return 0;
+	case 0x20:
+		m->fault = setup(m);
+		return m->fault;
+	default: return 0xffff;
+	}
+}
+
+void tops_main(void)
+{
+	struct state m;
+	u32 wl = ccount(), last = wl;
+
+	for (u32 i = 0; i < sizeof(m) / 4; ++i)
+		((volatile u32 *)&m)[i] = 0;
+	wr(WDT_RESTART(4), WDT_KEY);
+	wr(GO, 0);
+	wr(STOP, 0);
+	for (u32 i = 0; i < 128; ++i)
+		wr(DTCM_WORD(i), 0);
+	memw();
+	if (!to_host(0, 1, prid()))
+		return;
+	for (;;) {
+		wdt_kick(4, &wl);
+		if (ccount() - last >= 1000 * MHZ) {
+			last = ccount();
+			wr(HB, rd(HB) + 1);
+		}
+		if (m.active && !m.fault)
+			m.fault = forward(&m);
+		if (m.fault && !m.notified) {
+			m.active = 0;
+			wr(STOP, 1);
+			memw();
+			m.notified = to_host(0, MSG_TOPS_STOP, 1);
+			/* Lost control channel: let the host watchdog fence us. */
+			if (!m.notified)
+				return;
+		}
+		if (rd(FROM_AP_SET)) {
+			u32 cmd = rd(FROM_AP_MSG + 4), arg = rd(FROM_AP_MSG + 8), ret;
+
+			wr(FROM_AP_CLR, 0xffffffffu);
+			memw();
+			ret = command(&m, cmd, arg);
+			if (!to_host(0, 0x300 + (cmd & 255), ret))
+				return;
+		}
+	}
+}

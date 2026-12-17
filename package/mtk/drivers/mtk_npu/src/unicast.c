@@ -1,0 +1,561 @@
+// SPDX-License-Identifier: GPL-2.0-only
+/* Standalone MT7988 TOPS owner. Explicit module load on a dedicated build.
+ * No DT alias, no automatic binding to other boards or firmware fallback.
+ * Boot/reset sequence follows mtk_npu/firmware.c. Mailbox and flow control
+ * follow the MT7988 TOPS service protocol (meehien/linux-bpi 1951dc3).
+ */
+#include <linux/clk.h>
+#include <linux/dma-mapping.h>
+#include <linux/interrupt.h>
+#include <linux/iopoll.h>
+#include <linux/module.h>
+#include <linux/of_address.h>
+#include <linux/of_platform.h>
+#include <linux/platform_device.h>
+#include <linux/pm_domain.h>
+#include <linux/pm_runtime.h>
+#include <linux/version.h>
+#include "npu/mbox.h"
+#include "npu/mcu.h"
+#include "npu/tdma.h"
+#include "unicast_code.h"
+
+#define ABI 0x57444301u
+#define DRAM_SIZE SZ_128K
+#define WDT_STATUS 0x140b0
+#define WDT_MODE(i) ((i) == CORE_MGMT ? 0x12000 : 0x512000 + 0x100 * (i))
+#define DM(i) (TOP_CORE_M_DTCM + 4 * (i))
+#define HP_START(i) (0x506014 + 0x100 * (i))
+#define ENABLED (TX_DMA_EN | RX_DMA_EN)
+#define BUSY (TX_DMA_BUSY | RX_DMA_BUSY)
+
+extern int mtk_hnat_unicast_control(u32 abi, int enable, u64 *bindings);
+
+static unsigned int arm;
+module_param(arm, uint, 0);
+MODULE_PARM_DESC(arm, "Explicit single-use ABI confirmation for exclusive TOPS");
+
+struct copy_dev {
+	struct device *dev, *pd[2];
+	struct device_link *link[2];
+	struct clk_bulk_data clocks[5];
+	void __iomem *base, *tdma;
+	void *mem[2];
+	dma_addr_t dma[2];
+	struct delayed_work watch;
+	struct completion response;
+	struct mutex reader;
+	unsigned long init;
+	int irq, wdt;
+	u32 want, result, last_hb, misses;
+	u64 bindings;
+	bool powered, running, live, failed, steering, owned, fenced, idle;
+};
+
+static irqreturn_t event(int irq, void *data)
+{
+	struct copy_dev *c = data;
+	void __iomem *b = c->base;
+	u32 i, msg, result, bits;
+	bool handled = false;
+
+	if (irq == READ_ONCE(c->wdt)) {
+		bits = readl(b + WDT_STATUS);
+		if (!bits)
+			return IRQ_NONE;
+		for (i = 0; i < CORE_NPU_NUM; i++)
+			if (bits & BIT(i))
+				writel(readl(b + WDT_MODE(i)) | 0x22000000, b + WDT_MODE(i));
+		WRITE_ONCE(c->failed, true);
+		return IRQ_HANDLED;
+	}
+	for (i = 0; i < CORE_NPU_NUM; i++) {
+		u32 set = i == CORE_MGMT ? NPU_TOP_CM_TO_AP_CMD_SET :
+					   NPU_CLUST0_CX_TO_AP_CMD_SET(i);
+
+		bits = readl(b + set);
+		if (!bits)
+			continue;
+		handled = true;
+		msg = readl(b + set + 12);
+		result = readl(b + set + 16);
+		writel(bits, b + set + 4);
+		if (bits != 1) {
+			WRITE_ONCE(c->failed, true);
+		} else if (msg == MCU_CMD_TYPE_INIT_DONE) {
+			set_bit(i, &c->init);
+		} else if (i == CORE_MGMT && msg == 0x400) {
+			WRITE_ONCE(c->live, true);
+		} else if (i == CORE_MGMT && msg == READ_ONCE(c->want)) {
+			c->result = result;
+			complete(&c->response);
+		} else {
+			WRITE_ONCE(c->failed, true);
+		}
+	}
+	return handled ? IRQ_HANDLED : IRQ_NONE;
+}
+
+/* Serialised by probe, then by the stats reader mutex. */
+static int command(struct copy_dev *c, u32 cmd, u32 arg)
+{
+	void __iomem *b = c->base;
+	u32 v;
+
+	if (READ_ONCE(c->failed) ||
+	    readl_poll_timeout(b + NPU_TOP_AP_TO_CM_CMD_SET, v, !v, 50, 10000))
+		return -EIO;
+	reinit_completion(&c->response);
+	WRITE_ONCE(c->want, 0x300 + cmd);
+	writel(0, b + NPU_TOP_AP_TO_CM_MSG_N(0));
+	writel(cmd, b + NPU_TOP_AP_TO_CM_MSG_N(1));
+	writel(arg, b + NPU_TOP_AP_TO_CM_MSG_N(2));
+	writel(1, b + NPU_TOP_AP_TO_CM_CMD_SET);
+	if (!wait_for_completion_timeout(&c->response, msecs_to_jiffies(500)))
+		return -ETIMEDOUT;
+	WRITE_ONCE(c->want, U32_MAX);
+	if (READ_ONCE(c->failed))
+		return -EIO;
+	if (cmd == 0x22 && c->result == 0x10)
+		return -EAGAIN;
+	return c->result ? -EPROTO : 0;
+}
+
+static void boot(struct copy_dev *c, u32 i)
+{
+	void __iomem *b = c->base;
+	bool mgmt = i == CORE_MGMT;
+	u32 ctrl = mgmt ? TOP_CORE_NPU_CTRL : CLUST_CORE_NPU_CTRL(i);
+	u32 rst = mgmt ? TOP_CORE_NPU_SW_RST : CLUST_CORE_NPU_SW_RST(i);
+	u32 itcm = mgmt ? TOP_CORE_M_ITCM : CLUST_CORE_X_ITCM(i);
+	const u32 *code = mgmt ? mgmt_code : offload_code;
+	size_t n = mgmt ? ARRAY_SIZE(mgmt_code) : ARRAY_SIZE(offload_code);
+
+	writel(0x40020000, b + (mgmt ? TOP_CORE_M_RESET_VECTOR : CLUST_CORE_X_RESET_VECTOR(i)));
+	writel(0, b + rst);
+	writel(1, b + ctrl);
+	writel(1, b + (mgmt ? TOP_CORE_M_STAT_VECTOR_SEL : CLUST_CORE_X_STAT_VECTOR_SEL(i)));
+	writel(1, b + rst);
+	writel(0, b + rst);
+	for (i = 0; i < n; i++)
+		writel(code[i], b + itcm + 4 * i);
+	readl(b + itcm + 4 * (n - 1));
+	writel(0, b + ctrl);
+}
+
+static void withdraw(struct copy_dev *c)
+{
+	if (c->steering) {
+		mtk_hnat_unicast_control(ABI, 0, &c->bindings);
+		c->steering = false;
+	}
+}
+
+/* Stop admitting traffic before fencing the five cores. Keep backing
+ * pages reserved on a failed DMA fence, including an incomplete probe. */
+static bool fence(struct copy_dev *c)
+{
+	void __iomem *b = c->base, *t = c->tdma;
+	u32 i, v;
+	bool idle = true;
+	static const u32 regs[] = { TDMA_PREF_TX_CFG, TDMA_PREF_RX_CFG,
+				    TDMA_WRBK_TX_CFG, TDMA_WRBK_RX_CFG };
+
+	for (i = 0; i < CORE_NPU_NUM; i++) {
+		writel(1, b + (i == CORE_MGMT ? TOP_CORE_NPU_CTRL : CLUST_CORE_NPU_CTRL(i)));
+		writel(1, b + (i == CORE_MGMT ? TOP_CORE_NPU_SW_RST : CLUST_CORE_NPU_SW_RST(i)));
+	}
+	readl(b + TOP_CORE_NPU_SW_RST);
+	for (i = 0; i < ARRAY_SIZE(regs); i++) {
+		void __iomem *reg = t + regs[i];
+
+		if (i == 2) {
+			writel(readl(t + TDMA_GLO_CFG0) & ~ENABLED, t + TDMA_GLO_CFG0);
+			if (readl_poll_timeout(t + TDMA_GLO_CFG0, v, !(v & (BUSY | ENABLED)),
+					       50, 100000))
+				idle = false;
+		}
+		writel(readl(reg) & ~(i < 2 ? PREF_EN : WRBK_EN), reg);
+		if (readl_poll_timeout(reg, v, !(v & (i < 2 ? PREF_BUSY : WRBK_BUSY)), 50, 100000))
+			idle = false;
+	}
+	for (i = 0; i < CORE_OFFLOAD_NUM; i++)
+		if (readl_poll_timeout(b + HP_START(i), v, !(v & (BIT(15) | 1)), 50, 100000))
+			idle = false;
+	if (!idle)
+		dev_crit(c->dev, "unicast DMA not idle, reserving buffers until power cycle\n");
+	return idle;
+}
+
+static void release(struct copy_dev *c)
+{
+	bool idle = true;
+	int i;
+
+	withdraw(c);
+	if (c->irq > 0)
+		devm_free_irq(c->dev, c->irq, c);
+	if (c->wdt > 0)
+		devm_free_irq(c->dev, c->wdt, c);
+	if (c->owned) {
+		idle = c->fenced ? c->idle : fence(c);
+		c->owned = false;
+	}
+	for (i = 1; i >= 0; --i) {
+		if (c->mem[i] && idle)
+			dma_free_coherent(c->dev, DRAM_SIZE, c->mem[i], c->dma[i]);
+		c->mem[i] = NULL;
+	}
+	if (c->powered) {
+		pm_runtime_put_sync(c->dev);
+		clk_bulk_disable_unprepare(ARRAY_SIZE(c->clocks), c->clocks);
+		c->powered = false;
+	}
+	pm_runtime_disable(c->dev);
+	for (i = 1; i >= 0; --i) {
+		if (c->link[i])
+			device_link_del(c->link[i]);
+		if (!IS_ERR_OR_NULL(c->pd[i]))
+			dev_pm_domain_detach(c->pd[i], true);
+	}
+}
+
+static int power(struct copy_dev *c)
+{
+	int i, ret;
+	static const char *const names[] = { "bus", "sram", "xdma", "offload", "mgmt" };
+
+	for (i = 0; i < ARRAY_SIZE(c->clocks); i++)
+		c->clocks[i].id = names[i];
+	ret = devm_clk_bulk_get(c->dev, ARRAY_SIZE(c->clocks), c->clocks);
+	if (ret)
+		return ret;
+	for (i = 0; i < 2; i++) {
+		c->pd[i] = dev_pm_domain_attach_by_id(c->dev, i);
+		if (IS_ERR_OR_NULL(c->pd[i]))
+			return c->pd[i] ? PTR_ERR(c->pd[i]) : -ENODEV;
+		c->link[i] = device_link_add(c->dev, c->pd[i], DL_FLAG_STATELESS | DL_FLAG_PM_RUNTIME);
+		if (!c->link[i])
+			return -ENOMEM;
+	}
+	ret = clk_bulk_prepare_enable(ARRAY_SIZE(c->clocks), c->clocks);
+	if (ret)
+		return ret;
+	ret = pm_runtime_resume_and_get(c->dev);
+	if (ret < 0) {
+		clk_bulk_disable_unprepare(ARRAY_SIZE(c->clocks), c->clocks);
+		return ret;
+	}
+	c->powered = true;
+	return 0;
+}
+
+static int check_fuse(void)
+{
+	struct device_node *np = of_find_compatible_node(NULL, NULL, "mediatek,efuse");
+	struct resource res;
+	void __iomem *base;
+	int ret = -ENODEV;
+
+	if (np && !of_address_to_resource(np, 0, &res) && resource_size(&res) >= 0xd0c) {
+		base = ioremap(res.start, resource_size(&res));
+		if (base) {
+			ret = readl(base + 0xd08) ? -ENODEV : 0;
+			iounmap(base);
+		}
+	}
+	of_node_put(np);
+	return ret;
+}
+
+static int startup(struct copy_dev *c, struct platform_device *pdev)
+{
+	u32 i, seq, v;
+	int irq, ret;
+
+	if (readl(c->tdma + TDMA_GLO_CFG0) & (ENABLED | BUSY))
+		return -EBUSY;
+	for (i = 0; i < CORE_OFFLOAD_NUM; ++i)
+		if (readl(c->base + HP_START(i)) & (BIT(15) | 1))
+			return -EBUSY;
+	for (i = 0; i < 2; ++i) {
+		c->mem[i] = dma_alloc_coherent(c->dev, DRAM_SIZE, &c->dma[i], GFP_KERNEL);
+		if (!c->mem[i])
+			return -ENOMEM;
+		if (c->dma[i] < 0x40000000 || c->dma[i] > 0xffc00000 ||
+		    !IS_ALIGNED(c->dma[i], 4096))
+			return -ERANGE;
+	}
+	/* RX slot zero in each ring is a preflight source, never a TX. */
+	for (i = 0; i < CORE_OFFLOAD_NUM; i++) {
+		u32 offset = (i & 1) * DRAM_SIZE / 2, n;
+		u32 *slot = c->mem[i >> 1] + offset;
+		u32 address = c->dma[i >> 1] + offset;
+
+		for (n = 0; n < 1536; n += 4)
+			slot[n / 4] = ABI ^ address ^ n;
+	}
+	dma_wmb();
+	irq = platform_get_irq_byname(pdev, "mbox");
+	if (irq <= 0)
+		return -ENODEV;
+	ret = devm_request_irq(c->dev, irq, event, 0, dev_name(c->dev), c);
+	if (ret)
+		return ret;
+	c->irq = irq;
+	irq = platform_get_irq_byname(pdev, "wdt");
+	if (irq <= 0)
+		return -ENODEV;
+	WRITE_ONCE(c->wdt, irq);
+	ret = devm_request_irq(c->dev, irq, event, 0, dev_name(c->dev), c);
+	if (ret) {
+		WRITE_ONCE(c->wdt, 0);
+		return ret;
+	}
+	c->owned = true;
+	/* Clear retained cluster state before starting the management core. */
+	writel(0, c->base + CLUST_L2SRAM_COM + 0x18000);
+	writel(~0u, c->base + NPU_TOP_AP_TO_CM_CMD_CLR);
+	writel(~0u, c->base + NPU_TOP_CM_TO_AP_CMD_CLR);
+	for (i = 0; i < CORE_OFFLOAD_NUM; ++i)
+		writel(~0u, c->base + NPU_CLUST0_CX_TO_AP_CMD_CLR(i));
+	boot(c, CORE_MGMT);
+	for (i = 0; i < CORE_OFFLOAD_NUM; ++i)
+		boot(c, i);
+	ret = read_poll_timeout(READ_ONCE, v, v == CORE_NPU_MASK, 100, 250000, false, c->init);
+	if (ret)
+		return ret;
+	for (i = 0; i < 2; ++i)
+		if (command(c, 0x1c, (u32)c->dma[i] | i))
+			return -EPROTO;
+	if (command(c, 0x16, ABI) || command(c, 0x20, 0) || !READ_ONCE(c->live))
+		return -EIO;
+	seq = readl(c->base + DM(126));
+	ret = readl_poll_timeout(c->base + DM(126), v, v != seq, 50, 10000);
+	if (ret || command(c, 0x22, 0) || readl(c->base + DM(0)) != ABI ||
+	    readl(c->base + DM(2)) != 1 || readl(c->base + DM(3)))
+		return -EPROTO;
+	return 0;
+}
+
+static void watch(struct work_struct *work)
+{
+	struct copy_dev *c = container_of(to_delayed_work(work), struct copy_dev, watch);
+	u32 hb = readl(c->base + DM(126));
+	u64 bindings;
+
+	c->misses = hb == c->last_hb ? c->misses + 1 : 0;
+	c->last_hb = hb;
+	if (!READ_ONCE(c->running))
+		return;
+	if (READ_ONCE(c->failed) || c->misses >= 3 ||
+	    (readl(c->tdma + TDMA_GLO_CFG0) & ENABLED) != ENABLED ||
+	    mtk_hnat_unicast_control(ABI, -1, &bindings)) {
+		WRITE_ONCE(c->failed, true);
+		withdraw(c);
+		mutex_lock(&c->reader);
+		c->idle = fence(c);
+		c->fenced = true;
+		mutex_unlock(&c->reader);
+		dev_err(c->dev, "TOPS offline, unicast steering withdrawn\n");
+		return;
+	}
+	WRITE_ONCE(c->bindings, bindings);
+	schedule_delayed_work(&c->watch, msecs_to_jiffies(25));
+}
+
+/* The single reader also serialises management mailbox commands. */
+static ssize_t stats_show(struct device *dev, struct device_attribute *attr, char *buf)
+{
+	struct copy_dev *c = dev_get_drvdata(dev);
+	u32 i, gen, v[73];
+	ssize_t n;
+	int ret;
+
+	if (!mutex_trylock(&c->reader))
+		return -EBUSY;
+	if (READ_ONCE(c->failed) || !READ_ONCE(c->running)) {
+		n = sysfs_emit(buf, "active=0 failed=1\n");
+		goto out;
+	}
+	ret = command(c, 0x22, 0);
+	if (ret) {
+		n = ret;
+		if (ret != -EAGAIN)
+			WRITE_ONCE(c->failed, true);
+		goto out;
+	}
+	gen = readl(c->base + DM(1));
+	for (i = 0; i < ARRAY_SIZE(v); ++i)
+		v[i] = readl(c->base + DM(i));
+	if (!gen || (gen & 1) || gen != v[72] || gen != v[1] || v[0] != ABI ||
+	    gen != readl(c->base + DM(1)) || READ_ONCE(c->failed)) {
+		n = -EAGAIN;
+		goto out;
+	}
+	n = sysfs_emit(buf, "active=%u fault=%u bindings=%llu submitted=%u completed=%u\n",
+		       v[2], v[3], READ_ONCE(c->bindings), v[4], v[5]);
+	for (i = 0; i < 4; ++i) {
+		u32 *r = &v[8 + i * 16];
+
+		n += sysfs_emit_at(buf, n,
+			"ring=%u rx=%u group=%u wired=%u copies=%u bytes=%llu from=%u to=%u peer=%u ipv4=%u ipv6=%u other=%u tagged=%u fault=%u\n",
+			i, r[1], r[2], r[3], r[4], ((u64)r[6] << 32) | r[5],
+			r[7], r[8], r[9], r[10], r[11], r[12], r[13], r[14]);
+	}
+out:
+	mutex_unlock(&c->reader);
+	return n;
+}
+static DEVICE_ATTR_RO(stats);
+
+/* Adapted from mtk_npu/init.c, Copyright (c) 2025 MediaTek Inc.
+ * Author Ren-Ting Wang. Stop before either supplier. */
+static int link_supplier(struct platform_device *pdev, const char *name)
+{
+	struct platform_device *supplier;
+	struct device_node *node;
+	int ret = 0;
+
+	node = of_parse_phandle(pdev->dev.of_node, name, 0);
+	if (!node)
+		return -EINVAL;
+	supplier = of_find_device_by_node(node);
+	of_node_put(node);
+	if (!supplier)
+		return -ENODEV;
+	if (supplier == pdev) {
+		put_device(&supplier->dev);
+		return -EINVAL;
+	}
+
+	/* Serialize provider readiness and link creation with supplier unbind. */
+	device_lock(&supplier->dev);
+	/* Some successful providers do not store platform driver data. */
+	/* device_is_bound() is not exported to modules by Linux 6.6. */
+	if (!supplier->dev.driver ||
+	    supplier->dev.links.status != DL_DEV_DRIVER_BOUND)
+		ret = -ENODEV;
+	else if (!device_link_add(&pdev->dev, &supplier->dev,
+				 DL_FLAG_AUTOREMOVE_CONSUMER))
+		ret = -ENOMEM;
+	device_unlock(&supplier->dev);
+	put_device(&supplier->dev);
+	return ret;
+}
+
+static int copy_probe(struct platform_device *pdev)
+{
+	struct device *dev = &pdev->dev;
+	struct device_node *np;
+	struct resource res;
+	struct copy_dev *c;
+	int ret;
+
+	if (xchg(&arm, 0) != ABI || !of_root ||
+	    of_property_match_string(of_root, "compatible", "bananapi,bpi-r4") ||
+	    check_fuse() || of_count_phandle_with_args(dev->of_node, "power-domains",
+						       "#power-domain-cells") != 2)
+		return -ENODEV;
+	if (of_address_to_resource(dev->of_node, 0, &res) || res.start != 0x09100000 ||
+	    resource_size(&res) < 0x900000 || dma_set_mask_and_coherent(dev, DMA_BIT_MASK(32)))
+		return -ENODEV;
+	ret = link_supplier(pdev, "fe_mem");
+	if (!ret)
+		ret = link_supplier(pdev, "hnat");
+	if (ret)
+		return ret;
+	c = devm_kzalloc(dev, sizeof(*c), GFP_KERNEL);
+	if (!c)
+		return -ENOMEM;
+	c->dev = dev;
+	c->base = devm_platform_ioremap_resource(pdev, 0);
+	if (IS_ERR(c->base))
+		return PTR_ERR(c->base);
+	np = of_parse_phandle(dev->of_node, "fe_mem", 0);
+	if (!np)
+		return -ENODEV;
+	ret = of_address_to_resource(np, 0, &res);
+	of_node_put(np);
+	if (ret || res.start != 0x15100000 || resource_size(&res) < TDMA_BASE + 0x400)
+		return -ENODEV;
+	c->tdma = devm_ioremap(dev, res.start + TDMA_BASE, 0x400);
+	if (!c->tdma)
+		return -ENOMEM;
+	init_completion(&c->response);
+	mutex_init(&c->reader);
+	INIT_DELAYED_WORK(&c->watch, watch);
+	platform_set_drvdata(pdev, c);
+	pm_runtime_enable(dev);
+	ret = power(c);
+	if (!ret)
+		ret = startup(c, pdev);
+	if (!ret && !READ_ONCE(c->failed))
+		ret = device_create_file(dev, &dev_attr_stats);
+	else if (!ret)
+		ret = -EIO;
+	if (!ret) {
+		ret = mtk_hnat_unicast_control(ABI, 1, &c->bindings);
+		if (ret)
+			device_remove_file(dev, &dev_attr_stats);
+		else {
+			c->steering = true;
+			WRITE_ONCE(c->running, true);
+		}
+	}
+	if (ret) {
+		release(c);
+		return ret;
+	}
+	schedule_delayed_work(&c->watch, msecs_to_jiffies(25));
+	return 0;
+}
+
+static void copy_shutdown(struct platform_device *pdev)
+{
+	struct copy_dev *c = platform_get_drvdata(pdev);
+
+	if (!c || !xchg(&c->running, false))
+		return;
+	device_remove_file(c->dev, &dev_attr_stats);
+	cancel_delayed_work_sync(&c->watch);
+	withdraw(c);
+	if (!READ_ONCE(c->failed) && command(c, 0x21, 0))
+		dev_warn(c->dev, "TOPS drain failed, forcing DMA fence\n");
+	release(c);
+}
+
+static const struct of_device_id copy_match[] = {
+	{ .compatible = "mediatek,npu" },
+	{}
+};
+
+static struct platform_driver copy_driver = {
+	.driver = {
+		.name = "mt7988-unicast",
+		.of_match_table = copy_match,
+		.suppress_bind_attrs = true,
+	},
+	.shutdown = copy_shutdown,
+#if LINUX_VERSION_CODE < KERNEL_VERSION(6, 11, 0)
+	.remove_new = copy_shutdown,
+#else
+	.remove = copy_shutdown,
+#endif
+};
+
+/* platform_driver_probe fails the insertion if the NPU is already
+ * bound. No deferred probing, autoload alias or automatic retry. */
+static int __init copy_init(void)
+{
+	return arm == ABI ? platform_driver_probe(&copy_driver, copy_probe) : -EINVAL;
+}
+module_init(copy_init);
+
+static void __exit copy_exit(void)
+{
+	platform_driver_unregister(&copy_driver);
+}
+module_exit(copy_exit);
+MODULE_LICENSE("GPL");
+MODULE_DESCRIPTION("MT7988 exclusive TDMA unicast replication");

@@ -1,0 +1,78 @@
+// SPDX-License-Identifier: GPL-2.0-only
+/* MT7988 exclusive TOPS image. One offload core per TDMA RX ring.
+ * Management is the only writer of TX descriptors and CRX. The original
+ * RX slot stays owned until its corresponding TX has actually completed.
+ * The copy lives only in packet SRAM and can never be a TX address.
+ */
+#include "platform.h"
+
+#define CTL             0x09818000u
+#define GO              CTL
+#define STOP            (CTL + 0x40)
+#define CHUNK(n)        (CTL + 0x80 + 4 * (n))
+#define READY(r)        (CTL + 0x100 + 64 * (r))
+#define PRODUCED(r)     (CTL + 0x200 + 64 * (r))
+#define RETIRED(r)      (CTL + 0x300 + 64 * (r))
+#define FAULT(r)        (CTL + 0x400 + 64 * (r))
+#define PULSE(r)        (CTL + 0x500 + 64 * (r))
+#define STATS(r)        (0x0983c000u + 256 * (r))
+#define COPY(r)         (0x09700000u + 2048 * (r))
+#define CHSIZE          0x20000u
+#define BUFSZ           1536u
+#define WD_PORTS        0x2300u
+#define GDM_PORTS       0x8006u
+#define ABI             0x57444301u
+#define DTCM_WORD(n)    (DTCM + 4 * (n))
+#define HB              DTCM_WORD(126)
+#define HP_RRESP        0x18u
+#define HP_BRESP        0x1cu
+#define HP_ERR          0x24u
+#define HP_CH(r)        (HP_CLUST + 0x100 * (r))
+#define TIMEOUT         (100000u * MHZ)
+
+_Static_assert(RXRING(NRX) <= TXRING && TXRING + TXN * 32 <= CTL, "rings");
+_Static_assert(NRX * RXN < TXN && COPY(NRX) <= 0x09800000u, "pool");
+_Static_assert((NRX / 2) * RXN * 2048 <= CHSIZE, "DRAM");
+_Static_assert((RXN & (RXN-1)) == 0 && (TXN & (TXN-1)) == 0, "wrap");
+
+enum fault { INVALID_DESC = 1, HP_STUCK, HP_ERROR, STALE, BAD_PORT,
+             BAD_INDEX, TX_ERROR, TX_TIMEOUT, START_ERROR, RX_ERROR };
+
+static inline u32 descriptor(u32 r, u32 n)
+{
+	return RXRING(r) + (n % RXN) * 32;
+}
+
+static inline u32 packet(u32 r, u32 n)
+{
+	return rd(CHUNK(r >> 1)) + ((r & 1) * RXN + n % RXN) * 2048;
+}
+
+static inline int valid_chunks(u32 a, u32 b)
+{
+	return !((a | b) & 4095u) && a >= 0x40000000u && b >= 0x40000000u &&
+	       a <= 0xffc00000u && b <= 0xffc00000u &&
+	       (a < b ? b - a : a - b) >= CHSIZE;
+}
+
+static inline int valid_port(u32 p)
+{
+	return ((WD_PORTS | GDM_PORTS) >> p) & 1;
+}
+
+static inline int hp_idle(u32 ch)
+{
+	return !(rd(ch + HP_START) & (HP_GO | HP_BUSY));
+}
+
+static inline int hp_error(u32 ch)
+{
+	return (rd(ch + HP_ERR) & 31) ||
+	       ((rd(ch + HP_RRESP) | rd(ch + HP_BRESP)) & (3u << 16));
+}
+
+static inline int stable(u32 d, u32 buf, u32 w1, u32 w2, u32 w4)
+{
+	memw();
+	return rd(d) == buf && rd(d + 4) == w1 && rd(d + 8) == w2 && rd(d + 16) == w4;
+}

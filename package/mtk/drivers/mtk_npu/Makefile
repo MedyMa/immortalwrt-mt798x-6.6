@@ -53,6 +53,7 @@ define Build/InstallDev
 endef
 
 define Build/Compile
+	$(call Build/UnicastFirmware)
 	$(call Build/MirrorFirmware)
 	$(if $(filter y,$(CONFIG_MTK_NPU_24_10_TUNNEL_BACKEND)),\
 		$(if $(filter y,$(CONFIG_MTK_NPU_HNAT)),true,\

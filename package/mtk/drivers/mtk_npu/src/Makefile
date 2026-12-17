@@ -67,7 +67,12 @@ npu-$(CONFIG_PROC_FS) += npu-mcast/procfs.o
 npu-$(CONFIG_SYSFS) += npu-mcast/sysfs.o
 endif
 
+ifeq ($(CONFIG_MTK_UNICAST_BUILD),y)
+obj-m += mtk-wdma-copy.o
+mtk-wdma-copy-y := unicast.o
+else
 obj-m += npu.o
+endif
 
 ccflags-y += -I$(src)/inc
 ccflags-y += -I$(src)/protocol/inc

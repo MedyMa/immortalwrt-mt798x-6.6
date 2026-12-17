@@ -1,0 +1,205 @@
+// SPDX-License-Identifier: GPL-2.0-only
+/* The DMA source is derived from the ring, never a pointer from a packet.
+ * These channels belong exclusively to this cluster image. */
+#include "unicast.h"
+
+struct counters {
+	u32 rx, multicast, wired, copied, bytes_lo, bytes_hi;
+	u32 from_wifi, to_wifi, peer, ipv4, ipv6, other, tagged;
+	u32 fault, digest;
+};
+_Static_assert(sizeof(struct counters) == 60, "stats ABI");
+
+/* START can clear before BUSY. Wait for both, then check AXI responses
+ * before acknowledging. Do not clear or retry an in-flight job on timeout. */
+static u32 transfer(u32 ch, u32 src, u32 dst, u32 beats)
+{
+	u32 start;
+
+	if (!hp_idle(ch))
+		return HP_STUCK;
+	if (hp_error(ch) || rd(ch + HP_CTRL) != HP_CTRL_VAL)
+		return HP_ERROR;
+	wr(ch + HP_SRC, src);
+	wr(ch + HP_DST, dst);
+	wr(ch + HP_NUM, beats);
+	memw();
+	wr(ch + HP_START, HP_GO);
+	memw();
+	start = ccount();
+	while (!hp_idle(ch))
+		if (ccount() - start > HP_WAIT)
+			return HP_STUCK;
+	memw();
+	if (hp_error(ch))
+		return HP_ERROR;
+	wr(ch + HP_CLRIRQ, 1);
+	memw();
+	return 0;
+}
+
+/* Consume the exact descriptor length. Last beat padding belongs to this
+ * 2 KiB slot but is neither accounted nor included in the digest. Only
+ * aggregate results escape the core. Wipe the complete aligned copy. */
+static void consume(u32 buf, u32 len, u32 from, u32 to, struct counters *s)
+{
+	u32 i, word, type = rd(buf + 12) & 65535, h = s->digest ^ len;
+
+	for (i = 0; i < 2 && (type == 0x0081 || type == 0xa888); ++i)
+		type = rd(buf + 16 + i * 4) & 65535;
+	s->tagged += i != 0;
+	s->ipv4 += type == 0x0008;
+	s->ipv6 += type == 0xdd86;
+	s->other += type != 0x0008 && type != 0xdd86;
+	for (i = 0; i < ((len + 15) & ~15u); i += 4) {
+		word = rd(buf + i);
+		if (i < len) {
+			if (len - i < 4)
+				word &= (1u << ((len - i) * 8)) - 1;
+			h = ((h << 5) | (h >> 27)) ^ word;
+		}
+		wr(buf + i, 0);
+	}
+	memw();
+	s->digest = h;
+	s->copied++;
+	s->bytes_lo += len;
+	s->bytes_hi += s->bytes_lo < len;
+	s->from_wifi += from && !to;
+	s->to_wifi += to && !from;
+	s->peer += from && to;
+}
+
+/* Every completed slot is processed once. No sampling bit, UDP marker,
+ * specific IP address, VLAN, transport protocol or multicast entry needed. */
+static u32 receive(u32 ring, u32 seq, struct counters *s)
+{
+	u32 d = descriptor(ring, seq), buf = packet(ring, seq);
+	u32 ch = HP_CH(ring), dst = COPY(ring), w1 = rd(d + 4);
+	u32 w2, w4, len, from, to, ret;
+
+	if (!(w1 & D_DDONE))
+		return INVALID_DESC;
+	memw();
+	w2 = rd(d + 8);
+	w4 = rd(d + 16);
+	len = D_GETLEN(w1);
+	if (!(w1 & D_LS0) || len < 60 || len > BUFSZ || rd(d) != buf)
+		return INVALID_DESC;
+	if (!valid_port((w2 >> 8) & 15))
+		return BAD_PORT;
+	s->rx++;
+	from = (WD_PORTS >> ((w4 >> 16) & 15)) & 1;
+	to = (WD_PORTS >> ((w2 >> 8) & 15)) & 1;
+	if (!(from | to)) {
+		s->wired++;
+		return 0;
+	}
+	ret = transfer(ch, buf, dst, (len + 15) >> 4);
+	if (ret)
+		return ret;
+	if (!stable(d, buf, w1, w2, w4))
+		return STALE;
+	if (rd(dst) & 1) {
+		for (u32 i = 0; i < ((len + 15) & ~15u); i += 4)
+			wr(dst + i, 0);
+		memw();
+		s->multicast++;
+		return 0;
+	}
+	consume(dst, len, from, to, s);
+	return 0;
+}
+
+static void publish(u32 r, const struct counters *s)
+{
+	u32 base = STATS(r), gen = rd(base) + 1;
+	const u32 *v = (const u32 *)s;
+
+	if (gen >= 0xfffffffeu)
+		gen = 1;
+	wr(base, gen | 1);
+	memw();
+	for (u32 i = 0; i < sizeof(*s) / 4; ++i)
+		wr(base + 4 + 4 * i, v[i]);
+	memw();
+	wr(base, (gen | 1) + 1);
+}
+
+/* TDMA is still disabled. Check the host's entire per-ring canary
+ * through the real HPDMA channel before granting READY. */
+static u32 check_path(u32 r)
+{
+	u32 ret = transfer(HP_CH(r), packet(r, 0), COPY(r), BUFSZ / 16);
+
+	if (ret)
+		return ret;
+	for (u32 i = 0; i < BUFSZ; i += 4) {
+		if (rd(COPY(r) + i) != (ABI ^ packet(r, 0) ^ i))
+			ret = HP_ERROR;
+		wr(COPY(r) + i, 0);
+	}
+	memw();
+	return ret;
+}
+
+void tops_main(void)
+{
+	u32 r = prid() & 3, wl = ccount(), head = 0, ch = HP_CH(r);
+	struct counters s;
+	u32 pulse = wl;
+
+	for (u32 i = 0; i < sizeof(s) / 4; ++i)
+		((volatile u32 *)&s)[i] = 0;
+
+	wr(WDT_RESTART(r), WDT_KEY);
+	if (!to_host(r, 1, prid()))
+		return;
+	while (!rd(GO))
+		wdt_kick(r, &wl);
+	memw();
+	if (rd(GO) != ABI || !valid_chunks(rd(CHUNK(0)), rd(CHUNK(1))) ||
+	    !hp_idle(ch) || hp_error(ch))
+		s.fault = START_ERROR;
+	else {
+		wr(ch + HP_CTRL, HP_CTRL_VAL);
+		memw();
+		if (rd(ch + HP_CTRL) != HP_CTRL_VAL)
+			s.fault = HP_ERROR;
+		else
+			s.fault = check_path(r);
+	}
+	publish(r, &s);
+	if (!s.fault) {
+		memw();
+		wr(READY(r), ABI);
+	}
+	while (!s.fault && !rd(STOP)) {
+		u32 outstanding = head - rd(RETIRED(r));
+
+		wdt_kick(r, &wl);
+		if (ccount() - pulse >= 1000 * MHZ) {
+			pulse = ccount();
+			wr(PULSE(r), rd(PULSE(r)) + 1);
+		}
+		if (outstanding > RXN) {
+			s.fault = BAD_INDEX;
+			break;
+		}
+		if (outstanding == RXN || !(rd(descriptor(r, head) + 4) & D_DDONE))
+			continue;
+		s.fault = receive(r, head, &s);
+		if (!s.fault) {
+			memw();
+			wr(PRODUCED(r), ++head);
+		}
+		publish(r, &s);
+	}
+	if (s.fault) {
+		publish(r, &s);
+		memw();
+		wr(FAULT(r), s.fault);
+	}
+	for (;;)
+		wdt_kick(r, &wl);
+}
