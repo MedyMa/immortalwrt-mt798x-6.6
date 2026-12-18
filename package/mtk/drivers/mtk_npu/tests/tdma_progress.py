@@ -79,7 +79,11 @@ struct seq_file {struct file *file; void *private; char buf[2048];};
 #define seq_printf(s,...) sprintf((s)->buf+strlen((s)->buf),__VA_ARGS__)
 static u32 memory[65536], regs[1024];
 static struct {void *base; unsigned size;} npu={memory,sizeof(memory)},tdma={regs,sizeof(regs)};
-static unsigned tdma_read(unsigned off){reads++;return regs[off/4];}
+static int reset_at;
+static unsigned tdma_read(unsigned off){
+ if(++reads==reset_at) regs[0x104/4]=32;
+ return regs[off/4];
+}
 '''
 netsys = (root / 'netsys.c').read_text()
 net_header = (root / 'inc/npu/netsys.h').read_text()
@@ -178,6 +182,34 @@ int main(void)
   assert(rx_open(NULL,&f)==-EOPNOTSUPP);
   *idx=0;
  }
+ struct mtk_tdma_rx_cursor cursor;
+ assert(!mtk_npu_tdma_rx_layout(NULL));
+ reset_at=reads+6;
+ assert(!mtk_npu_tdma_rx_layout(&cursor));
+ regs[TDMA_RX_MAX_CNT_X(0)/4]=52;
+ assert(mtk_npu_tdma_rx_layout(&cursor));
+ struct copy_dev copy={regs};
+ assert(!copy_layout(&copy));
+ u32 dedicated[256]={0};
+ copy.tdma=dedicated;
+ dedicated[TDMA_TX_BASE_0/4]=0x09814000;
+ dedicated[TDMA_TX_MAX_CNT_0/4]=256;
+ for(unsigned i=0;i<4;i++){
+  dedicated[TDMA_RX_BASE_X(i)/4]=0x09810000+i*0x400;
+  dedicated[TDMA_RX_MAX_CNT_X(i)/4]=32;
+  dedicated[TDMA_RX_CRX_IDX_X(i)/4]=31;
+ }
+ assert(copy_layout(&copy));
+ for(unsigned ring=0;ring<=4;ring++){
+  unsigned offset=ring==4 ? 0 : TDMA_RX_BASE_X(ring)/4;
+  for(unsigned j=0;j<4;j++){
+   u32 save=dedicated[offset+j];
+   dedicated[offset+j]=~0u;
+   assert(!copy_layout(&copy));
+   dedicated[offset+j]=save;
+  }
+ }
+ puts("PASS TDMA reset, conflicting ownership and 20 invalid registers");
  test_live();
  assert(rx_open(NULL,&f)==0);
  assert(mtk_npu_mirror_rx_generation(&f)==1);
@@ -423,6 +455,8 @@ int main(void)
 }
 '''
 code = (stub + (root / 'inc/npu/mirror-abi.h').read_text() + section(header, '/* TDMA */', 'bool mtk_npu_tdma_rx_layout') +
+        'struct copy_dev {void *tdma;};' +
+        section((root / 'unicast.c').read_text(), 'static bool copy_layout(', '/* Exclusive one-shot.') +
         section(tdma, 'bool mtk_npu_tdma_rx_layout', 'static int tdma_trm_hw_dump') +
         section(mirror, '#define RX_CONTROL', '/* Never wait for the watchdog') +
         section(mirror, 'static bool rx_collect(', 'static const struct proc_ops rx_ops') + live + tests)

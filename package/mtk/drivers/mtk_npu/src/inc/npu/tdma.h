@@ -14,6 +14,9 @@
 /* TDMA */
 #define TDMA_BASE				(0x6000)
 
+#define TDMA_TX_BASE_0				(0x000)
+#define TDMA_TX_MAX_CNT_0			(0x004)
+#define TDMA_TX_DTX_IDX_0			(0x00C)
 #define TDMA_TX_CTX_IDX_0			(0x008)
 #define TDMA_RX_MAX_CNT_X(idx)			(0x104 + ((idx) * 0x10))
 #define TDMA_RX_CRX_IDX_X(idx)			(0x108 + ((idx) * 0x10))

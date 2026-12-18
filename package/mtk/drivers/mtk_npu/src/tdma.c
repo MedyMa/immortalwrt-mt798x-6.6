@@ -80,7 +80,7 @@ bool mtk_npu_tdma_rx_layout(struct mtk_tdma_rx_cursor *cursor)
 {
 	unsigned int i;
 
-	if (!tdma.base || !(tdma_read(TDMA_GLO_CFG0) & RX_DMA_EN))
+	if (!cursor || !tdma.base || !(tdma_read(TDMA_GLO_CFG0) & RX_DMA_EN))
 		return false;
 	for (i = 0; i < TDMA_RING_NUM; ++i) {
 		if (tdma_read(TDMA_RX_BASE_X(i)) != 0x09818000 + i * 0x3250 ||
@@ -91,7 +91,12 @@ bool mtk_npu_tdma_rx_layout(struct mtk_tdma_rx_cursor *cursor)
 		if (cursor->crx[i] >= 52 || cursor->drx[i] >= 52)
 			return false;
 	}
-	return true;
+	/* Cursors may advance during sampling. Ring ownership cannot. */
+	for (i = 0; i < TDMA_RING_NUM; ++i)
+		if (tdma_read(TDMA_RX_BASE_X(i)) != 0x09818000 + i * 0x3250 ||
+		    tdma_read(TDMA_RX_MAX_CNT_X(i)) != 52)
+			return false;
+	return !!(tdma_read(TDMA_GLO_CFG0) & RX_DMA_EN);
 }
 
 static int tdma_trm_hw_dump(void *dst, u32 start_addr, u32 len)
@@ -375,20 +380,13 @@ static int mtk_npu_tdma_dts_init(void)
 		return -ENODEV;
 	}
 
-	if (of_address_to_resource(fe_mem, 0, &res))
+	ret = of_address_to_resource(fe_mem, 0, &res);
+	of_node_put(fe_mem);
+	if (ret || resource_size(&res) < TDMA_BASE + TDMA_BASE_LEN)
 		return -ENXIO;
 
-	/* map FE address */
-	tdma.base = devm_ioremap(npu.dev, res.start, resource_size(&res));
-	if (!tdma.base)
-		return -ENOMEM;
-
-	/* shift FE address to TDMA base */
-	tdma.base += TDMA_BASE;
-
-	of_node_put(fe_mem);
-
-	return ret;
+	tdma.base = devm_ioremap(npu.dev, res.start + TDMA_BASE, TDMA_BASE_LEN);
+	return tdma.base ? 0 : -ENOMEM;
 }
 
 static int mtk_npu_tdma_dev_init(void)

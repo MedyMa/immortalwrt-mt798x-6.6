@@ -315,6 +315,28 @@ static int check_fuse(void)
 	return ret;
 }
 
+/* Match firmware/unicast/platform.h. A heartbeat alone does not prove
+ * ownership of these rings. Loopback checks them after DMA is stopped.
+ */
+static bool copy_layout(struct copy_dev *c)
+{
+	void __iomem *t = c->tdma;
+	unsigned int i;
+
+	if (readl(t + TDMA_TX_BASE_0) != 0x09814000 ||
+	    readl(t + TDMA_TX_MAX_CNT_0) != 256 ||
+	    readl(t + TDMA_TX_CTX_IDX_0) >= 256 ||
+	    readl(t + TDMA_TX_DTX_IDX_0) >= 256)
+		return false;
+	for (i = 0; i < TDMA_RING_NUM; ++i)
+		if (readl(t + TDMA_RX_BASE_X(i)) != 0x09810000 + i * 0x400 ||
+		    readl(t + TDMA_RX_MAX_CNT_X(i)) != 32 ||
+		    readl(t + TDMA_RX_CRX_IDX_X(i)) >= 32 ||
+		    readl(t + TDMA_RX_DRX_IDX_X(i)) >= 32)
+			return false;
+	return true;
+}
+
 /* Exclusive one-shot. Leave slot zero owned by the CPU and verify its
  * coherent DRAM bytes independently after fencing all DMA engines. */
 static int loop_once(struct copy_dev *c)
@@ -327,7 +349,7 @@ static int loop_once(struct copy_dev *c)
 	if (ret)
 		return ret;
 	mask = readl(c->base + DM(74));
-	if (readl(c->base + DM(73)) != nonce || !is_power_of_2(mask) ||
+	if (!copy_layout(c) || readl(c->base + DM(73)) != nonce || !is_power_of_2(mask) ||
 	    mask >= BIT(CORE_OFFLOAD_NUM) || READ_ONCE(c->live))
 		return -EPROTO;
 	ring = __ffs(mask);
@@ -454,7 +476,7 @@ static void watch(struct work_struct *work)
 	if (!READ_ONCE(c->running))
 		return;
 	if (READ_ONCE(c->failed) || c->misses >= 3 ||
-	    (readl(c->tdma + TDMA_GLO_CFG0) & ENABLED) != ENABLED ||
+	    !copy_layout(c) || (readl(c->tdma + TDMA_GLO_CFG0) & ENABLED) != ENABLED ||
 	    mtk_hnat_unicast_control(ABI, existing_flows && !c->misses ? -2 : -1,
 				      &bindings)) {
 		WRITE_ONCE(c->failed, true);
@@ -616,6 +638,9 @@ static int copy_probe(struct platform_device *pdev)
 		release(c);
 		return ret;
 	}
+	if (!ret && (!copy_layout(c) ||
+		     (readl(c->tdma + TDMA_GLO_CFG0) & ENABLED) != ENABLED))
+		ret = -EPROTO;
 	if (!ret && !READ_ONCE(c->failed))
 		ret = device_create_file(dev, &dev_attr_stats);
 	else if (!ret)
