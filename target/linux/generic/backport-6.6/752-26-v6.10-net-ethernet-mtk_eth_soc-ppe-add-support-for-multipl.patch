@@ -242,7 +242,7 @@ Signed-off-by: Jakub Kicinski <kuba@kernel.org>
 +		}
  	}
  
- 	for (i = 0; i < MTK_MAX_DEVS; i++) {
+ 	/* we run 2 devices on the same DMA ring so we need a dummy device
 @@ -5153,6 +5179,7 @@
  	.required_pctl = false,
  	.version = 1,

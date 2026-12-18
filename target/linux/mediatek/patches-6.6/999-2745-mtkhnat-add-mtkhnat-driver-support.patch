@@ -119,4 +119,4 @@
 +#endif
  
  	/* we run 2 devices on the same DMA ring so we need a dummy device
- 	 * for NAPI to work
+ 	 * for NAPI to work. Allocate it before registering the netdevs so a

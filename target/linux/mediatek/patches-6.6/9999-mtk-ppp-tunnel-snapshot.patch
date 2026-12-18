@@ -127,7 +127,7 @@ Subject: [PATCH] ppp: copy L2TPv2 tunnel identity under channel locks
 +		return -ENOTCONN;
 +	tunnel = session->tunnel;
 +	if (tunnel->version != 2 || tunnel->encap != L2TP_ENCAPTYPE_UDP ||
-+	    session->send_seq || session->recv_seq)
++	    READ_ONCE(session->send_seq) || session->recv_seq)
 +		return -EOPNOTSUPP;
 +	info->version = 2;
 +	info->tunnel_id = tunnel->tunnel_id;

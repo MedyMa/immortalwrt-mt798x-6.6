@@ -24,7 +24,7 @@ reload or shutdown. Existing supplies without the property retain their timing.
 +	u32 boot_off_delay = 0;
  	int ret;
  
- 	drvdata = devm_kzalloc(&pdev->dev, sizeof(struct fixed_voltage_data),
+ 	if (!pdev->dev.of_node && strcmp(pdev->name, "reg-fixed-voltage"))
 @@ -197,6 +199,19 @@
  
  	if (!config)

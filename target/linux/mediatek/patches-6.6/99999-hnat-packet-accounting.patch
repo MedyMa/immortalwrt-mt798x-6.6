@@ -323,7 +323,7 @@ Default n; requires matching early-mark/late-publish HNAT producer.
 @@ -2066,6 +2069,28 @@
  EXPORT_SYMBOL_GPL(nf_conntrack_alter_reply);
  
- /* Refresh conntrack for this many jiffies and do accounting if do_acct is 1 */
+-/* Refresh conntrack for this many jiffies and do accounting if do_acct is 1 */
 +#ifdef CONFIG_NF_HNAT_PACKET_ACCOUNTING
 +static atomic_t hnat_packet_accounting_users = ATOMIC_INIT(0);
 +
@@ -346,20 +346,10 @@ Default n; requires matching early-mark/late-publish HNAT producer.
 +EXPORT_SYMBOL_GPL(nf_hnat_packet_accounting_active);
 +#endif
 +
++/* Refresh the timeout and account only nonzero byte counts. */
  void __nf_ct_refresh_acct(struct nf_conn *ct,
  			  enum ip_conntrack_info ctinfo,
- 			  const struct sk_buff *skb,
-@@ -2083,6 +2108,10 @@
- 	if (READ_ONCE(ct->timeout) != extra_jiffies)
- 		WRITE_ONCE(ct->timeout, extra_jiffies);
- acct:
-+#ifdef CONFIG_NF_HNAT_PACKET_ACCOUNTING
-+	if (nf_hnat_packet_accounting_is_synthetic(skb))
-+		do_acct = false;
-+#endif
- 	if (do_acct)
- 		nf_ct_acct_update(ct, CTINFO2DIR(ctinfo), skb->len);
- }
+ 			  u32 extra_jiffies,
 @@ -2092,7 +2121,10 @@
  		     enum ip_conntrack_info ctinfo,
  		     const struct sk_buff *skb)
@@ -497,3 +487,28 @@ Default n; requires matching early-mark/late-publish HNAT producer.
 +}
 +#endif
 +#endif
+--- a/include/net/netfilter/nf_conntrack.h
++++ b/include/net/netfilter/nf_conntrack.h
+@@ -23,6 +23,7 @@
+ #include <linux/netfilter/nf_conntrack_proto_gre.h>
+ 
+ #include <net/netfilter/nf_conntrack_tuple.h>
++#include <net/netfilter/nf_hnat_packet_accounting.h>
+ 
+ struct nf_ct_udp {
+ 	unsigned long	stream_ts;
+@@ -221,7 +222,13 @@ static inline void nf_ct_refresh_acct(struct nf_conn *ct,
+ 				      const struct sk_buff *skb,
+ 				      u32 extra_jiffies)
+ {
+-	__nf_ct_refresh_acct(ct, ctinfo, extra_jiffies, skb->len);
++	unsigned int bytes = skb->len;
++
++#ifdef CONFIG_NF_HNAT_PACKET_ACCOUNTING
++	if (nf_hnat_packet_accounting_is_synthetic(skb))
++		bytes = 0;
++#endif
++	__nf_ct_refresh_acct(ct, ctinfo, extra_jiffies, bytes);
+ }
+ 
+ /* Refresh conntrack for this many jiffies */

@@ -28,57 +28,27 @@ Signed-off-by: Bo-Cun Chen <bc-bocun.chen@mediatek.com>
  static int mtk_free_dev(struct mtk_eth *eth)
  {
  	int i;
-@@ -5712,6 +5718,20 @@
- 		}
- 	}
- 
-+	/* we run 2 devices on the same DMA ring so we need a dummy device
-+	 * for NAPI to work
-+	 */
-+	eth->dummy_dev = alloc_netdev_dummy(0);
-+	if (!eth->dummy_dev) {
-+		err = -ENOMEM;
-+		dev_err(eth->dev, "failed to allocate dummy device\n");
-+		goto err_deinit_ppe;
-+	}
-+	eth->dummy_dev->threaded = 1;
-+	strscpy(eth->dummy_dev->name, "mtk_eth", IFNAMSIZ);
-+	netif_napi_add(eth->dummy_dev, &eth->tx_napi, mtk_napi_tx);
-+	netif_napi_add(eth->dummy_dev, &eth->rx_napi, mtk_napi_rx);
-+
- 	for (i = 0; i < MTK_MAX_DEVS; i++) {
- 		if (!eth->netdev[i])
- 			continue;
-@@ -5726,20 +5746,6 @@
- 				   eth->netdev[i]->base_addr, eth->irq[0]);
- 	}
- 
--	/* we run 2 devices on the same DMA ring so we need a dummy device
--	 * for NAPI to work
--	 */
--	eth->dummy_dev = alloc_netdev_dummy(0);
--	if (!eth->dummy_dev) {
--		err = -ENOMEM;
+@@ -5741,8 +5747,8 @@
+ 	eth->dummy_dev = alloc_netdev_dummy(0);
+ 	if (!eth->dummy_dev) {
+ 		err = -ENOMEM;
 -		dev_err(eth->dev, "failed to allocated dummy device\n");
 -		goto err_unreg_netdev;
--	}
--	eth->dummy_dev->threaded = 1;
--	strscpy(eth->dummy_dev->name, "mtk_eth", IFNAMSIZ);
--	netif_napi_add(eth->dummy_dev, &eth->tx_napi, mtk_napi_tx);
--	netif_napi_add(eth->dummy_dev, &eth->rx_napi, mtk_napi_rx);
--
- 	mtketh_debugfs_init(eth);
- 	debug_proc_init(eth);
- 
-@@ -5751,6 +5757,8 @@
- 
- err_unreg_netdev:
- 	mtk_unreg_dev(eth);
-+	mtk_napi_del(eth);
-+	free_netdev(eth->dummy_dev);
- err_deinit_ppe:
++		dev_err(eth->dev, "failed to allocate dummy device\n");
++		goto err_deinit_ppe;
+ 	}
+ 	eth->dummy_dev->threaded = 1;
+ 	strscpy(eth->dummy_dev->name, "mtk_eth", IFNAMSIZ);
+@@ -5781,8 +5787,7 @@
+ 	 */
+ 	cancel_work_sync(&eth->pending_work);
+ 	if (eth->dummy_dev) {
+-		netif_napi_del(&eth->tx_napi);
+-		netif_napi_del(&eth->rx_napi);
++		mtk_napi_del(eth);
+ 		free_netdev(eth->dummy_dev);
+ 	}
  	mtk_ppe_deinit(eth);
- 	mtk_release_all_muxes(eth);
 @@ -5790,8 +5798,7 @@
  	mtk_wed_exit();
  	mtk_hw_deinit(eth);

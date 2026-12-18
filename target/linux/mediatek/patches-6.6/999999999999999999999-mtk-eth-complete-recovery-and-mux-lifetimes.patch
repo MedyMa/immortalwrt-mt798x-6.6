@@ -547,7 +547,7 @@ Signed-off-by: MedyMa <75345465+MedyMa@users.noreply.github.com>
  	spin_lock_init(&eth->tx_irq_lock);
  	spin_lock_init(&eth->rx_irq_lock);
  	spin_lock_init(&eth->dim_lock);
-@@ -7477,20 +7573,26 @@
+@@ -7477,27 +7573,26 @@
  	return 0;
  
  err_unreg_netdev:
@@ -558,15 +558,18 @@ Signed-off-by: MedyMa <75345465+MedyMa@users.noreply.github.com>
  	for (i = 0; i < ARRAY_SIZE(eth->ppe); i++)
  		mtk_ppe_stop(eth->ppe[i]);
  #endif
--	mtk_napi_del(eth);
--	free_netdev(eth->dummy_dev);
-+	if (eth->dummy_dev) {
-+		mtk_napi_del(eth);
-+		free_netdev(eth->dummy_dev);
-+		eth->dummy_dev = NULL;
-+	}
  err_deinit_ppe:
+-	/* A netdev opened while probe was still registering can have queued
+-	 * the frame-engine reset worker, which takes rtnl and drives the
+-	 * hardware; cancel it before anything below is torn down.
+-	 */
+-	cancel_work_sync(&eth->pending_work);
 +	mtk_quiesce_work(eth);
+ 	if (eth->dummy_dev) {
+ 		mtk_napi_del(eth);
+ 		free_netdev(eth->dummy_dev);
++		eth->dummy_dev = NULL;
+ 	}
 +#if !defined(CONFIG_NET_MEDIATEK_HNAT) && !defined(CONFIG_NET_MEDIATEK_HNAT_MODULE)
  	mtk_ppe_deinit(eth);
 +#endif
@@ -578,8 +581,13 @@ Signed-off-by: MedyMa <75345465+MedyMa@users.noreply.github.com>
  	mtk_free_dev(eth);
  	if (eth->esw_base)
  		iounmap(eth->esw_base);
-@@ -7509,17 +7611,9 @@
+@@ -7506,20 +7608,14 @@
+ static int mtk_remove(struct platform_device *pdev)
+ {
+ 	struct mtk_eth *eth = platform_get_drvdata(pdev);
++#if !defined(CONFIG_NET_MEDIATEK_HNAT) && !defined(CONFIG_NET_MEDIATEK_HNAT_MODULE)
  	int i;
++#endif
  
  	/* Drain producers before unregistering ports or releasing PCS objects. */
 -	set_bit(MTK_STOPPING, &eth->state);

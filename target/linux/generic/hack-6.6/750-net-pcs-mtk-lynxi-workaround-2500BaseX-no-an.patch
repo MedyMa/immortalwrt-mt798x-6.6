@@ -13,7 +13,7 @@ Signed-off-by: Daniel Golle <daniel@makrotopia.org>
 
 --- a/drivers/net/pcs/pcs-mtk-lynxi.c
 +++ b/drivers/net/pcs/pcs-mtk-lynxi.c
-@@ -114,14 +114,23 @@ static void mtk_pcs_lynxi_get_state(stru
+@@ -114,17 +114,23 @@ static void mtk_pcs_lynxi_get_state(stru
  				    struct phylink_link_state *state)
  {
  	struct mtk_pcs_lynxi *mpcs = pcs_to_mtk_pcs_lynxi(pcs);
@@ -21,8 +21,12 @@ Signed-off-by: Daniel Golle <daniel@makrotopia.org>
 +	unsigned int bm, bmsr, adv;
  
  	/* Read the BMSR and LPA */
- 	regmap_read(mpcs->regmap, SGMSYS_PCS_CONTROL_1, &bm);
--	regmap_read(mpcs->regmap, SGMSYS_PCS_ADVERTISE, &adv);
+-	if (regmap_read(mpcs->regmap, SGMSYS_PCS_CONTROL_1, &bm) ||
+-	    regmap_read(mpcs->regmap, SGMSYS_PCS_ADVERTISE, &adv)) {
+-		state->link = false;
+-		return;
+-	}
++	regmap_read(mpcs->regmap, SGMSYS_PCS_CONTROL_1, &bm);
 +	bmsr = FIELD_GET(SGMII_BMSR, bm);
 +
 +	if (state->interface == PHY_INTERFACE_MODE_2500BASEX) {

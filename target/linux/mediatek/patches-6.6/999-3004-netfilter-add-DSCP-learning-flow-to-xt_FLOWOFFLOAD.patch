@@ -121,9 +121,20 @@ Signed-off-by: Bo-Cun Chen <bc-bocun.chen@mediatek.com>
  #ifdef CONFIG_NF_CONNTRACK_EVENTS
  	NF_CT_EXT_ECACHE,
  #endif
+@@ -38,8 +39,8 @@
+ /* Extensions: optional stuff which isn't permanently in struct. */
+ struct nf_ct_ext {
+-	u8 offset[NF_CT_EXT_NUM];
+-	u8 len;
++	u16 offset[NF_CT_EXT_NUM];
++	u16 len;
+ 	char data[] __aligned(8);
+ };
+ 
+ static inline bool __nf_ct_ext_exist(const struct nf_ct_ext *ext, u8 id)
 --- /dev/null
 +++ b/include/net/netfilter/nf_conntrack_qos.h
-@@ -0,0 +1,61 @@
+@@ -0,0 +1,59 @@
 +/* SPDX-License-Identifier: GPL-2.0-only */
 +
 +#ifndef _NF_CONNTRACK_QOS_H
@@ -162,8 +173,6 @@ Signed-off-by: Bo-Cun Chen <bc-bocun.chen@mediatek.com>
 +	qos = nf_ct_ext_add(ct, NF_CT_EXT_QOS, gfp);
 +	if (!qos)
 +		pr_debug("failed to add qos extension area");
-+
-+	memset(qos, 0, sizeof(struct nf_conn_qos));
 +
 +	return qos;
 +#else
@@ -268,6 +277,34 @@ Signed-off-by: Bo-Cun Chen <bc-bocun.chen@mediatek.com>
  #ifdef CONFIG_NF_CONNTRACK_EVENTS
  	[NF_CT_EXT_ECACHE] = sizeof(struct nf_conntrack_ecache),
  #endif
+@@ -60,7 +62,7 @@ static __always_inline unsigned int total_extension_size(void)
+ static __always_inline unsigned int total_extension_size(void)
+ {
+ 	/* remember to add new extensions below */
+-	BUILD_BUG_ON(NF_CT_EXT_NUM > 10);
++	BUILD_BUG_ON(NF_CT_EXT_NUM > 11); /* upstream plus QoS */
+ 
+ 	return sizeof(struct nf_ct_ext) +
+ 	       NF_CT_EXT_TYPE_SIZE(struct nf_conn_help)
+@@ -69,6 +71,7 @@
+ #endif
+ 		+ NF_CT_EXT_TYPE_SIZE(struct nf_conn_seqadj)
+ 		+ NF_CT_EXT_TYPE_SIZE(struct nf_conn_acct)
++		+ NF_CT_EXT_TYPE_SIZE(struct nf_conn_qos)
+ #ifdef CONFIG_NF_CONNTRACK_EVENTS
+ 		+ NF_CT_EXT_TYPE_SIZE(struct nf_conntrack_ecache)
+ #endif
+@@ -98,8 +101,8 @@
+ 	/* Conntrack must not be confirmed to avoid races on reallocation. */
+ 	WARN_ON(nf_ct_is_confirmed(ct));
+ 
+-	/* struct nf_ct_ext uses u8 to store offsets/size */
+-	BUILD_BUG_ON(total_extension_size() > 255u);
++	/* HNAT accounting and QoS can push the aligned size above 255. */
++	BUILD_BUG_ON(total_extension_size() > U16_MAX);
+ 
+ 	if (ct->ext) {
+ 		const struct nf_ct_ext *old = ct->ext;
 --- a/net/netfilter/nf_conntrack_netlink.c
 +++ b/net/netfilter/nf_conntrack_netlink.c
 @@ -42,6 +42,7 @@
@@ -401,8 +438,8 @@ Signed-off-by: Bo-Cun Chen <bc-bocun.chen@mediatek.com>
  {
 +	nf_ct_qos_clear(flow->ct);
  	clear_bit(IPS_OFFLOAD_BIT, &flow->ct->status);
- 	set_bit(NF_FLOW_TEARDOWN, &flow->flags);
- 	flow_offload_fixup_ct(flow->ct);
+ 	if (!test_and_set_bit(NF_FLOW_TEARDOWN, &flow->flags))
+ 		flow_offload_fixup_ct(flow->ct);
 --- a/net/netfilter/nf_flow_table_offload.c
 +++ b/net/netfilter/nf_flow_table_offload.c
 @@ -103,6 +103,7 @@ static int nf_flow_rule_match(struct nf_
