@@ -1,0 +1,68 @@
+Subject: [PATCH] wifi7: limit new TX BA offers on weak lossy peers and preserve queued dialogs
+
+--- a/mt_wifi/common/ba_action.c
++++ b/mt_wifi/common/ba_action.c
+@@ -414,4 +414,33 @@
+ }
+ 
++/* Narrow the next TX BA offer only for a currently failing 5 GHz
++ * peer. The HWIFI monitor clears its counters every 300 ms of activity.
++ * Do not change a running agreement, drop a station or mask TX errors.
++ */
++static BOOLEAN ba_weak_tx_burst(RTMP_ADAPTER *ad, MAC_TABLE_ENTRY *peer)
++{
++#ifdef EAP_STATS_SUPPORT
++	ULONG now, stamp;
++	UINT32 failed, total;
++	signed char rssi;
++
++	if (!ba_guard_tx_dialog(ad, peer) || peer->Sst != SST_ASSOC ||
++	    peer->PsMode != PWR_ACTIVE || !READ_ONCE(peer->RssiSample.Rssi_Updated))
++		return FALSE;
++	stamp = READ_ONCE(peer->txm.last_calc_time);
++	failed = READ_ONCE(peer->txm.fail_cnt);
++	total = READ_ONCE(peer->txm.total_cnt);
++	NdisGetSystemUpTime(&now);
++	if (!stamp || now - stamp > OS_HZ * 3 / 10 ||
++	    stamp != READ_ONCE(peer->txm.last_calc_time) ||
++	    failed < 8 || failed > total || failed <= (total - 1) / 4)
++		return FALSE;
++	rssi = RTMPAvgRssi(ad, &peer->RssiSample);
++	return rssi > -127 && rssi <= -78;
++#else
++	return FALSE;
++#endif
++}
++
+ static BOOLEAN ba_tx_pending(struct ba_control *ctl, MAC_TABLE_ENTRY *peer,
+ 			    UCHAR tid, struct BA_ORI_ENTRY *ori)
+@@ -548,4 +577,5 @@
+ 		MLME_ADDBA_REQ_STRUCT AddbaReq;
+ 		BOOLEAN queued;
++		UCHAR previous_dialog = 0;
+ #ifdef CONFIG_STA_SUPPORT
+ 		IF_DEV_CONFIG_OPMODE_ON_STA(pAd)
+@@ -576,4 +606,5 @@
+ 			/* Do not restart at one after every teardown. */
+ 			AddbaReq.Token = 1 + (u32)atomic_inc_return(&dialog) % 255;
++			previous_dialog = READ_ONCE(pBAEntry->TxDialog);
+ 			WRITE_ONCE(pBAEntry->TxDialog, AddbaReq.Token);
+ 		}
+@@ -585,5 +616,7 @@
+ 			if (ba_tx_pending(ctl, pEntry, AddbaReq.TID, pBAEntry) &&
+ 			    READ_ONCE(pBAEntry->TxDialog) == AddbaReq.Token) {
+-				WRITE_ONCE(pBAEntry->TxDialog, 0);
++				/* Local queue pressure does not invalidate a reply
++				 * to the last queued request. Keep the retry bound. */
++				WRITE_ONCE(pBAEntry->TxDialog, previous_dialog);
+ 				pBAEntry->Token++;
+ 				RTMPSetTimer(&pBAEntry->ORIBATimer, ORI_BA_SESSION_TIMEOUT);
+@@ -1983,4 +2016,8 @@
+ 	WRITE_ONCE(pBAEntry->TxDialog, 0);
+ 	pBAEntry->TxDoze = 0;
++	if (ba_weak_tx_burst(pAd, pEntry)) {
++		ba_wsize = min_t(UINT16, ba_wsize, 64);
++		amsdu_en = FALSE;
++	}
+ 	ba_info->OriWcidArray[TID] = Idx;
+ 	pBAEntry->ORI_BA_Status = Originator_WaitRes;
