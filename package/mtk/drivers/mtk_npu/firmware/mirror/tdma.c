@@ -304,15 +304,11 @@ void observe_rx(u32 ring, volatile u32 *control, u32 generation)
 	distance = head >= s->head ? head - s->head : SLOTS + head - s->head;
 	s->head = head;
 	i = distance < s->seen ? s->seen - distance : 0;
-	/* A shrinking prefix indicates a reset or an unseen wrap. Never
-	 * re-count an ambiguous completion on a repeated interrupt. */
-	if (i > pending) {
-		s->seen = pending;
-		if (pending)
-			goto reject;
-		goto publish;
-	}
+	/* Only CRX retirement can shorten the observed prefix. A transient
+	 * DRX rollback (even to empty) must not rearm completed slots. */
 	s->seen = i;
+	if (i > pending)
+		goto reject;
 	slot += i;
 	if (slot >= SLOTS)
 		slot -= SLOTS;
@@ -323,10 +319,8 @@ void observe_rx(u32 ring, volatile u32 *control, u32 generation)
 
 		d = base + 32 * last;
 		flags = REG(d+4);
-		if (!(flags >> 31)) {
-			s->seen = i - 1;
+		if (!(flags >> 31))
 			goto partial;
-		}
 		FENCE();
 		len = (flags >> 8) & 0xffff;
 		if ((flags & DONE) != DONE || len < 16 || len > 1600 ||
