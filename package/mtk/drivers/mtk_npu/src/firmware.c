@@ -759,7 +759,7 @@ static bool select_mirror(const char *path, const struct firmware **fw)
 
 	if (rx_observer) {
 		if (try_extension(fw, NPU_RX_IMG,
-				  "6d7b31225267a412a8d0fdee589f43df137f301e5d48dcd012372fd3e6f43ee6"))
+				  "f9db0963ec92d75dc4bd978c26151662fda7b756cc6fdca3db28caf0d16dd241"))
 			return true;
 		/* Contract and capability checks must follow the selected image. */
 		rx_observer = false;

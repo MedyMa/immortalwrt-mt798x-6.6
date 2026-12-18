@@ -19,6 +19,7 @@ def section(src, begin, end):
 stub = r'''
 #include <stdint.h>
 #include <sys/ioctl.h>
+#include <netinet/in.h>
 #include <linux/types.h>
 #define __user
 #define hweight32(x) ((unsigned)__builtin_popcount(x))
@@ -249,15 +250,57 @@ int main(void)
  assert(!rx_open(NULL,&f) && !memory[RX_CONTROL/4+4]);
  assert(rx_progress_ioctl(&f,RX_ASM_GET,get)==-ENODATA);
  rx_stop();
+ u32 bank[50]={42,5000,0x00112004}, total[27]={}, rings[8]={};
+ unsigned long bankarg=(unsigned long)bank, totals=(unsigned long)total;
+ for(unsigned step=0;step<7;step++) {
+  now+=2*NSEC_PER_SEC;
+  assert(!rx_open(NULL,&f) && !memory[RX_CONTROL/4+5]);
+  bank[2]=0x00112104;
+  assert(rx_progress_ioctl(&f,RX_RULES_SET,bankarg)==-EINVAL);
+  bank[2]=0x00112004;
+  assert(!rx_progress_ioctl(&f,step==6?RX_UNICAST_SET:RX_RULES_SET,bankarg));
+  if(step<6) {
+   assert(memory[RX_CONTROL/4+5]==rx_generation);
+   assert(!memcmp(memory+RX_CONTROL/4+RX_BANK_LINE*32,bank+2,192));
+  }
+  assert(rx_progress_ioctl(&f,RX_RULES_SET,bankarg)==-ENODATA && !rx_asm_source);
+  for(unsigned i=0;i<4;i++) {
+   sample[i]=(struct rx_sample){.generation=rx_generation,.end=~rx_generation,
+    .attempts=2,.candidates=2,.frames=2,.bytes=156,.peak_pending=2,.wdma=2,
+    .from_wdma=2,.wifi_bytes=156,.ipv4=2,.wifi_ipv4=2,.udp=1,.copied_bytes=156,.directions=2};
+   struct rx_hits *v=(void*)(memory+RX_CONTROL/4+(RX_HITS_LINE+i)*32);
+   *v=(struct rx_hits){.generation=rx_generation,.end=~rx_generation};
+   v->frames[i+1]=1; v->bytes[i+1]=92;
+   if(i==2) {
+    if(step==1)v->generation--;
+    if(step==2)v->end=0;
+    if(step==3)v->frames[i+1]=UINT32_MAX;
+    if(step==4)v->bytes[i+1]=150;
+    if(step==5)v->frames[0]=1;
+   }
+  }
+  assert(rx_show(&s,NULL)==((step==0||step==6)?0:-ENODATA));
+  assert(rx_progress_ioctl(&f,RX_RULES_GET,totals)==(step?-ENODATA:0));
+  if(!step) {
+   assert(total[0]==rx_generation && total[1]==624 && total[8]==4);
+   for(unsigned i=0;i<9;i++) {
+    assert(total[9+i]==(i>=1&&i<=4) && total[18+i]==92*total[9+i]);
+   }
+   assert(!rx_progress_ioctl(&f,RX_PROGRESS_RINGS,(unsigned long)rings));
+   assert(rings[0]==rx_generation && rings[4]==15 && rings[5]==15 && rings[6]==15 && !rings[7]);
+   assert(!rx_progress_ioctl(&f,RX_UNICAST_GET,totals));
+  }
+ }
+ puts("PASS 4-ring rule distribution, stale seal, count/size mismatch, legacy ABI and masks");
  puts("PASS isolated ASM source, unicast ABI isolation and selector reset");
  puts("PASS train limits, FD, deadline, generation, load, duplicate bits across rings and malformed masks");
  puts("PASS 4 RX rings, concurrent reader, silent hook, single completion, stale/partial windows");
 }
 '''
-code = (stub + section(header, '/* TDMA */', 'bool mtk_npu_tdma_rx_layout') +
+code = (stub + (root / 'inc/npu/mirror-abi.h').read_text() + section(header, '/* TDMA */', 'bool mtk_npu_tdma_rx_layout') +
         section(tdma, 'bool mtk_npu_tdma_rx_layout', 'static int tdma_trm_hw_dump') +
         section(mirror, '#define RX_CONTROL', '/* Never wait for the watchdog') +
-        section(mirror, 'static int rx_show(', 'static const struct proc_ops rx_ops') + tests)
+        section(mirror, 'static bool rx_collect(', 'static const struct proc_ops rx_ops') + tests)
 with tempfile.TemporaryDirectory() as tmp:
     prog = Path(tmp) / 'progress'
     subprocess.run(['cc', '-Werror', '-fsanitize=undefined,address', '-no-pie',

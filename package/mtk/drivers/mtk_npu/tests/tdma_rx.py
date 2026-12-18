@@ -51,6 +51,7 @@ static unsigned readword(unsigned a) {
    assert(pos<64);
    if(pos==60 && fault==9)window[4]^=1;
    if(pos==60 && fault==10)tick+=32000;
+   if(pos==60 && fault==11)window[5]=0;
    return fixture[pos/4];
   }
   assert(pos<=12+4*branch);
@@ -61,7 +62,7 @@ static unsigned readword(unsigned a) {
  assert(0);return 0;
 }
 int main(void){
- unsigned ctl[32*13],n=0;
+ unsigned ctl[32*24],n=0;
  window=ctl;
  for(ring=0;ring<4;ring++)for(branch=0;branch<3;branch++)
  for(h=0;h<52;h++)for(unsigned len=1;len<52;len++){
@@ -143,6 +144,42 @@ int main(void){
   assert(s->frames==(step<3) && s->copies==(step==0?((1U<<20)|64):0));
   for(unsigned j=5*32;j<13*32;j++)assert(!ctl[j]);
  }
+ /* IPv4 UDP to 192.0.2.1:443, then IPv6 to 2001:db8::1:443.
+  * Test non-octet masks, order, a port miss and a revoked bank. */
+ for(unsigned step=0;step<10;step++){
+  unsigned gen=16+step, v6=step>=5, mode=step%5;
+  memset(ctl,0,sizeof ctl);
+  ctl[0]=ctl[3]=ctl[5]=gen;
+  unsigned *bank=ctl+17*32;
+  unsigned char *pkt=(unsigned char *)fixture;
+  memset(fixture,0,sizeof fixture);
+  pkt[0]=2;pkt[12]=v6?0x86:8;pkt[13]=v6?0xdd:0;pkt[14]=v6?0x60:0x45;
+  if(v6){
+   pkt[19]=10; pkt[20]=17;pkt[38]=0x20;pkt[39]=1;pkt[40]=0xd;pkt[41]=0xb8;pkt[53]=1;
+   bank[0]=0x00117f06;bank[2]=0xb80d0120;
+  }else{
+   pkt[17]=50;pkt[23]=17;pkt[30]=192;pkt[32]=2;pkt[33]=1;
+   bank[0]=0x00111f04;bank[2]=0x000200c0;
+  }
+  unsigned udp=v6?54:34;
+  pkt[udp+2]=1;pkt[udp+3]=mode==2?188:187;pkt[udp+5]=64-udp;
+  bank[1]=0xbb01bb01;
+  memcpy(bank+42,bank,24);
+  if(mode==1)bank[v6?5:2]^=0x02000000;
+  fault=mode==3?11:mode==4?10:0;
+  observe_rx(0,ctl,gen);
+  observe_rx(0,ctl,gen);
+  struct hits *v=(void*)(ctl+13*32);
+  if(mode<3){
+   unsigned bucket=mode==0?1:mode==1?8:0;
+   assert(v->generation==gen && v->end==~gen && v->frames[bucket]==1 &&
+          v->bytes[bucket]==64 && s->udp==1 && !s->tcp && s->copied_bytes==64);
+  }else{
+   assert(!v->generation && s->partial);
+  }
+  for(unsigned j=5*32;j<13*32;j++)assert(!ctl[j]);
+ }
+ puts("PASS IPv4/IPv6 first-match, partial prefixes, port, duplicate IRQ, bank close and timeout");
  puts("PASS mixed train, selector isolation, late selector change, deadline and scratch erase");
  puts("PASS wrap, extending prefix, producer reset, deadline with CCOUNT wrap and mid-burst cancellation");
  printf("PASS %u ring layouts, %u ownership/routing changes, repeated IRQ, full scratch wipe\n",n,n*6);

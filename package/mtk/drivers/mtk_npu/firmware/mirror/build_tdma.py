@@ -13,8 +13,8 @@ import build
 
 ROOT = Path(__file__).resolve().parent
 SITE = 0x5b7f
-SOURCES = '71e139d08576fe9a9d28a6aa925ab3005a3d3497e4cf14e1ee61991e7fa49297'
-EXPECTED = '6d7b31225267a412a8d0fdee589f43df137f301e5d48dcd012372fd3e6f43ee6'
+SOURCES = '23929ab17b84964dad764fd3ece71fcb0185004be0080e3725153e99283d03cb'
+EXPECTED = 'f9db0963ec92d75dc4bd978c26151662fda7b756cc6fdca3db28caf0d16dd241'
 
 
 def assemble(prefix, tmp):
@@ -23,7 +23,7 @@ def assemble(prefix, tmp):
 
     for src in ('tdma.S', 'tdma.c'):
         # Keep the RX entry at the previous 112 bytes with dc233c SDK 0.17.
-        run('gcc', '-Os', '-fno-tree-dominator-opts', '-fno-tree-loop-optimize',
+        run('gcc', '-Os', '-fno-tree-dominator-opts', '-fno-tree-loop-optimize', '-fno-tree-forwprop',
             '-mabi=windowed', '-mtext-section-literals', '-mno-longcalls',
             '-ffreestanding', '-fno-builtin', '-fno-jump-tables', '-nostdlib',
             '-Wall', '-Wframe-larger-than=96', '-Werror', '-c', ROOT / src, '-o', src + '.o')
@@ -42,11 +42,11 @@ def image(original, code):
     off = 112 + sum((struct.unpack_from('<I', hdr, i)[0] + 31) & ~31 for i in (52, 68))
     if (struct.unpack_from('<I', hdr, 84)[0] != 0xe000 or
             original[off+SITE-5:off+SITE+6].hex() != '0c1a257e03167aff30e603' or
-            not 3 < len(code) <= 4099):
+            not 3 < len(code) <= 5123):
         raise ValueError('RX task or reserved SRAM layout changed')
     payload = bytearray(original[112:off+0xe000])
     payload[off-112+SITE:off-112+SITE+3] = code[:3]
-    payload += code[3:].ljust(4096, b'\0') + bytes(4096)
+    payload += code[3:].ljust(5120, b'\0') + bytes(3072)
     payload += original[off+0xe000:].replace(b'cx0-net-v6-', b'cx0-rxt-v6-')
     struct.pack_into('<I', hdr, 84, 0x10000)
     struct.pack_into('<4I', hdr, 32, crc32(hdr[48:]), len(payload), crc32(payload), 112+len(payload))

@@ -9,7 +9,7 @@
 .end no-transform
 .section .rxdispatch,"ax"
 .align 4
-control: .word 0x4e10f000
+control: .word 0x4e10f400
 rx_dispatch:
 	bnez a10, awake
 	j rx_retry

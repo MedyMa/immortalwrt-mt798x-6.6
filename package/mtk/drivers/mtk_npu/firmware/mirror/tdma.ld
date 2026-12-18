@@ -9,7 +9,7 @@ SECTIONS {
 		*(.literal .literal.* .text .text.*)
 		. = ALIGN(4);
 	}
-	ASSERT(SIZEOF(.rxtap) <= 4096, "RX observer exceeds reserved region")
+	ASSERT(SIZEOF(.rxtap) <= 5120, "RX observer exceeds reserved region")
 	.unexpected : { *(.rodata* .data* .bss* COMMON) }
 	ASSERT(SIZEOF(.unexpected) == 0, "unexpected runtime data")
 	/DISCARD/ : { *(.comment .xtensa.info .xt.*) }

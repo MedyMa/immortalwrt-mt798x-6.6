@@ -33,7 +33,15 @@ struct stats {
 struct header {
 	u32 words[6], len, ports, proto, digest, src, dst;
 	u32 live, token, flags, take, type_at, group, payload, end, pattern;
+	u32 bank, bucket;
 };
+
+/* Lines 13..16 belong to one RX core each. Lines 17..18 are read-only
+ * after activation. Count only complete TCP/UDP copies, bucket 0 = miss. */
+struct hits {
+	u32 generation, frames[9], bytes[9], end;
+};
+_Static_assert(sizeof(struct hits) <= 128, "one rule line per ring");
 _Static_assert(LIMIT * 1600 < (1u << 20), "train byte sum overflow");
 _Static_assert(sizeof(struct stats) == 128, "one private line per ring");
 _Static_assert(sizeof(struct header) <= 128, "one scratch line per ring");
@@ -109,14 +117,46 @@ static inline __attribute__((always_inline)) u32 net16(u32 v)
 	return ((v & 255) << 8) | ((v >> 8) & 255);
 }
 
+/* The same first-match destination rules as the exclusive consumer.
+ * Walk the private chunk, with aligned word reads even at offset 14.
+ * The bank is serialized in wire order. No SR1/HPDMA or CX0 mailbox. */
+static inline __attribute__((always_inline)) u32
+match(volatile u32 *data, u32 j, u32 p, u32 proto, volatile u32 *bank)
+{
+	u32 family = (data[j] & 65535) == 8 ? 4 : 6;
+	u32 port = net16(data[p+1]);
+
+	data += j + (family == 4 ? 4 : 6);
+	__asm__ volatile("dhi %0, 0; dhi %0, 128; memw" :: "a"(bank) : "memory");
+	for (u32 i = 1; i <= 8; ++i, bank += 6) {
+		u32 key = bank[0], ports = bank[1];
+		u32 bits = (key >> 8) & 255, protocol = (key >> 16) & 255;
+
+		if ((key & 255) != family || (protocol && protocol != proto) ||
+		    port < net16(ports) || port > net16(ports >> 16))
+			continue;
+		for (u32 k = 0; k < 4 && bits; ++k) {
+			u32 part = bits < 32 ? bits : 32;
+			u32 diff = ((data[k] >> 16) | (data[k+1] << 16)) ^ bank[k+2];
+
+			if (((net16(diff) << 16) | net16(diff >> 16)) >> (32 - part))
+				break;
+			bits -= part;
+		}
+		if (!bits)
+			return i;
+	}
+	return 0;
+}
+
 /* Packed direction counts have ten bits each, bounded by LIMIT.
  * Classify only complete transport headers in the first private chunk.
  * As in the dedicated consumer, never guess ports on fragments. */
 _Static_assert(LIMIT < 1024, "direction counter overflow");
 static inline __attribute__((always_inline)) u32
-transport(volatile u32 *data, u32 len, u32 j)
+transport(volatile u32 *data, u32 len, volatile struct header *h, volatile u32 *bank)
 {
-	u32 type, p, proto, end, size;
+	u32 type, p, proto, end, size, j = h->type_at;
 
 	type = data[j] & 65535;
 	/* Each aligned offset precedes the protocol header by two bytes. */
@@ -148,15 +188,20 @@ transport(volatile u32 *data, u32 len, u32 j)
 	if (end > len || 4*p + 2 > end)
 		return 0;
 	size = end - 4*p - 2;
-	if (proto == 17 && size >= 8 && p <= 29 && net16(data[p+1] >> 16) == size)
-		return 17;
-	if (proto == 6 && size >= 20 && p <= 26) {
+	if (proto == 17) {
+		if (size < 8 || p > 29 || net16(data[p+1] >> 16) != size)
+			return 0;
+	} else if (proto == 6 && size >= 20 && p <= 26) {
 		u32 hdr = ((data[p+3] >> 20) & 15) * 4;
 
-		if (hdr >= 20 && hdr <= size && 4*p + 2 + hdr <= 128)
-			return 6;
+		if (hdr < 20 || hdr > size || 4*p + 2 + hdr > 128)
+			return 0;
+	} else {
+		return 0;
 	}
-	return 0;
+	if (h->bank)
+		h->bucket = match(data, j, p, proto, bank);
+	return proto;
 }
 
 /* One explicitly requested test train. No addresses or packet data are
@@ -170,7 +215,7 @@ check_train(volatile struct header *h, u32 buf, u32 len, u32 token)
 {
 	u32 i, t, p, end, size, seq, word;
 
-	/* Untagged HNAT dual-output ASM only. 01:00:5e:7f:4f:58,
+	/* Untagged HNAT ASM only. 01:00:5e:7f:4f:58,
 	 * source:47987 to 239.255.79.88:47988, aligned LE words. */
 	if (h->group && (len < 56 || !wireless(h->ports >> 8) || wireless(h->ports & 15) ||
 	    h->words[0] != 0x7f5e0001 ||
@@ -221,7 +266,7 @@ check_train(volatile struct header *h, u32 buf, u32 len, u32 token)
  * Check train payload on the same private words, never a second copy. */
 static inline __attribute__((always_inline)) u32
 copy_unicast(volatile u32 *chunk, u32 buf, u32 len, u32 digest, u32 start,
-	     volatile struct header *h, u32 id)
+	     volatile struct header *h, u32 id, volatile u32 *control)
 {
 	u32 n, word, data;
 
@@ -242,7 +287,7 @@ copy_unicast(volatile u32 *chunk, u32 buf, u32 len, u32 digest, u32 start,
 		if (!h->token) {
 			h->digest = ((h->digest << 5) | (h->digest >> 27)) ^ data;
 			if (n == 124 || (n < 124 && len - n <= 4))
-				h->proto = transport(chunk, len, h->type_at);
+				h->proto = transport(chunk, len, h, control + 17 * 32);
 		}
 		if ((n & 127) == 124 && cycles() - start >= MAX_TICKS)
 			break;
@@ -359,9 +404,10 @@ void observe_rx(u32 ring, volatile u32 *control, u32 generation)
 		id = h->live && h->token ? check_train(h, buf, len, h->token) : 0;
 		if (h->group && !id)
 			h->live = 0;
+		h->bank = h->live && !h->token && control[5] == generation;
 		if (h->live && id <= 32 &&
 		    !copy_unicast(control + 32 * (9 + ring), buf, len,
-				  h->token ? 0 : s->digest, start, h, id)) {
+				  h->token ? 0 : s->digest, start, h, id, control)) {
 			if (!id)
 				goto partial;
 			id = 33;
@@ -370,6 +416,7 @@ void observe_rx(u32 ring, volatile u32 *control, u32 generation)
 			__asm__ volatile("dhi %0, 0; memw" :: "a"(control) : "memory");
 			if (control[0] != generation || control[2] != h->token ||
 			    (h->live && !h->token && control[3] != generation) ||
+			    (h->bank && control[5] != generation) ||
 			    (h->token && control[4] != h->group) ||
 			    cycles() - start >= MAX_TICKS)
 				goto partial;
@@ -389,6 +436,20 @@ void observe_rx(u32 ring, volatile u32 *control, u32 generation)
 		if (h->live && h->token && id <= 32)
 			s->copies += (1u << 20) + len;
 		if (h->live && !h->token) {
+			if (h->bank && h->proto) {
+				volatile struct hits *v = (volatile struct hits *)(control + 32 * (13 + ring));
+
+				if (v->generation != generation) {
+					for (j = 0; j < sizeof(*v) / 4; ++j)
+						((volatile u32 *)v)[j] = 0;
+					v->generation = generation;
+				}
+				v->end = 0;
+				v->frames[h->bucket]++;
+				v->bytes[h->bucket] += len;
+				v->end = ~generation;
+				__asm__ volatile("memw; dhwb %0, 0; memw" :: "a"(v) : "memory");
+			}
 			s->copied_bytes += len;
 			s->digest = h->digest;
 			s->tcp += h->proto == 6;

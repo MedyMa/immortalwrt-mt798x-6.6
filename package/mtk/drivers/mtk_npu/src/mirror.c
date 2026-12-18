@@ -129,9 +129,21 @@ static bool available(void);
 /* Separate RX-task image only. Opening starts one bounded observation.
  * Releasing the fd, including on SIGKILL, revokes the generation. Never
  * write descriptors or any DMA registers, even on a timeout or reset. */
-#define RX_CONTROL (CLUST_L2SRAM_COM + 0xf000)
+/* Joint ReBB image: code at e000..f3ff, 24 aligned lines for RX. */
+#define RX_CONTROL (CLUST_L2SRAM_COM + 0xf400)
+#define RX_SIZE 3072
 #define RX_LINE 128
 #define RX_LIMIT 512
+#define RX_HITS_LINE 13
+#define RX_BANK_LINE 17
+struct rx_hits {
+	u32 generation, frames[9], bytes[9], end;
+};
+static bool rx_rules;
+static struct rx_hits rx_totals;
+/* The first four words match RX_PROGRESS_CX. Append the ring masks of
+ * completed frames, WDMA, verified copies and intact train markers. */
+#define RX_PROGRESS_RINGS _IOR('R', 0x76, __u32[8])
 /* Optional fourth progress word, scoped to the same sealed file. */
 #define RX_PROGRESS_CX _IOR('R', 0x76, __u32[4])
 /* Diagnostic only. A nonzero random cookie enables the UDP test train
@@ -144,7 +156,11 @@ static bool available(void);
  * ordinary unicast processing. Never enable it at module load. */
 #define RX_UNICAST_SET _IOW('R', 0x7c, __u32[2])
 #define RX_UNICAST_GET _IOR('R', 0x7d, __u32[9])
-/* Separate ABI for the isolated HNAT ASM split. Never let a multicast
+/* Optional private rule bank. Counters start with unmatched TCP/UDP,
+ * then first match 1..8. Never expose the bank or packet addresses. */
+#define RX_RULES_SET _IOW('R', 0x7c, __u32[50])
+#define RX_RULES_GET _IOR('R', 0x7d, __u32[27])
+/* Separate ABI for HNAT ASM. Never let a multicast
  * receipt satisfy a legacy or extended unicast query. Source is the
  * four network-order octets as a little-endian word, as read by RX. */
 #define RX_ASM_SET _IOW('R', 0x7a, __u32[3])
@@ -315,9 +331,44 @@ static int rx_release(struct inode *inode, struct file *file)
 	return single_release(inode, file);
 }
 
+/* Require the complete distribution to reconcile with the same ring.
+ * A late writer can publish only one of the two lines before close. */
+static bool rx_collect(struct rx_hits *sum, unsigned int ring, const struct rx_sample *r)
+{
+	void __iomem *line = npu.base + RX_CONTROL + RX_LINE * (RX_HITS_LINE + ring);
+	struct rx_hits a, b;
+	u32 frames = 0, bytes = 0, rest;
+	unsigned int i;
+
+	if (!r->tcp && !r->udp)
+		return true;
+	memcpy_fromio(&a, line, sizeof(a));
+	memcpy_fromio(&b, line, sizeof(b));
+	if (memcmp(&a, &b, sizeof(a)) || a.generation != rx_generation ||
+	    a.end != ~rx_generation)
+		return false;
+	for (i = 0; i < ARRAY_SIZE(a.frames); i++) {
+		u32 n = a.frames[i], size = a.bytes[i];
+
+		if (n > RX_LIMIT || size < 16 * n || size > 1600 * n)
+			return false;
+		frames += n;
+		bytes += size;
+		sum->frames[i] += n;
+		sum->bytes[i] += size;
+	}
+	if (frames != r->tcp + r->udp)
+		return false;
+	rest = (r->directions & 1023) + ((r->directions >> 10) & 1023) +
+	       (r->directions >> 20) - frames;
+	return bytes + 16 * rest <= r->copied_bytes &&
+	       r->copied_bytes <= bytes + 1600 * rest;
+}
+
 static int rx_show(struct seq_file *s, void *unused)
 {
 	struct rx_sample row[TDMA_RING_NUM] = {};
+	struct rx_hits totals = {};
 	struct mtk_tdma_rx_cursor finish;
 	unsigned int i;
 	int ret = -ENODATA;
@@ -366,7 +417,10 @@ static int rx_show(struct seq_file *s, void *unused)
 		    r->ipv4 + r->ipv6 + r->arp - r->wifi_ipv4 - r->wifi_ipv6 -
 		    r->wifi_arp > r->frames - r->wdma)
 			goto out;
+		if (rx_rules && !rx_collect(&totals, i, r))
+			goto out;
 	}
+	rx_totals = totals;
 	/* Only this file may request the cursor evidence for this seal. */
 	s->private = (void *)(unsigned long)rx_generation;
 	/* Publish cursors, counters and generation together under mirror_lock.
@@ -411,7 +465,7 @@ static int rx_open(struct inode *inode, struct file *file)
 		return ret;
 	mutex_lock(&mirror_lock);
 	if (!available() || !mtk_npu_fw_rx_capable() || !clock_hz ||
-	    npu.size < RX_CONTROL + 4096 || !mtk_npu_tdma_rx_layout(&cursor)) {
+	    npu.size < RX_CONTROL + RX_SIZE || !mtk_npu_tdma_rx_layout(&cursor)) {
 		ret = -EOPNOTSUPP;
 	} else if (rx_owner || ktime_get_ns() - rx_start < NSEC_PER_SEC) {
 		ret = -EBUSY;
@@ -427,6 +481,8 @@ static int rx_open(struct inode *inode, struct file *file)
 		rx_token = 0;
 		rx_asm_source = 0;
 		rx_unicast = false;
+		rx_rules = false;
+		writel(0, npu.base + RX_CONTROL + 20);
 		writel(0, npu.base + RX_CONTROL + 12);
 		writel(0, npu.base + RX_CONTROL + 16);
 		writel(0, npu.base + RX_CONTROL + 8);
@@ -436,6 +492,7 @@ static int rx_open(struct inode *inode, struct file *file)
 		mod_delayed_work(system_wq, &rx_watchdog, 5 * HZ);
 		if (readl(npu.base + RX_CONTROL) != rx_generation ||
 		    readl(npu.base + RX_CONTROL + 8) ||
+		    readl(npu.base + RX_CONTROL + 20) ||
 		    readl(npu.base + RX_CONTROL + 16) ||
 		    readl(npu.base + RX_CONTROL + 12)) {
 			rx_stop();
@@ -450,18 +507,50 @@ static int rx_open(struct inode *inode, struct file *file)
 	return ret;
 }
 
+static bool valid_rules(const struct dpdk_rule *rule)
+{
+	unsigned int i;
+
+	for (i = 0; i < DPDK_RULES; i++) {
+		const struct dpdk_rule *r = &rule[i];
+
+		if ((r->family && r->family != 4 && r->family != 6) ||
+		    r->bits > (r->family == 4 ? 32 : 128) || r->pad ||
+		    (r->proto && r->proto != IPPROTO_TCP && r->proto != IPPROTO_UDP) ||
+		    memcmp(r->first, r->last, 2) > 0)
+			return false;
+	}
+	return true;
+}
+
+static bool rx_program_rules(const u32 *bank)
+{
+	void __iomem *addr = npu.base + RX_CONTROL + RX_BANK_LINE * RX_LINE;
+	unsigned int i;
+
+	for (i = 0; i < 48; i++)
+		writel(bank[i], addr + i * 4);
+	wmb();
+	for (i = 0; i < 48; i++)
+		if (readl(addr + i * 4) != bank[i])
+			return false;
+	writel(rx_generation, npu.base + RX_CONTROL + 20);
+	return readl(npu.base + RX_CONTROL + 20) == rx_generation;
+}
+
 /* Late opt-in leaves ordinary monitoring and the old ABI unchanged.
  * The activation instant is the verified store, not the earlier open.
  * The sender must wait for the ACK and use this cookie only once. */
 static long rx_arm(struct file *file, void __user *arg, unsigned int cmd)
 {
-	bool unicast = cmd == RX_UNICAST_SET;
-	u32 request[3] = {};
+	bool unicast = cmd == RX_UNICAST_SET || cmd == RX_RULES_SET;
+	u32 request[50] = {};
 	int ret = -ENODATA;
 
 	if (copy_from_user(request, arg, _IOC_SIZE(cmd)))
 		return -EFAULT;
 	if (!request[0] || request[1] >= 95000 || rx_sample_shift ||
+	    (cmd == RX_RULES_SET && !valid_rules((const struct dpdk_rule *)(request + 2))) ||
 	    (cmd == RX_ASM_SET && !request[2]))
 		return -EINVAL;
 	mutex_lock(&mirror_lock);
@@ -472,6 +561,11 @@ static long rx_arm(struct file *file, void __user *arg, unsigned int cmd)
 		void __iomem *addr = npu.base + RX_CONTROL + (unicast ? 12 : 8);
 		u32 value = unicast ? rx_generation : request[0];
 
+		if (cmd == RX_RULES_SET && !rx_program_rules(request + 2)) {
+			rx_stop();
+			ret = -EIO;
+			goto out;
+		}
 		/* Publish the selector before the cookie arms the RX task. */
 		if (cmd == RX_ASM_SET) {
 			writel(request[2], npu.base + RX_CONTROL + 16);
@@ -483,7 +577,8 @@ static long rx_arm(struct file *file, void __user *arg, unsigned int cmd)
 		}
 		writel(value, addr);
 		if (readl(addr) == value) {
-			rx_asm_source = request[2];
+			rx_asm_source = cmd == RX_ASM_SET ? request[2] : 0;
+			rx_rules = cmd == RX_RULES_SET;
 			rx_unicast = unicast;
 			if (!unicast)
 				rx_token = request[0];
@@ -504,34 +599,51 @@ out:
 static long rx_progress_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
 {
 	struct seq_file *seq = file->private_data;
-	u32 result[10] = {};
+	u32 result[27] = {};
+	bool unicast = cmd == RX_UNICAST_GET || cmd == RX_RULES_GET;
 	bool train = cmd == RX_TRAIN_GET || cmd == RX_TRAIN_COPIES || cmd == RX_ASM_GET;
 	unsigned int i;
 	int ret = -ENODATA;
 
 	if (cmd != _IOR('R', 0x76, __u32[3]) && !train &&
 	    cmd != RX_TRAIN_SET && cmd != RX_ASM_SET &&
-	    cmd != RX_UNICAST_SET && cmd != RX_UNICAST_GET && cmd != RX_PROGRESS_CX)
+	    cmd != RX_UNICAST_SET && cmd != RX_RULES_SET && !unicast &&
+	    cmd != RX_PROGRESS_CX && cmd != RX_PROGRESS_RINGS)
 		return -ENOTTY;
 	if (!capable(CAP_NET_ADMIN))
 		return -EPERM;
-	if (cmd == RX_TRAIN_SET || cmd == RX_ASM_SET || cmd == RX_UNICAST_SET)
+	if (cmd == RX_TRAIN_SET || cmd == RX_ASM_SET || cmd == RX_UNICAST_SET ||
+	    cmd == RX_RULES_SET)
 		return rx_arm(file, (void __user *)arg, cmd);
 	mutex_lock(&mirror_lock);
 	/* Neither a new request nor an aborted one can inherit old evidence. */
 	if (rx_end_ns && rx_sealed_generation == rx_generation &&
 	    available() && mtk_npu_fw_rx_capable() && !rx_owner &&
 	    (!train || (rx_token && (cmd == RX_ASM_GET) == !!rx_asm_source)) &&
-	    (cmd != RX_UNICAST_GET || rx_unicast) &&
+	    (!unicast || rx_unicast) && (cmd != RX_RULES_GET || rx_rules) &&
 	    (unsigned long)seq->private == rx_generation &&
 	    ktime_get_ns() - rx_end_ns <= 5 * NSEC_PER_SEC) {
 		result[0] = rx_generation;
-		if (cmd == RX_PROGRESS_CX)
+		if (cmd == RX_PROGRESS_CX || cmd == RX_PROGRESS_RINGS)
 			result[3] = rx_cx_sealed;
+		if (cmd == RX_RULES_GET) {
+			memcpy(result + 9, rx_totals.frames, sizeof(rx_totals.frames));
+			memcpy(result + 18, rx_totals.bytes, sizeof(rx_totals.bytes));
+		}
 		for (i = 0; i < TDMA_RING_NUM; i++) {
-			if (cmd == RX_UNICAST_GET) {
-				const struct rx_sample *r = &rx_sealed[i];
+			const struct rx_sample *r = &rx_sealed[i];
 
+			if (cmd == RX_PROGRESS_RINGS) {
+				if (r->frames)
+					result[4] |= BIT(i);
+				if (r->wdma)
+					result[5] |= BIT(i);
+				if (rx_unicast ? r->directions : (r->copies >> 20))
+					result[6] |= BIT(i);
+				if (rx_token && (r->upstream | r->downstream | r->peer))
+					result[7] |= BIT(i);
+			}
+			if (unicast) {
 				result[1] += r->copied_bytes;
 				result[2] += r->directions & 1023;
 				result[3] += (r->directions >> 10) & 1023;
@@ -855,22 +967,6 @@ out:
 	return ret;
 }
 
-static bool valid_rules(const struct dpdk_rule *rule)
-{
-	unsigned int i;
-
-	for (i = 0; i < DPDK_RULES; i++) {
-		const struct dpdk_rule *r = &rule[i];
-
-		if ((r->family && r->family != 4 && r->family != 6) ||
-		    r->bits > (r->family == 4 ? 32 : 128) || r->pad ||
-		    (r->proto && r->proto != IPPROTO_TCP && r->proto != IPPROTO_UDP) ||
-		    memcmp(r->first, r->last, 2) > 0)
-			return false;
-	}
-	return true;
-}
-
 static long account_ioctl(void __user *ptr)
 {
 	struct dpdk_delta_batch *a;
@@ -1011,7 +1107,10 @@ static const struct proc_ops mirror_ops = {
 void mtk_npu_mirror_init(void)
 {
 	BUILD_BUG_ON(sizeof(struct rx_sample) != RX_LINE);
-	BUILD_BUG_ON(RX_CONTROL + 4096 > CLUST_L2SRAM_COM + L2SRAM_COM_LEN);
+	BUILD_BUG_ON(sizeof(struct rx_hits) > RX_LINE);
+	BUILD_BUG_ON(RX_HITS_LINE + TDMA_RING_NUM > RX_BANK_LINE);
+	BUILD_BUG_ON(RX_BANK_LINE * RX_LINE + DPDK_RULES * 24 > RX_SIZE);
+	BUILD_BUG_ON(RX_CONTROL + RX_SIZE > CLUST_L2SRAM_COM + L2SRAM_COM_LEN);
 	BUILD_BUG_ON(MIRROR_PAGE + 4096 > L2SRAM_COM_LEN);
 	BUILD_BUG_ON(sizeof(struct dpdk_rule) != 24 || sizeof(struct dpdk_tuple) != 40);
 	BUILD_BUG_ON(offsetof(struct dpdk_tuple, dst) != 22);
