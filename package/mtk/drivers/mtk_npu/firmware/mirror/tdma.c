@@ -199,7 +199,7 @@ check_train(volatile struct header *h, u32 buf, u32 len, u32 token,
 	u32 src = h->ports >> 8, dst = h->ports & 15;
 	u32 i, t, p, end, size, n, seq, word, ok = 1;
 
-	if (!wireless(src) && !wireless(dst))
+	if ((h->words[0] & 1) || (!wireless(src) && !wireless(dst)))
 		return 0;
 	for (i = 3; i < 6; ++i) {
 		t = h->words[i] & 65535;
