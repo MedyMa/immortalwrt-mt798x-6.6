@@ -654,14 +654,15 @@
                          break;
 --- a/mt_wifi/os/linux/rt_main_dev.c
 +++ b/mt_wifi/os/linux/rt_main_dev.c
-@@ -46,6 +46,15 @@
- static const unsigned int bss_policy = 1;
- module_param(bss_policy, uint, 0444);
+@@ -56,6 +56,16 @@
+ static unsigned int bss_policy = 1;
+ module_param_cb(bss_policy, &mt_wifi_capability_ops, &bss_policy, 0444);
  MODULE_PARM_DESC(bss_policy, "Per-BSS SAE and profile MLD access control version");
 +#ifdef DOT11_EHT_BE
 +/* Runtime capability, not a writable knob or an image/package version. */
 +static unsigned int be14_identity_abi = 2;
 +static const struct kernel_param_ops be14_identity_abi_ops = {
++	.set = mt_wifi_reject_capability,
 +	.get = param_get_uint,
 +};
 +module_param_cb(be14_identity_abi, &be14_identity_abi_ops, &be14_identity_abi, 0444);

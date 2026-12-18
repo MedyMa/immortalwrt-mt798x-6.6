@@ -206,7 +206,13 @@
 +                            wrq->u.data.flags == BE14_DUAL_FLAG ||
 --- a/mt_wifi/os/linux/rt_main_dev.c
 +++ b/mt_wifi/os/linux/rt_main_dev.c
-@@ -60,0 +61,3 @@
+@@ -69,6 +69,9 @@
+ module_param_cb(be14_link_stats_abi, &be14_identity_abi_ops, &be14_link_stats_abi, 0444);
+ MODULE_PARM_DESC(be14_link_stats_abi, "Read-only counters scoped to an accepted peer");
+ #if defined(MT7990) && defined(HWIFI_SUPPORT)
 +static unsigned int be14_dual_abi = 1;
 +module_param_cb(be14_dual_abi, &be14_identity_abi_ops, &be14_dual_abi, 0444);
 +MODULE_PARM_DESC(be14_dual_abi, "Read-only dual-stack station observations");
+ static unsigned int be14_uplink_abi = 1;
+ module_param_cb(be14_uplink_abi, &be14_identity_abi_ops, &be14_uplink_abi, 0444);
+ MODULE_PARM_DESC(be14_uplink_abi, "Read-only recent station IPv4 observations");

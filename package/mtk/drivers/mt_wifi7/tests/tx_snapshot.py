@@ -41,6 +41,8 @@ pre = r"""
 #define ULONG unsigned long
 #define IS_ENTRY_CLIENT(e) ((e)->client)
 #define READ_ONCE(v) (v)
+#define U32_MAX UINT32_MAX
+#define min_t(t,a,b) ((t)(a) < (t)(b) ? (t)(a) : (t)(b))
 #define smp_load_acquire(p) (*(p))
 #define RTPRIV_IOCTL_GET_MAC_TABLE_STRUCT 1
 #define IWINFO_BUFSIZE 4096
@@ -49,6 +51,9 @@ typedef uint64_t u64;
 typedef struct {
     int client;
     u64 be14_mpdu_sample, be14_retries_sample, TxFailCount, TxRetriedPktCount;
+    ULONG NoDataIdleCount;
+    u64 be14_completion_sample;
+    struct { u64 QuadPart; } mpdu_xretries;
 } MAC_TABLE_ENTRY;
 struct iwinfo_assoclist_entry {
     unsigned char mac[6];
@@ -66,14 +71,14 @@ types = cut((lib / 'mtwifi.h').read_text(), 'typedef union _HTTRANSMIT_SETTING_F
 row = cut(driver, 'typedef struct _RT_802_11_MAC_ENTRY_FIX {',
           '} RT_802_11_MAC_ENTRY_FIX,') + '} RT_802_11_MAC_ENTRY_FIX, *PRT_802_11_MAC_ENTRY_FIX;\n'
 row = row.replace('struct _RT_802_11_MAC_ENTRY_FIX {', 'struct kernel_row {')
-snapshot = cut(driver, '#define BE14_TX_STATS_FLAG', '\n#endif')
+snapshot = cut(driver, '#define BE14_TX_STATS_FLAG', '\n}\n#endif') + '\n}'
 stub = r"""
 _Static_assert(sizeof(RT_802_11_MAC_ENTRY_FIX)==80, "kernel stride");
 _Static_assert(sizeof(RT_802_11_MAC_ENTRY)==80, "client stride");
 _Static_assert(offsetof(RT_802_11_MAC_ENTRY_FIX,TxStatsTag)==32, "counter offset");
 _Static_assert(offsetof(RT_802_11_MAC_ENTRY,TxBytes)==64, "legacy layout");
 static int mode, calls;
-static MAC_TABLE_ENTRY peer = {1, 9, 9, 53, 256};
+static MAC_TABLE_ENTRY peer = {1, 9, 9, 53, 256, 3, 9, {53}};
 #define access(path,f) (mode==1 ? -1 : 0)
 static int mtk_ioctl(const char *dev,int cmd,struct iwreq *w)
 {
@@ -98,7 +103,7 @@ static int mtk_ioctl(const char *dev,int cmd,struct iwreq *w)
     if (mode==6) row.TxStatsTag ^= 0x100;
     memcpy(&table->Entry[0],&row,sizeof(row));
     memset(&row,0,sizeof(row));
-    MAC_TABLE_ENTRY mlo = {1,14,14,0,0};
+    MAC_TABLE_ENTRY mlo = {1,14,14,0,0,0,14,{0}};
     be14_link_tx_stats(&mlo,&row,14);
     memcpy(&table->Entry[1],&row,sizeof(row));
     return 0;
@@ -129,6 +134,7 @@ int main(void)
         assert(calls==(mode==2 ? 3 : 1));
         if (mode==3 || mode==5) {assert(rc<0 && !len); continue;}
         assert(!rc && len==sizeof(out));
+        assert(out[0].inactive==3000);
         assert(out[0].tx_packets==165 && out[0].tx_bytes==12345678901ULL);
         assert(out[0].tx_failed==(mode ? 0:53) && out[0].tx_retries==(mode ? 0:256));
         assert(!out[1].tx_failed && !out[1].tx_retries);
@@ -138,10 +144,11 @@ int main(void)
     }
     mode=0;
     peer.TxFailCount=54;
+    peer.mpdu_xretries.QuadPart=54;
     peer.TxRetriedPktCount=270;
     for(int valid=0;valid<4;valid++) {
         calls=0;
-        peer.be14_mpdu_sample=(valid&1) ? 9:5;
+        peer.be14_completion_sample=peer.be14_mpdu_sample=(valid&1) ? 9:5;
         peer.be14_retries_sample=(valid&2) ? 9:5;
         assert(!mtk_get_assoclist("rai0",(char *)out,&len));
         assert(report(out,"mtk")==valid);
@@ -153,8 +160,9 @@ int main(void)
 """
 with tempfile.TemporaryDirectory() as tmp:
     exe = Path(tmp) / 'snapshot'
-    subprocess.run(['cc', '-std=gnu11', '-Wall', '-Werror', '-no-pie',
-                    '-fsanitize=address,undefined', '-fno-sanitize-recover=all',
-                    '-x', 'c', '-', '-o', exe], text=True, check=True,
-                   input='\n'.join([pre, types, row, snapshot, stub, decode, post]))
-    subprocess.run([exe], check=True)
+    for flags in ([], ['-DCONFIG_AP_SUPPORT', '-DHWIFI_TXSTATS_SUPPORT', '-DEAP_STATS_SUPPORT']):
+        subprocess.run(['cc', '-std=gnu11', '-Wall', '-Werror', '-no-pie', *flags,
+                        '-fsanitize=address,undefined', '-fno-sanitize-recover=all',
+                        '-x', 'c', '-', '-o', exe], text=True, check=True,
+                       input='\n'.join([pre, types, row, snapshot, stub, decode, post]))
+        subprocess.run([exe], check=True)

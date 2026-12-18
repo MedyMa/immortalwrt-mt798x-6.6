@@ -20,11 +20,17 @@ No new firmware requests or changes to older snapshots.
 +#endif
 --- a/mt_wifi/os/linux/rt_main_dev.c
 +++ b/mt_wifi/os/linux/rt_main_dev.c
-@@ -71,0 +72,4 @@
+@@ -80,6 +80,10 @@
+ static unsigned int be14_air_abi = 1;
+ module_param_cb(be14_air_abi, &be14_identity_abi_ops, &be14_air_abi, 0444);
+ MODULE_PARM_DESC(be14_air_abi, "Read-only secured MLO AID and channel");
 +
 +static unsigned int be14_mpdu_abi = 1;
 +module_param_cb(be14_mpdu_abi, &be14_identity_abi_ops, &be14_mpdu_abi, 0444);
 +MODULE_PARM_DESC(be14_mpdu_abi, "Read-only per-peer TX MPDU totals");
+ #endif
+ #endif
+ #endif
 --- a/mt_wifi/ap/ap_cfg.c
 +++ b/mt_wifi/ap/ap_cfg.c
 @@ -24827,2 +24827,3 @@
