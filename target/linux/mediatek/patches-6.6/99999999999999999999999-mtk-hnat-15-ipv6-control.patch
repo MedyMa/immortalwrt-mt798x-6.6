@@ -1,0 +1,776 @@
+Subject: [PATCH] mediatek: apply IPv6 policy to PPE flow enables, binding and retirement
+
+--- a/drivers/net/ethernet/mediatek/mtk_hnat/hnat.c
++++ b/drivers/net/ethernet/mediatek/mtk_hnat/hnat.c
+@@ -683,6 +683,21 @@
+ 	seq_printf(s, "matched_entries %lld\n", atomic64_read(&hnat_roam_matches));
+ }
+ 
++/* Shared by probe, FE warm reset and the live control path. */
++void hnat_ipv6_apply(struct mtk_hnat *h, u32 ppe)
++{
++	void __iomem *reg = h->ppe_base[ppe] + PPE_FLOW_CFG;
++	u32 mask = BIT_IPV6_3T_ROUTE_EN | BIT_IPV6_5T_ROUTE_EN;
++
++	lockdep_assert_held(&h->entry_lock);
++	if (h->data->version == MTK_HNAT_V3)
++		mask |= BIT_IPV6_NAT_EN | BIT_IPV6_NAPT_EN;
++	if (READ_ONCE(h->ipv6_en))
++		cr_set_bits(reg, mask);
++	else
++		cr_clr_bits(reg, mask);
++}
++
+ static int hnat_hw_init(u32 ppe_id)
+ {
+ 	if (ppe_id >= CFG_PPE_NUM)
+@@ -706,11 +721,11 @@
+ 	hnat_cache_ebl(1);
+ 
+ 	/* enable FOE */
++	spin_lock_bh(&hnat_priv->entry_lock);
+ 	cr_set_bits(hnat_priv->ppe_base[ppe_id] + PPE_FLOW_CFG,
+ 		    BIT_IPV4_NAT_EN | BIT_IPV4_NAPT_EN |
+ 		    BIT_IPV4_NAT_FRAG_EN | BIT_IPV4_HASH_GREK |
+-		    BIT_IPV4_DSL_EN | BIT_IPV6_6RD_EN |
+-		    BIT_IPV6_3T_ROUTE_EN | BIT_IPV6_5T_ROUTE_EN);
++		    BIT_IPV4_DSL_EN | BIT_IPV6_6RD_EN);
+ 
+ 	if (hnat_priv->data->version == MTK_HNAT_V2 ||
+ 	    hnat_priv->data->version == MTK_HNAT_V3)
+@@ -719,8 +734,9 @@
+ 
+ 	if (hnat_priv->data->version == MTK_HNAT_V3)
+ 		cr_set_bits(hnat_priv->ppe_base[ppe_id] + PPE_FLOW_CFG,
+-			    BIT_IPV6_NAT_EN | BIT_IPV6_NAPT_EN |
+ 			    BIT_CS0_RM_ALL_IP6_IP_EN);
++	hnat_ipv6_apply(hnat_priv, ppe_id);
++	spin_unlock_bh(&hnat_priv->entry_lock);
+ 
+ 	/* setup FOE aging */
+ 	cr_set_field(hnat_priv->ppe_base[ppe_id] + PPE_TB_CFG, NTU_AGE, 1);
+--- a/drivers/net/ethernet/mediatek/mtk_hnat/hnat.h
++++ b/drivers/net/ethernet/mediatek/mtk_hnat/hnat.h
+@@ -1467,6 +1467,7 @@
+ int hnat_enable_hook(void);
+ int hnat_disable_hook(void);
+ void hnat_cache_ebl(int enable);
++void hnat_ipv6_apply(struct mtk_hnat *h, u32 ppe);
+ void hnat_cache_invalidate(u32 ppe);
+ void hnat_qos_shaper_ebl(u32 id, u32 enable);
+ void set_gmac_ppe_fwd(int gmac_no, int enable);
+--- a/drivers/net/ethernet/mediatek/mtk_hnat/hnat_account.h
++++ b/drivers/net/ethernet/mediatek/mtk_hnat/hnat_account.h
+@@ -11,6 +11,18 @@
+ struct seq_file;
+ void hnat_passwall_init(struct mtk_hnat *h);
+ bool hnat_passwall_skip(struct mtk_hnat *h, struct sk_buff *skb);
++static inline bool hnat_native_ipv6(const struct foe_entry *e)
++{
++	return IS_IPV6_3T_ROUTE(e) || IS_IPV6_5T_ROUTE(e) ||
++	       IS_IPV6_HNAT(e) || IS_IPV6_HNAPT(e);
++}
++
++static inline bool hnat_ipv6_blocked(const struct mtk_hnat *h, const struct foe_entry *e)
++{
++	return unlikely(!READ_ONCE(h->ipv6_en)) && hnat_native_ipv6(e);
++}
++
++int hnat_account_set_ipv6(struct mtk_hnat *h, bool enable);
+ void hnat_account_admin_lock(void);
+ void hnat_account_admin_unlock(void);
+ int hnat_account_init(struct mtk_hnat *h);
+--- a/drivers/net/ethernet/mediatek/mtk_hnat/hnat_account.c
++++ b/drivers/net/ethernet/mediatek/mtk_hnat/hnat_account.c
+@@ -22,6 +22,7 @@
+ #endif
+ #include "hnat.h"
+ #include "hnat_account_ledger.h"
++#include "hnat_npu_mcast.h"
+ 
+ #ifdef CONFIG_NF_HNAT_PACKET_ACCOUNTING
+ static bool experimental_accounting = true;
+@@ -34,13 +35,12 @@
+ static DEFINE_MUTEX(account_admin_mutex);
+ void hnat_account_admin_lock(void)
+ {
+-	if (experimental_accounting)
+-		mutex_lock(&account_admin_mutex);
++	/* Table control and FE reset also serialize without CT accounting. */
++	mutex_lock(&account_admin_mutex);
+ }
+ void hnat_account_admin_unlock(void)
+ {
+-	if (experimental_accounting)
+-		mutex_unlock(&account_admin_mutex);
++	mutex_unlock(&account_admin_mutex);
+ }
+ module_param(experimental_accounting, bool, 0444);
+ MODULE_PARM_DESC(experimental_accounting, "HNAT owner accounting (default on with packet accounting built)");
+@@ -80,6 +80,7 @@
+ #ifdef CONFIG_MTK_HNAT_WDMA_COPY
+ 	bool unicast, detached;
+ #endif
++	bool prepared_ipv6;
+ 	bool prepared;	/* includes a WHNAT prefill without a CT owner */
+ 	u64 generation;
+ };
+@@ -319,6 +320,7 @@
+ 		ps_finish_locked(p);
+ 	bridge_forget(p, s);
+ 	s->bridge_prepared = false;
++	s->prepared_ipv6 = false;
+ 	s->prepared = false;
+ 	__clear_bit(s - p->slots, p->poll_active);
+ 	/* These bytes have already passed identity validation. Retire them to
+@@ -620,8 +622,8 @@
+ 	p = &h->account->ppe[ppe];
+ 	entry = &h->foe_table_cpu[ppe][slot];
+ 	spin_lock_bh(&p->lock);
+-	if (p->paused || entry->bfib1.state != BIND ||
+-	    !account_identity(before, entry))
++	if (p->paused || hnat_ipv6_blocked(h, updated) ||
++	    entry->bfib1.state != BIND || !account_identity(before, entry))
+ 		goto out;
+ #ifdef CONFIG_MTK_HNAT_WDMA_COPY
+ 	/* A stale metadata update cannot revive a withdrawn route. */
+@@ -978,6 +980,10 @@
+ 
+ 	if (accepted)
+ 		*accepted = false;
++	/* A policy rejection is handled even without owner accounting.
++	 * Returning false would allow a direct hardware write. */
++	if (hnat_ipv6_blocked(h, entry))
++		return true;
+ 	if (!account_valid(h, ppe, slot))
+ 		return false;
+ 	p = &h->account->ppe[ppe];
+@@ -1024,11 +1030,13 @@
+ 		spin_unlock_bh(&p->lock);
+ 		return true;
+ 	}
+-	if (p->paused || p->clearing) {
++	if (p->paused || p->clearing ||
++	    (!skb && !confirm && s->prepared &&
++	     (IS_IPV4_HNAPT(entry) || IS_IPV6_5T_ROUTE(entry)))) {
+ 		if (o)
+ 			call_rcu(&o->rcu, owner_free);
+ 		spin_unlock_bh(&p->lock);
+-		return true; /* handled: block publication during reset/stop */
++		return true; /* reset, stop, or a manual write racing a Wi-Fi prefill */
+ 	}
+ 	/* Recheck under the publication lock, including delayed Wi-Fi TX.
+ 	 * The original CT may only be available through the prefill owner.
+@@ -1190,6 +1198,7 @@
+ 		if (!s->owner->prefill)
+ 			__set_bit(slot, p->poll_active);
+ 	}
++	s->prepared_ipv6 = prefill && hnat_native_ipv6(entry);
+ 	s->prepared = prefill;
+ 	s->bridge_prepared = prefill && bridge_candidate;
+ #ifdef CONFIG_MTK_HNAT_WDMA_COPY
+@@ -1494,6 +1503,116 @@
+ 	return true;
+ }
+ 
++/* One DMA word contains both state and type. Never combine the state
++ * of an aged IPv6 binding with the type of its replacement (or vice versa).
++ */
++static bool ipv6_binding(u32 info)
++{
++	struct foe_entry snapshot;
++
++	snapshot.ipv4_hnapt.info_blk1 = info;
++	return snapshot.bfib1.state == BIND && hnat_native_ipv6(&snapshot);
++}
++
++static bool ipv6_retire_slot(struct mtk_hnat *h, u32 ppe, u32 slot)
++{
++	struct hnat_account_ppe *p = account_valid(h, ppe, slot) ?
++		&h->account->ppe[ppe] : NULL;
++	struct foe_entry *entry = &h->foe_table_cpu[ppe][slot];
++	struct hnat_flow_entry *flow;
++	struct hlist_node *next;
++	bool bound;
++	u32 info;
++
++	spin_lock_bh(&h->entry_lock);
++	if (p)
++		spin_lock(&p->lock);
++	bound = ipv6_binding(READ_ONCE(entry->ipv4_hnapt.info_blk1));
++	if (bound) {
++		if (p) {
++			struct hnat_slot *s = &p->slots[slot];
++			bool had_owner = s->owner && !s->owner->prefill;
++
++			drain_final_locked(h, ppe, slot);
++			if (!had_owner || s->owner)
++				p->unknown_loss++;
++			retire_locked(p, s);
++			s->generation++;
++			roam_forget_locked(p, slot);
++		}
++		hnat_npu_mcast_forget(h, ppe, slot);
++		/* SER may have taken long enough for the PPE to age this
++		 * entry. Only invalidate a still-bound native IPv6 descriptor.
++		 * Preserve the tuple, timestamp and queue metadata.
++		 */
++		info = READ_ONCE(entry->ipv4_hnapt.info_blk1);
++		if (ipv6_binding(info)) {
++			/* Release the static marker too, except for reserved
++			 * boundary slots, which never hold a native IPv6 BIND.
++			 */
++			WRITE_ONCE(entry->ipv4_hnapt.info_blk1, info & ~(BIT(31) | GENMASK(29, 28)));
++			dma_wmb();
++		}
++	} else if (p && p->slots[slot].prepared && p->slots[slot].prepared_ipv6) {
++		/* WHNAT prefill is software only. Do not erase a reused DMA slot. */
++		retire_locked(p, &p->slots[slot]);
++		p->slots[slot].generation++;
++	}
++	if (p)
++		spin_unlock(&p->lock);
++	if (h->foe_flow[ppe]) {
++		spin_lock(&h->flow_entry_lock);
++		hlist_for_each_entry_safe(flow, next, &h->foe_flow[ppe][slot / 4], list)
++			if (flow->ppe_index == ppe && flow->hash == slot &&
++			    hnat_native_ipv6(&flow->data))
++				hnat_flow_entry_delete(flow);
++		spin_unlock(&h->flow_entry_lock);
++	}
++	spin_unlock_bh(&h->entry_lock);
++	return bound;
++}
++
++int hnat_account_set_ipv6(struct mtk_hnat *h, bool enable)
++{
++	u32 ppe, slot;
++
++	if (!capable(CAP_NET_ADMIN))
++		return -EPERM;
++	if (!device_trylock(h->dev))
++		return -EBUSY;
++	if (dev_get_drvdata(h->dev) != h) {
++		device_unlock(h->dev);
++		return -ENODEV;
++	}
++	hnat_account_admin_lock();
++	if (READ_ONCE(h->ipv6_en) == enable)
++		goto out;
++	spin_lock_bh(&h->entry_lock);
++	WRITE_ONCE(h->ipv6_en, enable);
++	for (ppe = 0; ppe < h->ppe_num && ppe < MAX_PPE_NUM; ppe++)
++		if (h->ppe_base[ppe])
++			hnat_ipv6_apply(h, ppe);
++	spin_unlock_bh(&h->entry_lock);
++	if (!enable) {
++		for (ppe = 0; ppe < h->ppe_num && ppe < MAX_PPE_NUM; ppe++) {
++			bool dirty = false;
++
++			if (!h->ppe_base[ppe] || !h->foe_table_cpu[ppe])
++				continue;
++			for (slot = 0; slot < h->foe_etry_num; slot++) {
++				dirty |= ipv6_retire_slot(h, ppe, slot);
++				if (!(slot & 255))
++					cond_resched();
++			}
++			if (dirty)
++				hnat_cache_invalidate(ppe);
++		}
++	}
++out:
++	hnat_account_admin_unlock();
++	device_unlock(h->dev);
++	return 0;
++}
+ 
+ /* PPP channels may be replaced without bringing their net_device down. The
+  * cookie is unique for the attachment, even when the unit and SID are reused.
+--- a/drivers/net/ethernet/mediatek/mtk_hnat/hnat_api.c
++++ b/drivers/net/ethernet/mediatek/mtk_hnat/hnat_api.c
+@@ -535,7 +535,7 @@
+ 	}
+ 
+ 	/* Setters only know the IPV4_HNAPT/IPV6_5T_ROUTE layouts */
+-	if (!IS_HNAT_API_SUPPORTED(hw_entry)) {
++	if (!IS_HNAT_API_SUPPORTED(hw_entry) || hnat_ipv6_blocked(h, hw_entry)) {
+ 		spin_unlock_bh(&h->entry_lock);
+ 		return HNAT_FAIL;
+ 	}
+--- a/drivers/net/ethernet/mediatek/mtk_hnat/hnat_nf_hook.c
++++ b/drivers/net/ethernet/mediatek/mtk_hnat/hnat_nf_hook.c
+@@ -1418,10 +1418,6 @@
+ 	enum ip_conntrack_info ctinfo;
+ 	struct hnat_accounting diff;
+ 	
+-	if (skb->protocol == htons(ETH_P_IPV6) && !hnat_priv->ipv6_en) {
+-		return ;
+-	}
+-
+ 	if (skb_hnat_alg(skb) || unlikely(!is_magic_tag_valid(skb) ||
+ 					  !IS_SPACE_AVAILABLE_HEAD(skb)))
+ 		return ;
+@@ -3363,6 +3359,9 @@
+ 		}
+ 	}
+ #endif
++
++	if (hnat_ipv6_blocked(hnat_priv, &entry))
++		return hnat_diag_skip(skb, HNAT_DIAG_UNSUPPORTED_PROTOCOL);
+ 
+ 	/* WHNAT keeps the complete prepared entry in software.  The hardware slot
+ 	 * remains UNBIND until TX confirms this skb's flow identity.
+--- a/drivers/net/ethernet/mediatek/mtk_hnat/hnat_debugfs.c
++++ b/drivers/net/ethernet/mediatek/mtk_hnat/hnat_debugfs.c
+@@ -14,6 +14,8 @@
+ #include <linux/kernel.h>
+ #include <linux/capability.h>
+ #include <linux/kstrtox.h>
++#include <linux/etherdevice.h>
++#include <linux/hex.h>
+ #include <linux/slab.h>
+ #include <linux/dma-mapping.h>
+ #include <linux/netdevice.h>
+@@ -866,19 +868,10 @@
+ }
+ int set_ipv6_toggle(int toggle)
+ {
+-	struct mtk_hnat *h = hnat_priv;
+-
+-	if (toggle == 1)
+-		pr_info("Enable hnat ipv6\n");
+-	else if (toggle == 0)
+-		pr_info("Disable hnat ipv6\n");
+-	else {
+-		pr_info("input error, current ipv6_en=%d\n", h->ipv6_en);
+-		return 0;
+-	}
+-	h->ipv6_en = toggle;
+-
+-	return 0;}
++	if (toggle != 0 && toggle != 1)
++		return -EINVAL;
++	return hnat_account_set_ipv6(hnat_priv, toggle);
++}
+ 
+ int set_dscp_toggle(int toggle)
+ {
+@@ -981,13 +974,30 @@
+ 	[7] = wrapped_ppe2_entry_delete,
+ };
+ 
++enum {
++	HNAT_CMD_IPV6 = 8,
++	HNAT_CMD_BIND_RATE = 11,
++};
++
++static int control_abi_show(struct seq_file *m, void *unused)
++{
++	struct mtk_hnat *h = m->private;
++
++	seq_printf(m, "schema=1\nipv6_command=%d\nbind_rate_command=%d\nipv6_enabled=%u\n",
++		   HNAT_CMD_IPV6, HNAT_CMD_BIND_RATE, READ_ONCE(h->ipv6_en));
++	return 0;
++}
++DEFINE_SHOW_ATTRIBUTE(control_abi);
++
+ static const debugfs_write_func cr_set_func[] = {
+ 	[0] = cr_set_usage,      [1] = binding_threshold,
+ 	[2] = tcp_bind_lifetime, [3] = fin_bind_lifetime,
+ 	[4] = udp_bind_lifetime, [5] = tcp_keep_alive,
+ 	[6] = udp_keep_alive,    [7] = set_nf_update_toggle,
+-	[8] = set_ipv6_toggle,   [9] = set_guest_toggle,
+-	[10] = set_dscp_toggle,  [11] = bind_rate_setting,
++	[HNAT_CMD_IPV6] = set_ipv6_toggle,
++	[9] = set_guest_toggle,
++	[10] = set_dscp_toggle,
++	[HNAT_CMD_BIND_RATE] = bind_rate_setting,
+ 	[12] = set_macvlan_support,
+ };
+ 
+@@ -2066,61 +2076,32 @@
+ ssize_t hnat_setting_write(struct file *file, const char __user *buffer,
+ 			   size_t count, loff_t *data)
+ {
+-	char buf[32];
+-	char *p_buf;
+-	u32 len = count;
+-	long arg0 = 0, arg1 = 0;
+-	char *p_token = NULL;
+-	char *p_delimiter = " \t";
+-	int ret;
+-
+-	if (len >= sizeof(buf)) {
+-		pr_info("input handling fail!\n");
+-		return -1;
+-	}
+-
+-	if (copy_from_user(buf, buffer, len))
++	char buf[32], *args, *cmd;
++	unsigned int id;
++	int value = 0, ret;
++
++	if (!count || count >= sizeof(buf))
++		return -EINVAL;
++	if (copy_from_user(buf, buffer, count))
+ 		return -EFAULT;
+-
+-	buf[len] = '\0';
+-
+-	p_buf = buf;
+-	p_token = strsep(&p_buf, p_delimiter);
+-	if (!p_token)
+-		arg0 = 0;
+-	else
+-		ret = kstrtol(p_token, 10, &arg0);
+-
+-	switch (arg0) {
+-	case 0:
+-	case 1:
+-	case 2:
+-	case 3:
+-	case 4:
+-	case 5:
+-	case 6:
+-	case 7:
+-	case 8:
+-	case 9:
+-	case 10:
+-	case 11:
+-	case 12:
+-		p_token = strsep(&p_buf, p_delimiter);
+-		if (!p_token)
+-			arg1 = 0;
+-		else
+-			ret = kstrtol(p_token, 10, &arg1);
+-		break;
+-	default:
+-		pr_info("no handler defined for command id(0x%08lx)\n\r", arg0);
+-		arg0 = 0;
+-		arg1 = 0;
+-		break;
+-	}
+-
+-	(*cr_set_func[arg0])(arg1);
+-
+-	return len;
++	if (memchr(buf, '\0', count))
++		return -EINVAL;
++	buf[count] = '\0';
++	args = strim(buf);
++	cmd = strsep(&args, " \t");
++	if (kstrtouint(cmd, 10, &id) || id >= ARRAY_SIZE(cr_set_func) ||
++	    !cr_set_func[id])
++		return -EINVAL;
++	if (args) {
++		if (kstrtoint(skip_spaces(args), 10, &value))
++			return -EINVAL;
++	} else if (id == HNAT_CMD_IPV6 || id == HNAT_CMD_BIND_RATE) {
++		return -EINVAL;
++	}
++	ret = cr_set_func[id](value);
++	if (ret < 0)
++		return ret;
++	return count;
+ }
+ 
+ static const struct file_operations hnat_setting_fops = {
+@@ -2323,6 +2304,7 @@
+ 		return -EFAULT;
+ 	}
+ 
++	spin_lock_bh(&hnat_priv->entry_lock);
+ 	for (i = 0; i < CFG_PPE_NUM; i++) {
+ 		ppe_cfg = readl(hnat_priv->ppe_base[i] + PPE_FLOW_CFG);
+ 
+@@ -2333,6 +2315,7 @@
+ 
+ 		writel(ppe_cfg, hnat_priv->ppe_base[i] + PPE_FLOW_CFG);
+ 	}
++	spin_unlock_bh(&hnat_priv->entry_lock);
+ 
+ 	return count;
+ }
+@@ -2429,6 +2412,7 @@
+ 		xlat_toggle = 0;
+ 	}
+ 
++	spin_lock_bh(&hnat_priv->entry_lock);
+ 	for (i = 0; i < CFG_PPE_NUM; i++) {
+ 		ppe_cfg = readl(hnat_priv->ppe_base[i] + PPE_FLOW_CFG);
+ 
+@@ -2439,6 +2423,7 @@
+ 
+ 		writel(ppe_cfg, hnat_priv->ppe_base[i] + PPE_FLOW_CFG);
+ 	}
++	spin_unlock_bh(&hnat_priv->entry_lock);
+ 
+ 	return len;
+ }
+@@ -2893,31 +2878,6 @@
+ 	return hash;
+ }
+ 
+-static u32 hnat_char2hex(const char c)
+-{
+-	switch (c) {
+-	case '0'...'9':
+-		return 0x0 + (c - '0');
+-	case 'a'...'f':
+-		return 0xa + (c - 'a');
+-	case 'A'...'F':
+-		return 0xa + (c - 'A');
+-	default:
+-		pr_info("MAC format error\n");
+-		return 0;
+-	}
+-}
+-
+-static void hnat_parse_mac(char *str, char *mac)
+-{
+-	int i;
+-
+-	for (i = 0; i < ETH_ALEN; i++) {
+-		mac[i] = (hnat_char2hex(str[i * 3]) << 4) +
+-			 (hnat_char2hex(str[i * 3 + 1]));
+-	}
+-}
+-
+ static void hnat_static_entry_help(void)
+ {
+ 	pr_info("-------------------- Usage --------------------\n");
+@@ -2960,25 +2920,99 @@
+ 	return single_open(file, hnat_static_entry_read, file->private_data);
+ }
+ 
++/* WHNAT can reserve an UNBIND key even without a CT ledger. The entry
++ * lock excludes new publishers while checking the per-bucket shadows.
++ */
++static bool hnat_static_reserved(struct mtk_hnat *h, u32 ppe, u32 slot)
++{
++	struct hnat_flow_entry *flow;
++	bool reserved = false;
++
++	lockdep_assert_held(&h->entry_lock);
++	if (!h->foe_flow[ppe])
++		return false;
++	spin_lock(&h->flow_entry_lock);
++	hlist_for_each_entry(flow, &h->foe_flow[ppe][slot / 4], list) {
++		if (flow->ppe_index == ppe && flow->hash == slot) {
++			reserved = true;
++			break;
++		}
++	}
++	spin_unlock(&h->flow_entry_lock);
++	return reserved;
++}
++
++/* Same serialization and acceptance contract as the packet path. Do not
++ * spill an explicit hash into the next four-way bucket or replace a live
++ * flow. A handled rejection must never fall through to a direct DMA write.
++ */
++static int hnat_static_publish(struct mtk_hnat *h, u32 ppe, u32 slot,
++			       const struct foe_entry *entry)
++{
++	struct foe_entry *foe;
++	bool accepted = false;
++	u32 end;
++
++	lockdep_assert_held(&h->entry_lock);
++	if (dev_get_drvdata(h->dev) != h || ppe >= h->ppe_num || ppe >= MAX_PPE_NUM ||
++	    !h->foe_table_cpu[ppe] || slot >= h->foe_etry_num)
++		return -ENODEV;
++	if (hnat_ipv6_blocked(h, entry))
++		return -EACCES;
++	end = min_t(u32, (slot | 3) + 1, h->foe_etry_num);
++	for (; slot < end; slot++) {
++		foe = &h->foe_table_cpu[ppe][slot];
++		if (foe->bfib1.sta || foe->bfib1.state == BIND || foe->bfib1.state == FIN)
++			continue;
++		/* Manual writes lack an skb/CT to authenticate an empty key. */
++		if (foe->bfib1.state == UNBIND &&
++		    (!hnat_flow_entry_match(entry, foe) || !hnat_flow_entry_unbind_match(entry, foe)))
++			continue;
++		if ((hnat_account_enabled(h) && foe->bfib1.state != UNBIND) ||
++		    hnat_static_reserved(h, ppe, slot))
++			continue;
++		if (hnat_account_commit(h, ppe, slot, NULL, entry, false, false, 0, &accepted))
++			return accepted ? 0 : -EBUSY;
++		if (h->data->per_flow_accounting)
++			return -EAGAIN;
++		if (foe->bfib1.sta || (foe->bfib1.state != INVALID &&
++				       (!hnat_flow_entry_match(entry, foe) ||
++					!hnat_flow_entry_unbind_match(entry, foe))))
++			return -EBUSY;
++		memcpy((u8 *)foe + sizeof(foe->bfib1),
++		       (const u8 *)entry + sizeof(entry->bfib1),
++		       sizeof(*entry) - sizeof(entry->bfib1));
++		dma_wmb();
++		WRITE_ONCE(foe->ipv4_hnapt.info_blk1, entry->ipv4_hnapt.info_blk1);
++		dma_wmb();
++		return 0;
++	}
++	return -ENOSPC;
++}
++
+ static ssize_t hnat_static_entry_write(struct file *file,
+ 				       const char __user *buffer,
+ 				       size_t count, loff_t *data)
+ {
+-	struct foe_entry *foe, entry = { 0 };
+-	char buf[256], dmac_str[18], smac_str[18], dmac[6], smac[6];
+-	int len = count, hash, coll = 0;
++	struct foe_entry entry = { 0 };
++	char buf[256], dmac_str[19], smac_str[19];
++	u8 dmac[ETH_ALEN], smac[ETH_ALEN];
++	u64 da, sa;
++	int hash, ret;
+ 	u32 ppe_id = 0;
+ #if defined(CONFIG_MEDIATEK_NETSYS_V3)
+ 	u32 tport_id, tops_entry, cdrt_id;
+ #endif
+ 
+-	if (len >= sizeof(buf) || copy_from_user(buf, buffer, len)) {
+-		pr_info("Input handling fail!\n");
+-		len = sizeof(buf) - 1;
++	if (!capable(CAP_NET_ADMIN))
++		return -EPERM;
++	if (!count || count >= sizeof(buf))
++		return -EINVAL;
++	if (copy_from_user(buf, buffer, count))
+ 		return -EFAULT;
+-	}
+-
+-	buf[len] = '\0';
++	if (memchr(buf, '\0', count))
++		return -EINVAL;
++	buf[count] = '\0';
+ 
+ 	if (sscanf(buf, "%5d %8x", &hash, &entry.ipv4_hnapt.info_blk1) != 2) {
+ 		pr_info("Unknown input format!\n");
+@@ -3096,19 +3130,21 @@
+ 		return -EFAULT;
+ 	}
+ 
+-
+-	hnat_parse_mac(smac_str, smac);
+-	hnat_parse_mac(dmac_str, dmac);
+-	if (entry.ipv4_hnapt.bfib1.pkt_type == IPV4_HNAPT) {
+-		entry.ipv4_hnapt.dmac_hi = swab32(*((u32 *)dmac));
+-		entry.ipv4_hnapt.dmac_lo = swab16(*((u16 *)&dmac[4]));
+-		entry.ipv4_hnapt.smac_hi = swab32(*((u32 *)smac));
+-		entry.ipv4_hnapt.smac_lo = swab16(*((u16 *)&smac[4]));
+-	} else if (entry.ipv4_hnapt.bfib1.pkt_type == IPV6_5T_ROUTE) {
+-		entry.ipv6_5t_route.dmac_hi = swab32(*((u32 *)dmac));
+-		entry.ipv6_5t_route.dmac_lo = swab16(*((u16 *)&dmac[4]));
+-		entry.ipv6_5t_route.smac_hi = swab32(*((u32 *)smac));
+-		entry.ipv6_5t_route.smac_lo = swab16(*((u16 *)&smac[4]));
++	if (strlen(dmac_str) != 17 || strlen(smac_str) != 17 ||
++	    !mac_pton(dmac_str, dmac) || !mac_pton(smac_str, smac))
++		return -EINVAL;
++	da = ether_addr_to_u64(dmac);
++	sa = ether_addr_to_u64(smac);
++	if (IS_IPV4_HNAPT(&entry)) {
++		entry.ipv4_hnapt.dmac_hi = da >> 16;
++		entry.ipv4_hnapt.dmac_lo = (u16)da;
++		entry.ipv4_hnapt.smac_hi = sa >> 16;
++		entry.ipv4_hnapt.smac_lo = (u16)sa;
++	} else {
++		entry.ipv6_5t_route.dmac_hi = da >> 16;
++		entry.ipv6_5t_route.dmac_lo = (u16)da;
++		entry.ipv6_5t_route.smac_hi = sa >> 16;
++		entry.ipv6_5t_route.smac_lo = (u16)sa;
+ 	}
+ 
+ 	if (hash == -1)
+@@ -3132,22 +3168,17 @@
+ 	}
+ #endif
+ 
+-	foe = &hnat_priv->foe_table_cpu[ppe_id][hash];
+-	while ((foe->ipv4_hnapt.bfib1.state == BIND) && (coll < 4)) {
+-		hash++;
+-		coll++;
+-		foe = &hnat_priv->foe_table_cpu[ppe_id][hash];
+-	};
+-
+-	/* We must ensure all info has been updated before set to hw */
+-	wmb();
+-	if (!hnat_account_commit(hnat_priv, ppe_id, hash, NULL, &entry, false,
+-				 false, 0, NULL))
+-		memcpy(foe, &entry, sizeof(entry));
+-
+-	entry_detail(ppe_id, hash);
+-
+-	return len;
++	if (!device_trylock(hnat_priv->dev))
++		return -EBUSY;
++	hnat_account_admin_lock();
++	spin_lock_bh(&hnat_priv->entry_lock);
++	ret = hnat_static_publish(hnat_priv, ppe_id, hash, &entry);
++	spin_unlock_bh(&hnat_priv->entry_lock);
++	hnat_account_admin_unlock();
++	device_unlock(hnat_priv->dev);
++	if (ret)
++		return ret;
++	return count;
+ }
+ 
+ static const struct file_operations hnat_static_fops = {
+@@ -3334,7 +3365,8 @@
+ 			    &hnat_entry_fops);
+ 	debugfs_create_file("hnat_stats", 0444, root, h,
+ 			    &hnat_stats_fops);
+-	debugfs_create_file("hnat_setting", 0444, root, h,
++	debugfs_create_file("control_abi", 0444, root, h, &control_abi_fops);
++	debugfs_create_file("hnat_setting", 0644, root, h,
+ 			    &hnat_setting_fops);
+ 	debugfs_create_file("mcast_table", 0444, root, h,
+ 			    &hnat_mcast_fops);
+--- a/drivers/net/ethernet/mediatek/mtk_hnat/hnat_npu_mcast.c
++++ b/drivers/net/ethernet/mediatek/mtk_hnat/hnat_npu_mcast.c
+@@ -1140,6 +1140,26 @@
+ }
+ EXPORT_SYMBOL_GPL(hnat_npu_mcast_resume);
+ 
++/* Withdraw only the slot lease. Group membership remains in the MDB. */
++void hnat_npu_mcast_forget(struct mtk_hnat *h, u32 ppe, u32 slot)
++{
++	struct npu_mc_ctx *ctx;
++	u8 owner;
++
++	lockdep_assert_held(&h->entry_lock);
++	rcu_read_lock();
++	ctx = rcu_dereference(npu_mc_active);
++	if (ctx && ctx->h == h && ppe < ctx->ppes && slot < ctx->slots) {
++		owner = ctx->lease[ppe][slot];
++		if (owner < NPU_MC_GROUPS && ctx->groups[owner].proto == htons(ETH_P_IPV6)) {
++			ctx->lease[ppe][slot] = NPU_MC_INVALID;
++			ctx->lease_count[owner]--;
++			ctx->lease_total--;
++		}
++	}
++	rcu_read_unlock();
++}
++
+ bool hnat_npu_mcast_active(void)
+ {
+ 	return rcu_access_pointer(npu_mc_active) != NULL;
+--- a/drivers/net/ethernet/mediatek/mtk_hnat/hnat_npu_mcast.h
++++ b/drivers/net/ethernet/mediatek/mtk_hnat/hnat_npu_mcast.h
+@@ -42,6 +42,7 @@
+ void hnat_npu_mcast_resume(const struct npu_hnat_mcast_ops *ops);
+ void hnat_npu_mcast_abort(void);
+ void hnat_npu_mcast_remove(struct mtk_hnat *h);
++void hnat_npu_mcast_forget(struct mtk_hnat *h, u32 ppe, u32 slot);
+ bool hnat_npu_mcast_active(void);
+ int hnat_npu_mcast_prepare(struct sk_buff *skb, const struct net_device *out,
+ 			 struct foe_entry *entry, u32 ppe, u32 slot, bool routed);
+@@ -50,6 +51,7 @@
+ #else
+ static inline void hnat_npu_mcast_abort(void) { }
+ static inline void hnat_npu_mcast_remove(struct mtk_hnat *h) { }
++static inline void hnat_npu_mcast_forget(struct mtk_hnat *h, u32 ppe, u32 slot) { }
+ static inline bool hnat_npu_mcast_active(void) { return false; }
+ static inline int hnat_npu_mcast_prepare(struct sk_buff *skb,
+ 	const struct net_device *out, struct foe_entry *entry, u32 ppe, u32 slot, bool routed)
