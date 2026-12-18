@@ -1,0 +1,424 @@
+Subject: [PATCH] mediatek: verify IPv6 routes and drain identified TCP FIN counters
+
+--- a/drivers/net/ethernet/mediatek/mtk_hnat/hnat.c
++++ b/drivers/net/ethernet/mediatek/mtk_hnat/hnat.c
+@@ -684,7 +684,7 @@
+ }
+ 
+ /* Shared by probe, FE warm reset and the live control path. */
+-void hnat_ipv6_apply(struct mtk_hnat *h, u32 ppe)
++bool hnat_ipv6_apply(struct mtk_hnat *h, u32 ppe)
+ {
+ 	void __iomem *reg = h->ppe_base[ppe] + PPE_FLOW_CFG;
+ 	u32 mask = BIT_IPV6_3T_ROUTE_EN | BIT_IPV6_5T_ROUTE_EN;
+@@ -692,10 +692,12 @@
+ 	lockdep_assert_held(&h->entry_lock);
+ 	if (h->data->version == MTK_HNAT_V3)
+ 		mask |= BIT_IPV6_NAT_EN | BIT_IPV6_NAPT_EN;
+-	if (READ_ONCE(h->ipv6_en))
++	if (READ_ONCE(h->ipv6_en)) {
+ 		cr_set_bits(reg, mask);
+-	else
+-		cr_clr_bits(reg, mask);
++		return (readl(reg) & mask) == mask;
++	}
++	cr_clr_bits(reg, mask);
++	return !(readl(reg) & mask);
+ }
+ 
+ static int hnat_hw_init(u32 ppe_id)
+@@ -735,7 +737,8 @@
+ 	if (hnat_priv->data->version == MTK_HNAT_V3)
+ 		cr_set_bits(hnat_priv->ppe_base[ppe_id] + PPE_FLOW_CFG,
+ 			    BIT_CS0_RM_ALL_IP6_IP_EN);
+-	hnat_ipv6_apply(hnat_priv, ppe_id);
++	if (!hnat_ipv6_apply(hnat_priv, ppe_id))
++		dev_warn_ratelimited(hnat_priv->dev, "PPE%u IPv6 flow configuration mismatch\n", ppe_id);
+ 	spin_unlock_bh(&hnat_priv->entry_lock);
+ 
+ 	/* setup FOE aging */
+--- a/drivers/net/ethernet/mediatek/mtk_hnat/hnat.h
++++ b/drivers/net/ethernet/mediatek/mtk_hnat/hnat.h
+@@ -1007,6 +1007,8 @@
+ 	bool dscp_en;
+ 	bool macvlan_support;
+ 	u32 passwall_policy, passwall_retired;
++	/* Postrouting observations, not packets or bytes. */
++	atomic64_t v6_learning[MAX_PPE_NUM], v6_reached[MAX_PPE_NUM];
+  };
+ 
+ struct extdev_entry {
+@@ -1467,7 +1469,7 @@
+ int hnat_enable_hook(void);
+ int hnat_disable_hook(void);
+ void hnat_cache_ebl(int enable);
+-void hnat_ipv6_apply(struct mtk_hnat *h, u32 ppe);
++bool hnat_ipv6_apply(struct mtk_hnat *h, u32 ppe);
+ void hnat_cache_invalidate(u32 ppe);
+ void hnat_qos_shaper_ebl(u32 id, u32 enable);
+ void set_gmac_ppe_fwd(int gmac_no, int enable);
+--- a/drivers/net/ethernet/mediatek/mtk_hnat/hnat_nf_hook.c
++++ b/drivers/net/ethernet/mediatek/mtk_hnat/hnat_nf_hook.c
+@@ -2552,6 +2552,65 @@
+ 	       ntohs(translated->src.u.all) == entry->ipv4_hnapt.new_dport;
+ }
+ 
++static bool hnat_ipv6_wire_match(const struct sk_buff *skb, const struct hnat_frame *frame,
++				  const struct foe_entry *e)
++{
++	const struct hnat_ipv6_5t_route *v = &e->ipv6_5t_route;
++	struct ipv6hdr buf;
++	const struct ipv6hdr *ip;
++	struct tcpudphdr tmp, *ports;
++
++	if (frame->protocol != htons(ETH_P_IPV6))
++		return false;
++	ip = hnat_frame_ipv6(skb, frame, &buf);
++	if (!ip || ip->nexthdr != (e->bfib1.udp ? IPPROTO_UDP : IPPROTO_TCP) ||
++	    ntohs(ip->payload_len) < sizeof(tmp))
++		return false;
++	ports = skb_header_pointer(skb, frame->offset + sizeof(buf), sizeof(tmp), &tmp);
++	return ports && ntohs(ports->src) == v->sport && ntohs(ports->dst) == v->dport &&
++	       ntohl(ip->saddr.s6_addr32[0]) == v->ipv6_sip0 &&
++	       ntohl(ip->saddr.s6_addr32[1]) == v->ipv6_sip1 &&
++	       ntohl(ip->saddr.s6_addr32[2]) == v->ipv6_sip2 &&
++	       ntohl(ip->saddr.s6_addr32[3]) == v->ipv6_sip3 &&
++	       ntohl(ip->daddr.s6_addr32[0]) == v->ipv6_dip0 &&
++	       ntohl(ip->daddr.s6_addr32[1]) == v->ipv6_dip1 &&
++	       ntohl(ip->daddr.s6_addr32[2]) == v->ipv6_dip2 &&
++	       ntohl(ip->daddr.s6_addr32[3]) == v->ipv6_dip3;
++}
++
++/* A native route must refer to the packet being published, including the
++ * delayed WDMA TX confirmation. CT can be detached by then, so check the
++ * wire key even when only the generation-pinned prefill remains.
++ */
++static bool hnat_ipv6_route_match(const struct sk_buff *skb, const struct hnat_frame *frame,
++				   const struct foe_entry *e, const struct nf_conn *ct,
++				   enum ip_conntrack_info info)
++{
++	const struct nf_conntrack_tuple *key;
++
++	if (!IS_IPV6_5T_ROUTE(e) || e->bfib1.rmt || skb->encapsulation)
++		return true;
++	if (!hnat_ipv6_wire_match(skb, frame, e))
++		return false;
++	if (!ct)
++		return true;
++	if (nf_ct_is_template(ct) || nf_ct_is_dying(ct))
++		return false;
++	key = nf_ct_tuple(ct, CTINFO2DIR(info));
++	return key->src.l3num == NFPROTO_IPV6 &&
++	       key->dst.protonum == (e->bfib1.udp ? IPPROTO_UDP : IPPROTO_TCP) &&
++	       ntohs(key->src.u.all) == e->ipv6_5t_route.sport &&
++	       ntohs(key->dst.u.all) == e->ipv6_5t_route.dport &&
++	       ntohl(key->src.u3.ip6[0]) == e->ipv6_5t_route.ipv6_sip0 &&
++	       ntohl(key->src.u3.ip6[1]) == e->ipv6_5t_route.ipv6_sip1 &&
++	       ntohl(key->src.u3.ip6[2]) == e->ipv6_5t_route.ipv6_sip2 &&
++	       ntohl(key->src.u3.ip6[3]) == e->ipv6_5t_route.ipv6_sip3 &&
++	       ntohl(key->dst.u3.ip6[0]) == e->ipv6_5t_route.ipv6_dip0 &&
++	       ntohl(key->dst.u3.ip6[1]) == e->ipv6_5t_route.ipv6_dip1 &&
++	       ntohl(key->dst.u3.ip6[2]) == e->ipv6_5t_route.ipv6_dip2 &&
++	       ntohl(key->dst.u3.ip6[3]) == e->ipv6_5t_route.ipv6_dip3;
++}
++
+ /* Only observe plain, non-translated bridge traffic. The prefill and
+  * the delayed Wi-Fi confirmation must each prove the wire tuple. */
+ bool hnat_bridge_tuple_verified(struct sk_buff *skb, const struct foe_entry *e)
+@@ -2559,9 +2618,6 @@
+ #if defined(CONFIG_MEDIATEK_NETSYS_V3)
+ 	const struct hnat_ipv6_5t_route *v = &e->ipv6_5t_route;
+ 	struct hnat_frame frame;
+-	struct ipv6hdr buf;
+-	const struct ipv6hdr *ip;
+-	struct tcpudphdr tmp, *ports;
+ 
+ 	if (!skb || !skb->dev || dev_net(skb->dev) != &init_net || skb->sk ||
+ 	    skb->encapsulation || !skb_mac_header_was_set(skb) ||
+@@ -2580,20 +2636,7 @@
+ 	if (!IS_IPV6_5T_ROUTE(e) || v->iblk2.mcast || !v->iblk2.mibf ||
+ 	    v->tport_id > 1 || frame.protocol != htons(ETH_P_IPV6))
+ 		return false;
+-	ip = hnat_frame_ipv6(skb, &frame, &buf);
+-	if (!ip || ip->nexthdr != (e->bfib1.udp ? IPPROTO_UDP : IPPROTO_TCP) ||
+-	    ntohs(ip->payload_len) < sizeof(tmp))
+-		return false;
+-	ports = skb_header_pointer(skb, frame.offset + sizeof(buf), sizeof(tmp), &tmp);
+-	return ports && ntohs(ports->src) == v->sport && ntohs(ports->dst) == v->dport &&
+-	       ntohl(ip->saddr.s6_addr32[0]) == v->ipv6_sip0 &&
+-	       ntohl(ip->saddr.s6_addr32[1]) == v->ipv6_sip1 &&
+-	       ntohl(ip->saddr.s6_addr32[2]) == v->ipv6_sip2 &&
+-	       ntohl(ip->saddr.s6_addr32[3]) == v->ipv6_sip3 &&
+-	       ntohl(ip->daddr.s6_addr32[0]) == v->ipv6_dip0 &&
+-	       ntohl(ip->daddr.s6_addr32[1]) == v->ipv6_dip1 &&
+-	       ntohl(ip->daddr.s6_addr32[2]) == v->ipv6_dip2 &&
+-	       ntohl(ip->daddr.s6_addr32[3]) == v->ipv6_dip3;
++	return hnat_ipv6_wire_match(skb, &frame, e);
+ #else
+ 	return false;
+ #endif
+@@ -3362,6 +3405,11 @@
+ 	}
+ #endif
+ 
++	if (hnat_account_enabled(hnat_priv) && frame->routed && !tunnel_prefill &&
++	    !is_multicast_ether_addr(eth->h_dest) &&
++	    !hnat_ipv6_route_match(skb, frame, &entry, ct, ctinfo))
++		return hnat_diag_skip(skb, HNAT_DIAG_ACCOUNT_OWNER);
++
+ 	if (hnat_ipv6_blocked(hnat_priv, &entry))
+ 		return hnat_diag_skip(skb, HNAT_DIAG_UNSUPPORTED_PROTOCOL);
+ 
+@@ -3549,7 +3597,10 @@
+ 		break;
+ 	}
+ 
+-	if (!hnat_parse_frame(skb, &frame) || !hnat_fill_vlans(&entry, &frame.vlans))
++	if (!hnat_parse_frame(skb, &frame) ||
++	    (hnat_account_enabled(hnat_priv) && !is_multicast_ether_addr(eth->h_dest) &&
++	     !hnat_ipv6_route_match(skb, &frame, &entry, ct, ctinfo)) ||
++	    !hnat_fill_vlans(&entry, &frame.vlans))
+ 		return NF_ACCEPT;
+ 	if (!!frame.pppoe_sid != !!entry.bfib1.psn ||
+ 	    (frame.pppoe_sid && frame.pppoe_sid != (IS_IPV4_GRP(&entry) ?
+@@ -5017,9 +5068,13 @@
+ 		hnat_trigger_callback(true, skb);
+ 		break;
+ 	case HIT_UNBIND:
++		if (frame.routed && frame.protocol == htons(ETH_P_IPV6))
++			atomic64_inc(&hnat_priv->v6_learning[skb_hnat_ppe(skb)]);
+ 		hnat_diag_note(skb, HNAT_DIAG_BIND_THRESHOLD, 0, 0, -1, 0, -1);
+ 		break;
+ 	case HIT_UNBIND_RATE_REACH:
++		if (frame.routed && frame.protocol == htons(ETH_P_IPV6))
++			atomic64_inc(&hnat_priv->v6_reached[skb_hnat_ppe(skb)]);
+ 		if (entry_hnat_is_bound(entry))
+ 			break;
+ 
+--- a/drivers/net/ethernet/mediatek/mtk_hnat/hnat_account.c
++++ b/drivers/net/ethernet/mediatek/mtk_hnat/hnat_account.c
+@@ -110,6 +110,7 @@
+ 	struct hnat_accounting mib_read, unowned, prefill, no_ct;
+ 	u64 stale_owner;
+ 	u64 baseline_rejected, unowned_after_ct, unowned_after_bridge;
++	u64 fin_reads, fin_bytes, ipv6_prefills, ipv6_binds, ipv6_confirms, ipv6_ct_bytes;
+ 	struct hnat_accounting bridge;
+ 	u64 bridge_stale, bridge_nomem;
+ 	u32 bridge_active;
+@@ -366,6 +367,55 @@
+ 		 entry->bfib1.state == BIND && account_identity(&o->identity, entry));
+ }
+ 
++/* Only the read-clear ledger may consume a terminal TCP counter.
++ * Keep owner_live(), publication and control paths strictly BIND-only.
++ * Sample both sides of the descriptor copy and of the MIB transaction.
++ */
++static bool owner_fin(struct mtk_hnat *h, u32 ppe, u32 slot)
++{
++#if defined(CONFIG_MEDIATEK_NETSYS_V3)
++	struct hnat_slot *s = &h->account->ppe[ppe].slots[slot];
++	const struct hnat_owner *o = s->owner;
++	const struct foe_entry *e = &h->foe_table_cpu[ppe][slot];
++	const struct foe_entry *id;
++	u32 info;
++
++	if (!o || o->prefill || o->generation != s->generation || !pppoe_owner_current(o) ||
++	    h->data->version != MTK_HNAT_V3 || nf_ct_protonum(o->ct) != IPPROTO_TCP)
++		return false;
++	id = &o->identity;
++	if (id->bfib1.state != BIND || id->bfib1.udp || id->bfib1.sta ||
++	    id->bfib1.mc || id->bfib1.rmt || id->bfib1.ps)
++		return false;
++	if (IS_IPV4_HNAPT(id)) {
++		const struct hnat_ipv4_hnapt *v = &id->ipv4_hnapt;
++
++		if (v->iblk2.mcast || !v->iblk2.mibf || v->tport_id > 1 ||
++		    v->tops_entry || v->cdrt_id)
++			return false;
++	} else if (IS_IPV6_5T_ROUTE(id)) {
++		const struct hnat_ipv6_5t_route *v = &id->ipv6_5t_route;
++
++		if (v->iblk2.mcast || !v->iblk2.mibf || v->tport_id > 1 ||
++		    v->tops_entry || v->cdrt_id)
++			return false;
++	} else {
++		return false;
++	}
++	info = READ_ONCE(e->ipv4_hnapt.info_blk1);
++	if (((info >> 28) & 3) != FIN ||
++	    ((info ^ id->ipv4_hnapt.info_blk1) & (GENMASK(31, 8) & ~GENMASK(29, 28))))
++		return false;
++	dma_rmb();
++	if (!account_identity(id, e))
++		return false;
++	dma_rmb();
++	return info == READ_ONCE(e->ipv4_hnapt.info_blk1);
++#else
++	return false;
++#endif
++}
++
+ /* A dying CT is still pinned by its owner. It cannot acquire a new binding,
+  * but its final verified hardware delta still belongs to that old CT.
+  */
+@@ -431,6 +481,7 @@
+ 	struct hnat_slot *s = &p->slots[slot];
+ 	void __iomem *base = h->ppe_base[ppe];
+ 	u32 val, r0, r1, r2, r3;
++	bool terminal = false;
+ 	int err;
+ 
+ 	delta->bytes = delta->packets = 0;
+@@ -447,8 +498,11 @@
+ 		return -EAGAIN;
+ 	}
+ 	bridge_validate(h, ppe, slot);
+-	if (s->owner && !owner_matches(h, ppe, slot))
+-		retire_stale_locked(p, s);
++	if (s->owner && !owner_matches(h, ppe, slot)) {
++		terminal = owner_fin(h, ppe, slot);
++		if (!terminal)
++			retire_stale_locked(p, s);
++	}
+ 	writel(slot | BIT(16), base + PPE_MIB_SER_CR);
+ 	err = readx_poll_timeout_atomic(readl, base + PPE_MIB_SER_CR,
+ 				       val, !(val & BIT_MIB_BUSY), 20, 1000);
+@@ -470,11 +524,17 @@
+ 		delta->packets = (r1 >> 16) + ((u64)(r2 & 0xffffff) << 16);
+ 	}
+ 	bridge_validate(h, ppe, slot);
+-	if (s->owner && !owner_matches(h, ppe, slot))
+-		retire_stale_locked(p, s);
++	if (s->owner && (terminal || !owner_matches(h, ppe, slot))) {
++		/* FIN -> BIND is reuse even if the flow key happens to match. */
++		terminal = owner_fin(h, ppe, slot);
++		if (!terminal)
++			retire_stale_locked(p, s);
++	}
+ 	hnat_ledger_add(&h->acct[ppe][slot], &s->pending, delta,
+ 			s->owner && !s->owner->prefill);
+ 	if (s->owner && !s->owner->prefill) {
++		if (hnat_native_ipv6(&s->owner->identity))
++			p->ipv6_ct_bytes += delta->bytes;
+ 		owner_update_vifs(s->owner, delta);
+ 		s->owner->diag_bytes += delta->bytes;
+ 		s->owner->diag_packets += delta->packets;
+@@ -502,6 +562,11 @@
+ 			p->unowned_after_bridge += delta->bytes;
+ 	}
+ 	s->gap = GAP_NONE;
++	if (terminal) {
++		p->fin_reads++;
++		p->fin_bytes += delta->bytes;
++		retire_locked(p, s);
++	}
+ 	p->reads++;
+ 	return 0;
+ }
+@@ -516,7 +581,8 @@
+ 	struct hnat_accounting delta;
+ 	bool paused = p->paused;
+ 
+-	if (!s->bridge && (!s->owner || s->owner->prefill || !owner_matches(h, ppe, slot)))
++	if (!s->bridge && (!s->owner || s->owner->prefill ||
++	    (!owner_matches(h, ppe, slot) && !owner_fin(h, ppe, slot))))
+ 		return;
+ 	p->paused = false;
+ 	if (drain_locked(h, ppe, slot, &delta))
+@@ -1242,6 +1308,15 @@
+ #endif
+ 	if (accepted)
+ 		*accepted = true;
++	if (hnat_native_ipv6(entry)) {
++		if (prefill)
++			p->ipv6_prefills++;
++		else if (entry->bfib1.state == BIND) {
++			p->ipv6_binds++;
++			if (confirm)
++				p->ipv6_confirms++;
++		}
++	}
+ 	hnat_diag_bind(ct, info, ppe, slot, s->generation, entry, prefill);
+ 	spin_unlock_bh(&p->lock);
+ 	return true;
+@@ -1607,6 +1682,8 @@
+ int hnat_account_set_ipv6(struct mtk_hnat *h, bool enable)
+ {
+ 	u32 ppe, slot;
++	int err = 0;
++	bool changed;
+ 
+ 	if (!capable(CAP_NET_ADMIN))
+ 		return -EPERM;
+@@ -1617,15 +1694,16 @@
+ 		return -ENODEV;
+ 	}
+ 	hnat_account_admin_lock();
+-	if (READ_ONCE(h->ipv6_en) == enable)
+-		goto out;
++	/* A reset can lose flow bits without changing the software flag.
++	 * Reassert just the IPv6 mask even on an idempotent request. */
++	changed = READ_ONCE(h->ipv6_en) != enable;
+ 	spin_lock_bh(&h->entry_lock);
+ 	WRITE_ONCE(h->ipv6_en, enable);
+ 	for (ppe = 0; ppe < h->ppe_num && ppe < MAX_PPE_NUM; ppe++)
+-		if (h->ppe_base[ppe])
+-			hnat_ipv6_apply(h, ppe);
++		if (h->ppe_base[ppe] && !hnat_ipv6_apply(h, ppe))
++			err = -EIO;
+ 	spin_unlock_bh(&h->entry_lock);
+-	if (!enable) {
++	if (!enable && changed) {
+ 		for (ppe = 0; ppe < h->ppe_num && ppe < MAX_PPE_NUM; ppe++) {
+ 			bool dirty = false;
+ 
+@@ -1640,10 +1718,9 @@
+ 				hnat_cache_invalidate(ppe);
+ 		}
+ 	}
+-out:
+ 	hnat_account_admin_unlock();
+ 	device_unlock(h->dev);
+-	return 0;
++	return err;
+ }
+ 
+ /* PPP channels may be replaced without bringing their net_device down. The
+@@ -1833,7 +1910,8 @@
+ 			o = p->slots[slot].owner;
+ 			if (o && nf_ct_is_dying(o->ct)) {
+ 				clear_cache = retire_dying_locked(h, ppe, slot);
+-			} else if (o && !owner_matches(h, ppe, slot)) {
++			} else if (o && !owner_matches(h, ppe, slot) &&
++				   !owner_fin(h, ppe, slot)) {
+ 				retire_stale_locked(p, &p->slots[slot]);
+ 			}
+ 			spin_unlock_bh(&p->lock);
+@@ -1949,7 +2027,7 @@
+ 		} else if (!p->paused && s->owner && !s->owner->prefill) {
+ 			if (nf_ct_is_dying(s->owner->ct)) {
+ 				clear_cache = retire_dying_locked(h, ppe, slot);
+-			} else if (!owner_matches(h, ppe, slot)) {
++			} else if (!owner_matches(h, ppe, slot) && !owner_fin(h, ppe, slot)) {
+ 				retire_stale_locked(p, s);
+ 			} else {
+ 				err = drain_locked(h, ppe, slot, &d);
+@@ -2260,6 +2338,18 @@
+ 			   snap.retire_rule_bytes, snap.retire_rule_packets);
+ 		seq_printf(m, "ppe=%u mib_read_bytes=%llu mib_read_packets=%llu stale_owner_events=%llu\n",
+ 			   ppe, snap.mib_read.bytes, snap.mib_read.packets, snap.stale_owner);
++		if (h->ppe_base[ppe]) {
++			u32 cfg = readl(h->ppe_base[ppe] + PPE_FLOW_CFG);
++
++			seq_printf(m, "ppe=%u ipv6_5t_enabled=%u bind_rate=%u ipv6_learning_events=%lld ipv6_threshold_events=%lld\n",
++				   ppe, !!(cfg & BIT_IPV6_5T_ROUTE_EN),
++				   (u32)(readl(h->ppe_base[ppe] + PPE_BNDR) & BIND_RATE),
++				   atomic64_read(&h->v6_learning[ppe]),
++				   atomic64_read(&h->v6_reached[ppe]));
++		}
++		seq_printf(m, "ppe=%u terminal_tcp_reads=%llu terminal_tcp_bytes=%llu ipv6_prefills=%llu ipv6_binds=%llu ipv6_confirms=%llu ipv6_ct_mib_bytes=%llu\n",
++			   ppe, snap.fin_reads, snap.fin_bytes, snap.ipv6_prefills,
++			   snap.ipv6_binds, snap.ipv6_confirms, snap.ipv6_ct_bytes);
+ 		seq_printf(m, "ppe=%u baseline_rejected=%llu unowned_after_ct_bytes=%llu unowned_after_bridge_bytes=%llu\n",
+ 			   ppe, snap.baseline_rejected, snap.unowned_after_ct,
+ 			   snap.unowned_after_bridge);
