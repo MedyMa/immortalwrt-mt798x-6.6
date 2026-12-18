@@ -2,11 +2,18 @@
 # Only enable audited cores. The patch uses internal Go TLS layouts, so a
 # clean patch alone is not proof of compatibility. Builders may opt in an
 # additional tested release by exact version, never by range or wildcard.
-MTK_TROJAN_RELEASE := $(or $(filter 1.14.9,$(PKG_VERSION)),$(strip $(MTK_TROJAN_VERIFIED_VERSION)))
+MTK_TROJAN_RELEASE := $(or $(filter 1.14.9 1.14.10,$(PKG_VERSION)),$(strip $(MTK_TROJAN_VERIFIED_VERSION)))
 PKG_PREPARED_DEPENDS += MTK_TROJAN_ENABLED
 MTK_TROJAN_ENABLED :=
-ifneq ($(MTK_TROJAN_RELEASE),)
-ifeq ($(PKG_VERSION),$(MTK_TROJAN_RELEASE))
+# Defer the error to the actual build, so metadata, clean and feed
+# enumeration still work. Check at compile as well for reused source trees.
+ifneq ($(PKG_VERSION),$(or $(MTK_TROJAN_RELEASE),unsupported))
+define MTK/TrojanUnsupported
+	@echo "MTK Trojan: unaudited sing-box $(PKG_VERSION). Review the TLS ABI before updating the verified version." >&2; exit 1
+endef
+Hooks/Prepare/Pre += MTK/TrojanUnsupported
+Hooks/Compile/Pre += MTK/TrojanUnsupported
+else
 MTK_TROJAN_ENABLED := y
 
 PKG_FILE_DEPENDS += $(INCLUDE_DIR)/mtk-trojan.mk $(INCLUDE_DIR)/mtk-trojan.patch
@@ -29,5 +36,13 @@ define MTK/TrojanFlags
 endef
 Hooks/Compile/Pre += MTK/TrojanFlags
 
-endif
+# An apparently successful build with stub tags must not ship.
+define MTK/TrojanVerify
+	LC_ALL=C grep -aFq '/var/run/mtk-trojan-tx' "$(GO_PKG_BUILD_BIN_DIR)/sing-box" && \
+	LC_ALL=C grep -aFq 'Trojan kTLS TX active' "$(GO_PKG_BUILD_BIN_DIR)/sing-box" || \
+	{ echo "MTK Trojan: sing-box $(PKG_VERSION) missing acceleration markers" >&2; exit 1; }
+	@echo "MTK Trojan: verified sing-box $(PKG_VERSION) ($(BUILD_VARIANT))"
+endef
+Hooks/Compile/Post += MTK/TrojanVerify
+
 endif
