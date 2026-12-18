@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-2.0-only
-"""Read only sealed RX windows. Never opens mirror-rx or starts monitoring."""
+"""Read sealed RX windows or passive TDMA heads with --live. Never opens mirror-rx or starts monitoring."""
 import errno
+import sys
 import time
 
 PATH = '/proc/npu/mirror-rx-progress'
@@ -39,6 +40,99 @@ def describe(gen, rows):
             f'frames={frames if checks else "NA"} WDMA={wifi if checks else "NA"}')
 
 
+def decode_live(data):
+    import struct
+    v = struct.unpack('=24I', data)
+    epoch, high, pages, active, stable, done, src, dst = v[:8]
+    crx, drx = v[8:12], v[12:16]
+    if (pages > 4095 or stable > 15 or done & ~stable or (src | dst) & ~done or
+            max(crx + drx) >= 52 or active == 0xffffffff):
+        raise ValueError('invalid TDMA head snapshot')
+    pending = tuple((d - c - 1) % 52 for c, d in zip(crx, drx))
+    if any(done & (1 << i) and not n for i, n in enumerate(pending)):
+        raise ValueError('completed descriptor outside the producer interval')
+    gen, attempts, frames, wifi, group, pre, copied, limited = v[16:]
+    if (not 0 <= wifi <= frames <= attempts <= 2048 or group + pre + copied != wifi
+            or limited > 15 or (not gen and any(v[17:])) or gen == 0xffffffff
+            or (active and gen >= active)):
+        raise ValueError('invalid sealed unicast counters')
+    return epoch | high << 32, pages, active, stable, done, src, dst, crx, drx, pending, v[16:]
+
+
+def observe(read, emit, count=3000, delay=0.02):
+    # A head can remain completed for many polls. Report masks and maxima
+    # only. Never count observations as packets, or bridge a reset or gap.
+    prev = epoch = seal = None
+    samples = skipped = pages_max = consumed = produced = active_mask = 0
+    confirmed = from_wifi = to_wifi = unstable = 0
+    peak = [0] * 4
+    for step in range(count):
+        if step:
+            time.sleep(delay)
+        try:
+            row = decode_live(read())
+        except OSError as exc:
+            if exc.errno != errno.EAGAIN:
+                raise
+            skipped += 1
+            prev = None
+            continue
+        boot, pages, active, stable, done, src, dst, c, d, depth, window = row
+        if epoch is not None and boot != epoch:
+            raise ValueError('NPU restarted, discard this series')
+        epoch = boot
+        samples += 1
+        pages_max = max(pages_max, pages)
+        unstable |= 15 ^ stable
+        confirmed |= done
+        from_wifi |= src
+        to_wifi |= dst
+        if active:
+            active_mask |= done
+        for i in range(4):
+            bit = 1 << i
+            if stable & bit:
+                peak[i] = max(peak[i], depth[i])
+                if prev and prev[0] & bit:
+                    if c[i] != prev[1][i]:
+                        consumed |= bit
+                    if d[i] != prev[2][i]:
+                        produced |= bit
+        prev = stable, c, d
+        gen, checks, frames, wifi, group, pre, copied, limited = window
+        if gen and window != seal:
+            if seal and seal[0] >= gen:
+                raise ValueError('inconsistent unicast seal')
+            seal = window
+            known = checks and (frames or not limited)
+            emit(dict(unicast_window=gen, attempts=checks, frames=frames if known else None,
+                      wdma=wifi if known else None, group=group if known else None,
+                      pre_arm=pre if known else None, copies=copied if known else None,
+                      limited_mask=limited))
+    if not samples:
+        raise ValueError('no usable snapshots')
+    emit(dict(samples=samples, skipped=skipped, max_pse_pages=pages_max, peak_pending=peak,
+              unstable_mask=unstable, crx_changed_mask=consumed, drx_changed_mask=produced,
+              completed_head_mask=confirmed, from_wdma_mask=from_wifi, to_wdma_mask=to_wifi,
+              during_observer_mask=active_mask, state='wdma-head' if from_wifi | to_wifi else
+              'completed-head' if confirmed else 'no-completed-head-observed'))
+
+
+def live():
+    import fcntl
+    import json
+    try:
+        with open('/proc/npu/mirror', 'rb', buffering=0) as fd:
+            observe(lambda: fcntl.ioctl(fd.fileno(), 0x80605275, bytes(96)),
+                    lambda row: print(json.dumps(row), flush=True))
+    except OSError as exc:
+        if exc.errno in (errno.ENOTTY, errno.EOPNOTSUPP, errno.ENOENT):
+            raise SystemExit('Live view unavailable. Requires NPU r47+ and the ReBB RX observer.')
+        raise
+    except ValueError as exc:
+        raise SystemExit(str(exc))
+
+
 def main():
     seen = set()
     for _ in range(240):
@@ -58,4 +152,9 @@ def main():
 
 
 if __name__ == '__main__':
-    main()
+    if sys.argv[1:] == ['--live']:
+        live()
+    elif len(sys.argv) == 1:
+        main()
+    else:
+        raise SystemExit('usage: read_tdma_progress.py [--live]')

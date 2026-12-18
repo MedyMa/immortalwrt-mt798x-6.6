@@ -1,8 +1,10 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-2.0-only
 """Replay the driver's RX window and progress proc handlers with fake MMIO."""
+import errno
 from pathlib import Path
 import runpy
+import struct
 import subprocess
 import tempfile
 
@@ -75,10 +77,83 @@ struct inode {int id;};
 struct seq_file {struct file *file; void *private; char buf[2048];};
 #define seq_puts(s,str) strcpy((s)->buf,str)
 #define seq_printf(s,...) sprintf((s)->buf+strlen((s)->buf),__VA_ARGS__)
-static u32 memory[16384], regs[1024];
+static u32 memory[65536], regs[1024];
 static struct {void *base; unsigned size;} npu={memory,sizeof(memory)},tdma={regs,sizeof(regs)};
 static unsigned tdma_read(unsigned off){reads++;return regs[off/4];}
 '''
+netsys = (root / 'netsys.c').read_text()
+net_header = (root / 'inc/npu/netsys.h').read_text()
+live = (section(net_header, '#define PSE_OQ_STA6', '/* PPE */') +
+        section(net_header, '#define TDMA_PORT_MASK', 'bool mtk_npu_netsys_tdma_pages') + r'''
+#define GENMASK(h,l) (((2u << (h))-1) & ~((1u<<(l))-1))
+static u64 started_ns=0x10000000aULL;
+static struct { void *base; } netsys={regs};
+static u32 pages;
+static u32 netsys_read(unsigned addr) {assert(addr==0x1b4);return pages;}
+static unsigned flip_at,desc_reads;
+static u32 live_read(void *p){
+ unsigned offset=(unsigned)((unsigned char*)p-(unsigned char*)memory);
+ assert(offset>=0x18000 && offset < 0x18000+3*0x3250+52*32);
+ desc_reads++;
+ if(flip_at==desc_reads)regs[TDMA_RX_CRX_IDX_X(1)/4]=0;
+ if(flip_at==100 && desc_reads==8) return 0;
+ if(flip_at==200 && desc_reads==8) regs[TDMA_GLO_CFG0/4]=0;
+ return *(u32*)p;
+}
+#undef readl
+#define readl(p) live_read(p)
+''' + section(netsys, 'bool mtk_npu_netsys_tdma_pages', 'static int netsys_trm_hw_dump') +
+        section(mirror, '#define RX_LIVE', 'static long mirror_ioctl') + r'''
+#undef readl
+#define readl(p) (*(u32 *)(p))
+static void test_live(void){
+ u32 v[24], before[65536];
+ assert(sizeof(v)==_IOC_SIZE(RX_LIVE) && RX_LIVE==0x80605275);
+ assert(!rx_owner && !rx_active_generation);
+ pages=0xf0005070;
+ assert(!rx_live(v) && v[0]==10 && v[1]==1 && v[2]==112 && !v[3] && v[4]==15 &&
+        !v[5] && !v[6] && !v[7] && !desc_reads);
+ pages=U32_MAX;assert(rx_live(v)==-EOPNOTSUPP); pages=0;
+ npu.size=0x18000+3*0x3250+52*32-1;
+ assert(rx_live(v)==-EOPNOTSUPP);npu.size++;
+ fault=1;assert(rx_live(v)==-EOPNOTSUPP); fault=0;
+ for(unsigned slot=0;slot<52;slot++){
+  for(unsigned i=0;i<4;i++){
+   regs[TDMA_RX_CRX_IDX_X(i)/4]=(slot+51)%52;
+   regs[TDMA_RX_DRX_IDX_X(i)/4]=(slot+1)%52;
+   u32 *d=memory+(0x18000+i*0x3250+slot*32)/4;
+   d[0]=0x09700200+i*0x40000+slot*2048;
+   d[1]=0xc0000000+((slot%2?16:1600)<<8);
+   d[2]=(i&2?9:5)<<8;d[4]=(i&1?(slot%2?8:13):5)<<16;
+  }
+  memcpy(before,memory,sizeof(before));
+  assert(!rx_live(v) && v[4]==15 && v[5]==15 && v[6]==10 && v[7]==12);
+  assert(!memcmp(before,memory,sizeof(before)));
+  for(unsigned i=0;i<4;i++){
+   assert(v[8+i]==(slot+51)%52 && v[12+i]==(slot+1)%52);
+   u32 *d=memory+(0x18000+i*0x3250+slot*32)/4;
+   if(i==0)d[0]++;else d[1]=i==1?0x80004000:i==2?0xc0064100:0xc0000f00;
+  }
+  assert(!rx_live(v) && v[4]==15 && !v[5] && !v[6] && !v[7]);
+ }
+ for(unsigned i=0;i<4;i++){
+  regs[TDMA_RX_CRX_IDX_X(i)/4]=51;
+  regs[TDMA_RX_DRX_IDX_X(i)/4]=1;
+  u32 *d=memory+(0x18000+i*0x3250)/4;
+  d[0]=0x09700200+i*0x40000;d[1]=0xc0004000;
+ }
+ flip_at=2;desc_reads=0;assert(!rx_live(v) && v[4]==13 && v[5]==13 && v[6]==8 && v[7]==12);
+ regs[TDMA_RX_CRX_IDX_X(1)/4]=51;
+ flip_at=100;desc_reads=0;assert(!rx_live(v) && v[4]==15 && v[5]==14);
+ flip_at=200;desc_reads=0;assert(rx_live(v)==-EAGAIN);
+ regs[TDMA_GLO_CFG0/4]=RX_DMA_EN;flip_at=0;
+ for(unsigned i=0;i<4;i++)regs[TDMA_RX_DRX_IDX_X(i)/4]=0;
+ desc_reads=0;assert(!rx_live(v) && !desc_reads && !v[5]);
+ assert(!rx_owner && !rx_active_generation);
+ npu.size=sizeof memory;
+ puts("PASS passive PSE masking, 208 pending heads, torn DDONE, stale/empty, moving consumer, DMA stop");
+}
+''')
 tests = r'''
 int main(void)
 {
@@ -103,6 +178,7 @@ int main(void)
   assert(rx_open(NULL,&f)==-EOPNOTSUPP);
   *idx=0;
  }
+ test_live();
  assert(rx_open(NULL,&f)==0);
  assert(mtk_npu_mirror_rx_generation(&f)==1);
  assert(!mtk_npu_mirror_rx_generation(&other));
@@ -291,6 +367,55 @@ int main(void)
    assert(!rx_progress_ioctl(&f,RX_UNICAST_GET,totals));
   }
  }
+ /* A pre-arm unicast and a group frame cannot count as full copies.
+  * A new open preserves the previous seal until it closes. */
+ u32 live[24];
+ for(unsigned bad=0;bad<4;bad++){
+  now+=2*NSEC_PER_SEC;
+  assert(!rx_open(NULL,&f));
+  assert(!rx_progress_ioctl(&f,RX_UNICAST_SET,bankarg));
+  *sample=(struct rx_sample){.generation=rx_generation,.end=~rx_generation,
+    .attempts=4,.candidates=3,.frames=3,.bytes=192,.peak_pending=3,.wdma=3,
+    .from_wdma=3,.wifi_bytes=192,.copied_bytes=64,.directions=1,.partial=1,
+    .classes=1+(1<<10)+(1<<20)};
+  if(bad==1)sample->classes+=1<<10;
+  if(bad==2)sample->classes-=1<<20;
+  if(bad==3)sample->classes+=3;
+  s.buf[0]=0;
+  assert(rx_show(&s,NULL)==(bad?-ENODATA:0));
+  assert(!rx_live(live));
+  if(!bad){
+   assert(strstr(s.buf,"0 4 3 192 1 3 "));
+   assert(live[16]==rx_generation && live[17]==4 && live[18]==3 && live[19]==3);
+   assert(live[20]==1 && live[21]==1 && live[22]==1 && live[23]==1);
+   now+=NSEC_PER_SEC;
+   assert(!rx_open(NULL,&f) && !rx_live(live));
+   assert(live[3]==rx_generation && live[16]+1==rx_generation && live[22]==1);
+   rx_stop();
+  }else assert(!live[16] && !live[22]);
+ }
+ /* Cursor equality after wrap, firmware retirement gap, arrival
+  * missed on close, and idle ring with a pending head. */
+ now+=2*NSEC_PER_SEC;
+ for(unsigned i=0;i<4;i++){
+  regs[TDMA_RX_CRX_IDX_X(i)/4]=50;
+  regs[TDMA_RX_DRX_IDX_X(i)/4]=i==3?0:51;
+ }
+ assert(!rx_open(NULL,&f));
+ assert(!rx_progress_ioctl(&f,RX_UNICAST_SET,bankarg));
+ for(unsigned i=0;i<3;i++){
+  sample[i]=(struct rx_sample){.generation=rx_generation,.end=~rx_generation,
+    .attempts=2,.candidates=2,.frames=2,.bytes=128,.peak_pending=2,.wdma=2,
+    .from_wdma=2,.wifi_bytes=128,.copied_bytes=128,.directions=2,
+    .classes=i==1?BIT(31):0};
+  regs[TDMA_RX_DRX_IDX_X(i)/4]=i==2?2:1;
+ }
+ s.buf[0]=0;
+ assert(!rx_show(&s,NULL) && !rx_live(live) && live[22]==6 && live[23]==14);
+ assert(!rx_progress_ioctl(&f,RX_UNICAST_GET,totals) && total[5]==2 && !total[6]);
+ now+=5*NSEC_PER_SEC+1;
+ assert(!rx_live(live) && !live[16] && !live[22]);
+ puts("PASS sealed unicast partitions, QDMA compatibility and stale generation");
  puts("PASS 4-ring rule distribution, stale seal, count/size mismatch, legacy ABI and masks");
  puts("PASS isolated ASM source, unicast ABI isolation and selector reset");
  puts("PASS train limits, FD, deadline, generation, load, duplicate bits across rings and malformed masks");
@@ -300,7 +425,7 @@ int main(void)
 code = (stub + (root / 'inc/npu/mirror-abi.h').read_text() + section(header, '/* TDMA */', 'bool mtk_npu_tdma_rx_layout') +
         section(tdma, 'bool mtk_npu_tdma_rx_layout', 'static int tdma_trm_hw_dump') +
         section(mirror, '#define RX_CONTROL', '/* Never wait for the watchdog') +
-        section(mirror, 'static bool rx_collect(', 'static const struct proc_ops rx_ops') + tests)
+        section(mirror, 'static bool rx_collect(', 'static const struct proc_ops rx_ops') + live + tests)
 with tempfile.TemporaryDirectory() as tmp:
     prog = Path(tmp) / 'progress'
     subprocess.run(['cc', '-Werror', '-fsanitize=undefined,address', '-no-pie',
@@ -319,3 +444,45 @@ for counts, evidence in [
     gen, data = reader['parse'](reader['HEADER'] + '\n' + '\n'.join(rows))
     assert reader['describe'](gen, data).endswith(evidence)
 print("PASS cursor change alone does not imply TDMA or Wi-Fi reception")
+
+observe = reader['observe']
+
+
+def report(rows):
+    stream = iter(rows)
+
+    def poll():
+        row = next(stream)
+        if row is None:
+            raise BlockingIOError(errno.EAGAIN, 'DMA changed')
+        return struct.pack('=24I', *row)
+    result = []
+    observe(poll, result.append, len(rows), 0)
+    return result
+
+
+empty = [1, 0, 0, 0, 15, 0, 0, 0] + [51]*4 + [0]*12
+busy = empty.copy()
+busy[2:8] = [53, 14, 15, 7, 3, 6]
+busy[12:16] = [1, 2, 51, 0]
+busy[16:] = [13, 7, 6, 5, 1, 1, 3, 0]
+window, result = report([empty, busy, busy, busy, empty])
+assert window['pre_arm'] == 1 and window['copies'] == 3 and window['group'] == 1
+assert result['samples'] == 5 and not result['crx_changed_mask']
+assert result['from_wdma_mask'] == 3 and result['to_wdma_mask'] == 6
+assert result['completed_head_mask'] == 7 and result['drx_changed_mask'] == 7
+assert result['peak_pending'] == [1, 2, 51, 0]
+assert report([empty, None, busy])[-1]['drx_changed_mask'] == 0
+silent = empty.copy()
+silent[16] = 4
+assert report([silent])[0]['copies'] is None
+for field, value in [(0, 2), (2, 4096), (3, 13), (4, 14), (5, 1), (6, 8), (9, 52),
+                     (12, 0), (15, 52), (16, 0), (17, 0), (18, 8), (21, 0), (23, 16)]:
+    bad = busy.copy()
+    bad[field] = value
+    try:
+        report([empty, bad])
+    except ValueError:
+        continue
+    raise AssertionError((field, value))
+print('PASS live reader, gaps, no duplicate sealed windows, idle, reset and 13 malformed reports')

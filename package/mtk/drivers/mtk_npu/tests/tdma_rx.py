@@ -20,7 +20,7 @@ static unsigned readword(unsigned);
 static unsigned tick,*window;
 '''
 test=r'''
-static unsigned fixture[16],stream;
+static unsigned fixture[16],stream,append,extra;
 static unsigned h,drx,ring,reads,fault,branch,slots[52],copies[52];
 static unsigned readword(unsigned a) {
  unsigned r=TDMA+0x100+16*ring, b=0x09818000u+0x3250*ring, p=0x09700200u+0x40000*ring;
@@ -49,6 +49,9 @@ static unsigned readword(unsigned a) {
   unsigned pos=(a-p)%2048;
   if(stream){
    assert(pos<64);
+   if(pos==12 && append && !copies[slot]++){
+    drx=(drx+append)%52;append=extra;extra=0;
+   }
    if(pos==60 && fault==9)window[4]^=1;
    if(pos==60 && fault==10)tick+=32000;
    if(pos==60 && fault==11)window[5]=0;
@@ -179,6 +182,47 @@ int main(void){
   }
   for(unsigned j=5*32;j<13*32;j++)assert(!ctl[j]);
  }
+ /* Hold two old heads pending across activation and append one
+  * completion at a time. Never reinterpret the old prefix as a copy. */
+ memset(ctl,0,sizeof ctl); fault=0; h=51; drx=1;
+ ctl[0]=42;fixture[0]=2;
+ observe_rx(0,ctl,42);
+ assert(s->frames==1 && s->classes==1+(1<<20) && !s->copied_bytes);
+ drx=2;fixture[0]=1;observe_rx(0,ctl,42);
+ ctl[3]=42;drx=3;fixture[0]=2;observe_rx(0,ctl,42);
+ drx=4;fixture[0]=1;observe_rx(0,ctl,42);observe_rx(0,ctl,42);
+ assert(s->frames==4 && s->classes==4+(2<<10)+(1<<20) && s->copied_bytes==64);
+ assert(s->directions==1 && s->wdma==4 && !s->partial);
+ /* A slot consumed without being in a wake snapshot stays missing,
+  * even when a later wrap makes start/end cursors line up. */
+ h=4;drx=6;observe_rx(0,ctl,42);
+ assert(s->frames==5 && s->seen==1 && s->classes==(0x80000000u+5+(3<<10)+(1<<20)));
+ h=5;drx=6;observe_rx(0,ctl,42);assert(s->classes>>31 && s->frames==5);
+ /* A producer appending across wrap gets one catch-up batch. A
+  * second arrival is left for the next wake. No tail on a train,
+  * disabled pass, deadline, aborted observer or changed descriptor. */
+ for(unsigned mode=0;mode<7;mode++){
+  memset(ctl,0,sizeof ctl);
+  ctl[0]=100+mode;ctl[3]=mode==1?0:ctl[0];ctl[2]=mode==2?42:0;
+  h=50;drx=0;append=2;extra=1;fixture[0]=2;reads=0;memset(copies,0,sizeof copies);
+  fault=mode==3?10:mode==4?4:mode==5?8:0;
+  if(mode==6)fixture[0]=1;
+  observe_rx(0,ctl,100+mode);
+  if(!mode || mode==6){
+   assert(s->frames==3 && s->seen==3 && s->attempts==3 && s->peak_pending==3);
+   assert(drx==3 && !s->partial && s->copied_bytes==(mode?0:192));
+   observe_rx(0,ctl,100+mode);
+   assert(s->frames==4 && s->attempts==4 && s->copied_bytes==(mode?0:256));
+  }else if(mode<3){
+   assert(s->frames==1 && s->attempts==1 && !s->partial && !s->copied_bytes);
+  }else{
+   assert(!s->frames && s->partial && !s->copied_bytes);
+  }
+  for(unsigned j=5*32;j<13*32;j++)assert(!ctl[j]);
+  append=extra=0;
+ }
+ puts("PASS single bounded RX tail across wrap, train, disabled, deadline, abort and descriptor race");
+ puts("PASS pre-arm, group and full-copy separation across a growing RX burst");
  puts("PASS IPv4/IPv6 first-match, partial prefixes, port, duplicate IRQ, bank close and timeout");
  puts("PASS mixed train, selector isolation, late selector change, deadline and scratch erase");
  puts("PASS wrap, extending prefix, producer reset, deadline with CCOUNT wrap and mid-burst cancellation");

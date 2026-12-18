@@ -14,6 +14,7 @@
 #include "npu/internal.h"
 #include "npu/mbox.h"
 #include "npu/tdma.h"
+#include "npu/netsys.h"
 #include <linux/workqueue.h>
 #include "npu/mcu.h"
 #include "npu/mirror.h"
@@ -134,6 +135,7 @@ static bool available(void);
 #define RX_SIZE 3072
 #define RX_LINE 128
 #define RX_LIMIT 512
+#define RX_DESC_SLOTS 52
 #define RX_HITS_LINE 13
 #define RX_BANK_LINE 17
 struct rx_hits {
@@ -206,7 +208,7 @@ module_param(rx_sample_shift, uint, 0444);
 MODULE_PARM_DESC(rx_sample_shift, "TDMA sample one in 2^n completions per ring (0..8)");
 
 struct rx_sample {
-	u32 generation, frames, bytes, qdma, wdma, ipv4, ipv6, arp, vlan;
+	u32 generation, frames, bytes, classes, wdma, ipv4, ipv6, arp, vlan;
 	u32 rejected, attempts, cycles, end;
 	u32 from_wdma, to_wdma, both, wifi_bytes, wifi_ipv4, wifi_ipv6, wifi_arp, wifi_vlan;
 	u32 peak_pending, partial;
@@ -225,6 +227,20 @@ static u32 rx_sealed_generation;
 static u32 rx_cx_batches, rx_cx_sealed;
 static struct rx_sample rx_sealed[TDMA_RING_NUM];
 static u64 rx_end_ns;
+static bool rx_sealed_unicast;
+
+/* QDMA and WDMA can overlap. Only the two upper ten-bit counters
+ * partition WDMA, and only while the normal unicast pass is active.
+ */
+static u32 rx_group(const struct rx_sample *r)
+{
+	return (r->classes >> 10) & 1023;
+}
+
+static u32 rx_outside(const struct rx_sample *r)
+{
+	return (r->classes >> 20) & 1023;
+}
 
 static int rx_progress_show(struct seq_file *s, void *unused)
 {
@@ -271,7 +287,8 @@ static bool rx_payload_valid(const struct rx_sample *r)
 		u32 peer = r->directions >> 20;
 		u32 n = up + down + peer;
 
-		return !rx_token && n <= r->wdma && peer <= r->both &&
+		return !rx_token && n + rx_group(r) + rx_outside(r) == r->wdma &&
+		       peer <= r->both &&
 		       (u64)r->tcp + r->udp <= min(n, r->wifi_ipv4 + r->wifi_ipv6) &&
 		       (u64)up + r->both <= r->from_wdma &&
 		       (u64)down + r->both <= r->to_wdma &&
@@ -365,6 +382,15 @@ static bool rx_collect(struct rx_hits *sum, unsigned int ring, const struct rx_s
 	       r->copied_bytes <= bytes + 1600 * rest;
 }
 
+/* Compare all committed completions (including the backlog at open)
+ * with the producer. Equal indices can hide whole laps. A firmware
+ * retirement gap is conclusive even if the endpoints line up. */
+static bool rx_gap(const struct rx_sample *r, u32 initial_crx, u32 final_drx)
+{
+	return (r->classes & BIT(31)) ||
+	       (initial_crx + 1 + r->candidates) % RX_DESC_SLOTS != final_drx;
+}
+
 static int rx_show(struct seq_file *s, void *unused)
 {
 	struct rx_sample row[TDMA_RING_NUM] = {};
@@ -401,7 +427,9 @@ static int rx_show(struct seq_file *s, void *unused)
 		    r->frames != DIV_ROUND_UP(r->candidates, 1U << r->shift) ||
 		    r->peak_pending >= 52 || (r->frames && !r->peak_pending) ||
 		    r->partial < r->rejected || r->partial > r->attempts ||
-		    r->qdma > r->frames || r->wdma > r->frames || r->vlan > r->frames ||
+		    (r->classes & BIT(30)) || (r->classes & 1023) > r->frames ||
+		    r->wdma > r->frames ||
+		    rx_group(r) + rx_outside(r) > r->wdma || r->vlan > r->frames ||
 		    (u64)r->ipv4 + r->ipv6 + r->arp > r->frames ||
 		    r->bytes < 16 * r->frames || r->bytes > 1600 * r->frames ||
 		    r->from_wdma > r->wdma || r->to_wdma > r->wdma ||
@@ -419,6 +447,12 @@ static int rx_show(struct seq_file *s, void *unused)
 			goto out;
 		if (rx_rules && !rx_collect(&totals, i, r))
 			goto out;
+		/* Mark an incomplete pass on the existing ABI, including
+		 * the counts returned on the owner's fd. Do not invent a
+		 * check for a ring which never ran the observer. */
+		if (rx_unicast && !r->partial &&
+		    (rx_outside(r) || rx_gap(r, rx_pending.crx[i], finish.drx[i])))
+			r->partial = 1;
 	}
 	rx_totals = totals;
 	/* Only this file may request the cursor evidence for this seal. */
@@ -428,6 +462,7 @@ static int rx_show(struct seq_file *s, void *unused)
 	rx_begin = rx_pending;
 	rx_finish = finish;
 	rx_sealed_generation = rx_generation;
+	rx_sealed_unicast = rx_unicast;
 	rx_cx_sealed = rx_cx_batches;
 	memcpy(rx_sealed, row, sizeof(row));
 	rx_end_ns = ktime_get_ns();
@@ -438,7 +473,7 @@ static int rx_show(struct seq_file *s, void *unused)
 		struct rx_sample *r = row + i;
 
 		seq_printf(s, "%u %u %u %u %u %u %u %u %u %u %u %u %u %u %u %u %u %u %u %u %u %u",
-			   i, r->attempts, r->frames, r->bytes, r->qdma, r->wdma,
+			   i, r->attempts, r->frames, r->bytes, r->classes & 1023, r->wdma,
 			   r->ipv4, r->ipv6, r->arp, r->vlan, r->rejected, r->cycles,
 			   r->from_wdma, r->to_wdma, r->both, r->wifi_bytes,
 			   r->wifi_ipv4, r->wifi_ipv6, r->wifi_arp, r->wifi_vlan,
@@ -1064,6 +1099,108 @@ out:
 }
 EXPORT_SYMBOL_GPL(mtk_npu_mirror_l2_v1);
 
+/* An independent, read-only snapshot on the existing classifier fd.
+ * No monitor activation, work queue or DMA register writes. The masks
+ * describe observations, not packet totals. A recycled or empty slot
+ * cannot contribute a completion. Never follow a DMA pointer.
+ */
+#define RX_LIVE _IOR('R', 0x75, __u32[24])
+#define RX_DESC_OFFSET (CLUST_L2SRAM_COM + 0x18000)
+#define RX_DESC_STRIDE 0x3250
+#define RX_DESC_SIZE 32
+
+static bool rx_wifi_port(u32 port)
+{
+	return port == 8 || port == 9 || port == 13;
+}
+
+static long rx_live(void __user *ptr)
+{
+	struct mtk_tdma_rx_cursor a, b;
+	u32 v[24] = {};
+	unsigned int i;
+	int ret = -EAGAIN;
+
+	mutex_lock(&mirror_lock);
+	if (!available() || !mtk_npu_fw_rx_capable() ||
+	    npu.size < RX_DESC_OFFSET + (TDMA_RING_NUM - 1) * RX_DESC_STRIDE +
+		       RX_DESC_SLOTS * RX_DESC_SIZE ||
+	    !mtk_npu_tdma_rx_layout(&a) || !mtk_npu_netsys_tdma_pages(&v[2])) {
+		ret = -EOPNOTSUPP;
+		goto out;
+	}
+	v[0] = (u32)started_ns;
+	v[1] = started_ns >> 32;
+	v[3] = rx_active_generation;
+	for (i = 0; i < TDMA_RING_NUM; i++) {
+		u32 slot = (a.crx[i] + 1) % RX_DESC_SLOTS;
+		void __iomem *d = npu.base + RX_DESC_OFFSET + i * RX_DESC_STRIDE +
+				  slot * RX_DESC_SIZE;
+		u32 flags, len, src, dst, buf;
+
+		v[8 + i] = a.crx[i];
+		v[12 + i] = a.drx[i];
+		if (slot == a.drx[i])
+			continue;
+		flags = readl(d + 4);
+		len = (flags >> 8) & 0xffff;
+		if ((flags >> 30) != 3 || len < 16 || len > 1600)
+			continue;
+		buf = readl(d);
+		if (buf != 0x09700200 + i * 0x40000 + slot * 2048)
+			continue;
+		dst = readl(d + 8);
+		src = readl(d + 16);
+		if (src != readl(d + 16) || dst != readl(d + 8) ||
+		    buf != readl(d) || flags != readl(d + 4))
+			continue;
+		v[5] |= BIT(i);
+		if (rx_wifi_port((src >> 16) & 15))
+			v[6] |= BIT(i);
+		if (rx_wifi_port((dst >> 8) & 15))
+			v[7] |= BIT(i);
+	}
+	if (!mtk_npu_tdma_rx_layout(&b) || !available() || !mtk_npu_fw_rx_capable())
+		goto out;
+	/* Another ring may be hot. Keep only independently stable heads. */
+	for (i = 0; i < TDMA_RING_NUM; i++)
+		if (a.crx[i] == b.crx[i] && a.drx[i] == b.drx[i])
+			v[4] |= BIT(i);
+	v[5] &= v[4];
+	v[6] &= v[4];
+	v[7] &= v[4];
+
+	/* Append the last independently sealed unicast window. A live
+	 * head can never fill in a missing frame or extend that window.
+	 */
+	if (rx_end_ns && rx_sealed_unicast &&
+	    ktime_get_ns() - rx_end_ns <= 5 * NSEC_PER_SEC) {
+		v[16] = rx_sealed_generation;
+		for (i = 0; i < TDMA_RING_NUM; i++) {
+			const struct rx_sample *r = &rx_sealed[i];
+
+			v[17] += r->attempts;
+			v[18] += r->frames;
+			v[19] += r->wdma;
+			v[20] += rx_group(r);
+			v[21] += rx_outside(r);
+			v[22] += (r->directions & 1023) + ((r->directions >> 10) & 1023) +
+				 (r->directions >> 20);
+			if (r->partial || r->attempts >= RX_LIMIT ||
+			    (!r->attempts &&
+			     (rx_begin.crx[i] != rx_finish.crx[i] ||
+			      rx_gap(r, rx_begin.crx[i], rx_finish.drx[i]))))
+				v[23] |= BIT(i);
+		}
+	}
+	ret = 0;
+out:
+	mutex_unlock(&mirror_lock);
+	if (ret)
+		return ret;
+	return copy_to_user(ptr, v, sizeof(v)) ? -EFAULT : 0;
+}
+
 static long mirror_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
 {
 	void __user *ptr = (void __user *)arg;
@@ -1072,10 +1209,12 @@ static long mirror_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
 	int ret = -EINVAL;
 
 	if (cmd != DPDK_CLASSIFY && cmd != DPDK_CLASSIFY_VERIFIED &&
-	    cmd != DPDK_FLOW_CLASSIFY && cmd != DPDK_ACCOUNT)
+	    cmd != DPDK_FLOW_CLASSIFY && cmd != DPDK_ACCOUNT && cmd != RX_LIVE)
 		return -ENOTTY;
 	if (!capable(CAP_NET_ADMIN))
 		return -EPERM;
+	if (cmd == RX_LIVE)
+		return rx_live(ptr);
 	if (cmd == DPDK_ACCOUNT)
 		return account_ioctl(ptr);
 	if (cmd == DPDK_FLOW_CLASSIFY)

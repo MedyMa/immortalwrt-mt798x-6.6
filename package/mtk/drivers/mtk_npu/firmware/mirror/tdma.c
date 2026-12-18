@@ -14,7 +14,9 @@ typedef unsigned int u32;
 #define FENCE() __asm__ volatile("memw" ::: "memory")
 
 struct stats {
-	u32 generation, frames, bytes, qdma, wdma, ipv4, ipv6, arp, vlan;
+	/* Ten bits each: QDMA, WDMA group, WDMA unicast outside
+	 * the copy pass. Bit 31 records a consumer gap between wakes. */
+	u32 generation, frames, bytes, classes, wdma, ipv4, ipv6, arp, vlan;
 	u32 rejected, attempts, cycles, end;
 	u32 from_wdma, to_wdma, both, wifi_bytes, wifi_ipv4, wifi_ipv6, wifi_arp, wifi_vlan;
 	u32 peak_pending, partial;
@@ -33,7 +35,7 @@ struct stats {
 struct header {
 	u32 words[6], len, ports, proto, digest, src, dst;
 	u32 live, token, flags, take, type_at, group, payload, end, pattern;
-	u32 bank, bucket;
+	u32 bank, bucket, extended;
 };
 
 /* Lines 13..16 belong to one RX core each. Lines 17..18 are read-only
@@ -94,12 +96,19 @@ consume(volatile struct header *h, volatile struct stats *s)
 	t = h->words[i];
 	s->frames++;
 	s->bytes += h->len;
-	s->qdma += src == 5 || dst == 5;
+	s->classes += src == 5 || dst == 5;
 	s->ipv4 += t == 0x0008;
 	s->ipv6 += t == 0xdd86;
 	s->arp += t == 0x0608;
 	s->vlan += i != 3;
 	if (wireless(src) || wireless(dst)) {
+		/* Count independently of the train selector and rule bank.
+		 * In ordinary unicast mode the last field covers the gap
+		 * between opening the RX observer and enabling full copies. */
+		if (h->words[0] & 1)
+			s->classes += 1u << 10;
+		else if (!h->live)
+			s->classes += 1u << 20;
 		s->wdma++;
 		s->from_wdma += wireless(src);
 		s->to_wdma += wireless(dst);
@@ -299,8 +308,9 @@ copy_unicast(volatile u32 *chunk, u32 buf, u32 len, u32 digest, u32 start,
 }
 
 /* At most SLOTS - 1 completions can be pending. Process the entire
- * initial DRX snapshot, never chase the producer. With a single consumer
- * the completed slots we have already seen form one contiguous prefix.
+ * initial DRX snapshot. A full-copy window can include one extra tail
+ * seen during the burst, with the original budget and fixed CRX. With
+ * a single consumer, observed slots form one contiguous prefix.
  * Retiring that prefix needs no bitmap or extra access to packet memory.
  */
 void observe_rx(u32 ring, volatile u32 *control, u32 generation)
@@ -338,6 +348,10 @@ void observe_rx(u32 ring, volatile u32 *control, u32 generation)
 	if (s->peak_pending < pending)
 		s->peak_pending = pending;
 	distance = head >= s->head ? head - s->head : SLOTS + head - s->head;
+	/* ReBB may consume later arrivals without another wake. A gap
+	 * cannot be recovered by rereading slots after CRX has moved. */
+	if (s->attempts > 1 && distance > s->seen)
+		s->classes |= 1u << 31;
 	s->head = head;
 	i = distance < s->seen ? s->seen - distance : 0;
 	/* Only CRX retirement can shorten the observed prefix. A transient
@@ -363,6 +377,9 @@ void observe_rx(u32 ring, volatile u32 *control, u32 generation)
 		    REG(d) != 0x09700200u + ring * 0x40000 + last * 2048)
 			goto reject;
 	}
+	if (i == pending)
+		goto publish;
+	h->extended = 0;
 	for (; i < pending; i++) {
 		if (touched) {
 			if (s->attempts >= LIMIT || cycles() - start >= MAX_TICKS)
@@ -472,6 +489,17 @@ void observe_rx(u32 ring, volatile u32 *control, u32 generation)
 				s->peer |= 1u << (id - 1);
 		}
 		s->seen = i + 1;
+		/* ReBB can consume new arrivals on the same wake before
+		 * sleeping again. Admit the already rechecked DRX tail once
+		 * in the unicast window. Never wait for more traffic or
+		 * reset the time/attempt budget. Scratch is wiped on exit. */
+		if (i + 1 == pending && !h->extended && !h->token &&
+		    !s->shift && control[3] == generation) {
+			pending = drx > head ? drx - head - 1 : SLOTS + drx - head - 1;
+			h->extended = 1;
+			if (s->peak_pending < pending)
+				s->peak_pending = pending;
+		}
 	}
 	goto publish;
 reject:

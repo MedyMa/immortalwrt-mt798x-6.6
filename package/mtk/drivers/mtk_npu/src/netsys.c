@@ -77,6 +77,22 @@ static inline u32 netsys_read(u32 reg)
 	return readl(netsys.base + reg);
 }
 
+/* NETSYS v3 port 10 is the low twelve bits at 0x1b4. Page
+ * occupancy is instantaneous, not a count of received packets.
+ */
+bool mtk_npu_netsys_tdma_pages(u32 *pages)
+{
+	u32 v;
+
+	if (!netsys.base)
+		return false;
+	v = netsys_read(PSE_OQ_STA6);
+	if (v == U32_MAX)
+		return false;
+	*pages = v & TDMA_PORT_MASK;
+	return true;
+}
+
 static int netsys_trm_hw_dump(void *dst, u32 start_addr, u32 len)
 {
 	u32 ofs;

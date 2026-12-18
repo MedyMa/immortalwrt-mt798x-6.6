@@ -48,7 +48,9 @@
 
 /* PSE IQ/OQ PORT */
 #define TDMA_PORT_SHIFT				(0)
-#define TDMA_PORT_MASK				GENMASK(15, 0)
+#define TDMA_PORT_MASK				GENMASK(11, 0)
+
+bool mtk_npu_netsys_tdma_pages(u32 *pages);
 
 /* The vendor 6.6 Ethernet ABI keeps a fixed queue count instead of
  * mtk_soc_data::num_tx_queues. Feature-detect the provider, not its version.
