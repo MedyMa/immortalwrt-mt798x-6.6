@@ -138,10 +138,18 @@ static bool available(void);
  * in an already opened 1:1 RX window. Never program forwarding here. */
 #define RX_TRAIN_SET _IOW('R', 0x7a, __u32[2])
 #define RX_TRAIN_GET _IOR('R', 0x7b, __u32[7])
+/* Same seal, with full unicast frame and byte totals appended. */
+#define RX_TRAIN_COPIES _IOR('R', 0x7b, __u32[9])
 /* Opt in on the RX owner's fd only. A generation stamp authorizes
  * ordinary unicast processing. Never enable it at module load. */
 #define RX_UNICAST_SET _IOW('R', 0x7c, __u32[2])
 #define RX_UNICAST_GET _IOR('R', 0x7d, __u32[9])
+/* Separate ABI for the isolated HNAT ASM split. Never let a multicast
+ * receipt satisfy a legacy or extended unicast query. Source is the
+ * four network-order octets as a little-endian word, as read by RX. */
+#define RX_ASM_SET _IOW('R', 0x7a, __u32[3])
+#define RX_ASM_GET _IOR('R', 0x7b, __u32[10])
+static u32 rx_asm_source;
 static bool rx_unicast;
 static u32 rx_token;
 static struct proc_dir_entry *rx_endpoint, *rx_progress_endpoint;
@@ -188,7 +196,7 @@ struct rx_sample {
 	u32 peak_pending, partial;
 	u32 head, seen, candidates, shift;
 	union {
-		struct { u32 marked, corrupt, upstream, downstream, peer; };
+		struct { u32 marks, copies, upstream, downstream, peer; };
 		struct { u32 copied_bytes, digest, directions, tcp, udp; };
 	};
 };
@@ -228,8 +236,20 @@ out:
 	return ret;
 }
 
+/* Shared with the word-only Xtensa RX task. The per-ring maximum is
+ * 512 frames of 1600 bytes, so neither field can carry into the next. */
+static bool rx_copy_valid(const struct rx_sample *r, u32 n, u32 bytes)
+{
+	return n <= r->wdma && bytes >= n * 16 && bytes <= n * 1600 &&
+	       bytes + (r->wdma - n) * 16 <= r->wifi_bytes &&
+	       r->wifi_bytes <= bytes + (r->wdma - n) * 1600;
+}
+
 static bool rx_payload_valid(const struct rx_sample *r)
 {
+	u32 marked = r->marks & 0xffff, corrupt = r->marks >> 16;
+	u32 copies = r->copies >> 20, bytes = r->copies & 0xfffff;
+
 	if (rx_unicast) {
 		u32 up = r->directions & 1023, down = (r->directions >> 10) & 1023;
 		u32 peer = r->directions >> 20;
@@ -239,20 +259,20 @@ static bool rx_payload_valid(const struct rx_sample *r)
 		       (u64)r->tcp + r->udp <= min(n, r->wifi_ipv4 + r->wifi_ipv6) &&
 		       (u64)up + r->both <= r->from_wdma &&
 		       (u64)down + r->both <= r->to_wdma &&
-		       (n || !r->digest) && r->copied_bytes >= n * 16 &&
-		       r->copied_bytes <= n * 1600 &&
-		       r->copied_bytes + (r->wdma - n) * 16 <= r->wifi_bytes &&
-		       r->wifi_bytes <= r->copied_bytes + (r->wdma - n) * 1600;
+		       (n || !r->digest) && rx_copy_valid(r, n, r->copied_bytes);
 	}
-	return (rx_token || !r->marked) && r->marked <= r->wdma &&
-	       r->corrupt <= r->marked &&
+	if (rx_asm_source && (r->downstream || r->peer || copies + corrupt != marked))
+		return false;
+	return (rx_token || (!marked && !copies)) && marked <= r->wdma &&
+	       corrupt <= marked && marked - corrupt <= copies &&
+	       copies <= r->wdma - corrupt && rx_copy_valid(r, copies, bytes) &&
 	       hweight32(r->upstream) <= r->from_wdma - r->both &&
 	       hweight32(r->downstream) <= r->to_wdma - r->both &&
 	       hweight32(r->peer) <= r->both &&
 	       hweight32(r->upstream) + hweight32(r->downstream) +
-	       hweight32(r->peer) <= r->marked - r->corrupt &&
+	       hweight32(r->peer) <= marked - corrupt &&
 	       (!!(r->upstream | r->downstream | r->peer) ==
-		(r->marked != r->corrupt));
+		(marked != corrupt));
 }
 
 static void rx_stop(void)
@@ -326,7 +346,6 @@ static int rx_show(struct seq_file *s, void *unused)
 		if (r->end != ~rx_generation || !r->attempts || r->attempts > RX_LIMIT ||
 		    r->shift != rx_sample_shift || r->candidates > r->attempts ||
 		    r->both > r->from_wdma || r->both > r->to_wdma ||
-		    !rx_payload_valid(r) ||
 		    r->rejected > r->attempts - r->candidates ||
 		    r->frames != DIV_ROUND_UP(r->candidates, 1U << r->shift) ||
 		    r->peak_pending >= 52 || (r->frames && !r->peak_pending) ||
@@ -336,6 +355,7 @@ static int rx_show(struct seq_file *s, void *unused)
 		    r->bytes < 16 * r->frames || r->bytes > 1600 * r->frames ||
 		    r->from_wdma > r->wdma || r->to_wdma > r->wdma ||
 		    r->from_wdma + r->to_wdma != r->both + r->wdma ||
+		    !rx_payload_valid(r) ||
 		    r->wifi_bytes < 16 * r->wdma || r->wifi_bytes > 1600 * r->wdma ||
 		    r->wifi_bytes + 16 * (r->frames - r->wdma) > r->bytes ||
 		    r->bytes > r->wifi_bytes + 1600 * (r->frames - r->wdma) ||
@@ -405,8 +425,10 @@ static int rx_open(struct inode *inode, struct file *file)
 		rx_start = ktime_get_ns();
 		rx_owner = file;
 		rx_token = 0;
+		rx_asm_source = 0;
 		rx_unicast = false;
 		writel(0, npu.base + RX_CONTROL + 12);
+		writel(0, npu.base + RX_CONTROL + 16);
 		writel(0, npu.base + RX_CONTROL + 8);
 		writel(rx_sample_shift, npu.base + RX_CONTROL + 4);
 		wmb();
@@ -414,6 +436,7 @@ static int rx_open(struct inode *inode, struct file *file)
 		mod_delayed_work(system_wq, &rx_watchdog, 5 * HZ);
 		if (readl(npu.base + RX_CONTROL) != rx_generation ||
 		    readl(npu.base + RX_CONTROL + 8) ||
+		    readl(npu.base + RX_CONTROL + 16) ||
 		    readl(npu.base + RX_CONTROL + 12)) {
 			rx_stop();
 			ret = -EIO;
@@ -430,14 +453,16 @@ static int rx_open(struct inode *inode, struct file *file)
 /* Late opt-in leaves ordinary monitoring and the old ABI unchanged.
  * The activation instant is the verified store, not the earlier open.
  * The sender must wait for the ACK and use this cookie only once. */
-static long rx_arm(struct file *file, void __user *arg, bool unicast)
+static long rx_arm(struct file *file, void __user *arg, unsigned int cmd)
 {
-	u32 request[2];
+	bool unicast = cmd == RX_UNICAST_SET;
+	u32 request[3] = {};
 	int ret = -ENODATA;
 
-	if (copy_from_user(request, arg, sizeof(request)))
+	if (copy_from_user(request, arg, _IOC_SIZE(cmd)))
 		return -EFAULT;
-	if (!request[0] || request[1] >= 95000 || rx_sample_shift)
+	if (!request[0] || request[1] >= 95000 || rx_sample_shift ||
+	    (cmd == RX_ASM_SET && !request[2]))
 		return -EINVAL;
 	mutex_lock(&mirror_lock);
 	if (file == rx_owner && !rx_token && !rx_unicast && available() &&
@@ -447,8 +472,18 @@ static long rx_arm(struct file *file, void __user *arg, bool unicast)
 		void __iomem *addr = npu.base + RX_CONTROL + (unicast ? 12 : 8);
 		u32 value = unicast ? rx_generation : request[0];
 
+		/* Publish the selector before the cookie arms the RX task. */
+		if (cmd == RX_ASM_SET) {
+			writel(request[2], npu.base + RX_CONTROL + 16);
+			if (readl(npu.base + RX_CONTROL + 16) != request[2]) {
+				rx_stop();
+				ret = -EIO;
+				goto out;
+			}
+		}
 		writel(value, addr);
 		if (readl(addr) == value) {
+			rx_asm_source = request[2];
 			rx_unicast = unicast;
 			if (!unicast)
 				rx_token = request[0];
@@ -458,6 +493,7 @@ static long rx_arm(struct file *file, void __user *arg, bool unicast)
 			ret = -EIO;
 		}
 	}
+out:
 	mutex_unlock(&mirror_lock);
 	return ret;
 }
@@ -468,22 +504,25 @@ static long rx_arm(struct file *file, void __user *arg, bool unicast)
 static long rx_progress_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
 {
 	struct seq_file *seq = file->private_data;
-	u32 result[9] = {};
+	u32 result[10] = {};
+	bool train = cmd == RX_TRAIN_GET || cmd == RX_TRAIN_COPIES || cmd == RX_ASM_GET;
 	unsigned int i;
 	int ret = -ENODATA;
 
-	if (cmd != _IOR('R', 0x76, __u32[3]) && cmd != RX_TRAIN_GET && cmd != RX_TRAIN_SET &&
+	if (cmd != _IOR('R', 0x76, __u32[3]) && !train &&
+	    cmd != RX_TRAIN_SET && cmd != RX_ASM_SET &&
 	    cmd != RX_UNICAST_SET && cmd != RX_UNICAST_GET && cmd != RX_PROGRESS_CX)
 		return -ENOTTY;
 	if (!capable(CAP_NET_ADMIN))
 		return -EPERM;
-	if (cmd == RX_TRAIN_SET || cmd == RX_UNICAST_SET)
-		return rx_arm(file, (void __user *)arg, cmd == RX_UNICAST_SET);
+	if (cmd == RX_TRAIN_SET || cmd == RX_ASM_SET || cmd == RX_UNICAST_SET)
+		return rx_arm(file, (void __user *)arg, cmd);
 	mutex_lock(&mirror_lock);
 	/* Neither a new request nor an aborted one can inherit old evidence. */
 	if (rx_end_ns && rx_sealed_generation == rx_generation &&
 	    available() && mtk_npu_fw_rx_capable() && !rx_owner &&
-	    (cmd != RX_TRAIN_GET || rx_token) && (cmd != RX_UNICAST_GET || rx_unicast) &&
+	    (!train || (rx_token && (cmd == RX_ASM_GET) == !!rx_asm_source)) &&
+	    (cmd != RX_UNICAST_GET || rx_unicast) &&
 	    (unsigned long)seq->private == rx_generation &&
 	    ktime_get_ns() - rx_end_ns <= 5 * NSEC_PER_SEC) {
 		result[0] = rx_generation;
@@ -503,13 +542,16 @@ static long rx_progress_ioctl(struct file *file, unsigned int cmd, unsigned long
 				result[8] += r->udp;
 				continue;
 			}
-			if (cmd == RX_TRAIN_GET) {
+			if (train) {
 				result[1] = rx_token;
-				result[2] += rx_sealed[i].marked;
-				result[3] += rx_sealed[i].corrupt;
+				result[9] = rx_asm_source;
+				result[2] += rx_sealed[i].marks & 0xffff;
+				result[3] += rx_sealed[i].marks >> 16;
 				result[4] |= rx_sealed[i].upstream;
 				result[5] |= rx_sealed[i].downstream;
 				result[6] |= rx_sealed[i].peer;
+				result[7] += rx_sealed[i].copies >> 20;
+				result[8] += rx_sealed[i].copies & 0xfffff;
 				continue;
 			}
 			if (rx_begin.crx[i] != rx_finish.crx[i])

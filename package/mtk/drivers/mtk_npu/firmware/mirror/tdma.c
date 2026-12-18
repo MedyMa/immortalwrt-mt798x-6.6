@@ -20,16 +20,21 @@ struct stats {
 	u32 peak_pending, partial;
 	/* Private prefix of completed slots, relative to head. */
 	u32 head, seen, candidates, shift;
-	/* Exclusive per-window payload. A train uses ID bitmaps. In live
-	 * unicast mode the same words hold bytes, digest and frame counts. */
+	/* Stay inside one word-addressed cache line. In a train, marks
+	 * packs two 16-bit counters (total, corrupt), copies packs the
+	 * byte sum below bit 20 and the number of full copies above it. */
 	union {
-		struct { u32 marked, corrupt, upstream, downstream, peer; };
+		struct { u32 marks, copies, upstream, downstream, peer; };
 		struct { u32 copied_bytes, digest, directions, tcp, udp; };
 	};
 };
+/* Stage descriptor and request state in the existing private scratch
+ * line so the stock RX stack frame stays at 112 bytes. */
 struct header {
 	u32 words[6], len, ports, proto, digest, src, dst;
+	u32 live, token, flags, take, type_at, group, payload, end, pattern;
 };
+_Static_assert(LIMIT * 1600 < (1u << 20), "train byte sum overflow");
 _Static_assert(sizeof(struct stats) == 128, "one private line per ring");
 _Static_assert(sizeof(struct header) <= 128, "one scratch line per ring");
 
@@ -62,6 +67,7 @@ snapshot(volatile struct header *h, u32 buf, u32 len, u32 ports)
 		word = REG(buf + i * 4);
 		if (i == 5 || ((word & 65535) != 0x0081 && (word & 65535) != 0xa888)) {
 			h->words[i] = word & 65535;
+			h->type_at = i;
 			h->ports = ports;
 			h->len = len;
 			return 1;
@@ -76,11 +82,8 @@ consume(volatile struct header *h, volatile struct stats *s)
 {
 	u32 i, t, src = h->ports >> 8, dst = h->ports & 15;
 
-	for (i = 3; i < 6; ++i) {
-		t = h->words[i] & 65535;
-		if (t != 0x0081 && t != 0xa888)
-			break;
-	}
+	i = h->type_at;
+	t = h->words[i];
 	s->frames++;
 	s->bytes += h->len;
 	s->qdma += src == 5 || dst == 5;
@@ -111,12 +114,10 @@ static inline __attribute__((always_inline)) u32 net16(u32 v)
  * As in the dedicated consumer, never guess ports on fragments. */
 _Static_assert(LIMIT < 1024, "direction counter overflow");
 static inline __attribute__((always_inline)) u32
-transport(volatile u32 *data, u32 len)
+transport(volatile u32 *data, u32 len, u32 j)
 {
-	u32 j = 3, type, p, proto, end, size;
+	u32 type, p, proto, end, size;
 
-	while (j < 5 && ((data[j] & 65535) == 0x0081 || (data[j] & 65535) == 0xa888))
-		j++;
 	type = data[j] & 65535;
 	/* Each aligned offset precedes the protocol header by two bytes. */
 	if (type == 0x0008 && len >= 4*j + 22) {
@@ -158,54 +159,27 @@ transport(volatile u32 *data, u32 len)
 	return 0;
 }
 
-/* Same rolling word digest as the dedicated TOPS consumer. Stream the
- * whole unicast frame through a private cache line while ReBB owns the
- * completion. No HPDMA reservation, second ring owner or payload export.
- * Retain only the digest until the caller revalidates the descriptor. */
-static inline __attribute__((always_inline)) u32
-copy_unicast(volatile u32 *chunk, u32 buf, u32 len, u32 digest, u32 start,
-	     volatile struct header *h)
-{
-	u32 n, word;
-
-	digest ^= len;
-	for (n = 0; n < len; n += 4) {
-		word = REG(buf + n);
-		if (len - n < 4)
-			word &= (1u << (8 * (len - n))) - 1;
-		chunk[(n >> 2) & 31] = word;
-		digest = ((digest << 5) | (digest >> 27)) ^ chunk[(n >> 2) & 31];
-		if (n == 124 || (n < 124 && len - n <= 4))
-			h->proto = transport(chunk, len);
-		if ((n & 127) == 124 && cycles() - start >= MAX_TICKS)
-			break;
-	}
-	for (n = 0; n < 32; ++n)
-		chunk[n] = 0;
-	__asm__ volatile("memw; dhwb %0, 0; memw" :: "a"(chunk) : "memory");
-	return digest;
-}
-
 /* One explicitly requested test train. No addresses or packet data are
  * exported by the observer. Parse Ethernet + 0..2 tags + direct UDP over IPv4/IPv6.
  * UDP payload: "TD", LE cookie, LE sequence, LE payload length and
  * deterministic LE words. The first word after "TD" is 4-byte aligned.
- * Return 0 for unrelated traffic, 1..32 for a verified sequence and
+ * Return 0 for unrelated traffic, 1..32 for a candidate sequence and
  * 33 for a corrupt marked datagram. Ignore L2 padding beyond IP length. */
 static inline __attribute__((always_inline)) u32
-check_train(volatile struct header *h, u32 buf, u32 len, u32 token,
-	    volatile u32 *chunk, u32 start)
+check_train(volatile struct header *h, u32 buf, u32 len, u32 token)
 {
-	u32 src = h->ports >> 8, dst = h->ports & 15;
-	u32 i, t, p, end, size, n, seq, word, ok = 1;
+	u32 i, t, p, end, size, seq, word;
 
-	if ((h->words[0] & 1) || (!wireless(src) && !wireless(dst)))
+	/* Untagged HNAT dual-output ASM only. 01:00:5e:7f:4f:58,
+	 * source:47987 to 239.255.79.88:47988, aligned LE words. */
+	if (h->group && (len < 56 || !wireless(h->ports >> 8) || wireless(h->ports & 15) ||
+	    h->words[0] != 0x7f5e0001 ||
+	    (h->words[1] & 65535) != 0x584f || h->type_at != 3 || h->words[3] != 8 ||
+	    ((REG(buf+24) >> 16) | (REG(buf+28) << 16)) != h->group ||
+	    (REG(buf+28) >> 16) != 0xffef || REG(buf+32) != 0x73bb584f))
 		return 0;
-	for (i = 3; i < 6; ++i) {
-		t = h->words[i] & 65535;
-		if (t != 0x0081 && t != 0xa888)
-			break;
-	}
+	i = h->type_at;
+	t = h->words[i];
 	/* p is two bytes before the start of the IP header. */
 	p = i * 4;
 	if (t == 0x0008 && p + 44 <= len) {
@@ -235,31 +209,48 @@ check_train(volatile struct header *h, u32 buf, u32 len, u32 token,
 				(seq & 3) == 2 ? 518u : 1410u) || p+2+size != end ||
 	    end > len || REG(buf+p+20) != size-8)
 		return 33;
-	word = token ^ (seq * 0x01010101u);
-	/* Only for the explicit wireless train. Copy the complete frame in
-	 * private, disjoint 128-byte chunks inside the reserved RX page.
-	 * Read back each chunk before reuse. Never hand either a packet
-	 * pointer or a payload to the host or another queue consumer. */
-	for (n = 0; n < len; n += 4) {
-		u32 data = REG(buf + n);
+	h->payload = p + 24;
+	h->end = end;
+	h->pattern = token ^ (seq * 0x01010101u);
+	return seq + 1;
+}
 
+/* Same rolling word digest as the dedicated TOPS consumer. Stream the
+ * whole unicast frame through a private cache line while ReBB owns the
+ * completion. No HPDMA reservation, second ring owner or payload export.
+ * Check train payload on the same private words, never a second copy. */
+static inline __attribute__((always_inline)) u32
+copy_unicast(volatile u32 *chunk, u32 buf, u32 len, u32 digest, u32 start,
+	     volatile struct header *h, u32 id)
+{
+	u32 n, word, data;
+
+	h->digest = digest ^ len;
+	for (n = 0; n < len; n += 4) {
+		word = REG(buf + n);
 		if (len - n < 4)
-			data &= (1u << (8 * (len - n))) - 1;
-		chunk[(n >> 2) & 31] = data;
-		if (n >= p + 24 && n < end) {
-			word += 0x9e3779b9u;
-			data = word;
+			word &= (1u << (8 * (len - n))) - 1;
+		chunk[(n >> 2) & 31] = word;
+		data = chunk[(n >> 2) & 31];
+
+		if (id && n >= h->payload && n < h->end) {
+			h->pattern += 0x9e3779b9u;
+			word = h->pattern;
 		}
-		if (chunk[(n >> 2) & 31] != data ||
-		    ((n & 127) == 124 && cycles() - start >= MAX_TICKS)) {
-			ok = 0;
+		if (data != word)
 			break;
+		if (!h->token) {
+			h->digest = ((h->digest << 5) | (h->digest >> 27)) ^ data;
+			if (n == 124 || (n < 124 && len - n <= 4))
+				h->proto = transport(chunk, len, h->type_at);
 		}
+		if ((n & 127) == 124 && cycles() - start >= MAX_TICKS)
+			break;
 	}
-	for (n = 0; n < 32; ++n)
-		chunk[n] = 0;
+	for (u32 j = 0; j < 32; ++j)
+		chunk[j] = 0;
 	__asm__ volatile("memw; dhwb %0, 0; memw" :: "a"(chunk) : "memory");
-	return ok ? seq + 1 : 33;
+	return n >= len;
 }
 
 /* At most SLOTS - 1 completions can be pending. Process the entire
@@ -269,8 +260,8 @@ check_train(volatile struct header *h, u32 buf, u32 len, u32 token,
  */
 void observe_rx(u32 ring, volatile u32 *control, u32 generation)
 {
-	u32 start = cycles(), r, base, head, slot, d, buf, flags, len;
-	u32 i, j, drx, distance, pending, touched = 0, take;
+	u32 start = cycles(), r, base, head, slot, d, buf, len;
+	u32 i, j, drx, distance, pending, touched = 0;
 	u32 id;
 	volatile struct stats *s;
 	volatile struct header *h;
@@ -315,7 +306,7 @@ void observe_rx(u32 ring, volatile u32 *control, u32 generation)
 	/* Validate the ownership boundary even on a repeated interrupt.
 	 * Never read packet memory a second time for an observed slot. */
 	if (i) {
-		u32 last = slot ? slot - 1 : SLOTS - 1;
+		u32 flags, last = slot ? slot - 1 : SLOTS - 1;
 
 		d = base + 32 * last;
 		flags = REG(d+4);
@@ -328,8 +319,6 @@ void observe_rx(u32 ring, volatile u32 *control, u32 generation)
 			goto reject;
 	}
 	for (; i < pending; i++) {
-		u32 token, live;
-
 		if (touched) {
 			if (s->attempts >= LIMIT || cycles() - start >= MAX_TICKS)
 				goto partial;
@@ -342,54 +331,64 @@ void observe_rx(u32 ring, volatile u32 *control, u32 generation)
 				slot = 0;
 		}
 		d = base + 32 * slot;
-		flags = REG(d+4);
-		if (!(flags >> 31))
+		touched = 1;
+		h->flags = REG(d+4);
+		if (!(h->flags >> 31))
 			goto partial;
 		FENCE();
-		len = (flags >> 8) & 0xffff;
+		len = (h->flags >> 8) & 0xffff;
 		buf = 0x09700200u + ring * 0x40000 + slot * 2048;
-		if ((flags & DONE) != DONE || len < 16 || len > 1600 || REG(d) != buf)
+		if ((h->flags & DONE) != DONE || len < 16 || len > 1600 || REG(d) != buf)
 			goto reject;
 		h->dst = REG(d+8);
 		h->src = REG(d+16);
-		touched = 1;
 		/* Count stable completions, not interrupts. Skip packet memory
 		 * entirely for unselected slots. Ownership stays with ReBB. */
-		take = !(s->candidates & ((1u << s->shift) - 1));
-		if (take && !snapshot(h, buf, len, ((h->src >> 8) & 0xf00) | ((h->dst >> 8) & 15)))
+		h->token = s->shift ? 0 : control[2];
+		h->take = !(s->candidates & ((1u << s->shift) - 1));
+		if (h->take && !snapshot(h, buf, len, ((h->src >> 8) & 0xf00) | ((h->dst >> 8) & 15)))
 			goto reject;
-		token = s->shift ? 0 : control[2];
-		/* WDMA may deliver unpadded Ethernet, e.g. a 54-byte TCP ACK.
+		/* A train shares the unicast pass. Verify the marked subset
+		 * in place and never credit a failed or incomplete copy.
+		 * WDMA may deliver unpadded Ethernet, e.g. a 54-byte TCP ACK.
 		 * snapshot() already validated the complete L2 header. */
-		live = take && !s->shift && !token && control[3] == generation &&
-		       !(h->words[0] & 1) &&
-		       (wireless(h->ports >> 8) || wireless(h->ports & 15));
-		if (live)
-			h->digest = copy_unicast(control + 32 * (9 + ring), buf, len,
-					      s->digest, start, h);
-
-		id = take && token ? check_train(h, buf, len, token,
-				control + 32 * (9 + ring), start) : 0;
-		if (token || live) {
+		h->group = h->token ? control[4] : 0;
+		h->live = h->take && !s->shift && (h->token || control[3] == generation) &&
+			  !!(h->words[0] & 1) == !!h->group &&
+			  (wireless(h->ports >> 8) || wireless(h->ports & 15));
+		id = h->live && h->token ? check_train(h, buf, len, h->token) : 0;
+		if (h->group && !id)
+			h->live = 0;
+		if (h->live && id <= 32 &&
+		    !copy_unicast(control + 32 * (9 + ring), buf, len,
+				  h->token ? 0 : s->digest, start, h, id)) {
+			if (!id)
+				goto partial;
+			id = 33;
+		}
+		if (h->token || h->live) {
 			__asm__ volatile("dhi %0, 0; memw" :: "a"(control) : "memory");
-			if (control[0] != generation || control[2] != token ||
-			    (live && control[3] != generation) ||
+			if (control[0] != generation || control[2] != h->token ||
+			    (h->live && !h->token && control[3] != generation) ||
+			    (h->token && control[4] != h->group) ||
 			    cycles() - start >= MAX_TICKS)
 				goto partial;
 		}
 		FENCE();
 		drx = REG(r+12);
 		if (drx >= SLOTS || drx == slot || REG(d+8) != h->dst || REG(d+16) != h->src ||
-		    REG(d+4) != flags || REG(d) != buf || REG(r+8) != head ||
+		    REG(d+4) != h->flags || REG(d) != buf || REG(r+8) != head ||
 		    REG(r) != base || REG(r+4) != SLOTS || !(REG(TDMA + 0x204) & 4))
 			goto reject;
 		if ((drx > head ? drx - head - 1 : SLOTS + drx - head - 1) < pending)
 			goto reject;
 		s->candidates++;
-		if (take)
+		if (h->take)
 			consume(h, s);
 		/* Publish only after the descriptor and control rechecks. */
-		if (live) {
+		if (h->live && h->token && id <= 32)
+			s->copies += (1u << 20) + len;
+		if (h->live && !h->token) {
 			s->copied_bytes += len;
 			s->digest = h->digest;
 			s->tcp += h->proto == 6;
@@ -401,9 +400,9 @@ void observe_rx(u32 ring, volatile u32 *control, u32 generation)
 			else
 				s->directions += 1u << 20;
 		} else if (id) {
-			s->marked++;
+			s->marks++;
 			if (id > 32)
-				s->corrupt++;
+				s->marks += 1u << 16;
 			else if (!wireless((h->src >> 16) & 15))
 				s->downstream |= 1u << (id - 1);
 			else if (!wireless((h->dst >> 8) & 15))

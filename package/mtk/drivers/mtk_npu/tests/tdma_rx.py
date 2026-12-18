@@ -20,6 +20,7 @@ static unsigned readword(unsigned);
 static unsigned tick,*window;
 '''
 test=r'''
+static unsigned fixture[16],stream;
 static unsigned h,drx,ring,reads,fault,branch,slots[52],copies[52];
 static unsigned readword(unsigned a) {
  unsigned r=TDMA+0x100+16*ring, b=0x09818000u+0x3250*ring, p=0x09700200u+0x40000*ring;
@@ -46,6 +47,12 @@ static unsigned readword(unsigned a) {
   if(fault==7)tick+=32000;
   if(fault==8)window[0]=0;
   unsigned pos=(a-p)%2048;
+  if(stream){
+   assert(pos<64);
+   if(pos==60 && fault==9)window[4]^=1;
+   if(pos==60 && fault==10)tick+=32000;
+   return fixture[pos/4];
+  }
   assert(pos<=12+4*branch);
   if(!pos)copies[slot]++;
   if(pos<12)return 0x11223344;
@@ -54,7 +61,7 @@ static unsigned readword(unsigned a) {
  assert(0);return 0;
 }
 int main(void){
- unsigned ctl[32*10],n=0;
+ unsigned ctl[32*13],n=0;
  window=ctl;
  for(ring=0;ring<4;ring++)for(branch=0;branch<3;branch++)
  for(h=0;h<52;h++)for(unsigned len=1;len<52;len++){
@@ -120,6 +127,23 @@ int main(void){
  drx=3;observe_rx(ring,ctl,10);
  assert(s->frames==9 && s->partial==1 && s->rejected==1);
  for(unsigned i=0;i<52;i++)assert(copies[i]==(i<7||i>=50));
+ /* One ordinary WDMA unicast during the train, then a group selector.
+  * A selector swap or deadline at the final word must revoke the copy. */
+ stream=1; h=51; drx=1;
+ fixture[3]=0x00450800; fixture[4]=0x3200; fixture[5]=0x11000000;
+ for(unsigned step=0;step<5;step++){
+  unsigned gen=11+step;
+  memset(ctl,0,sizeof ctl);
+  ctl[0]=gen; ctl[2]=123456;
+  fault=step==3?9:step==4?10:0;
+  if(step==1)ctl[4]=0x0200000a;
+  fixture[0]=step==2?1:2;
+  observe_rx(0,ctl,gen);
+  assert(!s->marks && !s->rejected && s->partial==(step>=3));
+  assert(s->frames==(step<3) && s->copies==(step==0?((1U<<20)|64):0));
+  for(unsigned j=5*32;j<13*32;j++)assert(!ctl[j]);
+ }
+ puts("PASS mixed train, selector isolation, late selector change, deadline and scratch erase");
  puts("PASS wrap, extending prefix, producer reset, deadline with CCOUNT wrap and mid-burst cancellation");
  printf("PASS %u ring layouts, %u ownership/routing changes, repeated IRQ, full scratch wipe\n",n,n*6);
  return 0;

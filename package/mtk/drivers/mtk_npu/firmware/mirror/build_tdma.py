@@ -13,8 +13,8 @@ import build
 
 ROOT = Path(__file__).resolve().parent
 SITE = 0x5b7f
-SOURCES = '24ad80424e5eb0cc4d3ebbce5872c8a9cc353e9c48f7e785ec8e2aeaa8745bfe'
-EXPECTED = '45c9778f0b68d7e2b06154e5e12574a09128d5afc36bf61eac07336864d51376'
+SOURCES = '71e139d08576fe9a9d28a6aa925ab3005a3d3497e4cf14e1ee61991e7fa49297'
+EXPECTED = '6d7b31225267a412a8d0fdee589f43df137f301e5d48dcd012372fd3e6f43ee6'
 
 
 def assemble(prefix, tmp):
@@ -23,7 +23,7 @@ def assemble(prefix, tmp):
 
     for src in ('tdma.S', 'tdma.c'):
         # Keep the RX entry at the previous 112 bytes with dc233c SDK 0.17.
-        run('gcc', '-Os', '-fno-tree-dominator-opts',
+        run('gcc', '-Os', '-fno-tree-dominator-opts', '-fno-tree-loop-optimize',
             '-mabi=windowed', '-mtext-section-literals', '-mno-longcalls',
             '-ffreestanding', '-fno-builtin', '-fno-jump-tables', '-nostdlib',
             '-Wall', '-Wframe-larger-than=96', '-Werror', '-c', ROOT / src, '-o', src + '.o')
