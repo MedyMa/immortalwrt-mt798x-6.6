@@ -1,10 +1,12 @@
 --- a/common/ktls/ktls.go
 +++ b/common/ktls/ktls.go
-@@ -31,6 +31,7 @@
+@@ -31,6 +31,9 @@
  	rawSyscallConn  syscall.RawConn
  	readWaitOptions N.ReadWaitOptions
  	kernelTx        bool
 +	mtkTX           bool
++	mtkTryRX        bool // guarded by rawConn.In
++	mtkRX           bool // recvmsg only; never splice control records
  	kernelRx        bool
  	pendingRxSplice bool
  }
@@ -15,7 +17,7 @@
  
  func (c *Conn) Read(b []byte) (int, error) {
 +	if c.mtkTX {
-+		return c.readTXOnly(b)
++		return c.readMTK(b)
 +	}
  	if !c.kernelRx {
  		return c.Conn.Read(b)
@@ -28,7 +30,7 @@
  func (c *Conn) WaitReadBuffer() (buffer *buf.Buffer, err error) {
 +	if c.mtkTX {
 +		buffer = c.readWaitOptions.NewBuffer()
-+		n, err := c.readTXOnly(buffer.FreeBytes())
++		n, err := c.readMTK(buffer.FreeBytes())
 +		if err != nil {
 +			buffer.Release()
 +			return nil, err
@@ -42,7 +44,7 @@
  	for c.rawConn.Input.Len() == 0 {
 --- /dev/null
 +++ b/common/ktls/mtk_tx.go
-@@ -0,0 +1,119 @@
+@@ -0,0 +1,128 @@
 +//go:build linux && go1.25 && badlinkname
 +
 +package ktls
@@ -62,7 +64,7 @@
 +)
 +
 +// TryTX runs after certificate verification and before any application write.
-+// Never resend a Trojan request. No fallible socket operation follows TLS_TX.
++// Never resend a Trojan request. Never roll TX back after TLS_TX succeeds.
 +func TryTX(ctx context.Context, log logger.ContextLogger, c aTLS.Conn, managed bool) (aTLS.Conn, error) {
 +	state := c.ConnectionState()
 +	if !state.HandshakeComplete || state.Version != tls.VersionTLS13 ||
@@ -95,7 +97,7 @@
 +		return c, os.ErrInvalid
 +	}
 +	// Use the existing sing-box record ABI and the negotiated next sequence.
-+	// Leave pending receive data untouched. The receiver still uses Go.
++	// Go retains pending inbound records until the next clean boundary.
 +	tx := kernelCipher(&Support{TLS: true, TLS_Version13: true, TLS_AES_256_GCM: true}, hc.Out, state.CipherSuite, false)
 +	if tx == nil {
 +		return c, os.ErrInvalid
@@ -117,7 +119,7 @@
 +	if setup != nil {
 +		return c, setup
 +	}
-+	return &txConn{&Conn{Conn: c, ctx: ctx, logger: log, conn: c.NetConn(), rawConn: hc, syscallConn: tcp, rawSyscallConn: raw, kernelTx: true, mtkTX: true}}, nil
++	return &txConn{&Conn{Conn: c, ctx: ctx, logger: log, conn: c.NetConn(), rawConn: hc, syscallConn: tcp, rawSyscallConn: raw, kernelTx: true, mtkTX: true, mtkTryRX: managed}}, nil
 +}
 +
 +// Preserve TCP half-close without dispatching a Go-encrypted alert to TLS_TX.
@@ -127,7 +129,7 @@
 +
 +// A peer-requested write-key change needs kernel rekey support. Neither
 +// target kernel can do this. Close without writing under the old keys.
-+func (c *Conn) readTXOnly(p []byte) (int, error) {
++func (c *Conn) readMTK(p []byte) (int, error) {
 +	if len(p) == 0 {
 +		return 0, nil
 +	}
@@ -135,6 +137,15 @@
 +	r.In.Lock()
 +	defer r.In.Unlock()
 +	for r.Input.Len() == 0 {
++		// A handshake read may have pulled part of the next ciphertext
++		// record into Go. Drain it with its original sequence number.
++		if c.mtkTryRX && r.RawInput.Len() == 0 && r.Hand.Len() == 0 {
++			c.mtkTryRX = false
++			c.mtkRX = c.startMTKRead()
++		}
++		if c.mtkRX {
++			return c.readMTKRecord(p)
++		}
 +		if err := r.ReadRecord(); err != nil {
 +			return 0, err
 +		}
@@ -161,6 +172,337 @@
 +		}
 +	}
 +	return r.Input.Read(p)
++}
+--- /dev/null
++++ b/common/ktls/mtk_rx.go
+@@ -0,0 +1,156 @@
++//go:build linux && go1.25 && badlinkname
++
++package ktls
++
++import (
++	"crypto/tls"
++	"io"
++	"syscall"
++
++	"golang.org/x/sys/unix"
++)
++
++// Called with In locked. A TX-only kernel must leave RX in Go. Request
++// the private RX capability separately, before installing the receive key.
++func (c *Conn) startMTKRead() bool {
++	r := c.rawConn
++	if *r.In.Err != nil || len(*r.In.TrafficSecret) == 0 {
++		return false
++	}
++	rx := kernelCipher(&Support{TLS: true, TLS_Version13: true, TLS_Version13_RX: true, TLS_AES_256_GCM: true}, r.In, *r.CipherSuite, true)
++	if rx == nil {
++		return false
++	}
++	var installed bool
++	_ = c.rawSyscallConn.Control(func(fd uintptr) {
++		if syscall.SetsockoptInt(int(fd), unix.SOL_TLS, 0x4d52, 1) != nil {
++			return
++		}
++		installed = syscall.SetsockoptString(int(fd), unix.SOL_TLS, TLS_RX, rx.String()) == nil
++	})
++	if installed && c.logger != nil {
++		c.logger.DebugContext(c.ctx, "Trojan kTLS RX active")
++	}
++	return installed
++}
++
++// kTLS reassembles TCP before authenticating a record. Each recvmsg
++// contains only one content type, possibly spanning several records.
++func (c *Conn) recvMTK(p []byte) (int, byte, error) {
++	var oob [64]byte
++	var n, oobn, flags int
++	var err error
++	if e := c.rawSyscallConn.Read(func(fd uintptr) bool {
++		for {
++			n, oobn, flags, _, err = unix.Recvmsg(int(fd), p, oob[:], 0)
++			if err != unix.EINTR {
++				return err != unix.EAGAIN
++			}
++		}
++	}); e != nil {
++		return 0, 0, e
++	}
++	if err != nil {
++		return 0, 0, err
++	}
++	if n == 0 {
++		return 0, 0, io.EOF
++	}
++	if flags&(unix.MSG_CTRUNC|unix.MSG_TRUNC) == 0 {
++		ctrl := oob[:oobn]
++		for len(ctrl) > 0 {
++			h, data, rest, e := unix.ParseOneSocketControlMessage(ctrl)
++			if e != nil {
++				break
++			}
++			if h.Level == unix.SOL_TLS && h.Type == TLS_GET_RECORD_TYPE && len(data) == 1 {
++				return n, data[0], nil
++			}
++			ctrl = rest
++		}
++	}
++	return 0, 0, syscall.EPROTO
++}
++
++// Match the upstream kTLS ticket policy. Never feed an incomplete message
++// to the Go TLS reader after the socket has switched to kernel decryption.
++func (c *Conn) mtkTickets(data []byte) error {
++	h := c.rawConn.Hand
++	h.Write(data)
++	for h.Len() >= 4 {
++		b := h.Bytes()
++		size := int(b[1])<<16 | int(b[2])<<8 | int(b[3])
++		if b[0] == typeKeyUpdate {
++			// Neither target kernel implements receive rekey.
++			return syscall.EOPNOTSUPP
++		}
++		if b[0] != typeNewSessionTicket || size > maxHandshake {
++			return syscall.EPROTO
++		}
++		if h.Len() < size+4 {
++			break
++		}
++		var ticket newSessionTicketMsgTLS13
++		if !ticket.unmarshal(h.Next(size + 4)) {
++			return syscall.EPROTO
++		}
++	}
++	return nil
++}
++
++func (c *Conn) readMTKRecord(p []byte) (int, error) {
++	r := c.rawConn
++	if *r.In.Err != nil {
++		return 0, *r.In.Err
++	}
++	// Keep control bytes out of short caller buffers and handle split
++	// tickets without an extra copy for normal bulk application reads.
++	buf := p
++	if len(buf) < maxPlaintext {
++		r.RawInput.Grow(maxPlaintext)
++		buf = r.RawInput.Bytes()[:maxPlaintext]
++	}
++	for i := 0; i < maxUselessRecords; i++ {
++		n, typ, err := c.recvMTK(buf)
++		if err != nil {
++			if err == io.EOF && r.Hand.Len() != 0 {
++				err = io.ErrUnexpectedEOF
++			}
++			if err == io.EOF || err == io.ErrUnexpectedEOF || err == syscall.EBADMSG || err == syscall.EPROTO {
++				return 0, r.In.SetErrorLocked(err)
++			}
++			return 0, err
++		}
++		switch typ {
++		case recordTypeApplicationData:
++			if r.Hand.Len() != 0 {
++				break
++			}
++			if len(p) >= maxPlaintext {
++				return n, nil
++			}
++			r.Input.Reset(buf[:n])
++			return r.Input.Read(p)
++		case recordTypeHandshake:
++			if err = c.mtkTickets(buf[:n]); err != nil {
++				c.conn.Close()
++				return 0, r.In.SetErrorLocked(err)
++			}
++			continue
++		case recordTypeAlert:
++			if n != 2 || r.Hand.Len() != 0 {
++				break
++			}
++			switch buf[1] {
++			case alertCloseNotify:
++				return 0, r.In.SetErrorLocked(io.EOF)
++			case alertUserCanceled:
++				continue
++			default:
++				return 0, r.In.SetErrorLocked(tls.AlertError(buf[1]))
++			}
++		}
++		break
++	}
++	return 0, r.In.SetErrorLocked(syscall.EPROTO)
++}
+--- /dev/null
++++ b/common/ktls/mtk_rx_test.go
+@@ -0,0 +1,169 @@
++//go:build linux && go1.25 && badlinkname
++
++package ktls
++
++import (
++	"bytes"
++	"context"
++	"crypto/ecdsa"
++	"crypto/elliptic"
++	"crypto/rand"
++	"crypto/tls"
++	"crypto/x509"
++	"errors"
++	"io"
++	"math/big"
++	"net"
++	"os"
++	"syscall"
++	"testing"
++	"time"
++
++	"github.com/sagernet/sing-box/common/badtls"
++)
++
++func TestMTKTickets(t *testing.T) {
++	c := &Conn{rawConn: &badtls.RawConn{Hand: new(bytes.Buffer)}}
++	ticket := []byte{typeNewSessionTicket, 0, 0, 14, 0, 0, 0, 20, 0, 0, 0, 0, 0, 0, 1, 1, 0, 0}
++	for i := 1; i < len(ticket); i++ {
++		if err := c.mtkTickets(ticket[:i]); err != nil {
++			t.Fatal(err)
++		}
++		if err := c.mtkTickets(append(bytes.Clone(ticket[i:]), ticket...)); err != nil || c.rawConn.Hand.Len() != 0 {
++			t.Fatal(i, err)
++		}
++	}
++	for _, data := range [][]byte{{typeKeyUpdate, 0, 0, 1, 1}, {typeNewSessionTicket, 1, 0, 1}, {typeNewSessionTicket, 0, 0, 0}, {9, 0, 0, 0}} {
++		c.rawConn.Hand.Reset()
++		if c.mtkTickets(data) == nil {
++			t.Fatal("unexpected ticket accepted")
++		}
++	}
++}
++
++type mtkWire struct {
++	net.Conn
++	damage bool
++}
++
++func (w *mtkWire) Write(p []byte) (int, error) {
++	if w.damage {
++		p = bytes.Clone(p)
++		p[len(p)-1] ^= 1
++		w.damage = false
++	}
++	return w.Conn.Write(p)
++}
++
++// Run inside a disposable VM with the MTK kTLS patch and a test AEAD.
++// With real hardware, use the matching self-tested kernel and driver.
++func TestMTKSocket(t *testing.T) {
++	if os.Getenv("MTK_RX_TEST") != "1" {
++		t.Skip("requires MTK kTLS")
++	}
++	k, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
++	if err != nil {
++		t.Fatal(err)
++	}
++	crt := &x509.Certificate{SerialNumber: big.NewInt(1), DNSNames: []string{"test.invalid"}, NotBefore: time.Now().Add(-time.Hour), NotAfter: time.Now().Add(time.Hour)}
++	der, err := x509.CreateCertificate(rand.Reader, crt, crt, &k.PublicKey, k)
++	if err != nil {
++		t.Fatal(err)
++	}
++	cert, err := x509.ParseCertificate(der)
++	if err != nil {
++		t.Fatal(err)
++	}
++	roots := x509.NewCertPool()
++	roots.AddCert(cert)
++	ln, err := net.Listen("tcp4", "127.0.0.1:0")
++	if err != nil {
++		t.Fatal(err)
++	}
++	defer ln.Close()
++	for _, damage := range []bool{false, true} {
++		client, err := net.Dial("tcp4", ln.Addr().String())
++		if err != nil {
++			t.Fatal(err)
++		}
++		defer client.Close()
++		server, err := ln.Accept()
++		if err != nil {
++			t.Fatal(err)
++		}
++		defer server.Close()
++		deadline := time.Now().Add(60 * time.Second)
++		server.SetDeadline(deadline)
++		client.SetDeadline(deadline)
++		wire := &mtkWire{Conn: server}
++		sc := tls.Server(wire, &tls.Config{MinVersion: tls.VersionTLS13, Certificates: []tls.Certificate{{Certificate: [][]byte{der}, PrivateKey: k}}})
++		cc := tls.Client(client, &tls.Config{ServerName: "test.invalid", RootCAs: roots, MinVersion: tls.VersionTLS13})
++		done := make(chan error, 1)
++		data := make([]byte, 65536)
++		for i := range data {
++			data[i] = byte(i * 37)
++		}
++		go func() {
++			if e := sc.Handshake(); e != nil {
++				done <- e
++				return
++			}
++			var req [5]byte
++			if _, e := io.ReadFull(sc, req[:]); e != nil || string(req[:]) != "hello" {
++				done <- errors.New("bad request")
++				return
++			}
++			wire.damage = damage
++			for i := 0; i < 64; i++ {
++				if _, e := sc.Write(data); e != nil {
++					done <- e
++					return
++				}
++				if damage {
++					break
++				}
++			}
++			done <- sc.CloseWrite()
++		}()
++		if err = cc.Handshake(); err != nil {
++			t.Fatal(err)
++		}
++		c, err := TryTX(context.Background(), nil, cc, true)
++		if err != nil {
++			t.Fatal(err)
++		}
++		if _, err = c.Write([]byte("hello")); err != nil {
++			t.Fatal(err)
++		}
++		got := make([]byte, len(data))
++		n, err := c.Read(got[:1])
++		if !c.(*txConn).mtkRX {
++			t.Fatal("no kTLS RX", err)
++		}
++		if damage {
++			if n != 0 || !errors.Is(err, syscall.EBADMSG) {
++				t.Fatal("tampered record", n, err)
++			}
++			t.Log("damaged record rejected without plaintext")
++		} else {
++			if err != nil || n != 1 {
++				t.Fatal(n, err)
++			}
++			for i := 0; i < 64; i++ {
++				if _, err = io.ReadFull(c, got[n:]); err != nil || !bytes.Equal(data, got) {
++					t.Fatal(i, err)
++				}
++				n = 0
++			}
++			if n, err = c.Read(got); n != 0 || err != io.EOF {
++				t.Fatal("close", n, err)
++			}
++			t.Log("4194304 verified bytes", cc.ConnectionState().CipherSuite)
++		}
++		if err = <-done; err != nil {
++			t.Fatal(err)
++		}
++		c.Close()
++		server.Close()
++	}
 +}
 --- /dev/null
 +++ b/protocol/trojan/mtk_tx.go

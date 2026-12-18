@@ -3,6 +3,8 @@
 #include <linux/delay.h>
 #include <linux/module.h>
 #include <linux/slab.h>
+#include <linux/scatterlist.h>
+#include <linux/sched.h>
 #include "crypto-eip/crypto-eip197-inline-ddk.h"
 #include "crypto-eip/lookaside-gcm.h"
 
@@ -77,7 +79,7 @@ static int execute(PEC_CommandDescriptor_t *cmd, u32 header, bool invalidate,
 	PEC_ResultDescriptor_t result = { .OutputToken_p = output };
 	PEC_Status_t status;
 	unsigned int count = 0, overflow;
-	ktime_t deadline;
+	ktime_t deadline, spin_until;
 	static unsigned long sequence;
 	const char *op = invalidate ? "invalidate" : decrypt ? "decrypt" : "encrypt";
 
@@ -109,12 +111,19 @@ static int execute(PEC_CommandDescriptor_t *cmd, u32 header, bool invalidate,
 		return status == PEC_STATUS_OK || status == PEC_STATUS_BUSY ? -EAGAIN : -EIO;
 	}
 	deadline = ktime_add_ms(ktime_get(), 50);
+	spin_until = ktime_add_us(ktime_get(), 4);
 	do {
 		count = 0;
 		status = PEC_Packet_Get(GCM_RING, &result, 1, &count);
 		if (count || (status != PEC_STATUS_BUSY && status != PEC_STATUS_OK))
 			break;
-		usleep_range(20, 50);
+		/* Short completions otherwise pay a timer tick twice per
+		 * record. Bound polling and yield immediately under pressure.
+		 */
+		if (!need_resched() && ktime_before(ktime_get(), spin_until))
+			cpu_relax();
+		else
+			usleep_range(10, 30);
 	} while (ktime_before(ktime_get(), deadline));
 	if (status != PEC_STATUS_OK || count != 1 || result.User_p != cmd->User_p) {
 		pr_err("EIP GCM: %s completion status=%d count=%u cookie_ok=%d\n",
@@ -146,7 +155,8 @@ static int execute(PEC_CommandDescriptor_t *cmd, u32 header, bool invalidate,
 }
 
 int mtk_gcm_hw(struct mtk_gcm_key *key, const u8 *iv, u8 *buf,
-	       unsigned int aad, unsigned int len, bool decrypt)
+	       unsigned int aad, unsigned int len, bool decrypt,
+	       struct mtk_gcm_sg *sg)
 {
 	SABuilder_Params_t params = {};
 	SABuilder_Params_Basic_t basic = {};
@@ -209,7 +219,14 @@ int mtk_gcm_hw(struct mtk_gcm_key *key, const u8 *iv, u8 *buf,
 		ret = -ENOMEM;
 		goto free;
 	}
-	memcpy(input.host.p, buf, src);
+	if (sg) {
+		if (sg_copy_to_buffer(sg->src, sg->ns, input.host.p, src) != src) {
+			ret = -EINVAL;
+			goto free;
+		}
+	} else {
+		memcpy(input.host.p, buf, src);
+	}
 	stage = "token-build";
 	rc = TokenBuilder_BuildToken(context, input.host.p, src, &tp, token.host.p,
 				     &words, &header);
@@ -255,8 +272,18 @@ int mtk_gcm_hw(struct mtk_gcm_key *key, const u8 *iv, u8 *buf,
 		kfree_sensitive(context);
 		return -ETIMEDOUT;
 	}
-	if (!ret)
+	/* Copy exactly once in each direction. No descriptor references
+	 * caller pages. A rejected tag never reaches the output SG.
+	 */
+	if (!ret && sg) {
+		if (!mtk_gcm_ready())
+			ret = -EIO;
+		else if (sg_pcopy_from_buffer(sg->dst, sg->nd, output.host.p,
+					      dst, aad) != dst)
+			ret = -EINVAL;
+	} else if (!ret) {
 		memcpy(buf + aad, output.host.p, dst);
+	}
 	goto free;
 failed:
 	pr_warn_ratelimited("EIP GCM: %s status=%d\n", stage, rc);

@@ -1,25 +1,28 @@
 --- a/include/net/tls.h
 +++ b/include/net/tls.h
-@@ -186,6 +186,8 @@
+@@ -186,6 +186,9 @@
  	 * tls_dev_del call in tls_device_down if it happens simultaneously.
  	 */
  	TLS_RX_DEV_CLOSED = 2,
 +	/* Private, per-socket preference. Never inherited from other sockets. */
 +	TLS_MTK_MANAGED_TX = 3,
++	TLS_MTK_MANAGED_RX = 4,
  };
  
  struct cipher_context {
 --- a/net/tls/tls_main.c
 +++ b/net/tls/tls_main.c
-@@ -778,6 +778,27 @@
+@@ -778,6 +778,31 @@
  	int rc = 0;
  
  	switch (optname) {
-+	/* MT7988 userspace requests this before TLS_TX. No global change
-+	 * to the AEAD priority or to receive-side crypto selection.
++	/* Independent opt-in before installing each direction. Old userspace
++	 * requesting only TX must retain its existing Go receive path.
 +	 */
-+	case 0x4d54: {
++	case 0x4d54:
++	case 0x4d52: {
 +		struct tls_context *ctx = tls_get_ctx(sk);
++		bool tx = optname == 0x4d54;
 +		unsigned int enable;
 +
 +		if (sockptr_is_null(optval) || optlen != sizeof(enable))
@@ -29,10 +32,12 @@
 +		if (enable > 1)
 +			return -EINVAL;
 +		lock_sock(sk);
-+		if (TLS_CRYPTO_INFO_READY(&ctx->crypto_send.info))
++		if (tx ? TLS_CRYPTO_INFO_READY(&ctx->crypto_send.info) :
++			 TLS_CRYPTO_INFO_READY(&ctx->crypto_recv.info))
 +			rc = -EBUSY;
 +		else
-+			assign_bit(TLS_MTK_MANAGED_TX, &ctx->flags, enable);
++			assign_bit(tx ? TLS_MTK_MANAGED_TX : TLS_MTK_MANAGED_RX,
++				   &ctx->flags, enable);
 +		release_sock(sk);
 +		break;
 +	}
@@ -41,22 +46,62 @@
  		lock_sock(sk);
 --- a/net/tls/tls_sw.c
 +++ b/net/tls/tls_sw.c
-@@ -2876,7 +2876,17 @@
+@@ -53,6 +53,7 @@
+ 	bool zc;
+ 	bool async;
+ 	bool async_done;
++	bool mtk_sleep;
+ 	u8 tail;
+ 	);
+ 
+@@ -279,7 +280,8 @@
+ 		DECLARE_CRYPTO_WAIT(wait);
+ 
+ 		aead_request_set_callback(aead_req,
+-					  CRYPTO_TFM_REQ_MAY_BACKLOG,
++					  CRYPTO_TFM_REQ_MAY_BACKLOG |
++					  (darg->mtk_sleep ? CRYPTO_TFM_REQ_MAY_SLEEP : 0),
+ 					  crypto_req_done, &wait);
+ 		ret = crypto_aead_decrypt(aead_req);
+ 		if (ret == -EINPROGRESS || ret == -EBUSY)
+@@ -2146,6 +2148,11 @@
+ 		else
+ 			darg.async = false;
+ 
++		/* Only normal recvmsg may run the blocking ring path inline.
++		 * Leave splice, device fallback and callbacks unchanged.
++		 */
++		darg.mtk_sleep = !darg.async && !bpf_strp_enabled &&
++			test_bit(TLS_MTK_MANAGED_RX, &tls_ctx->flags);
+ 		err = tls_rx_one_record(sk, msg, &darg);
+ 		if (err < 0) {
+ 			tls_err_abort(sk, -EBADMSG);
+@@ -2876,7 +2883,27 @@
  	}
  
  	if (!*aead) {
 -		*aead = crypto_alloc_aead(cipher_desc->cipher_name, 0, 0);
-+		/* The separately registered TX algorithm refuses allocation
++		/* The separately registered algorithms refuse allocation
 +		 * unless manually enabled and healthy. Never auto-load EIP.
 +		 */
-+		if (tx && test_bit(TLS_MTK_MANAGED_TX, &ctx->flags) &&
++		if (test_bit(tx ? TLS_MTK_MANAGED_TX : TLS_MTK_MANAGED_RX,
++			     &ctx->flags) &&
 +		    crypto_info->version == TLS_1_3_VERSION &&
 +		    (crypto_info->cipher_type == TLS_CIPHER_AES_GCM_128 ||
 +		     crypto_info->cipher_type == TLS_CIPHER_AES_GCM_256))
-+			*aead = crypto_alloc_aead("mtk-tls13-tx-gcm", CRYPTO_ALG_INTERNAL,
++			*aead = crypto_alloc_aead(tx ? "mtk-tls13-tx-gcm" :
++						  "mtk-tls13-rx-gcm", CRYPTO_ALG_INTERNAL,
 +						  CRYPTO_ALG_INTERNAL | CRYPTO_NOLOAD);
-+		if (IS_ERR_OR_NULL(*aead))
++		/* If RX is unavailable, userspace can still keep Go RX.
++		 * Do not silently install a different receive algorithm.
++		 */
++		if (IS_ERR_OR_NULL(*aead) &&
++		    (tx || !test_bit(TLS_MTK_MANAGED_RX, &ctx->flags)))
 +			*aead = crypto_alloc_aead(cipher_desc->cipher_name, 0, 0);
++		if (!*aead) {
++			rc = -EOPNOTSUPP;
++			goto free_priv;
++		}
  		if (IS_ERR(*aead)) {
  			rc = PTR_ERR(*aead);
  			*aead = NULL;

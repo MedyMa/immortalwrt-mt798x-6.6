@@ -39,7 +39,8 @@ Hooks/Compile/Pre += MTK/TrojanFlags
 # An apparently successful build with stub tags must not ship.
 define MTK/TrojanVerify
 	LC_ALL=C grep -aFq '/var/run/mtk-trojan-tx' "$(GO_PKG_BUILD_BIN_DIR)/sing-box" && \
-	LC_ALL=C grep -aFq 'Trojan kTLS TX active' "$(GO_PKG_BUILD_BIN_DIR)/sing-box" || \
+	LC_ALL=C grep -aFq 'Trojan kTLS TX active' "$(GO_PKG_BUILD_BIN_DIR)/sing-box" && \
+	LC_ALL=C grep -aFq 'Trojan kTLS RX active' "$(GO_PKG_BUILD_BIN_DIR)/sing-box" || \
 	{ echo "MTK Trojan: sing-box $(PKG_VERSION) missing acceleration markers" >&2; exit 1; }
 	@echo "MTK Trojan: verified sing-box $(PKG_VERSION) ($(BUILD_VARIANT))"
 endef

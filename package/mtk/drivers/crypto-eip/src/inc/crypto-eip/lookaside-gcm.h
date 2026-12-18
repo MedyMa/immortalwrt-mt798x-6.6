@@ -12,8 +12,15 @@ struct mtk_gcm_key {
 	unsigned int size;
 };
 
+struct scatterlist;
+struct mtk_gcm_sg {
+	struct scatterlist *src, *dst;
+	int ns, nd;
+};
+bool mtk_gcm_ready(void);
 int mtk_gcm_hw(struct mtk_gcm_key *key, const u8 *iv, u8 *buf,
-	       unsigned int aad, unsigned int len, bool decrypt);
+	       unsigned int aad, unsigned int len, bool decrypt,
+	       struct mtk_gcm_sg *sg);
 void mtk_gcm_start(void);
 void mtk_gcm_stop(void);
 void mtk_gcm_reset(void);
