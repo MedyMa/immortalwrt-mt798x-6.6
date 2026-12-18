@@ -4,6 +4,7 @@
 #include <errno.h>
 #include <stdint.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <sys/ioctl.h>
 #include <time.h>
@@ -20,6 +21,8 @@ static int enabled, invalid;
 static unsigned rule_count;
 static unsigned pending[DPDK_FLOWS], copies[DPDK_FLOWS];
 static uint64_t next_try;
+/* A manually launched legacy monitor has no parent telemetry. */
+static uint64_t cx0_until = UINT64_MAX;
 
 static unsigned u16(const unsigned char *p)
 {
@@ -29,8 +32,14 @@ static unsigned u16(const unsigned char *p)
 static uint64_t stamp(void)
 {
     struct timespec t;
-    clock_gettime(CLOCK_MONOTONIC, &t);
+    if (clock_gettime(CLOCK_MONOTONIC, &t)) return 0;
     return (uint64_t)t.tv_sec * 1000000000 + t.tv_nsec;
+}
+
+int cx0_allowed(void)
+{
+    uint64_t now = stamp();
+    return now && now < cx0_until;
 }
 
 /* Reject fragments, unsupported extension chains, invalid lengths and
@@ -136,6 +145,17 @@ static int rules(FILE *f)
 
 void flow_init(void)
 {
+    /* The managed sampler inherits an absolute CLOCK_MONOTONIC deadline.
+     * Check again after EAL setup and before every mailbox submission. */
+    const char *limit = getenv("MTK_CX0_UNTIL_NS");
+    if (limit) {
+        char *end;
+        errno = 0;
+        unsigned long long n = strtoull(limit, &end, 10);
+        uint64_t now = stamp();
+        cx0_until = !errno && *limit >= '0' && *limit <= '9' && !*end &&
+                    now && n > now && n - now <= 5000000000ULL ? n : 0;
+    }
     FILE *f = fopen("/etc/dpdk-flow.rules", "r");
     if (!f) { invalid = 1; return; }
     int n = rules(f);
@@ -153,7 +173,7 @@ void flow_flush(int *fd)
     for (unsigned i = 0; i < n; i++)
         ids |= reference(&batch.tuple[i]) << (4*i);
     uint64_t host = stamp() - start;
-    if (*fd >= 0 && !stats.mismatch && start >= next_try) {
+    if (*fd >= 0 && !stats.mismatch && start >= next_try && cx0_allowed()) {
         start = stamp();
         int rc = ioctl(*fd, DPDK_FLOW_CLASSIFY, &batch);
         int error = errno;
