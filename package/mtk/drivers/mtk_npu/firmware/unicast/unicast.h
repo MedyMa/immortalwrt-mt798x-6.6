@@ -23,6 +23,11 @@
 #define STATS(r)        (0x0983c000u + 512 * (r))
 #define COPY(r)         (0x09700000u + 2048 * (r))
 #define CHSIZE          0x20000u
+/* The shortest supported unpadded HNAT frame is Ethernet + IPv4
+ * + UDP. Both RX and the TX owner must accept its exact length.
+ * This also covers both VLAN header reads in consume().
+ */
+#define MIN_FRAME       (14u + 20u + 8u)
 #define BUFSZ           1536u
 #define WD_PORTS        0x2300u
 #define GDM_PORTS       0x8006u

@@ -99,7 +99,7 @@ static u32 submit(struct state *m, u32 r)
 	u32 len = D_GETLEN(w1), buf = packet(r, seq);
 
 	if ((w1 & (D_DDONE | D_LS0)) != (D_DDONE | D_LS0) ||
-	    len < 60 || len > BUFSZ || rd(d) != buf ||
+	    len < MIN_FRAME || len > BUFSZ || rd(d) != buf ||
 	    !(rd(t + 4) & D_DDONE) || !valid_port(port))
 		return INVALID_DESC;
 	wr(t, buf);

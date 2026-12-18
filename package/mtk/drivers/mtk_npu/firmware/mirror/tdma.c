@@ -119,7 +119,7 @@ transport(volatile u32 *data, u32 len)
 		j++;
 	type = data[j] & 65535;
 	/* Each aligned offset precedes the protocol header by two bytes. */
-	if (type == 0x0008) {
+	if (type == 0x0008 && len >= 4*j + 22) {
 		if (((data[j] >> 20) & 15) != 4 || (net16(data[j+2]) & 0xbfff))
 			return 0;
 		p = (data[j] >> 16) & 15;
@@ -359,8 +359,10 @@ void observe_rx(u32 ring, volatile u32 *control, u32 generation)
 		if (take && !snapshot(h, buf, len, ((h->src >> 8) & 0xf00) | ((h->dst >> 8) & 15)))
 			goto reject;
 		token = s->shift ? 0 : control[2];
+		/* WDMA may deliver unpadded Ethernet, e.g. a 54-byte TCP ACK.
+		 * snapshot() already validated the complete L2 header. */
 		live = take && !s->shift && !token && control[3] == generation &&
-		       !(h->words[0] & 1) && len >= 60 &&
+		       !(h->words[0] & 1) &&
 		       (wireless(h->ports >> 8) || wireless(h->ports & 15));
 		if (live)
 			h->digest = copy_unicast(control + 32 * (9 + ring), buf, len,

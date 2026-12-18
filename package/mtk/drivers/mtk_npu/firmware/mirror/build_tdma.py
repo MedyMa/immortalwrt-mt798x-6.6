@@ -13,8 +13,8 @@ import build
 
 ROOT = Path(__file__).resolve().parent
 SITE = 0x5b7f
-SOURCES = '524c96112e62fdaf868fc2012e5082abc18b032043d455b1dd9bad9cd428f1a5'
-EXPECTED = '946ec1848898a74033ea7d431281e585820ba8de902bdc4162f9b54875affe75'
+SOURCES = 'b17cfde3de7ce3c1eec041a5cad433ad9f2edbf4c35bafbee7cfb03d26cf4914'
+EXPECTED = 'f4b21d4e6e4d74c86acdcdf061c32055ebf22c6eec5fda037c4813c8d698831f'
 
 
 def assemble(prefix, tmp):

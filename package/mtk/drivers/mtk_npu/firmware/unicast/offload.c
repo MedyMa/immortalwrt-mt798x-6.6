@@ -90,7 +90,7 @@ static u32 receive(u32 ring, u32 seq, struct counters *s)
 	w2 = rd(d + 8);
 	w4 = rd(d + 16);
 	len = D_GETLEN(w1);
-	if (!(w1 & D_LS0) || len < 60 || len > BUFSZ || rd(d) != buf)
+	if (!(w1 & D_LS0) || len < MIN_FRAME || len > BUFSZ || rd(d) != buf)
 		return INVALID_DESC;
 	if (!valid_port((w2 >> 8) & 15))
 		return BAD_PORT;

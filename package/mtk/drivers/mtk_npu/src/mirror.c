@@ -236,7 +236,7 @@ static bool rx_payload_valid(const struct rx_sample *r)
 		       (u64)r->tcp + r->udp <= min(n, r->wifi_ipv4 + r->wifi_ipv6) &&
 		       (u64)up + r->both <= r->from_wdma &&
 		       (u64)down + r->both <= r->to_wdma &&
-		       (n || !r->digest) && r->copied_bytes >= n * 60 &&
+		       (n || !r->digest) && r->copied_bytes >= n * 16 &&
 		       r->copied_bytes <= n * 1600 &&
 		       r->copied_bytes + (r->wdma - n) * 16 <= r->wifi_bytes &&
 		       r->wifi_bytes <= r->copied_bytes + (r->wdma - n) * 1600;
