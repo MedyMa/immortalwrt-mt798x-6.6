@@ -215,8 +215,8 @@ int main(void){
  h=4;drx=6;observe_rx(0,ctl,42);
  assert(s->frames==5 && s->seen==1 && s->classes==(0x80000000u+5+(3<<10)+(1<<20)));
  h=5;drx=6;observe_rx(0,ctl,42);assert(s->classes>>31 && s->frames==5);
- /* A producer appending across wrap gets one catch-up batch. A
-  * second arrival is left for the next wake. No tail on a train,
+ /* A producer appending across wrap is followed twice. A
+  * repeated wake must not copy the same slots. No tail on a train,
   * disabled pass, deadline, aborted observer or changed descriptor. */
  for(unsigned mode=0;mode<7;mode++){
   memset(ctl,0,sizeof ctl);
@@ -226,10 +226,10 @@ int main(void){
   if(mode==6)fixture[0]=1;
   observe_rx(0,ctl,100+mode);
   if(!mode || mode==6){
-   assert(s->frames==3 && s->seen==3 && s->attempts==3 && s->peak_pending==3);
-   assert(drx==3 && !s->partial && s->copied_bytes==(mode?0:192));
+   assert(s->frames==4 && s->seen==4 && s->attempts==4 && s->peak_pending==4);
+   assert(drx==3 && !s->partial && s->copied_bytes==(mode?0:256));
    observe_rx(0,ctl,100+mode);
-   assert(s->frames==4 && s->attempts==4 && s->copied_bytes==(mode?0:256));
+   assert(s->frames==4 && s->attempts==5 && s->copied_bytes==(mode?0:256));
   }else if(mode<3){
    assert(s->frames==1 && s->attempts==1 && !s->partial && !s->copied_bytes);
   }else{
@@ -238,7 +238,7 @@ int main(void){
   for(unsigned j=5*32;j<13*32;j++)assert(!ctl[j]);
   append=extra=0;
  }
- puts("PASS single bounded RX tail across wrap, train, disabled, deadline, abort and descriptor race");
+ puts("PASS repeated bounded RX tails across wrap, train, disabled, deadline, abort and descriptor race");
  puts("PASS pre-arm, group and full-copy separation across a growing RX burst");
  puts("PASS IPv4/IPv6 first-match, partial prefixes, port, duplicate IRQ, bank close and timeout");
  puts("PASS mixed train, selector isolation, late selector change, deadline and scratch erase");

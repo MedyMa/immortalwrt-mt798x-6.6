@@ -27,7 +27,10 @@
 #define LOOP_ARM 0x57444c01u
 #define REPORT_ABI 0x464c5701u
 #define REPORT_WORDS 54
-#define BANK_OFFSET (CLUST_L2SRAM_COM + 0x18800)
+#define CONTROL_OFFSET (CLUST_L2SRAM_COM + 0x16000)
+#define BANK_OFFSET (CONTROL_OFFSET + 0x800)
+#define LOOP_RECEIPT(i) (CONTROL_OFFSET + 0x600 + (i) * 64)
+#define RX_SLOT_ZERO(i) (CLUST_L2SRAM_COM + 0x10000 + (i) * 0x400)
 #define DRAM_SIZE SZ_128K
 #define WDT_STATUS 0x140b0
 #define WDT_MODE(i) ((i) == CORE_MGMT ? 0x12000 : 0x512000 + 0x100 * (i))
@@ -353,9 +356,24 @@ static int loop_once(struct copy_dev *c)
 	    mask >= BIT(CORE_OFFLOAD_NUM) || READ_ONCE(c->live))
 		return -EPROTO;
 	ring = __ffs(mask);
-	for (i = 0; i < CORE_OFFLOAD_NUM; ++i)
-		if (readl(c->tdma + TDMA_RX_DRX_IDX_X(i)) != (i == ring))
+	/* Management has stopped DMA. Check the real producer, the four
+	 * offload receipts and the bus address before resetting the cores.
+	 * A stale mailbox reply or matching DRAM bytes alone cannot pass. */
+	if ((readl(c->tdma + TDMA_GLO_CFG0) & (BUSY | ENABLED)) ||
+	    readl(c->tdma + TDMA_TX_CTX_IDX_0) != 1 ||
+	    readl(c->tdma + TDMA_TX_DTX_IDX_0) != 1)
+		return -EPROTO;
+	for (i = 0; i < CORE_OFFLOAD_NUM; ++i) {
+		void __iomem *d = c->base + RX_SLOT_ZERO(i);
+		u32 addr = c->dma[i >> 1] + (i & 1) * (DRAM_SIZE / 2);
+		u32 flags = readl(d + 4);
+
+		if (readl(c->tdma + TDMA_RX_DRX_IDX_X(i)) != (i == ring) ||
+		    readl(c->base + LOOP_RECEIPT(i)) != (i == ring ? nonce : 0) ||
+		    readl(d) != addr || !!(flags & BIT(31)) != (i == ring) ||
+		    (i == ring && (!(flags & BIT(30)) || ((flags >> 8) & 0xffff) != 128)))
 			return -EPROTO;
+	}
 	c->idle = fence(c);
 	c->fenced = true;
 	if (!c->idle || READ_ONCE(c->failed))
@@ -419,7 +437,9 @@ static int startup(struct copy_dev *c, struct platform_device *pdev)
 	}
 	c->owned = true;
 	/* Clear retained cluster state before starting the management core. */
-	writel(0, c->base + CLUST_L2SRAM_COM + 0x18000);
+	writel(0, c->base + CONTROL_OFFSET);
+	if (readl(c->base + CONTROL_OFFSET))
+		return -EIO;
 	for (i = 0; i < sizeof(bank); i += 4) {
 		u32 word;
 

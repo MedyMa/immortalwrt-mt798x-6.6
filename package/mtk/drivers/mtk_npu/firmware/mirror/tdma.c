@@ -35,7 +35,7 @@ struct stats {
 struct header {
 	u32 words[6], len, ports, proto, digest, src, dst;
 	u32 live, token, flags, take, type_at, group, payload, end, pattern;
-	u32 bank, bucket, extended;
+	u32 bank, bucket;
 };
 
 /* Lines 13..16 belong to one RX core each. Lines 17..18 are read-only
@@ -316,8 +316,8 @@ copy_unicast(volatile u32 *chunk, u32 buf, u32 len, u32 digest, u32 start,
 }
 
 /* At most SLOTS - 1 completions can be pending. Process the entire
- * initial DRX snapshot. A full-copy window can include one extra tail
- * seen during the burst, with the original budget and fixed CRX. With
+ * initial DRX snapshot. A full-copy window follows new arrivals only
+ * within the original time/attempt budget and with CRX fixed. With
  * a single consumer, observed slots form one contiguous prefix.
  * Retiring that prefix needs no bitmap or extra access to packet memory.
  */
@@ -387,7 +387,6 @@ void observe_rx(u32 ring, volatile u32 *control, u32 generation)
 	}
 	if (i == pending)
 		goto publish;
-	h->extended = 0;
 	for (; i < pending; i++) {
 		if (touched) {
 			if (s->attempts >= LIMIT || cycles() - start >= MAX_TICKS)
@@ -497,14 +496,12 @@ void observe_rx(u32 ring, volatile u32 *control, u32 generation)
 				s->peer |= 1u << (id - 1);
 		}
 		s->seen = i + 1;
-		/* ReBB can consume new arrivals on the same wake before
-		 * sleeping again. Admit the already rechecked DRX tail once
-		 * in the unicast window. Never wait for more traffic or
-		 * reset the time/attempt budget. Scratch is wiped on exit. */
-		if (i + 1 == pending && !h->extended && !h->token &&
-		    !s->shift && control[3] == generation) {
+		/* ReBB may drain a second or later arrival before sleeping.
+		 * Follow the already validated producer only to the end of
+		 * this ring (at most SLOTS - 1). Never wait or reset start. */
+		if (i + 1 == pending && !h->token && !s->shift &&
+		    control[3] == generation) {
 			pending = drx > head ? drx - head - 1 : SLOTS + drx - head - 1;
-			h->extended = 1;
 			if (s->peak_pending < pending)
 				s->peak_pending = pending;
 		}

@@ -127,6 +127,13 @@ static u32 setup(struct state *m, u32 nonce)
 	}
 	memw();
 	tdma_reset();
+	/* Check actual ownership before enabling even a single DMA channel. */
+	if (rd(TX_BASE) != TXRING || rd(TX_CNT) != TXN || rd(TX_CTX) || rd(TX_DTX))
+		return START_ERROR;
+	for (u32 r = 0; r < NRX; ++r)
+		if (rd(RX_BASE(r)) != RXRING(r) || rd(RX_CNT(r)) != RXN ||
+		    rd(RX_CRX(r)) != RXN - 1 || rd(RX_DRX(r)))
+			return START_ERROR;
 	wr(LOOP_NONCE, nonce);
 	wr(STOP, 0);
 	memw();
@@ -162,11 +169,13 @@ static u32 setup(struct state *m, u32 nonce)
  * TX owner in tops-aqm. A write-back DONE bit must never enter TX. */
 static u32 submit(struct state *m, u32 r)
 {
-	u32 seq = m->submit[r], d = descriptor(r, seq);
+	u32 seq = m->submit[r], d = RECEIVED(r, seq);
 	u32 slot = m->sent % TXN, t = TXRING + 32 * slot;
 	u32 w1 = rd(d + 4), w2 = rd(d + 8), port = (w2 >> 8) & 15;
 	u32 len = D_GETLEN(w1), buf = packet(r, seq);
 
+	if (!same_rx(descriptor(r, seq), d))
+		return STALE;
 	if ((w1 & (D_DDONE | D_LS0)) != (D_DDONE | D_LS0) ||
 	    len < MIN_FRAME || len > BUFSZ || rd(d) != buf ||
 	    !(rd(t + 4) & D_DDONE) || !valid_port(port))
@@ -222,6 +231,8 @@ static u32 forward(struct state *m)
 		if (r >= NRX || m->submit[r] == m->retire[r] ||
 		    rd(t) != packet(r, m->retire[r]))
 			return BAD_INDEX;
+		if (!same_rx(descriptor(r, m->retire[r]), RECEIVED(r, m->retire[r])))
+			return STALE;
 		post(r, m->retire[r]);
 		memw();
 		wr(RX_CRX(r), m->retire[r] % RXN);

@@ -82,6 +82,7 @@ static u32 receive(u32 ring, u32 seq, struct counters *s)
 {
 	u32 d = descriptor(ring, seq), buf = packet(ring, seq);
 	u32 ch = HP_CH(ring), dst = COPY(ring), w1 = rd(d + 4);
+	u32 saved = RECEIVED(ring, seq);
 	u32 w2, w4, len, from, to, ret;
 
 	if (!(w1 & D_DDONE))
@@ -94,18 +95,33 @@ static u32 receive(u32 ring, u32 seq, struct counters *s)
 		return INVALID_DESC;
 	if (!valid_port((w2 >> 8) & 15))
 		return BAD_PORT;
-	s->rx++;
+	wr(saved, buf);
+	wr(saved + 4, w1);
+	wr(saved + 8, w2);
+	wr(saved + 12, rd(d + 12));
+	wr(saved + 16, w4);
+	for (u32 i = 20; i < 32; i += 4)
+		wr(saved + i, rd(d + i));
 	from = (WD_PORTS >> ((w4 >> 16) & 15)) & 1;
 	to = (WD_PORTS >> ((w2 >> 8) & 15)) & 1;
 	if (!(from | to)) {
+		if (!same_rx(d, saved))
+			return STALE;
+		s->rx++;
 		s->wired++;
 		return 0;
 	}
 	ret = transfer(ch, buf, dst, (len + 15) >> 4);
 	if (ret)
 		return ret;
-	if (!stable(d, buf, w1, w2, w4))
+	if (!same_rx(d, saved)) {
+		/* HPDMA is idle. Discard the complete aligned scratch copy. */
+		for (u32 i = 0; i < ((len + 15) & ~15u); i += 4)
+			wr(dst + i, 0);
+		memw();
 		return STALE;
+	}
+	s->rx++;
 	if (rd(dst) & 1) {
 		for (u32 i = 0; i < ((len + 15) & ~15u); i += 4)
 			wr(dst + i, 0);

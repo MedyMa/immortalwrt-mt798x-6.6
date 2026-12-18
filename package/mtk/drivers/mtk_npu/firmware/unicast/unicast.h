@@ -6,7 +6,10 @@
  */
 #include "platform.h"
 
-#define CTL             0x09818000u
+/* TX ends at 0x09816000. Keep the control bank below the vendor
+ * RX descriptors, and scratch outside all four vendor RX pools.
+ * The cores, mailbox, HPDMA and TDMA registers remain exclusive. */
+#define CTL             0x09816000u
 #define GO              CTL
 #define STOP            (CTL + 0x40)
 #define CHUNK(n)        (CTL + 0x80 + 4 * (n))
@@ -21,11 +24,14 @@
 #define PULSE(r)        (CTL + 0x500 + 64 * (r))
 #define RULES           (CTL + 0x800)
 #define COOKIE          (RULES + 192)
+/* One immutable RX descriptor per outstanding original. Each core
+ * publishes its own row before PRODUCED. No packet data is stored here. */
+#define RECEIVED(r,n)   (CTL + 0x1000u + ((r) * RXN + (n) % RXN) * 32u)
 #define REPORT_WORDS    54u
 #define REPORT_BASE(r)  (128 + REPORT_WORDS * (r))
 #define REPORT_ABI      0x464c5701u
 #define STATS(r)        (0x0983c000u + 512 * (r))
-#define COPY(r)         (0x09700000u + 2048 * (r))
+#define COPY(r)         (0x09720000u + 2048 * (r))
 #define CHSIZE          0x20000u
 /* The shortest supported unpadded HNAT frame is Ethernet + IPv4
  * + UDP. Both RX and the TX owner must accept its exact length.
@@ -46,6 +52,9 @@
 
 _Static_assert((16 + REPORT_WORDS) * 4 <= 512 && STATS(NRX) <= 0x09840000u, "reports");
 _Static_assert(RXRING(NRX) <= TXRING && TXRING + TXN * 32 <= CTL, "rings");
+_Static_assert(COOKIE + 4 <= RECEIVED(0,0) && RECEIVED(NRX,0) <= 0x09818000u, "vendor RX descriptors");
+_Static_assert(COPY(0) >= 0x09700200u + 52 * 2048 && COPY(NRX) <= 0x09740200u, "vendor RX 0/1");
+_Static_assert(LOOP_TX >= 0x09780200u + 52 * 2048 && LOOP_TX + LOOP_LEN <= 0x097c0200u, "vendor RX 2/3");
 _Static_assert(NRX * RXN < TXN && COPY(NRX) <= 0x09800000u, "pool");
 _Static_assert((NRX / 2) * RXN * 2048 <= CHSIZE, "DRAM");
 _Static_assert((RXN & (RXN-1)) == 0 && (TXN & (TXN-1)) == 0, "wrap");
@@ -104,4 +113,15 @@ static inline int stable(u32 d, u32 buf, u32 w1, u32 w2, u32 w4)
 {
 	memw();
 	return rd(d) == buf && rd(d + 4) == w1 && rd(d + 8) == w2 && rd(d + 16) == w4;
+}
+
+/* The offload core and TX owner must agree on every word, including
+ * WDMA metadata. Never transmit a different frame under a copied receipt. */
+static inline int same_rx(u32 d, u32 saved)
+{
+	memw();
+	for (u32 i = 0; i < 32; i += 4)
+		if (rd(d + i) != rd(saved + i))
+			return 0;
+	return 1;
 }
