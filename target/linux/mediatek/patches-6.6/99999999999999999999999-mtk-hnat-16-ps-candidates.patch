@@ -1,0 +1,98 @@
+Subject: [PATCH] mediatek: report per-window PPE sampling candidates and wireless eligibility
+
+--- a/drivers/net/ethernet/mediatek/mtk_hnat/hnat_account.c
++++ b/drivers/net/ethernet/mediatek/mtk_hnat/hnat_account.c
+@@ -817,8 +817,9 @@
+ 	    !p->paused && !p->clearing && !READ_ONCE(h->account->stopping) &&
+ 	    n >= 16 && n <= 65536 && is_power_of_2(n) &&
+ 	    h->data->version == MTK_HNAT_V3 && READ_ONCE(h->nf_stat_en) &&
+-	    account_poll_interval_ms == 100 && ps_eligible(entry, o) &&
+-	    !(hash_32(nf_ct_get_id(o->ct), 32) & (n - 1))) {
++	    account_poll_interval_ms == 100 && first.state == BIND) {
++		bool eligible = ps_eligible(entry, o);
++		bool selected = eligible && !(hash_32(nf_ct_get_id(o->ct), 32) & (n - 1));
+ 		struct delta_window *w;
+ 
+ 		spin_lock(&delta_lock);
+@@ -827,6 +828,24 @@
+ 		    time_before(jiffies, w->expires) && ps_current(w->rx_epoch) &&
+ 		    (w->once ? (!w->ps_state && !ps_busy && !ps_blocked) :
+ 			       (hnat_ps_flow_stride && !p->ps_armed))) {
++			/* Count publications only in this live grant, never active
++			 * slots or MIB drains. Both PPE directions can publish.
++			 */
++			if (w->once) {
++				w->ps_published++;
++				if (eligible) {
++					u32 dp = IS_IPV4_HNAPT(entry) ? entry->ipv4_hnapt.iblk2.dp :
++						 entry->ipv6_5t_route.iblk2.dp;
++
++					w->ps_eligible++;
++					if (first.sp == NR_WDMA0_PORT || first.sp == NR_WDMA1_PORT ||
++					    first.sp == NR_WDMA2_PORT || dp == NR_WDMA0_PORT ||
++					    dp == NR_WDMA1_PORT || dp == NR_WDMA2_PORT)
++						w->ps_wireless++;
++				}
++			}
++			if (!selected)
++				goto unlock;
+ 			if (w->once) {
+ 				ps_busy = true;
+ 				w->ps_state = 3;
+@@ -848,6 +867,7 @@
+ 			spin_unlock(&delta_lock);
+ 			return;
+ 		}
++unlock:
+ 		spin_unlock(&delta_lock);
+ 	}
+ #ifdef CONFIG_MTK_HNAT_WDMA_COPY
+--- a/drivers/net/ethernet/mediatek/mtk_hnat/hnat_delta.h
++++ b/drivers/net/ethernet/mediatek/mtk_hnat/hnat_delta.h
+@@ -23,6 +23,7 @@
+ 	bool sealed, has_bridge, allow_bridge, local_tuples;
+ 	u32 (*rx_generation)(struct file *);
+ 	u32 rx_epoch, ps_state, ps_ppe, ps_copies;
++	u32 ps_published, ps_eligible, ps_wireless;
+ 	bool once;
+ 	unsigned long probe_until;
+ 	struct flow_delta row[DELTA_BUCKETS][DELTA_WAYS];
+@@ -252,9 +253,9 @@
+ 
+ /* Return only this reader's observation. Code 1: waiting, 2: no flow,
+  * 3: PS set, 4: PS cleared, 5: binding changed, 6: cleanup uncertain. */
+-static long ps_result(struct delta_window *w, unsigned long arg)
+-{
+-	u32 result[4];
++static long ps_result(struct delta_window *w, unsigned int cmd, unsigned long arg)
++{
++	u32 result[7];
+ 
+ 	spin_lock_bh(&delta_lock);
+ 	if (!w->once) {
+@@ -266,8 +267,11 @@
+ 					 ps_current(w->rx_epoch)) ? 1 : 2);
+ 	result[2] = w->ps_ppe;
+ 	result[3] = w->ps_copies;
+-	spin_unlock_bh(&delta_lock);
+-	return copy_to_user((void __user *)arg, result, sizeof(result)) ? -EFAULT : 0;
++	result[4] = w->ps_published;
++	result[5] = w->ps_eligible;
++	result[6] = w->ps_wireless;
++	spin_unlock_bh(&delta_lock);
++	return copy_to_user((void __user *)arg, result, _IOC_SIZE(cmd)) ? -EFAULT : 0;
+ }
+ 
+ static long delta_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
+@@ -295,8 +299,9 @@
+ 	}
+ 	if (!capable(CAP_NET_ADMIN))
+ 		return -EPERM;
+-	if (cmd == _IOR('R', 0x79, __u32[4]))
+-		return ps_result(w, arg);
++	/* Preserve the original four-word result for existing readers. */
++	if (cmd == _IOR('R', 0x79, __u32[4]) || cmd == _IOR('R', 0x79, __u32[7]))
++		return ps_result(w, cmd, arg);
+ 	if (!once && cmd != _IOW('R', 0x75, __u32[2]))
+ 		return -ENOTTY;
+ 	if (once ? !ps_runtime_ok(file_inode(file)->i_private) : !hnat_ps_flow_stride)
