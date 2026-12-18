@@ -1,0 +1,17 @@
+--- a/backport-include/linux/string.h
++++ b/backport-include/linux/string.h
+@@ -48,11 +48,14 @@
+ #define strscpy_pad(dst, src, ...)	\
+ 	CONCATENATE(__strscpy_pad, COUNT_ARGS(__VA_ARGS__))(dst, src, __VA_ARGS__)
+ 
++/* Linux 6.6.160 stable already provides kmemdup_array(). */
++#if LINUX_VERSION_IS_LESS(6,6,160) || !LINUX_VERSION_IS_LESS(6,7,0)
+ static inline void *
+ kmemdup_array(const void *src, size_t count, size_t element_size, gfp_t gfp)
+ {
+ 	return kmemdup(src, size_mul(element_size, count), gfp);
+ }
++#endif
+ 
+ #endif /* <6.9 */
+ 
