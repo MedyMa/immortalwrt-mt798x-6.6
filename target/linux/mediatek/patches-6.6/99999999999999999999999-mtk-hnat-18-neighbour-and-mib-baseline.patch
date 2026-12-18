@@ -1,0 +1,155 @@
+Subject: [PATCH] mediatek: snapshot IPv6 neighbours and require a clean PPE epoch
+
+--- a/drivers/net/ethernet/mediatek/mtk_hnat/hnat_account.c
++++ b/drivers/net/ethernet/mediatek/mtk_hnat/hnat_account.c
+@@ -81,6 +81,10 @@
+ 	bool unicast, detached;
+ #endif
+ 	bool prepared_ipv6;
++	/* Last verified owner lost before the next successful MIB read.
++	 * A reason for excluding bytes, never permission to reassign them.
++	 */
++	enum { GAP_NONE, GAP_CT, GAP_BRIDGE } gap;
+ 	bool prepared;	/* includes a WHNAT prefill without a CT owner */
+ 	u64 generation;
+ };
+@@ -105,6 +109,7 @@
+ 	u64 retired, no_acct, discarded_bytes, discarded_packets;
+ 	struct hnat_accounting mib_read, unowned, prefill, no_ct;
+ 	u64 stale_owner;
++	u64 baseline_rejected, unowned_after_ct, unowned_after_bridge;
+ 	struct hnat_accounting bridge;
+ 	u64 bridge_stale, bridge_nomem;
+ 	u32 bridge_active;
+@@ -344,6 +349,7 @@
+ {
+ 	p->mismatch++;
+ 	p->stale_owner++;
++	s->gap = GAP_CT;
+ 	if (!s->owner->prefill)
+ 		p->unknown_loss++;
+ 	retire_locked(p, s);
+@@ -488,8 +494,14 @@
+ 	if (s->bridge) {
+ 		p->bridge.bytes += delta->bytes;
+ 		p->bridge.packets += delta->packets;
+-	} else if (!s->owner || s->owner->prefill)
++	} else if (!s->owner || s->owner->prefill) {
+ 		record_unattributed(p, s->owner ? &p->prefill : &p->unowned, delta);
++		if (!s->owner && s->gap == GAP_CT)
++			p->unowned_after_ct += delta->bytes;
++		if (!s->owner && s->gap == GAP_BRIDGE)
++			p->unowned_after_bridge += delta->bytes;
++	}
++	s->gap = GAP_NONE;
+ 	p->reads++;
+ 	return 0;
+ }
+@@ -1151,15 +1163,15 @@
+ 		err = drain_locked(h, ppe, slot, &d);
+ 		memset(&h->acct[ppe][slot], 0, sizeof(h->acct[ppe][slot]));
+ 		s->generation++;
+-		if (err)
+-			bridge_candidate = false;
+-		if (err && o) {
+-			call_rcu(&o->rcu, owner_free);
+-			o = NULL;
+-		}
+-		/* PPPoE retirement requires an owner with a clean MIB baseline. */
+-		if (err && (rx_cookie || tx_cookie)) {
+-			p->pppoe_rejected++;
++		/* Do not turn a transient MIB read failure into a permanent
++		 * ownerless BIND. Leave the slot unbound for a fresh attempt.
++		 */
++		if (err) {
++			if (o)
++				call_rcu(&o->rcu, owner_free);
++			if (rx_cookie || tx_cookie)
++				p->pppoe_rejected++;
++			p->baseline_rejected++;
+ 			spin_unlock_bh(&p->lock);
+ 			return true;
+ 		}
+@@ -2248,6 +2260,9 @@
+ 			   snap.retire_rule_bytes, snap.retire_rule_packets);
+ 		seq_printf(m, "ppe=%u mib_read_bytes=%llu mib_read_packets=%llu stale_owner_events=%llu\n",
+ 			   ppe, snap.mib_read.bytes, snap.mib_read.packets, snap.stale_owner);
++		seq_printf(m, "ppe=%u baseline_rejected=%llu unowned_after_ct_bytes=%llu unowned_after_bridge_bytes=%llu\n",
++			   ppe, snap.baseline_rejected, snap.unowned_after_ct,
++			   snap.unowned_after_bridge);
+ 		seq_printf(m, "ppe=%u unowned_bytes=%llu unowned_packets=%llu prefill_bytes=%llu prefill_packets=%llu no_ct_bytes=%llu no_ct_packets=%llu\n",
+ 			   ppe, snap.unowned.bytes, snap.unowned.packets,
+ 			   snap.prefill.bytes, snap.prefill.packets,
+--- a/drivers/net/ethernet/mediatek/mtk_hnat/hnat_bridge.h
++++ b/drivers/net/ethernet/mediatek/mtk_hnat/hnat_bridge.h
+@@ -47,6 +47,7 @@
+ 
+ 	if (s->bridge && !bridge_matches(h, ppe, slot)) {
+ 		p->bridge_stale++;
++		s->gap = GAP_BRIDGE;
+ 		bridge_forget(p, s);
+ 	}
+ }
+--- a/drivers/net/ethernet/mediatek/mtk_hnat/hnat_nf_hook.c
++++ b/drivers/net/ethernet/mediatek/mtk_hnat/hnat_nf_hook.c
+@@ -1885,7 +1885,7 @@
+ 					  const struct net_device *out,
+ 					  struct flow_offload_hw_path *hw_path)
+ {
+-	const struct in6_addr *ipv6_nexthop;
++	u8 dest[ETH_ALEN];
+ 	struct neighbour *neigh = NULL;
+ 	struct dst_entry *dst = skb_dst(skb);
+ 	struct ethhdr *eth;
+@@ -1909,22 +1909,25 @@
+ 		return 0;
+ 	}
+ 
+-	rcu_read_lock_bh();
+-	ipv6_nexthop =
+-		rt6_nexthop((struct rt6_info *)dst, &ipv6_hdr(skb)->daddr);
+-	neigh = __ipv6_neigh_lookup_noref(dst->dev, ipv6_nexthop);
+-	if (unlikely(!neigh)) {
+-		dev_notice(hnat_priv->dev, "%s:No neigh (daddr=%pI6)\n", __func__,
+-			   &ipv6_hdr(skb)->daddr);
+-		rcu_read_unlock_bh();
++	/* Use the route's neighbour operation for both gateways and
++	 * on-link hosts. A cached ha alone can belong to a FAILED entry.
++	 * Do not combine a new MAC with an old bridge egress decision.
++	 */
++	if (!dst || !dst->dev || dst->dev->addr_len != ETH_ALEN || dst_xfrm(dst))
+ 		return -1;
+-	}
+-
+-	/* why do we get all zero ethernet address ? */
+-	if (!is_valid_ether_addr(neigh->ha)) {
+-		rcu_read_unlock_bh();
++	neigh = dst_neigh_lookup_skb(dst, skb);
++	if (!neigh)
+ 		return -1;
+-	}
++	neigh_ha_snapshot(dest, neigh, dst->dev);
++	if (!(READ_ONCE(neigh->nud_state) & NUD_VALID) ||
++	    !is_valid_ether_addr(dest) ||
++	    ((hw_path->flags & BIT(DEV_PATH_ETHERNET)) &&
++	     is_valid_ether_addr(hw_path->eth_dest) &&
++	     !ether_addr_equal(dest, hw_path->eth_dest))) {
++		neigh_release(neigh);
++		return -1;
++	}
++	neigh_release(neigh);
+ 
+ 	if (ipv6_hdr(skb)->nexthdr == NEXTHDR_IPIP) {
+ 		/*copy ether type for DS-Lite and MapE */
+@@ -1934,10 +1937,9 @@
+ 		eth = eth_hdr(skb);
+ 	}
+ 
+-	ether_addr_copy(eth->h_dest, neigh->ha);
++	ether_addr_copy(eth->h_dest, dest);
+ 	ether_addr_copy(eth->h_source, out->dev_addr);
+ 
+-	rcu_read_unlock_bh();
+ 
+ 	return 0;
+ }
