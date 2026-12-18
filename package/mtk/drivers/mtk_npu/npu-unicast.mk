@@ -16,7 +16,9 @@ define KernelPackage/npu-unicast/description
   Exclusive inline TOPS forwarding and HPDMA copies of eligible new HNAT
   connections. Opt in with existing_flows=1 for one incremental pass
   over eligible existing bindings. Requires a dedicated non-secure BPI-R4 build without the
-  stock NPU driver. Manual load only. Hardware validation pending.
+  stock NPU driver. Manual load only. On an isolated board, arm=0x57444c01
+  selects a single internal TDMA frame and stops without enabling HNAT
+  steering. It cannot run alongside forwarding. Hardware validation pending.
 endef
 
 ifneq ($(filter y m,$(CONFIG_PACKAGE_kmod-npu-unicast)),)

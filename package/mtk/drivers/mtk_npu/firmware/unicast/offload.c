@@ -149,6 +149,33 @@ static u32 check_path(u32 r)
 	return ret;
 }
 
+/* One slot only. The management core stops the engine instead of
+ * recycling this buffer so the host can independently read the RX bytes. */
+static u32 loop_receive(u32 r, u32 nonce)
+{
+	u32 d = descriptor(r, 0), buf = packet(r, 0), dst = COPY(r);
+	u32 w1 = rd(d + 4), w2, w4, ret;
+
+	if ((w1 & (D_DDONE | D_LS0)) != (D_DDONE | D_LS0) ||
+	    D_GETLEN(w1) != LOOP_LEN || rd(d) != buf)
+		return INVALID_DESC;
+	memw();
+	w2 = rd(d + 8);
+	w4 = rd(d + 16);
+	ret = transfer(HP_CH(r), buf, dst, LOOP_LEN / 16);
+	if (ret)
+		return ret;
+	for (u32 i = 0; i < LOOP_LEN; i += 4) {
+		if (rd(dst + i) != loop_word(i, nonce))
+			ret = RX_ERROR;
+		wr(dst + i, 0);
+	}
+	memw();
+	if (!stable(d, buf, w1, w2, w4))
+		return STALE;
+	return ret;
+}
+
 void tops_main(void)
 {
 	u32 r = prid() & 3, wl = ccount(), head = 0, ch = HP_CH(r);
@@ -183,6 +210,19 @@ void tops_main(void)
 	if (!s.fault) {
 		memw();
 		wr(READY(r), ABI);
+	}
+	if (rd(LOOP_NONCE) && !s.fault) {
+		u32 nonce = rd(LOOP_NONCE);
+
+		while (!rd(STOP) && !(rd(descriptor(r, 0) + 4) & D_DDONE))
+			wdt_kick(r, &wl);
+		if (!rd(STOP)) {
+			s.fault = loop_receive(r, nonce);
+			memw();
+			wr(s.fault ? FAULT(r) : RECEIPT(r), s.fault ? s.fault : nonce);
+		}
+		for (;;)
+			wdt_kick(r, &wl);
 	}
 	while (!s.fault && !rd(STOP)) {
 		u32 outstanding = head - rd(RETIRED(r));

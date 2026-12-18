@@ -22,7 +22,72 @@ static void post(u32 r, u32 n)
 	wr(d + 4, D_LEN(BUFSZ));
 }
 
-static u32 setup(struct state *m)
+/* A single direct PSE port 10 TX, following tops-aqm inject(). Never
+ * steer PPE or resubmit RX. The TX slot was zeroed during ring setup. */
+static u32 loop_once(u32 nonce)
+{
+	u32 start, mask = 0;
+
+	if (rd(TX_DTX) || rd(TX_CTX) || !(rd(TXRING + 4) & D_DDONE) ||
+	    (rd(PSE_OQ_TDMA) & 0xfff))
+		return START_ERROR;
+	for (u32 r = 0; r < NRX; ++r)
+		if (rd(RX_DRX(r)) || (rd(descriptor(r, 0) + 4) & D_DDONE))
+			return START_ERROR;
+	for (u32 i = 0; i < LOOP_LEN; i += 4)
+		wr(LOOP_TX + i, loop_word(i, nonce));
+	wr(TXRING, LOOP_TX);
+	wr(TXRING + 16, 10u << 16);
+	memw();
+	wr(TXRING + 4, D_LEN(LOOP_LEN) | D_LS0);
+	memw();
+	wr(TX_CTX, 1);
+	start = ccount();
+	for (;;) {
+		if (rd(INT_STA) & (1u << 29))
+			return TX_ERROR;
+		for (u32 r = 0; r < NRX; ++r) {
+			if (rd(FAULT(r)) || rd(RX_DRX(r)) > 1)
+				return RX_ERROR;
+			if (rd(RECEIPT(r)) == nonce && rd(RX_DRX(r)) == 1)
+				mask |= 1u << r;
+		}
+		if (mask && (rd(TXRING + 4) & D_DDONE) && rd(TX_DTX) == 1)
+			break;
+		if (ccount() - start > TIMEOUT)
+			return TX_TIMEOUT;
+	}
+	return (mask & (mask - 1)) ? RX_ERROR : 0;
+}
+
+static u32 loopback(u32 nonce)
+{
+	u32 ret = loop_once(nonce), mask = 0;
+
+	wr(STOP, 1);
+	memw();
+	if (tdma_stop())
+		return TX_ERROR;
+	if (ret)
+		return ret;
+	/* Recheck after quiescence. Reject extra completions on any ring. */
+	for (u32 r = 0; r < NRX; ++r) {
+		u32 d = descriptor(r, 0), seen = rd(RECEIPT(r)) == nonce;
+
+		if (rd(FAULT(r)) || rd(RX_DRX(r)) != seen ||
+		    !!(rd(d + 4) & D_DDONE) != seen || rd(d) != packet(r, 0))
+			return RX_ERROR;
+		mask |= seen << r;
+	}
+	if (!mask || (mask & (mask - 1)) || (rd(INT_STA) & (1u << 29)))
+		return RX_ERROR;
+	wr(DTCM_WORD(73), nonce);
+	wr(DTCM_WORD(74), mask);
+	memw();
+	return 0;
+}
+
+static u32 setup(struct state *m, u32 nonce)
 {
 	u32 now;
 
@@ -37,6 +102,7 @@ static u32 setup(struct state *m)
 	for (u32 i = 0; i < 2; ++i)
 		wr(CHUNK(i), m->chunks[i]);
 	for (u32 r = 0; r < NRX; ++r) {
+		wr(RECEIPT(r), 0);
 		wr(READY(r), 0);
 		wr(PULSE(r), 0);
 		wr(FAULT(r), 0);
@@ -61,6 +127,7 @@ static u32 setup(struct state *m)
 	}
 	memw();
 	tdma_reset();
+	wr(LOOP_NONCE, nonce);
 	wr(STOP, 0);
 	memw();
 	wr(GO, ABI);
@@ -82,6 +149,8 @@ static u32 setup(struct state *m)
 	memw();
 	if ((rd(GLO_CFG) & (GLO_TX_EN | GLO_RX_EN)) != (GLO_TX_EN | GLO_RX_EN))
 		return START_ERROR;
+	if (nonce)
+		return loopback(nonce);
 	m->active = 1;
 	m->checked = ccount();
 	m->last = ccount();
@@ -274,7 +343,10 @@ static u32 command(struct state *m, u32 cmd, u32 arg)
 		m->chunks[arg & 1] = arg & ~1u;
 		return 0;
 	case 0x20:
-		m->fault = setup(m);
+	case 0x23:
+		if ((cmd == 0x23) != !!arg)
+			return 0x11;
+		m->fault = setup(m, arg);
 		return m->fault;
 	default: return 0xffff;
 	}

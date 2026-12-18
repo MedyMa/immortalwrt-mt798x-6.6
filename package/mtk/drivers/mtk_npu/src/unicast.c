@@ -14,6 +14,7 @@
 #include <linux/platform_device.h>
 #include <linux/pm_domain.h>
 #include <linux/pm_runtime.h>
+#include <linux/random.h>
 #include <linux/version.h>
 #include "npu/mbox.h"
 #include "npu/mcu.h"
@@ -21,6 +22,9 @@
 #include "unicast_code.h"
 
 #define ABI 0x57444301u
+/* Older drivers ignore unknown module parameters. A different arm value
+ * prevents an old forwarding build from accepting a loopback request. */
+#define LOOP_ARM 0x57444c01u
 #define REPORT_ABI 0x464c5701u
 #define REPORT_WORDS 54
 #define BANK_OFFSET (CLUST_L2SRAM_COM + 0x18800)
@@ -42,9 +46,10 @@ static bool existing_flows;
 module_param(existing_flows, bool, 0);
 MODULE_PARM_DESC(existing_flows, "One bounded pass over eligible existing bindings after startup");
 
+static bool loopback;
 static unsigned int arm;
 module_param(arm, uint, 0);
-MODULE_PARM_DESC(arm, "Explicit single-use ABI confirmation for exclusive TOPS");
+MODULE_PARM_DESC(arm, "Exclusive TOPS: 0x57444301 forwarding or 0x57444c01 single TDMA loopback");
 
 /* Optional, immutable destination rules. Never install forwarding policy. */
 static u8 bank[8 * 24];
@@ -310,6 +315,42 @@ static int check_fuse(void)
 	return ret;
 }
 
+/* Exclusive one-shot. Leave slot zero owned by the CPU and verify its
+ * coherent DRAM bytes independently after fencing all DMA engines. */
+static int loop_once(struct copy_dev *c)
+{
+	u32 nonce = get_random_u32() | 1, mask, ring, i;
+	const __le32 *slot;
+	int ret;
+
+	ret = command(c, 0x23, nonce);
+	if (ret)
+		return ret;
+	mask = readl(c->base + DM(74));
+	if (readl(c->base + DM(73)) != nonce || !is_power_of_2(mask) ||
+	    mask >= BIT(CORE_OFFLOAD_NUM) || READ_ONCE(c->live))
+		return -EPROTO;
+	ring = __ffs(mask);
+	for (i = 0; i < CORE_OFFLOAD_NUM; ++i)
+		if (readl(c->tdma + TDMA_RX_DRX_IDX_X(i)) != (i == ring))
+			return -EPROTO;
+	c->idle = fence(c);
+	c->fenced = true;
+	if (!c->idle || READ_ONCE(c->failed))
+		return -EIO;
+	dma_rmb();
+	slot = c->mem[ring >> 1] + (ring & 1) * (DRAM_SIZE / 2);
+	if (le32_to_cpu(slot[0]) != 2 || le32_to_cpu(slot[1]) != 0x00020100 ||
+	    le32_to_cpu(slot[2]) != 0x02000000 || le32_to_cpu(slot[3]) != 0xb588)
+		return -EBADMSG;
+	for (i = 4; i < 32; ++i)
+		if (le32_to_cpu(slot[i]) != (nonce ^ (i * 4)))
+			return -EBADMSG;
+	dev_info(c->dev, "TDMA PSE10 loopback passed: RX ring %u, 128 bytes, no steering\n",
+		 ring);
+	return 0;
+}
+
 static int startup(struct copy_dev *c, struct platform_device *pdev)
 {
 	u32 i, seq, v;
@@ -381,7 +422,11 @@ static int startup(struct copy_dev *c, struct platform_device *pdev)
 	for (i = 0; i < 2; ++i)
 		if (command(c, 0x1c, (u32)c->dma[i] | i))
 			return -EPROTO;
-	if (command(c, 0x16, ABI) || command(c, 0x20, 0) || !READ_ONCE(c->live))
+	if (command(c, 0x16, ABI))
+		return -EIO;
+	if (loopback)
+		return loop_once(c);
+	if (command(c, 0x20, 0) || !READ_ONCE(c->live))
 		return -EIO;
 	seq = readl(c->base + DM(126));
 	ret = readl_poll_timeout(c->base + DM(126), v, v != seq, 50, 10000);
@@ -528,7 +573,7 @@ static int copy_probe(struct platform_device *pdev)
 	struct copy_dev *c;
 	int ret;
 
-	if (xchg(&arm, 0) != ABI || !of_root ||
+	if (xchg(&arm, 0) != (loopback ? LOOP_ARM : ABI) || !of_root ||
 	    of_property_match_string(of_root, "compatible", "bananapi,bpi-r4") ||
 	    check_fuse() || of_count_phandle_with_args(dev->of_node, "power-domains",
 						       "#power-domain-cells") != 2)
@@ -566,6 +611,11 @@ static int copy_probe(struct platform_device *pdev)
 	ret = power(c);
 	if (!ret)
 		ret = startup(c, pdev);
+	if (loopback) {
+		platform_set_drvdata(pdev, NULL);
+		release(c);
+		return ret;
+	}
 	if (!ret && !READ_ONCE(c->failed))
 		ret = device_create_file(dev, &dev_attr_stats);
 	else if (!ret)
@@ -625,8 +675,13 @@ static struct platform_driver copy_driver = {
  * bound. No deferred probing, autoload alias or automatic retry. */
 static int __init copy_init(void)
 {
-	if (arm != ABI || parse_bank())
+	loopback = arm == LOOP_ARM;
+	if (loopback) {
+		if (existing_flows || token || rules[0])
+			return -EINVAL;
+	} else if (arm != ABI || parse_bank()) {
 		return -EINVAL;
+	}
 	return platform_driver_probe(&copy_driver, copy_probe);
 }
 module_init(copy_init);

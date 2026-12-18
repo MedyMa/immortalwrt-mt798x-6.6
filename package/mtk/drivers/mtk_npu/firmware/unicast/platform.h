@@ -17,6 +17,7 @@ typedef unsigned int u32;
 #define RX_BASE(n)	TDMA(0x100 + 0x10 * (n))
 #define RX_CNT(n)	TDMA(0x104 + 0x10 * (n))
 #define RX_CRX(n)	TDMA(0x108 + 0x10 * (n))
+#define RX_DRX(n)	TDMA(0x10c + 0x10 * (n))
 #define GLO_CFG		TDMA(0x204)
 #define RST_IDX		TDMA(0x208)
 #define INT_STA		TDMA(0x220)

@@ -10,6 +10,10 @@
 #define GO              CTL
 #define STOP            (CTL + 0x40)
 #define CHUNK(n)        (CTL + 0x80 + 4 * (n))
+#define LOOP_NONCE      (CTL + 0xc0)
+#define RECEIPT(r)      (CTL + 0x600 + 64 * (r))
+#define LOOP_TX         0x097a4000u
+#define LOOP_LEN        128u
 #define READY(r)        (CTL + 0x100 + 64 * (r))
 #define PRODUCED(r)     (CTL + 0x200 + 64 * (r))
 #define RETIRED(r)      (CTL + 0x300 + 64 * (r))
@@ -45,6 +49,20 @@ _Static_assert(RXRING(NRX) <= TXRING && TXRING + TXN * 32 <= CTL, "rings");
 _Static_assert(NRX * RXN < TXN && COPY(NRX) <= 0x09800000u, "pool");
 _Static_assert((NRX / 2) * RXN * 2048 <= CHSIZE, "DRAM");
 _Static_assert((RXN & (RXN-1)) == 0 && (TXN & (TXN-1)) == 0, "wrap");
+
+_Static_assert(COPY(NRX) <= LOOP_TX && LOOP_TX + LOOP_LEN <= 0x09800000u, "loop TX");
+
+/* Local unicast endpoints, experimental EtherType 0x88b5. */
+static inline u32 loop_word(u32 offset, u32 nonce)
+{
+	switch (offset) {
+	case 0: return 2;
+	case 4: return 0x00020100u;
+	case 8: return 0x02000000u;
+	case 12: return 0x0000b588u;
+	default: return nonce ^ offset;
+	}
+}
 
 enum fault { INVALID_DESC = 1, HP_STUCK, HP_ERROR, STALE, BAD_PORT,
              BAD_INDEX, TX_ERROR, TX_TIMEOUT, START_ERROR, RX_ERROR };
