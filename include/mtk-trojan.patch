@@ -42,7 +42,7 @@
  	for c.rawConn.Input.Len() == 0 {
 --- /dev/null
 +++ b/common/ktls/mtk_tx.go
-@@ -0,0 +1,115 @@
+@@ -0,0 +1,119 @@
 +//go:build linux && go1.25 && badlinkname
 +
 +package ktls
@@ -69,8 +69,12 @@
 +		(state.CipherSuite != tls.TLS_AES_128_GCM_SHA256 && state.CipherSuite != tls.TLS_AES_256_GCM_SHA384) {
 +		return c, os.ErrInvalid
 +	}
-+	tcp, ok := N.CastWriter[*net.TCPConn](c.NetConn())
-+	if !ok {
++	// tlsfragment advertises WriterReplaceable only after the handshake
++	// writes have passed through it. Never strip a still-active wrapper.
++	transport := c.NetConn()
++	tcp, ok := N.CastWriter[*net.TCPConn](transport)
++	reader, readable := N.CastReader[*net.TCPConn](transport)
++	if !ok || tcp == nil || !readable || reader != tcp {
 +		return c, os.ErrInvalid
 +	}
 +	raw, err := tcp.SyscallConn()
@@ -160,7 +164,7 @@
 +}
 --- /dev/null
 +++ b/protocol/trojan/mtk_tx.go
-@@ -0,0 +1,119 @@
+@@ -0,0 +1,146 @@
 +//go:build linux && go1.25 && badlinkname
 +
 +package trojan
@@ -173,8 +177,12 @@
 +	"sync"
 +	"syscall"
 +
++	"github.com/sagernet/sing-box/adapter"
++	"github.com/sagernet/sing-box/common/dialer"
 +	"github.com/sagernet/sing-box/common/ktls"
 +	"github.com/sagernet/sing-box/common/tls"
++	C "github.com/sagernet/sing-box/constant"
++	"github.com/sagernet/sing/common"
 +	"github.com/sagernet/sing/common/buf"
 +	"github.com/sagernet/sing/common/logger"
 +)
@@ -198,8 +206,28 @@
 +	return string(b)
 +}
 +
-+func mtkClient(ctx context.Context, log logger.ContextLogger, c tls.Conn) net.Conn {
++// Check the dialer that actually established this connection. Do not look up
++// a tag again or bypass the chosen outbound, DNS, interface or socket marks.
++func (h *trojanDialer) mtkDirect() bool {
++	if !h.mtkDetour {
++		return true
++	}
++	d, ok := common.Cast[*dialer.DetourDialer](h.dialer)
++	if !ok || d == nil {
++		return false
++	}
++	next, err := d.Dialer()
++	out, ok := next.(adapter.Outbound)
++	return err == nil && ok && out.Type() == C.TypeDirect
++}
++
++func (h *trojanDialer) mtkClient(ctx context.Context, c tls.Conn) net.Conn {
++	log := h.logger
 +	mode := txMode()
++	extended := h.mtkDetour || h.mtkRecordSplit
++	if extended && (mode != "eip\n" || !h.mtkDirect()) {
++		return c
++	}
 +	switch mode {
 +	case "ktls\n", "eip\n":
 +		k, err := ktls.TryTX(ctx, log, c, mode == "eip\n")
@@ -208,6 +236,9 @@
 +			return k
 +		}
 +		log.DebugContext(ctx, "Trojan TX using Go: ", err)
++		if extended {
++			return c
++		}
 +	case "batch\n":
 +	default:
 +		return c
@@ -282,7 +313,7 @@
 +}
 --- /dev/null
 +++ b/protocol/trojan/mtk_tx_stub.go
-@@ -0,0 +1,13 @@
+@@ -0,0 +1,12 @@
 +//go:build !linux || !go1.25 || !badlinkname
 +
 +package trojan
@@ -292,10 +323,9 @@
 +	"net"
 +
 +	"github.com/sagernet/sing-box/common/tls"
-+	"github.com/sagernet/sing/common/logger"
 +)
 +
-+func mtkClient(_ context.Context, _ logger.ContextLogger, c tls.Conn) net.Conn { return c }
++func (h *trojanDialer) mtkClient(_ context.Context, c tls.Conn) net.Conn { return c }
 --- /dev/null
 +++ b/protocol/trojan/mtk_tx_test.go
 @@ -0,0 +1,38 @@
@@ -339,32 +369,36 @@
 +}
 --- a/protocol/trojan/outbound.go
 +++ b/protocol/trojan/outbound.go
-@@ -41,6 +41,7 @@
+@@ -41,6 +41,9 @@
  	multiplexDialer *mux.Client
  	tlsConfig       tls.Config
  	tlsDialer       tls.Dialer
 +	mtkEligible     bool
++	mtkDetour       bool
++	mtkRecordSplit  bool
  	transport       adapter.V2RayClientTransport
  }
  
-@@ -57,6 +58,10 @@
+@@ -57,6 +60,12 @@
  		key:        trojan.Key(options.Password),
  	}
  	if options.TLS != nil {
 +		t := options.TLS
 +		outbound.mtkEligible = t.Enabled && options.Transport == nil && !common.PtrValueOrDefault(options.Multiplex).Enabled &&
-+			!t.KernelTx && !t.KernelRx && !t.Fragment && !t.RecordFragment && t.Spoof == "" &&
-+			!common.PtrValueOrDefault(t.Reality).Enabled && options.Detour == ""
++			!t.KernelTx && !t.KernelRx && !t.Fragment && t.Spoof == "" &&
++			!common.PtrValueOrDefault(t.Reality).Enabled
++		outbound.mtkDetour = options.Detour != ""
++		outbound.mtkRecordSplit = t.RecordFragment
  		outbound.tlsConfig, err = tls.NewClientWithOptions(tls.ClientOptions{
  			Context:        ctx,
  			Logger:         logger,
-@@ -187,6 +192,11 @@
+@@ -187,6 +196,11 @@
  	}
  	switch N.NetworkName(network) {
  	case N.NetworkTCP:
 +		if h.mtkEligible && h.tlsDialer != nil {
 +			if c, ok := conn.(tls.Conn); ok {
-+				conn = mtkClient(ctx, h.logger, c)
++				conn = h.mtkClient(ctx, c)
 +			}
 +		}
  		return trojan.NewClientConn(conn, h.key, destination), nil
