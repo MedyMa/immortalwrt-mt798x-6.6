@@ -1,0 +1,101 @@
+Subject: [PATCH] mediatek: identify the stock WDMA to TDMA multicast binding on readback
+
+--- a/drivers/net/ethernet/mediatek/mtk_hnat/hnat_npu_mcast.c
++++ b/drivers/net/ethernet/mediatek/mtk_hnat/hnat_npu_mcast.c
+@@ -66,6 +66,13 @@
+ 	struct delayed_work work;
+ 	struct notifier_block netdev_nb, switchdev_nb;
+ 	struct wm_session wm;
++	/* Last candidate for the fixed ASM train. entry_lock protects both
++	 * this hint and the MDB lease. It never authorizes forwarding. */
++	struct {
++		u32 ppe, slot, owner, generation, sender;
++		u64 binding;
++		bool valid;
++	} stock;
+ 	struct npu_mc_group groups[NPU_MC_GROUPS];
+ 	u8 *lease[MAX_PPE_NUM];
+ 	u32 lease_count[NPU_MC_GROUPS], lease_total;
+@@ -356,6 +363,42 @@
+ 	return ret;
+ }
+ 
++/* Verify the live binding only on a status read. The candidate may
++ * have failed publication, been aged out, or lost its MDB subscription.
++ * clear_snapshot preserves the true state even while PPE is paused.
++ * generation_snapshot rejects paused and clearing slots. Neither drains MIBs.
++ */
++static int wm_stock(struct npu_mc_ctx *ctx, char *buf, int size)
++{
++	const struct npu_mc_group *g = &ctx->groups[ctx->stock.owner];
++	u32 ppe = ctx->stock.ppe, slot = ctx->stock.slot;
++	struct foe_entry e;
++	const struct hnat_ipv4_hnapt *v = &e.ipv4_hnapt;
++	u64 gen, after;
++	u32 i, members = 0;
++
++	if (!ctx->stock.valid || !wm_target(g) || !g->ready || g->dirty || g->unsupported || g->direct ||
++	    g->generation != ctx->stock.generation || ctx->lease[ppe][slot] != ctx->stock.owner ||
++	    READ_ONCE(ctx->paused) || READ_ONCE(ctx->dumping) || READ_ONCE(ctx->stopping) ||
++	    ctx->overflow || test_bit(NPU_MC_LOST, &ctx->flags) || !ctx->ops->ready() ||
++	    !hnat_account_clear_snapshot(ctx->h, ppe, slot, &e, &gen) ||
++	    gen != ctx->stock.binding || v->sip != ctx->stock.sender ||
++	    !hnat_account_generation_snapshot(ctx->h, ppe, slot, &after) || after != gen ||
++	    !npu_mc_entry(&e) || !IS_IPV4_HNAPT(&e) || !e.bfib1.udp ||
++	    (e.bfib1.sp != NR_WDMA0_PORT && e.bfib1.sp != NR_WDMA1_PORT &&
++	     e.bfib1.sp != NR_WDMA2_PORT) ||
++	    v->iblk2.dp != NPU_MC_PORT || v->iblk2.mcast || v->tport_id ||
++	    v->dip != WM_GROUP || v->sport != WM_SPORT || v->dport != WM_DPORT ||
++	    v->new_sip != v->sip || v->new_dip != v->dip ||
++	    v->new_sport != v->sport || v->new_dport != v->dport)
++		return scnprintf(buf, size, " stock=0");
++	for (i = 0; i < NPU_MC_MEMBERS; i++)
++		members += !!g->member[i];
++	return scnprintf(buf, size,
++			 " stock=1 ingress=%u target=%u sender=%u members=%u engine=%u index=%u binding=%llu mdb=%u",
++			 e.bfib1.sp, v->iblk2.dp, v->sip, members, ppe, slot, gen, g->generation);
++}
++
+ static int wm_get(char *buf, const struct kernel_param *kp)
+ {
+ 	struct npu_mc_ctx *ctx;
+@@ -370,10 +413,13 @@
+ 		spin_lock_bh(&ctx->h->entry_lock);
+ 		w = &ctx->wm;
+ 		len = scnprintf(buf, PAGE_SIZE,
+-			"backend=1 armed=%u split=%u restore=%u owned=%u bound=%u ppe=%u slot=%u sp=%u mask=%x source=%08x epoch=%u error=%d fault=%u\n",
++			"backend=1 armed=%u split=%u restore=%u owned=%u bound=%u ppe=%u slot=%u sp=%u mask=%x source=%08x epoch=%u error=%d fault=%u",
+ 			w->armed, !!ctx->groups[w->owner].direct, w->restore, w->table.owned,
+ 			wm_live(ctx) && wm_bound(ctx, false), w->ppe, w->slot, w->sp,
+ 			w->table.mask, w->source, w->serial, w->error, w->table.fault);
++		if (!w->armed && !w->table.owned && !w->restore)
++			len += wm_stock(ctx, buf + len, PAGE_SIZE - len);
++		len += scnprintf(buf + len, PAGE_SIZE - len, "\n");
+ 		spin_unlock_bh(&ctx->h->entry_lock);
+ 	}
+ 	mutex_unlock(&npu_mc_admin);
+@@ -1247,6 +1293,24 @@
+ 		ctx->lease[ppe][slot] = g - ctx->groups;
+ 		ctx->lease_count[g - ctx->groups]++;
+ 	}
++	if (!g->direct && !routed && wm_target(g) && IS_IPV4_HNAPT(entry) &&
++	    entry->bfib1.udp && entry->ipv4_hnapt.sport == WM_SPORT &&
++	    entry->ipv4_hnapt.dport == WM_DPORT && FROM_WED(skb)) {
++		u64 generation;
++
++		/* Only the fixed diagnostic tuple needs a publication token.
++		 * Fresh account_commit advances the slot generation once. */
++		ctx->stock.valid = false;
++		if (hnat_account_generation_snapshot(ctx->h, ppe, slot, &generation)) {
++			ctx->stock.sender = entry->ipv4_hnapt.sip;
++			ctx->stock.binding = generation + 1;
++			ctx->stock.ppe = ppe;
++			ctx->stock.slot = slot;
++			ctx->stock.owner = g - ctx->groups;
++			ctx->stock.generation = g->generation;
++			ctx->stock.valid = true;
++		}
++	}
+ 	ret = 0;
+ unlock:
+ 	rcu_read_unlock();
