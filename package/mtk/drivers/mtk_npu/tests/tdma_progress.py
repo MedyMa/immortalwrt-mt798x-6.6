@@ -84,7 +84,7 @@ int main(void)
  struct file f={1}, other={2};
  struct seq_file s={.file=&f};
  f.private_data=&s;
- u32 masks[3]={};
+ u32 masks[4]={};
  unsigned int cmd=_IOR('R', 0x76, __u32[3]);
  unsigned long arg=(unsigned long)masks;
  struct rx_sample *sample=(void *)((char *)memory+RX_CONTROL+RX_LINE);
@@ -113,11 +113,14 @@ int main(void)
  assert(rx_open(NULL,&other)==-EBUSY);
  assert(rx_progress_show(&s,NULL)==-ENODATA);
  now+=2*NSEC_PER_SEC;
+ rx_cx_batches=3;
  assert(rx_show(&s,NULL)==0 && strstr(s.buf,"tdma-rx-v3"));
  int before=reads;
  assert(!mtk_npu_mirror_rx_generation(NULL));
  assert(rx_progress_ioctl(&f,cmd,arg)==0);
- assert(masks[0]==1 && masks[1]==0 && masks[2]==1);
+ assert(masks[0]==1 && masks[1]==0 && masks[2]==1 && !masks[3]);
+ assert(!rx_progress_ioctl(&f,RX_PROGRESS_CX,arg));
+ assert(masks[0]==1 && masks[1]==0 && masks[2]==1 && masks[3]==3);
  assert(rx_progress_ioctl(&f,0,arg)==-ENOTTY);
  assert(rx_progress_ioctl(&f,cmd,0)==-EFAULT);
  assert(rx_progress_show(&s,NULL)==0 && strstr(s.buf,"\n1 0 0 51 51 0 1 0 0 0\n"));
@@ -127,6 +130,7 @@ int main(void)
  assert(rx_progress_show(&s,NULL)==-EPERM);
  admin=1;
  assert(!rx_open(NULL,&f));
+ assert(!rx_cx_batches && rx_progress_ioctl(&f,RX_PROGRESS_CX,arg)==-ENODATA);
  /* The public reader still sees exactly the last sealed generation.
   * The new owner must not get those counts through a private ioctl. */
  before=reads;

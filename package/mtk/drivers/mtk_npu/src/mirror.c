@@ -132,6 +132,8 @@ static bool available(void);
 #define RX_CONTROL (CLUST_L2SRAM_COM + 0xf000)
 #define RX_LINE 128
 #define RX_LIMIT 512
+/* Optional fourth progress word, scoped to the same sealed file. */
+#define RX_PROGRESS_CX _IOR('R', 0x76, __u32[4])
 /* Diagnostic only. A nonzero random cookie enables the UDP test train
  * in an already opened 1:1 RX window. Never program forwarding here. */
 #define RX_TRAIN_SET _IOW('R', 0x7a, __u32[2])
@@ -196,6 +198,7 @@ struct rx_sample {
  * Publish only the latest successfully sealed window. No MMIO on reads. */
 static struct mtk_tdma_rx_cursor rx_pending, rx_begin, rx_finish;
 static u32 rx_sealed_generation;
+static u32 rx_cx_batches, rx_cx_sealed;
 static struct rx_sample rx_sealed[TDMA_RING_NUM];
 static u64 rx_end_ns;
 
@@ -351,6 +354,7 @@ static int rx_show(struct seq_file *s, void *unused)
 	rx_begin = rx_pending;
 	rx_finish = finish;
 	rx_sealed_generation = rx_generation;
+	rx_cx_sealed = rx_cx_batches;
 	memcpy(rx_sealed, row, sizeof(row));
 	rx_end_ns = ktime_get_ns();
 	seq_printf(s, "# tdma-rx-v%u ring attempts frames bytes qdma wdma ipv4 ipv6 arp vlan rejected cycles "
@@ -397,6 +401,7 @@ static int rx_open(struct inode *inode, struct file *file)
 		ret = -EOVERFLOW;
 	} else {
 		rx_pending = cursor;
+		rx_cx_batches = 0;
 		rx_start = ktime_get_ns();
 		rx_owner = file;
 		rx_token = 0;
@@ -468,7 +473,7 @@ static long rx_progress_ioctl(struct file *file, unsigned int cmd, unsigned long
 	int ret = -ENODATA;
 
 	if (cmd != _IOR('R', 0x76, __u32[3]) && cmd != RX_TRAIN_GET && cmd != RX_TRAIN_SET &&
-	    cmd != RX_UNICAST_SET && cmd != RX_UNICAST_GET)
+	    cmd != RX_UNICAST_SET && cmd != RX_UNICAST_GET && cmd != RX_PROGRESS_CX)
 		return -ENOTTY;
 	if (!capable(CAP_NET_ADMIN))
 		return -EPERM;
@@ -482,6 +487,8 @@ static long rx_progress_ioctl(struct file *file, unsigned int cmd, unsigned long
 	    (unsigned long)seq->private == rx_generation &&
 	    ktime_get_ns() - rx_end_ns <= 5 * NSEC_PER_SEC) {
 		result[0] = rx_generation;
+		if (cmd == RX_PROGRESS_CX)
+			result[3] = rx_cx_sealed;
 		for (i = 0; i < TDMA_RING_NUM; i++) {
 			if (cmd == RX_UNICAST_GET) {
 				const struct rx_sample *r = &rx_sealed[i];
@@ -799,6 +806,9 @@ quarantine:
 	negotiated = false;
 	pr_warn("mtk-npu: mirror disabled until firmware reload (%d)\n", ret);
 out:
+	/* Count validated mailbox replies only while this RX window is open. */
+	if (!ret && rx_owner)
+		rx_cx_batches++;
 	mutex_unlock(&mirror_lock);
 	return ret;
 }
