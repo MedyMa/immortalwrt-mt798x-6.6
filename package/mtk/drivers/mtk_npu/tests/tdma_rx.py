@@ -55,6 +55,8 @@ static unsigned readword(unsigned a) {
    if(pos==60 && fault==9)window[4]^=1;
    if(pos==60 && fault==10)tick+=32000;
    if(pos==60 && fault==11)window[5]=0;
+   /* Change just one L2 word on its second read, keeping DDONE stable. */
+   if(fault>=20 && pos/4==fault-20 && reads>4+branch)return fixture[pos/4]^1;
    return fixture[pos/4];
   }
   assert(pos<=12+4*branch);
@@ -147,6 +149,21 @@ int main(void){
   assert(s->frames==(step<3) && s->copies==(step==0?((1U<<20)|64):0));
   for(unsigned j=5*32;j<13*32;j++)assert(!ctl[j]);
  }
+ /* Every MAC/tag/EtherType word must still match during the copy. */
+ for(branch=0;branch<3;++branch) {
+  for(unsigned idx=0;idx<=3+branch;idx++) {
+   memset(ctl,0,sizeof ctl);
+   ctl[0]=ctl[3]=ctl[5]=85;
+   memset(fixture,0,sizeof fixture);
+   fixture[0]=2; fixture[3+branch]=0x00450008;
+   for(unsigned i=3;i<3+branch;i++)fixture[i]=0x04000081;
+   reads=0;fault=20+idx;
+   observe_rx(0,ctl,85);
+   assert(!s->frames && !s->copied_bytes && !s->directions && s->partial);
+   for(unsigned j=5*32;j<17*32;j++)assert(!ctl[j]);
+  }
+ }
+ puts("PASS changed L2 words, 0-2 tags, 15 cases");
  /* IPv4 UDP to 192.0.2.1:443, then IPv6 to 2001:db8::1:443.
   * Test non-octet masks, order, a port miss and a revoked bank. */
  for(unsigned step=0;step<10;step++){

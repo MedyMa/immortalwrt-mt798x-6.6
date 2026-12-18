@@ -287,6 +287,14 @@ copy_unicast(volatile u32 *chunk, u32 buf, u32 len, u32 digest, u32 start,
 		chunk[(n >> 2) & 31] = word;
 		data = chunk[(n >> 2) & 31];
 
+		/* Do not credit a changed L2 header to the earlier unicast
+		 * snapshot. The final header word ends at EtherType. */
+		if (n < 24 && n / 4 <= h->type_at) {
+			u32 mask = n / 4 == h->type_at ? 65535 : ~0u;
+
+			if ((data & mask) != h->words[n / 4])
+				break;
+		}
 		if (id && n >= h->payload && n < h->end) {
 			h->pattern += 0x9e3779b9u;
 			word = h->pattern;
