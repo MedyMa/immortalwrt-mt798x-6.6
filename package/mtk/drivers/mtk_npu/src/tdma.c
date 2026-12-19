@@ -78,9 +78,13 @@ static inline u32 tdma_read(u32 reg)
 /* The observer only supports the cold-boot BPI-R4 ReBB layout. */
 bool mtk_npu_tdma_rx_layout(struct mtk_tdma_rx_cursor *cursor)
 {
+	const u32 mode = RX_DMA_EN | LB_MODE;
 	unsigned int i;
 
-	if (!cursor || !tdma.base || !(tdma_read(TDMA_GLO_CFG0) & RX_DMA_EN))
+	/* Require native RX at both ends of the snapshot. The LB_MODE
+	 * check also excludes an all-ones MMIO read. Busy bits can vary.
+	 */
+	if (!cursor || !tdma.base || (tdma_read(TDMA_GLO_CFG0) & mode) != RX_DMA_EN)
 		return false;
 	for (i = 0; i < TDMA_RING_NUM; ++i) {
 		if (tdma_read(TDMA_RX_BASE_X(i)) != 0x09818000 + i * 0x3250 ||
@@ -96,7 +100,7 @@ bool mtk_npu_tdma_rx_layout(struct mtk_tdma_rx_cursor *cursor)
 		if (tdma_read(TDMA_RX_BASE_X(i)) != 0x09818000 + i * 0x3250 ||
 		    tdma_read(TDMA_RX_MAX_CNT_X(i)) != 52)
 			return false;
-	return !!(tdma_read(TDMA_GLO_CFG0) & RX_DMA_EN);
+	return (tdma_read(TDMA_GLO_CFG0) & mode) == RX_DMA_EN;
 }
 
 static int tdma_trm_hw_dump(void *dst, u32 start_addr, u32 len)

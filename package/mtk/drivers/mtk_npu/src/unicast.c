@@ -99,7 +99,7 @@ struct copy_dev {
 	int irq, wdt;
 	u32 want, result, last_hb, misses;
 	u64 bindings;
-	bool powered, running, live, failed, steering, owned, fenced, idle;
+	bool powered, running, live, failed, steering, owned, armed, fenced, idle;
 };
 
 static irqreturn_t event(int irq, void *data)
@@ -201,6 +201,88 @@ static void withdraw(struct copy_dev *c)
 	}
 }
 
+/* The stock engine uses four 52-slot RX rings. Require the complete
+ * dedicated geometry before touching TDMA, even if a cursor is corrupt. */
+static bool copy_rings(struct copy_dev *c)
+{
+	void __iomem *t = c->tdma;
+	unsigned int i;
+
+	if (readl(t + TDMA_TX_BASE_0) != 0x09814000 ||
+	    readl(t + TDMA_TX_MAX_CNT_0) != 256)
+		return false;
+	for (i = 0; i < TDMA_RING_NUM; ++i)
+		if (readl(t + TDMA_RX_BASE_X(i)) != 0x09810000 + i * 0x400 ||
+		    readl(t + TDMA_RX_MAX_CNT_X(i)) != 32)
+			return false;
+	return true;
+}
+
+static bool copy_layout(struct copy_dev *c)
+{
+	void __iomem *t = c->tdma;
+	unsigned int i;
+
+	if (!copy_rings(c) || readl(t + TDMA_TX_CTX_IDX_0) >= 256 ||
+	    readl(t + TDMA_TX_DTX_IDX_0) >= 256)
+		return false;
+	for (i = 0; i < TDMA_RING_NUM; ++i)
+		if (readl(t + TDMA_RX_CRX_IDX_X(i)) >= 32 ||
+		    readl(t + TDMA_RX_DRX_IDX_X(i)) >= 32)
+			return false;
+	return copy_rings(c);
+}
+
+/* Even the one-shot test uses PSE port 10, never TDMA LB_MODE. Busy
+ * bits may fluctuate in service but must be clear before takeover. */
+static bool copy_channel(u32 val, u32 enable, u32 busy, bool run)
+{
+	if (val == U32_MAX)
+		return false;
+	return run ? (val & enable) == enable : !(val & (enable | busy));
+}
+
+static bool copy_state(struct copy_dev *c, bool run)
+{
+	void __iomem *t = c->tdma;
+	u32 mask = ENABLED | LB_MODE | (run ? 0 : BUSY);
+	u32 want = run ? ENABLED : 0;
+
+	return (readl(t + TDMA_GLO_CFG0) & mask) == want &&
+	       copy_channel(readl(t + TDMA_PREF_TX_CFG), PREF_EN, PREF_BUSY, run) &&
+	       copy_channel(readl(t + TDMA_PREF_RX_CFG), PREF_EN, PREF_BUSY, run) &&
+	       copy_channel(readl(t + TDMA_WRBK_TX_CFG), WRBK_EN, WRBK_BUSY, run) &&
+	       copy_channel(readl(t + TDMA_WRBK_RX_CFG), WRBK_EN, WRBK_BUSY, run) &&
+	       (!run || copy_layout(c)) &&
+	       (readl(t + TDMA_GLO_CFG0) & mask) == want;
+}
+
+static bool copy_quiet(struct copy_dev *c)
+{
+	unsigned int i;
+
+	for (i = 0; i < CORE_OFFLOAD_NUM; ++i)
+		if (readl(c->base + HP_START(i)) & (BIT(15) | 1))
+			return false;
+	return copy_state(c, false);
+}
+
+/* A previous poll may have slept across a NETSYS reset. */
+static bool stop_channel(struct copy_dev *c, u32 offset, u32 enable, u32 busy)
+{
+	void __iomem *reg = c->tdma + offset;
+	u32 v;
+
+	if (!c->armed || !copy_rings(c) || readl(c->tdma + TDMA_GLO_CFG0) == U32_MAX)
+		return false;
+	v = readl(reg);
+	if (v == U32_MAX)
+		return false;
+	if (v & enable)
+		writel(v & ~enable, reg);
+	return !readl_poll_timeout(reg, v, !(v & (busy | enable)), 50, 100000);
+}
+
 /* Stop admitting traffic before fencing the five cores. Keep backing
  * pages reserved on a failed DMA fence, including an incomplete probe. */
 static bool fence(struct copy_dev *c)
@@ -208,33 +290,57 @@ static bool fence(struct copy_dev *c)
 	void __iomem *b = c->base, *t = c->tdma;
 	u32 i, v;
 	bool idle = true;
-	static const u32 regs[] = { TDMA_PREF_TX_CFG, TDMA_PREF_RX_CFG,
-				    TDMA_WRBK_TX_CFG, TDMA_WRBK_RX_CFG };
 
+	if (!c->owned)
+		return false;
 	for (i = 0; i < CORE_NPU_NUM; i++) {
 		writel(1, b + (i == CORE_MGMT ? TOP_CORE_NPU_CTRL : CLUST_CORE_NPU_CTRL(i)));
 		writel(1, b + (i == CORE_MGMT ? TOP_CORE_NPU_SW_RST : CLUST_CORE_NPU_SW_RST(i)));
 	}
 	readl(b + TOP_CORE_NPU_SW_RST);
-	for (i = 0; i < ARRAY_SIZE(regs); i++) {
-		void __iomem *reg = t + regs[i];
-
-		if (i == 2) {
-			writel(readl(t + TDMA_GLO_CFG0) & ~ENABLED, t + TDMA_GLO_CFG0);
-			if (readl_poll_timeout(t + TDMA_GLO_CFG0, v, !(v & (BUSY | ENABLED)),
-					       50, 100000))
-				idle = false;
-		}
-		writel(readl(reg) & ~(i < 2 ? PREF_EN : WRBK_EN), reg);
-		if (readl_poll_timeout(reg, v, !(v & (i < 2 ? PREF_BUSY : WRBK_BUSY)), 50, 100000))
-			idle = false;
+	/* Cluster ownership alone does not authorise a write to shared
+	 * NETSYS registers. A stopped engine needs no writes at all. */
+	if (!copy_state(c, false)) {
+		/* Continue stopping the remaining engines on timeout. */
+		idle &= stop_channel(c, TDMA_PREF_TX_CFG, PREF_EN, PREF_BUSY);
+		idle &= stop_channel(c, TDMA_PREF_RX_CFG, PREF_EN, PREF_BUSY);
+		idle &= stop_channel(c, TDMA_GLO_CFG0, ENABLED, BUSY);
+		idle &= stop_channel(c, TDMA_WRBK_TX_CFG, WRBK_EN, WRBK_BUSY);
+		idle &= stop_channel(c, TDMA_WRBK_RX_CFG, WRBK_EN, WRBK_BUSY);
 	}
 	for (i = 0; i < CORE_OFFLOAD_NUM; i++)
 		if (readl_poll_timeout(b + HP_START(i), v, !(v & (BIT(15) | 1)), 50, 100000))
 			idle = false;
 	if (!idle)
-		dev_crit(c->dev, "unicast DMA not idle, reserving buffers until power cycle\n");
-	return idle;
+		goto failed;
+	if (readl(t + TDMA_GLO_CFG0) & LB_MODE) {
+		if (!c->armed || !copy_rings(c))
+			goto failed;
+		v = readl(t + TDMA_GLO_CFG0);
+		if (v & (BUSY | ENABLED))
+			goto failed;
+		if (v & LB_MODE)
+			writel(v & ~LB_MODE, t + TDMA_GLO_CFG0);
+	}
+	if (copy_quiet(c))
+		return true;
+failed:
+	dev_crit(c->dev, "unicast DMA fence unverified, reserving buffers until power cycle\n");
+	return false;
+}
+
+/* The watchdog can precede module removal by an arbitrary interval.
+ * Never repeat writes for a fenced device or reuse a stale idle result. */
+static bool release_idle(struct copy_dev *c)
+{
+	if (!c->fenced)
+		return fence(c);
+	if (!c->idle)
+		return false;
+	if (copy_quiet(c) && copy_rings(c))
+		return true;
+	dev_crit(c->dev, "unicast DMA changed after fence, retaining buffers\n");
+	return false;
 }
 
 static void release(struct copy_dev *c)
@@ -248,7 +354,7 @@ static void release(struct copy_dev *c)
 	if (c->wdt > 0)
 		devm_free_irq(c->dev, c->wdt, c);
 	if (c->owned) {
-		idle = c->fenced ? c->idle : fence(c);
+		idle = release_idle(c);
 		c->owned = false;
 	}
 	for (i = 1; i >= 0; --i) {
@@ -318,28 +424,6 @@ static int check_fuse(void)
 	return ret;
 }
 
-/* Match firmware/unicast/platform.h. A heartbeat alone does not prove
- * ownership of these rings. Loopback checks them after DMA is stopped.
- */
-static bool copy_layout(struct copy_dev *c)
-{
-	void __iomem *t = c->tdma;
-	unsigned int i;
-
-	if (readl(t + TDMA_TX_BASE_0) != 0x09814000 ||
-	    readl(t + TDMA_TX_MAX_CNT_0) != 256 ||
-	    readl(t + TDMA_TX_CTX_IDX_0) >= 256 ||
-	    readl(t + TDMA_TX_DTX_IDX_0) >= 256)
-		return false;
-	for (i = 0; i < TDMA_RING_NUM; ++i)
-		if (readl(t + TDMA_RX_BASE_X(i)) != 0x09810000 + i * 0x400 ||
-		    readl(t + TDMA_RX_MAX_CNT_X(i)) != 32 ||
-		    readl(t + TDMA_RX_CRX_IDX_X(i)) >= 32 ||
-		    readl(t + TDMA_RX_DRX_IDX_X(i)) >= 32)
-			return false;
-	return true;
-}
-
 /* Exclusive one-shot. Leave slot zero owned by the CPU and verify its
  * coherent DRAM bytes independently after fencing all DMA engines. */
 static int loop_once(struct copy_dev *c)
@@ -359,7 +443,7 @@ static int loop_once(struct copy_dev *c)
 	/* Management has stopped DMA. Check the real producer, the four
 	 * offload receipts and the bus address before resetting the cores.
 	 * A stale mailbox reply or matching DRAM bytes alone cannot pass. */
-	if ((readl(c->tdma + TDMA_GLO_CFG0) & (BUSY | ENABLED)) ||
+	if (!copy_quiet(c) ||
 	    readl(c->tdma + TDMA_TX_CTX_IDX_0) != 1 ||
 	    readl(c->tdma + TDMA_TX_DTX_IDX_0) != 1)
 		return -EPROTO;
@@ -396,11 +480,8 @@ static int startup(struct copy_dev *c, struct platform_device *pdev)
 	u32 i, seq, v;
 	int irq, ret;
 
-	if (readl(c->tdma + TDMA_GLO_CFG0) & (ENABLED | BUSY))
+	if (!copy_quiet(c))
 		return -EBUSY;
-	for (i = 0; i < CORE_OFFLOAD_NUM; ++i)
-		if (readl(c->base + HP_START(i)) & (BIT(15) | 1))
-			return -EBUSY;
 	for (i = 0; i < 2; ++i) {
 		c->mem[i] = dma_alloc_coherent(c->dev, DRAM_SIZE, &c->dma[i], GFP_KERNEL);
 		if (!c->mem[i])
@@ -435,6 +516,9 @@ static int startup(struct copy_dev *c, struct platform_device *pdev)
 		WRITE_ONCE(c->wdt, 0);
 		return ret;
 	}
+	/* DMA allocation and both IRQ requests can sleep. */
+	if (!copy_quiet(c))
+		return -EBUSY;
 	c->owned = true;
 	/* Clear retained cluster state before starting the management core. */
 	writel(0, c->base + CONTROL_OFFSET);
@@ -466,6 +550,10 @@ static int startup(struct copy_dev *c, struct platform_device *pdev)
 			return -EPROTO;
 	if (command(c, 0x16, ABI))
 		return -EIO;
+	/* Only the following start commands may program dedicated rings. */
+	if (READ_ONCE(c->failed) || !copy_quiet(c))
+		return -EBUSY;
+	c->armed = true;
 	if (loopback)
 		return loop_once(c);
 	if (command(c, 0x20, 0) || !READ_ONCE(c->live))
@@ -496,7 +584,7 @@ static void watch(struct work_struct *work)
 	if (!READ_ONCE(c->running))
 		return;
 	if (READ_ONCE(c->failed) || c->misses >= 3 ||
-	    !copy_layout(c) || (readl(c->tdma + TDMA_GLO_CFG0) & ENABLED) != ENABLED ||
+	    !copy_state(c, true) ||
 	    mtk_hnat_unicast_control(ABI, existing_flows && !c->misses ? -2 : -1,
 				      &bindings)) {
 		WRITE_ONCE(c->failed, true);
@@ -658,15 +746,15 @@ static int copy_probe(struct platform_device *pdev)
 		release(c);
 		return ret;
 	}
-	if (!ret && (!copy_layout(c) ||
-		     (readl(c->tdma + TDMA_GLO_CFG0) & ENABLED) != ENABLED))
-		ret = -EPROTO;
 	if (!ret && !READ_ONCE(c->failed))
 		ret = device_create_file(dev, &dev_attr_stats);
 	else if (!ret)
 		ret = -EIO;
 	if (!ret) {
-		ret = mtk_hnat_unicast_control(ABI, 1, &c->bindings);
+		if (READ_ONCE(c->failed) || !copy_state(c, true))
+			ret = -EPROTO;
+		else
+			ret = mtk_hnat_unicast_control(ABI, 1, &c->bindings);
 		if (ret)
 			device_remove_file(dev, &dev_attr_stats);
 		else {
@@ -692,7 +780,8 @@ static void copy_shutdown(struct platform_device *pdev)
 	device_remove_file(c->dev, &dev_attr_stats);
 	cancel_delayed_work_sync(&c->watch);
 	withdraw(c);
-	if (!READ_ONCE(c->failed) && command(c, 0x21, 0))
+	/* Firmware drain writes TDMA registers, too. */
+	if (!READ_ONCE(c->failed) && copy_state(c, true) && command(c, 0x21, 0))
 		dev_warn(c->dev, "TOPS drain failed, forcing DMA fence\n");
 	release(c);
 }

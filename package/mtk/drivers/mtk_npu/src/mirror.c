@@ -154,6 +154,9 @@ static struct rx_hits rx_totals;
 #define RX_TRAIN_GET _IOR('R', 0x7b, __u32[7])
 /* Same seal, with full unicast frame and byte totals appended. */
 #define RX_TRAIN_COPIES _IOR('R', 0x7b, __u32[9])
+/* v1: eight seal words and twelve counters/masks per ring. The ASM
+ * selector is explicit so a multicast seal cannot pass as unicast. */
+#define RX_TRAIN_RINGS _IOR('R', 0x7b, __u32[56])
 /* Opt in on the RX owner's fd only. A generation stamp authorizes
  * ordinary unicast processing. Never enable it at module load. */
 #define RX_UNICAST_SET _IOW('R', 0x7c, __u32[2])
@@ -450,8 +453,9 @@ static int rx_show(struct seq_file *s, void *unused)
 		/* Mark an incomplete pass on the existing ABI, including
 		 * the counts returned on the owner's fd. Do not invent a
 		 * check for a ring which never ran the observer. */
-		if (rx_unicast && !r->partial &&
-		    (rx_outside(r) || rx_gap(r, rx_pending.crx[i], finish.drx[i])))
+		if ((rx_unicast || rx_token) && !r->partial &&
+		    ((rx_unicast && rx_outside(r)) ||
+		     rx_gap(r, rx_pending.crx[i], finish.drx[i])))
 			r->partial = 1;
 	}
 	rx_totals = totals;
@@ -628,15 +632,55 @@ out:
 	return ret;
 }
 
+/* Snapshot the same validated rows as rx_show(). A row with no
+ * attempts remains unobserved, even if the DMA cursors moved. */
+static void rx_train_rings(u32 *result, u64 age)
+{
+	unsigned int i;
+
+	_Static_assert(_IOC_SIZE(RX_TRAIN_RINGS) == (8 + TDMA_RING_NUM * 12) * sizeof(u32),
+		       "train ring layout");
+	lockdep_assert_held(&mirror_lock);
+	result[0] = 1;
+	result[1] = rx_sealed_generation;
+	result[2] = rx_token;
+	result[3] = rx_asm_source;
+	result[4] = (u32)div_u64(age, NSEC_PER_MSEC);
+	result[5] = rx_cx_sealed;
+	for (i = 0; i < TDMA_RING_NUM; i++) {
+		const struct rx_sample *r = &rx_sealed[i];
+		u32 *row = result + 8 + i * 12;
+
+		if (rx_begin.crx[i] != rx_finish.crx[i])
+			result[6] |= BIT(i);
+		if (rx_begin.drx[i] != rx_finish.drx[i])
+			result[7] |= BIT(i);
+		row[0] = r->attempts;
+		row[1] = r->frames;
+		row[2] = r->wdma;
+		row[3] = r->copies >> 20;
+		row[4] = r->copies & 0xfffff;
+		row[5] = r->marks & 0xffff;
+		row[6] = r->marks >> 16;
+		row[7] = r->upstream;
+		row[8] = r->downstream;
+		row[9] = r->peer;
+		row[10] = r->rejected;
+		row[11] = r->partial;
+	}
+}
+
 /* Return CRX/DRX movement masks for the same sealed observation only.
  * A full wrap can look stationary. Neither index is a frame counter.
  * Use cached mandatory layout checks, never touch a live DMA register. */
 static long rx_progress_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
 {
 	struct seq_file *seq = file->private_data;
-	u32 result[27] = {};
+	u32 result[56] = {};
 	bool unicast = cmd == RX_UNICAST_GET || cmd == RX_RULES_GET;
-	bool train = cmd == RX_TRAIN_GET || cmd == RX_TRAIN_COPIES || cmd == RX_ASM_GET;
+	bool rings = cmd == RX_TRAIN_RINGS;
+	bool train = rings || cmd == RX_TRAIN_GET || cmd == RX_TRAIN_COPIES || cmd == RX_ASM_GET;
+	u64 age;
 	unsigned int i;
 	int ret = -ENODATA;
 
@@ -652,12 +696,19 @@ static long rx_progress_ioctl(struct file *file, unsigned int cmd, unsigned long
 		return rx_arm(file, (void __user *)arg, cmd);
 	mutex_lock(&mirror_lock);
 	/* Neither a new request nor an aborted one can inherit old evidence. */
+	age = ktime_get_ns() - rx_end_ns;
 	if (rx_end_ns && rx_sealed_generation == rx_generation &&
 	    available() && mtk_npu_fw_rx_capable() && !rx_owner &&
-	    (!train || (rx_token && (cmd == RX_ASM_GET) == !!rx_asm_source)) &&
+	    (!train || rx_token) &&
+	    (!train || rings || (cmd == RX_ASM_GET) == !!rx_asm_source) &&
 	    (!unicast || rx_unicast) && (cmd != RX_RULES_GET || rx_rules) &&
-	    (unsigned long)seq->private == rx_generation &&
-	    ktime_get_ns() - rx_end_ns <= 5 * NSEC_PER_SEC) {
+	    seq && seq->file == file && (unsigned long)seq->private == rx_generation &&
+	    (rings ? age < 5 * NSEC_PER_SEC : age <= 5 * NSEC_PER_SEC)) {
+		if (rings) {
+			rx_train_rings(result, age);
+			ret = 0;
+			goto out;
+		}
 		result[0] = rx_generation;
 		if (cmd == RX_PROGRESS_CX || cmd == RX_PROGRESS_RINGS)
 			result[3] = rx_cx_sealed;
@@ -708,6 +759,7 @@ static long rx_progress_ioctl(struct file *file, unsigned int cmd, unsigned long
 		}
 		ret = 0;
 	}
+out:
 	mutex_unlock(&mirror_lock);
 	if (ret)
 		return ret;

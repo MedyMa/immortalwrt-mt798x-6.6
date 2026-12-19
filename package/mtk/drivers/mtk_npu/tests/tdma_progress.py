@@ -67,7 +67,7 @@ typedef uint64_t u64;
 #define readl(p) (*(u32 *)(p))
 #define capable(c) admin
 #define mtk_npu_fw_rx_capable() 1
-#define available() (running && !fault)
+#define available() (running && !fault && ready && alive)
 static u64 now=2*NSEC_PER_SEC;
 #define ktime_get_ns() now
 static int running=1, fault, admin=1, clock_hz=1, reads;
@@ -280,6 +280,10 @@ int main(void)
  /* Token is only set on the observing FD. Legacy snapshots keep their size. */
  u32 req[3]={0x12345678,94999}, reply[10]={};
  unsigned long set=(unsigned long)req, get=(unsigned long)reply;
+ u32 detail[57]={[56]=0xabcdef01};
+ unsigned long detailarg=(unsigned long)detail;
+ assert(RX_TRAIN_RINGS==0x80e0527b && _IOC_SIZE(RX_TRAIN_RINGS)==56*sizeof(u32));
+ assert(rx_progress_ioctl(&f,RX_TRAIN_RINGS,detailarg)==-ENODATA);
  assert(rx_progress_ioctl(&f,RX_TRAIN_GET,get)==-ENODATA);
  now+=2*NSEC_PER_SEC;
  rx_sample_shift=0;
@@ -355,7 +359,12 @@ int main(void)
  assert(rx_progress_ioctl(&f,RX_TRAIN_COPIES,get)==-ENODATA);
  assert(!rx_progress_ioctl(&f,RX_ASM_GET,get));
  assert(reply[7]==1 && reply[8]==92 && reply[9]==req[2]);
+ assert(!rx_progress_ioctl(&f,RX_TRAIN_RINGS,detailarg));
+ assert(detail[0]==1 && detail[1]==rx_generation && detail[2]==req[0] && detail[3]==req[2]);
+ assert(detail[11]==1 && detail[12]==92 && detail[13]==1 && detail[15]==1);
+ for(unsigned i=20;i<56;i++)assert(!detail[i]);
  assert(!rx_open(NULL,&f) && !memory[RX_CONTROL/4+4]);
+ assert(rx_progress_ioctl(&f,RX_TRAIN_RINGS,detailarg)==-ENODATA);
  assert(rx_progress_ioctl(&f,RX_ASM_GET,get)==-ENODATA);
  rx_stop();
  u32 bank[50]={42,5000,0x00112004}, total[27]={}, rings[8]={};
@@ -445,8 +454,68 @@ int main(void)
  s.buf[0]=0;
  assert(!rx_show(&s,NULL) && !rx_live(live) && live[22]==6 && live[23]==14);
  assert(!rx_progress_ioctl(&f,RX_UNICAST_GET,totals) && total[5]==2 && !total[6]);
+ assert(rx_progress_ioctl(&f,RX_TRAIN_RINGS,detailarg)==-ENODATA);
  now+=5*NSEC_PER_SEC+1;
  assert(!rx_live(live) && !live[16] && !live[22]);
+ /* Train v1 is one immutable seal. Distinguish observed gaps from
+  * unobserved rings and keep the normal unicast pre-arm rule separate. */
+ for(unsigned i=0;i<4;i++){
+  regs[TDMA_RX_CRX_IDX_X(i)/4]=51;
+  regs[TDMA_RX_DRX_IDX_X(i)/4]=0;
+ }
+ assert(!rx_open(NULL,&f));
+ assert(!rx_progress_ioctl(&f,RX_TRAIN_SET,set));
+ assert(rx_progress_ioctl(&f,RX_TRAIN_RINGS,detailarg)==-ENODATA);
+ rx_cx_batches=17;
+ sample[0]=(struct rx_sample){.generation=rx_generation,.end=~rx_generation,
+   .attempts=5,.candidates=4,.frames=4,.bytes=256,.peak_pending=4,.wdma=4,
+   .wifi_bytes=256,.from_wdma=3,.to_wdma=2,.both=1,.marks=(1U<<16)|4,
+   .copies=(3U<<20)|192,.upstream=1,.downstream=2,.peer=4,.rejected=1,.partial=1};
+ for(unsigned i=1;i<4;i++){
+  sample[i]=(struct rx_sample){.generation=rx_generation,.end=~rx_generation,
+    .attempts=1,.candidates=1,.frames=1,.bytes=64,.peak_pending=1,.wdma=1,
+    .wifi_bytes=64,.from_wdma=1,.marks=1,.copies=(1U<<20)|64,
+    .upstream=BIT(i+2),.classes=i==1?BIT(31):i==3?BIT(20):0};
+ }
+ regs[TDMA_RX_CRX_IDX_X(1)/4]=0;
+ regs[TDMA_RX_CRX_IDX_X(3)/4]=0;
+ for(unsigned i=0;i<4;i++)regs[TDMA_RX_DRX_IDX_X(i)/4]=i==0?4:i==2?2:1;
+ s.buf[0]=0;
+ assert(!rx_show(&s,NULL));
+ before=reads;
+ now+=123*NSEC_PER_MSEC+999999;
+ rx_cx_batches=0;
+ sample[1].marks=0;
+ regs[TDMA_RX_DRX_IDX_X(1)/4]=0;
+ u32 expected[56]={
+  1,rx_generation,req[0],0,123,17,10,15,
+  5,4,4,3,192,4,1,1,2,4,1,1,
+  1,1,1,1,64,1,0,8,0,0,0,1,
+  1,1,1,1,64,1,0,16,0,0,0,1,
+  1,1,1,1,64,1,0,32,0,0,0,0
+ };
+ assert(!rx_progress_ioctl(&f,RX_TRAIN_RINGS,detailarg));
+ assert(!memcmp(detail,expected,sizeof(expected)) && detail[56]==0xabcdef01);
+ assert(rx_progress_ioctl(&f,RX_TRAIN_RINGS,0)==-EFAULT);
+ assert(rx_progress_ioctl(&f,_IOR('R',0x7b,__u32[55]),detailarg)==-ENOTTY);
+ other.private_data=&s;
+ assert(rx_progress_ioctl(&other,RX_TRAIN_RINGS,detailarg)==-ENODATA);
+ s.private=(void *)(unsigned long)(rx_generation-1);
+ assert(rx_progress_ioctl(&f,RX_TRAIN_RINGS,detailarg)==-ENODATA);
+ s.private=(void *)(unsigned long)rx_generation;
+ admin=0; assert(rx_progress_ioctl(&f,RX_TRAIN_RINGS,detailarg)==-EPERM); admin=1;
+ ready=0; assert(rx_progress_ioctl(&f,RX_TRAIN_RINGS,detailarg)==-ENODATA); ready=1;
+ alive=0; assert(rx_progress_ioctl(&f,RX_TRAIN_RINGS,detailarg)==-ENODATA); alive=1;
+ now=rx_end_ns+5*NSEC_PER_SEC-1;
+ assert(!rx_progress_ioctl(&f,RX_TRAIN_RINGS,detailarg) && detail[4]==4999);
+ now++;
+ assert(rx_progress_ioctl(&f,RX_TRAIN_RINGS,detailarg)==-ENODATA);
+ assert(!rx_progress_ioctl(&f,RX_TRAIN_COPIES,get) && reply[2]==7 && reply[3]==1);
+ assert(reply[7]==6 && reply[8]==384 && reads==before);
+ assert(!rx_open(NULL,&f) && !rx_progress_ioctl(&f,RX_TRAIN_SET,set));
+ rx_stop();
+ assert(rx_progress_ioctl(&f,RX_TRAIN_RINGS,detailarg)==-ENODATA);
+ puts("PASS train rings v1, frozen rows, ASM, gap detection, FD, generation, reset and strict 5s limit");
  puts("PASS sealed unicast partitions, QDMA compatibility and stale generation");
  puts("PASS 4-ring rule distribution, stale seal, count/size mismatch, legacy ABI and masks");
  puts("PASS isolated ASM source, unicast ABI isolation and selector reset");
@@ -456,7 +525,7 @@ int main(void)
 '''
 code = (stub + (root / 'inc/npu/mirror-abi.h').read_text() + section(header, '/* TDMA */', 'bool mtk_npu_tdma_rx_layout') +
         'struct copy_dev {void *tdma;};' +
-        section((root / 'unicast.c').read_text(), 'static bool copy_layout(', '/* Exclusive one-shot.') +
+        section((root / 'unicast.c').read_text(), 'static bool copy_rings(', '/* Even the one-shot test') +
         section(tdma, 'bool mtk_npu_tdma_rx_layout', 'static int tdma_trm_hw_dump') +
         section(mirror, '#define RX_CONTROL', '/* Never wait for the watchdog') +
         section(mirror, 'static bool rx_collect(', 'static const struct proc_ops rx_ops') + live + tests)

@@ -7,6 +7,7 @@ s=(Path(__file__).resolve().parents[1] / 'src/unicast.c').read_text()
 assert 'module_param(loopback' not in s
 assert 'if (loopback)' in s[s.index('ret = startup(c, pdev);'):s.index('ret = device_create_file(dev, &dev_attr_stats);')]
 assert s.index('if (loopback)\n\t\treturn loop_once(c);')<s.index('command(c, 0x20, 0)')
+h=(Path(__file__).resolve().parents[1] / 'src/inc/npu/tdma.h').read_text()
 test=r"""
 #include <stdint.h>
 #include <stdbool.h>
@@ -23,12 +24,17 @@ typedef uint32_t __le32;
 #define DM(i) (4*(i))
 #define LOOP_RECEIPT(i) (0x600 + (i)*64)
 #define RX_SLOT_ZERO(i) (0x10000 + (i)*0x400)
-#define TDMA_GLO_CFG0 0x204
-#define TDMA_TX_CTX_IDX_0 8
-#define TDMA_TX_DTX_IDX_0 12
-#define ENABLED 5u
-#define BUSY 10u
-#define TDMA_RX_DRX_IDX_X(i) (0x10c+16*(i))
+#define U32_MAX UINT32_MAX
+#define CORE_MGMT 4
+#define CORE_NPU_NUM 5
+#define TOP_CORE_NPU_CTRL 0x300
+#define TOP_CORE_NPU_SW_RST 0x304
+#define CLUST_CORE_NPU_CTRL(i) (0x310+8*(i))
+#define CLUST_CORE_NPU_SW_RST(i) (0x314+8*(i))
+#define HP_START(i) (0x340+4*(i))
+#define dev_crit(dev,...) ((void)0)
+#define readl_poll_timeout(p,v,test,delay,timeout) ((v)=readl(p),(test)?0:-ETIMEDOUT)
+""" + h[h.index('/* TDMA */'):h.index('bool mtk_npu_tdma_rx_layout')] + s[s.index('#define ENABLED'):s.index('extern int mtk_hnat_unicast_control')] + r"""
 #define READ_ONCE(v) (v)
 #define le32_to_cpu(x) (x)
 #define dma_rmb() ((void)0)
@@ -37,18 +43,107 @@ typedef uint32_t __le32;
 #define dev_info(dev,...) (logged++)
 static u32 mode,logged,ring_id,nonce;
 static u32 regs[0x11000/4],td[256],dram[2][DRAM_SIZE/4];
-struct copy_dev { void *base,*tdma,*mem[2]; int live,idle,failed,fenced; u32 dma[2]; };
+struct copy_dev { void *base,*tdma,*mem[2]; int live,idle,failed,fenced,owned,armed; u32 dma[2]; };
 static u32 get_random_u32(void){return nonce;}
-static u32 readl(void*a){return *(u32*)a;}
-static bool copy_layout(struct copy_dev *c){return c->tdma && mode!=45;}
-static int fence(struct copy_dev *c){
- assert(!c->fenced);
- if(mode==12)c->failed=1;
- return mode!=11;
+static unsigned nwrites, resets, flip, cfg_reads;
+static u32 sticky, stale, offsets[16];
+static u32 readl(void*a){
+ if(a==td+TDMA_GLO_CFG0/4 && ++cfg_reads==flip)return LB_MODE;
+ return *(u32*)a;
+}
+static void writel(u32 v,void*a){
+ if((uintptr_t)a>=(uintptr_t)td && (uintptr_t)a<(uintptr_t)(td+256)){
+  u32 off=(u32)((char*)a-(char*)td);
+  assert(nwrites<16);
+  offsets[nwrites++]=off;
+  if(stale==nwrites)td[TDMA_RX_MAX_CNT_X(2)/4]=52;
+  if(off==sticky)return;
+ }else{
+  resets++;
+ }
+ *(u32*)a=v;
+}
+""" + s[s.index('static bool copy_rings('):s.index('static void release(')] + r"""
+static void geometry(void){
+ td[TDMA_TX_BASE_0/4]=0x09814000;
+ td[TDMA_TX_MAX_CNT_0/4]=256;
+ for(unsigned i=0;i<4;i++){
+  td[TDMA_RX_BASE_X(i)/4]=0x09810000+0x400*i;
+  td[TDMA_RX_MAX_CNT_X(i)/4]=32;
+ }
+}
+static const u32 channels[]={TDMA_PREF_TX_CFG,TDMA_PREF_RX_CFG,TDMA_GLO_CFG0,
+                             TDMA_WRBK_TX_CFG,TDMA_WRBK_RX_CFG};
+static const u32 enable[]={PREF_EN,PREF_EN,ENABLED,WRBK_EN,WRBK_EN};
+static const u32 busy[]={PREF_BUSY,PREF_BUSY,BUSY,WRBK_BUSY,WRBK_BUSY};
+static void setup(bool run){
+ memset(regs,0,sizeof(regs)); memset(td,0,sizeof(td)); geometry();
+ nwrites=resets=cfg_reads=flip=stale=sticky=0;
+ for(unsigned i=0;i<5;i++)td[channels[i]/4]=BIT(11)|(run?enable[i]:0);
+}
+static void check_fence(void){
+ struct copy_dev c={.base=regs,.tdma=td,.armed=1,.owned=1};
+ setup(false);
+ assert(copy_quiet(&c) && !copy_state(&c,true));
+ assert(release_idle(&c) && !nwrites && resets==10);
+ c.fenced=1;c.idle=1;
+ assert(release_idle(&c) && !nwrites && resets==10);
+ c.idle=0;assert(!release_idle(&c));c.idle=1;
+ td[TDMA_RX_MAX_CNT_X(0)/4]=52;assert(!release_idle(&c));
+ setup(true);assert(!release_idle(&c) && !resets && !nwrites);
+ c.fenced=0;
+ for(unsigned i=0;i<5;i++){
+  u32 *reg=&td[channels[i]/4];
+  setup(false);
+  *reg=enable[i];assert(!copy_quiet(&c));
+  *reg=busy[i];assert(!copy_quiet(&c));
+  *reg=U32_MAX;assert(!copy_quiet(&c));
+  setup(true);assert(copy_state(&c,true));
+  *reg|=busy[i];assert(copy_state(&c,true));
+  *reg=0;assert(!copy_state(&c,true));
+  *reg=U32_MAX;assert(!copy_state(&c,true));
+  assert(!fence(&c));
+  for(unsigned j=0;j<nwrites;j++)assert(offsets[j]!=channels[i]);
+  setup(true);sticky=channels[i];assert(!fence(&c) && nwrites==5);
+  setup(true);*reg|=busy[i];assert(!fence(&c) && nwrites==5);
+ }
+ for(unsigned i=0;i<4;i++){
+  setup(false);
+  regs[HP_START(i)/4]=i%2?1:BIT(15);
+  assert(!copy_quiet(&c) && !fence(&c));
+  setup(true);
+  td[TDMA_RX_MAX_CNT_X(i)/4]=52;
+  assert(!copy_state(&c,true) && !fence(&c) && !nwrites);
+ }
+ setup(true);c.owned=0;assert(!fence(&c) && !resets && !nwrites);
+ c.owned=1;c.armed=0;assert(!fence(&c) && !nwrites);c.armed=1;
+ setup(true);stale=1;assert(!fence(&c) && nwrites==1);
+ setup(true);flip=2;assert(!copy_state(&c,true));
+ setup(false);flip=2;assert(!copy_quiet(&c));
+ setup(false);td[TDMA_GLO_CFG0/4]|=LB_MODE;
+ assert(!copy_quiet(&c));sticky=TDMA_GLO_CFG0;
+ assert(!fence(&c) && nwrites==1);
+ setup(true);td[TDMA_GLO_CFG0/4]|=LB_MODE;
+ assert(!copy_state(&c,true) && fence(&c) && nwrites==6);
+ for(unsigned i=0;i<5;i++){
+  assert(offsets[i]==channels[i]);
+  assert(td[channels[i]/4]==BIT(11));
+ }
+ assert(offsets[5]==TDMA_GLO_CFG0 && copy_quiet(&c));
+ setup(true);td[TDMA_GLO_CFG0/4]|=LB_MODE;
+ regs[HP_START(0)/4]=1;
+ assert(!fence(&c) && (td[TDMA_GLO_CFG0/4]&LB_MODE));
+ puts("PASS TDMA ownership, staged fence, sticky enable, HPDMA, LB_MODE and reset during teardown");
 }
 static int command(struct copy_dev*c, u32 cmd,u32 key){
  assert(cmd==0x23 && key && key==(nonce|1));
  if(mode==1)return -ETIMEDOUT;
+ geometry();
+ if(mode==45)td[TDMA_TX_MAX_CNT_0/4]=0;
+ if(mode==11)flip=6; /* Lost hardware on final post-fence readback. */
+ if(mode==12)c->failed=1;
+ if(mode==58)td[TDMA_GLO_CFG0/4]=LB_MODE;
+ if(mode==59)td[TDMA_WRBK_TX_CFG/4]=WRBK_EN;
  regs[73]=mode==2?key^1:key;regs[74]=BIT(ring_id);
  if(mode==3)regs[74]=0;
  if(mode==4)regs[74]=3;
@@ -83,11 +178,12 @@ static int command(struct copy_dev*c, u32 cmd,u32 key){
 }
 """ + s[s.index("static int loop_once("):s.index("static int startup(")]+r"""
 int main(){
+ check_fence();
  unsigned trials=0;
- for(unsigned n=0;n<3;n++)for(ring_id=0;ring_id<4;ring_id++)for(mode=0;mode<58;mode++){
+ for(unsigned n=0;n<3;n++)for(ring_id=0;ring_id<4;ring_id++)for(mode=0;mode<60;mode++){
   struct copy_dev d={.base=regs,.tdma=td,.dma={0x41000000,0x51000000},.mem={dram[0],dram[1]}};
   logged=0;nonce=n==0?0:n==1?0xffffffff:0x15439316;
-  memset(td,0,sizeof(td));memset(dram,0,sizeof(dram));
+  setup(false); d.owned=d.armed=1; memset(dram,0,sizeof(dram));
   int status=loop_once(&d);
   assert((!status)==(!mode)&&logged==(!mode));
   trials++;
