@@ -138,11 +138,20 @@ static bool available(void);
 #define RX_DESC_SLOTS 52
 #define RX_HITS_LINE 13
 #define RX_BANK_LINE 17
+struct rx_dest {
+	u32 mac, tail, volume;
+};
 struct rx_hits {
 	u32 generation, frames[9], bytes[9], end;
+	struct rx_dest dest[3];
+	u32 egress, total;
 };
-static bool rx_rules;
-static struct rx_hits rx_totals;
+/* Only the seal builder needs keys. Never cache or export MACs. */
+struct rx_report {
+	u32 frames[9], bytes[9], ring[TDMA_RING_NUM][3], clients[TDMA_RING_NUM * 3];
+};
+static bool rx_rules, rx_joint;
+static struct rx_report rx_totals;
 /* The first four words match RX_PROGRESS_CX. Append the ring masks of
  * completed frames, WDMA, verified copies and intact train markers. */
 #define RX_PROGRESS_RINGS _IOR('R', 0x76, __u32[8])
@@ -165,6 +174,10 @@ static struct rx_hits rx_totals;
  * then first match 1..8. Never expose the bank or packet addresses. */
 #define RX_RULES_SET _IOW('R', 0x7c, __u32[50])
 #define RX_RULES_GET _IOR('R', 0x7d, __u32[27])
+/* Explicit opt-in. No legacy fallback. Same 27 words plus verified CX0
+ * batches, three packed volumes per ring and 12 anonymous byte sums. */
+#define RX_JOINT_SET _IOW('R', 0x7e, __u32[50])
+#define RX_JOINT_GET _IOR('R', 0x7f, __u32[52])
 /* Separate ABI for HNAT ASM. Never let a multicast
  * receipt satisfy a legacy or extended unicast query. Source is the
  * four network-order octets as a little-endian word, as read by RX. */
@@ -353,14 +366,15 @@ static int rx_release(struct inode *inode, struct file *file)
 
 /* Require the complete distribution to reconcile with the same ring.
  * A late writer can publish only one of the two lines before close. */
-static bool rx_collect(struct rx_hits *sum, unsigned int ring, const struct rx_sample *r)
+static bool rx_collect(struct rx_report *sum, struct rx_dest *keys,
+		       unsigned int ring, const struct rx_sample *r)
 {
 	void __iomem *line = npu.base + RX_CONTROL + RX_LINE * (RX_HITS_LINE + ring);
 	struct rx_hits a, b;
 	u32 frames = 0, bytes = 0, rest;
 	unsigned int i;
 
-	if (!r->tcp && !r->udp)
+	if (rx_joint ? !r->directions : (!r->tcp && !r->udp))
 		return true;
 	memcpy_fromio(&a, line, sizeof(a));
 	memcpy_fromio(&b, line, sizeof(b));
@@ -381,8 +395,54 @@ static bool rx_collect(struct rx_hits *sum, unsigned int ring, const struct rx_s
 		return false;
 	rest = (r->directions & 1023) + ((r->directions >> 10) & 1023) +
 	       (r->directions >> 20) - frames;
-	return bytes + 16 * rest <= r->copied_bytes &&
-	       r->copied_bytes <= bytes + 1600 * rest;
+	if (bytes + 16 * rest > r->copied_bytes ||
+	    r->copied_bytes > bytes + 1600 * rest)
+		return false;
+	if (rx_joint) {
+		u32 up = r->directions & 1023, out = ((r->directions >> 10) & 1023) +
+						  (r->directions >> 20);
+		u32 size = a.egress & 0xfffff, nf = 0, nb = 0;
+
+		/* Reconcile the two independently flushed lines even for
+		 * non-IP and uplink-only traffic. All sums fit in 32 bits. */
+		if (a.total != ((up + out) << 20) + r->copied_bytes ||
+		    (a.egress >> 20) != out || size < 16 * out || size > 1600 * out ||
+		    size + 16 * up > r->copied_bytes || r->copied_bytes > size + 1600 * up)
+			return false;
+		for (i = 0; i < ARRAY_SIZE(a.dest); i++) {
+			const struct rx_dest *d = &a.dest[i];
+			u32 n = d->volume >> 20, len = d->volume & 0xfffff;
+			unsigned int j;
+
+			if (!d->volume && !(d->mac | d->tail))
+				continue;
+			if (!n || (i && !a.dest[i - 1].volume) || !(d->mac | d->tail) ||
+			    (d->mac & 1) || d->tail > 65535 || len < 16 * n || len > 1600 * n)
+				return false;
+			for (j = 0; j < i; j++)
+				if (a.dest[j].mac == d->mac && a.dest[j].tail == d->tail)
+					return false;
+			for (j = 0; j < ARRAY_SIZE(sum->clients); j++) {
+				if (!sum->clients[j] ||
+				    (keys[j].mac == d->mac && keys[j].tail == d->tail)) {
+					keys[j] = *d;
+					sum->clients[j] += len;
+					break;
+				}
+			}
+			if (j == ARRAY_SIZE(sum->clients))
+				return false;
+			nf += n;
+			nb += len;
+		}
+		/* A full table or a zero address leaves explicit residuals. */
+		if (nf > out || nb + 16 * (out - nf) > size || size > nb + 1600 * (out - nf))
+			return false;
+		sum->ring[ring][0] = a.total;
+		sum->ring[ring][1] = a.egress;
+		sum->ring[ring][2] = (nf << 20) + nb;
+	}
+	return true;
 }
 
 /* Compare all committed completions (including the backlog at open)
@@ -397,7 +457,8 @@ static bool rx_gap(const struct rx_sample *r, u32 initial_crx, u32 final_drx)
 static int rx_show(struct seq_file *s, void *unused)
 {
 	struct rx_sample row[TDMA_RING_NUM] = {};
-	struct rx_hits totals = {};
+	struct rx_report totals = {};
+	struct rx_dest keys[TDMA_RING_NUM * 3] = {};
 	struct mtk_tdma_rx_cursor finish;
 	unsigned int i;
 	int ret = -ENODATA;
@@ -448,7 +509,7 @@ static int rx_show(struct seq_file *s, void *unused)
 		    r->ipv4 + r->ipv6 + r->arp - r->wifi_ipv4 - r->wifi_ipv6 -
 		    r->wifi_arp > r->frames - r->wdma)
 			goto out;
-		if (rx_rules && !rx_collect(&totals, i, r))
+		if (rx_rules && !rx_collect(&totals, keys, i, r))
 			goto out;
 		/* Mark an incomplete pass on the existing ABI, including
 		 * the counts returned on the owner's fd. Do not invent a
@@ -521,6 +582,7 @@ static int rx_open(struct inode *inode, struct file *file)
 		rx_asm_source = 0;
 		rx_unicast = false;
 		rx_rules = false;
+		rx_joint = false;
 		writel(0, npu.base + RX_CONTROL + 20);
 		writel(0, npu.base + RX_CONTROL + 12);
 		writel(0, npu.base + RX_CONTROL + 16);
@@ -562,7 +624,7 @@ static bool valid_rules(const struct dpdk_rule *rule)
 	return true;
 }
 
-static bool rx_program_rules(const u32 *bank)
+static bool rx_program_rules(const u32 *bank, u32 selector)
 {
 	void __iomem *addr = npu.base + RX_CONTROL + RX_BANK_LINE * RX_LINE;
 	unsigned int i;
@@ -573,8 +635,8 @@ static bool rx_program_rules(const u32 *bank)
 	for (i = 0; i < 48; i++)
 		if (readl(addr + i * 4) != bank[i])
 			return false;
-	writel(rx_generation, npu.base + RX_CONTROL + 20);
-	return readl(npu.base + RX_CONTROL + 20) == rx_generation;
+	writel(selector, npu.base + RX_CONTROL + 20);
+	return readl(npu.base + RX_CONTROL + 20) == selector;
 }
 
 /* Late opt-in leaves ordinary monitoring and the old ABI unchanged.
@@ -582,14 +644,16 @@ static bool rx_program_rules(const u32 *bank)
  * The sender must wait for the ACK and use this cookie only once. */
 static long rx_arm(struct file *file, void __user *arg, unsigned int cmd)
 {
-	bool unicast = cmd == RX_UNICAST_SET || cmd == RX_RULES_SET;
+	bool joint = cmd == RX_JOINT_SET;
+	bool rules = cmd == RX_RULES_SET || joint;
+	bool unicast = cmd == RX_UNICAST_SET || rules;
 	u32 request[50] = {};
 	int ret = -ENODATA;
 
 	if (copy_from_user(request, arg, _IOC_SIZE(cmd)))
 		return -EFAULT;
 	if (!request[0] || request[1] >= 95000 || rx_sample_shift ||
-	    (cmd == RX_RULES_SET && !valid_rules((const struct dpdk_rule *)(request + 2))) ||
+	    (rules && !valid_rules((const struct dpdk_rule *)(request + 2))) ||
 	    (cmd == RX_ASM_SET && !request[2]))
 		return -EINVAL;
 	mutex_lock(&mirror_lock);
@@ -600,7 +664,7 @@ static long rx_arm(struct file *file, void __user *arg, unsigned int cmd)
 		void __iomem *addr = npu.base + RX_CONTROL + (unicast ? 12 : 8);
 		u32 value = unicast ? rx_generation : request[0];
 
-		if (cmd == RX_RULES_SET && !rx_program_rules(request + 2)) {
+		if (rules && !rx_program_rules(request + 2, joint ? ~rx_generation : rx_generation)) {
 			rx_stop();
 			ret = -EIO;
 			goto out;
@@ -617,7 +681,8 @@ static long rx_arm(struct file *file, void __user *arg, unsigned int cmd)
 		writel(value, addr);
 		if (readl(addr) == value) {
 			rx_asm_source = cmd == RX_ASM_SET ? request[2] : 0;
-			rx_rules = cmd == RX_RULES_SET;
+			rx_joint = joint;
+			rx_rules = rules;
 			rx_unicast = unicast;
 			if (!unicast)
 				rx_token = request[0];
@@ -677,7 +742,8 @@ static long rx_progress_ioctl(struct file *file, unsigned int cmd, unsigned long
 {
 	struct seq_file *seq = file->private_data;
 	u32 result[56] = {};
-	bool unicast = cmd == RX_UNICAST_GET || cmd == RX_RULES_GET;
+	bool joint = cmd == RX_JOINT_GET;
+	bool unicast = cmd == RX_UNICAST_GET || cmd == RX_RULES_GET || joint;
 	bool rings = cmd == RX_TRAIN_RINGS;
 	bool train = rings || cmd == RX_TRAIN_GET || cmd == RX_TRAIN_COPIES || cmd == RX_ASM_GET;
 	u64 age;
@@ -686,13 +752,13 @@ static long rx_progress_ioctl(struct file *file, unsigned int cmd, unsigned long
 
 	if (cmd != _IOR('R', 0x76, __u32[3]) && !train &&
 	    cmd != RX_TRAIN_SET && cmd != RX_ASM_SET &&
-	    cmd != RX_UNICAST_SET && cmd != RX_RULES_SET && !unicast &&
+	    cmd != RX_UNICAST_SET && cmd != RX_RULES_SET && cmd != RX_JOINT_SET && !unicast &&
 	    cmd != RX_PROGRESS_CX && cmd != RX_PROGRESS_RINGS)
 		return -ENOTTY;
 	if (!capable(CAP_NET_ADMIN))
 		return -EPERM;
 	if (cmd == RX_TRAIN_SET || cmd == RX_ASM_SET || cmd == RX_UNICAST_SET ||
-	    cmd == RX_RULES_SET)
+	    cmd == RX_RULES_SET || cmd == RX_JOINT_SET)
 		return rx_arm(file, (void __user *)arg, cmd);
 	mutex_lock(&mirror_lock);
 	/* Neither a new request nor an aborted one can inherit old evidence. */
@@ -702,6 +768,7 @@ static long rx_progress_ioctl(struct file *file, unsigned int cmd, unsigned long
 	    (!train || rx_token) &&
 	    (!train || rings || (cmd == RX_ASM_GET) == !!rx_asm_source) &&
 	    (!unicast || rx_unicast) && (cmd != RX_RULES_GET || rx_rules) &&
+	    (!joint || (rx_rules && rx_joint)) &&
 	    seq && seq->file == file && (unsigned long)seq->private == rx_generation &&
 	    (rings ? age < 5 * NSEC_PER_SEC : age <= 5 * NSEC_PER_SEC)) {
 		if (rings) {
@@ -712,7 +779,12 @@ static long rx_progress_ioctl(struct file *file, unsigned int cmd, unsigned long
 		result[0] = rx_generation;
 		if (cmd == RX_PROGRESS_CX || cmd == RX_PROGRESS_RINGS)
 			result[3] = rx_cx_sealed;
-		if (cmd == RX_RULES_GET) {
+		if (joint) {
+			result[27] = rx_cx_sealed;
+			memcpy(result + 28, rx_totals.ring, sizeof(rx_totals.ring));
+			memcpy(result + 40, rx_totals.clients, sizeof(rx_totals.clients));
+		}
+		if (cmd == RX_RULES_GET || joint) {
 			memcpy(result + 9, rx_totals.frames, sizeof(rx_totals.frames));
 			memcpy(result + 18, rx_totals.bytes, sizeof(rx_totals.bytes));
 		}
@@ -1357,6 +1429,8 @@ void mtk_npu_mirror_init(void)
 {
 	BUILD_BUG_ON(sizeof(struct rx_sample) != RX_LINE);
 	BUILD_BUG_ON(sizeof(struct rx_hits) > RX_LINE);
+	BUILD_BUG_ON(TDMA_RING_NUM != 4);
+	BUILD_BUG_ON(_IOC_SIZE(RX_JOINT_GET) != sizeof(struct rx_report) + 10 * sizeof(u32));
 	BUILD_BUG_ON(RX_HITS_LINE + TDMA_RING_NUM > RX_BANK_LINE);
 	BUILD_BUG_ON(RX_BANK_LINE * RX_LINE + DPDK_RULES * 24 > RX_SIZE);
 	BUILD_BUG_ON(RX_CONTROL + RX_SIZE > CLUST_L2SRAM_COM + L2SRAM_COM_LEN);

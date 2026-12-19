@@ -40,8 +40,17 @@ struct header {
 
 /* Lines 13..16 belong to one RX core each. Lines 17..18 are read-only
  * after activation. Count only complete TCP/UDP copies, bucket 0 = miss. */
+/* Private to one ring. In joint mode the first three distinct unicast
+ * WDMA destinations are exact, never alias an overflow into a client.
+ * Bits 20..29 count frames, low 20 bits count bytes (LIMIT * 1600).
+ * Keep the native wire words private, including across host ioctls. */
+struct dest {
+	u32 mac, tail, volume;
+};
 struct hits {
 	u32 generation, frames[9], bytes[9], end;
+	struct dest dest[3];
+	u32 egress, total;
 };
 _Static_assert(sizeof(struct hits) <= 128, "one rule line per ring");
 _Static_assert(LIMIT * 1600 < (1u << 20), "train byte sum overflow");
@@ -428,7 +437,13 @@ void observe_rx(u32 ring, volatile u32 *control, u32 generation)
 		id = h->live && h->token ? check_train(h, buf, len, h->token) : 0;
 		if (h->group && !id)
 			h->live = 0;
-		h->bank = h->live && !h->token && control[5] == generation;
+		/* The complement selects joint processing on the same bank.
+		 * Neither selector can be zero for a valid generation. */
+		h->bank = h->live && !h->token ? control[5] : 0;
+		/* Yield the joint pass at 75% occupancy. ReBB still consumes. */
+		if (h->bank && h->bank != generation &&
+		    (h->bank != ~generation || pending >= SLOTS * 3 / 4))
+			goto partial;
 		if (h->live && id <= 32 &&
 		    !copy_unicast(control + 32 * (9 + ring), buf, len,
 				  h->token ? 0 : s->digest, start, h, id, control)) {
@@ -440,7 +455,7 @@ void observe_rx(u32 ring, volatile u32 *control, u32 generation)
 			__asm__ volatile("dhi %0, 0; memw" :: "a"(control) : "memory");
 			if (control[0] != generation || control[2] != h->token ||
 			    (h->live && !h->token && control[3] != generation) ||
-			    (h->bank && control[5] != generation) ||
+			    (h->bank && control[5] != h->bank) ||
 			    (h->token && control[4] != h->group) ||
 			    cycles() - start >= MAX_TICKS)
 				goto partial;
@@ -460,7 +475,7 @@ void observe_rx(u32 ring, volatile u32 *control, u32 generation)
 		if (h->live && h->token && id <= 32)
 			s->copies += (1u << 20) + len;
 		if (h->live && !h->token) {
-			if (h->bank && h->proto) {
+			if (h->bank && (h->proto || h->bank != generation)) {
 				volatile struct hits *v = (volatile struct hits *)(control + 32 * (13 + ring));
 
 				if (v->generation != generation) {
@@ -469,8 +484,30 @@ void observe_rx(u32 ring, volatile u32 *control, u32 generation)
 					v->generation = generation;
 				}
 				v->end = 0;
-				v->frames[h->bucket]++;
-				v->bytes[h->bucket] += len;
+				if (h->proto) {
+					v->frames[h->bucket]++;
+					v->bytes[h->bucket] += len;
+				}
+				if (h->bank != generation) {
+					u32 volume = (1u << 20) + len;
+
+					v->total += volume;
+					if (wireless(h->ports & 15)) {
+						u32 mac = h->words[0], tail = h->words[1] & 65535;
+
+						v->egress += volume;
+						for (j = 0; (mac | tail) && j < 3; j++) {
+							volatile struct dest *a = &v->dest[j];
+
+							if (a->volume && (a->mac != mac || a->tail != tail))
+								continue;
+							a->mac = mac;
+							a->tail = tail;
+							a->volume += volume;
+							break;
+						}
+					}
+				}
 				v->end = ~generation;
 				__asm__ volatile("memw; dhwb %0, 0; memw" :: "a"(v) : "memory");
 			}

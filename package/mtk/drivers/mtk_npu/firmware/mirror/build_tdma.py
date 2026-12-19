@@ -13,8 +13,8 @@ import build
 
 ROOT = Path(__file__).resolve().parent
 SITE = 0x5b7f
-SOURCES = '8f6ec1b2fccdb52085975cf1f3612b06052dfe9d7548464d1a20b0e169ec9844'
-EXPECTED = '71aa7fb28d11187696a4b5e88e9809cb3a8272350deb284a9582103e4b5e05b8'
+SOURCES = '8f24c0b11f07b384b6e8a03b36ecbbac86d3996a7994e5c660dbb89d02b55047'
+EXPECTED = '39fab22053aca5e2d8ac4b29ee469e36d0b12b6524d2027f257539ecedd4622c'
 
 
 def assemble(prefix, tmp):
@@ -23,10 +23,16 @@ def assemble(prefix, tmp):
 
     for src in ('tdma.S', 'tdma.c'):
         # Keep the RX entry at the previous 112 bytes with dc233c SDK 0.17.
-        run('gcc', '-Os', '-fno-tree-dominator-opts', '-fno-tree-loop-optimize', '-fno-tree-forwprop',
+        run('gcc', '-Os', '-fno-tree-dominator-opts', '-fno-tree-loop-optimize',
+            '-fno-tree-forwprop', '-fno-code-hoisting', '-fstack-usage',
             '-mabi=windowed', '-mtext-section-literals', '-mno-longcalls',
             '-ffreestanding', '-fno-builtin', '-fno-jump-tables', '-nostdlib',
-            '-Wall', '-Wframe-larger-than=96', '-Werror', '-c', ROOT / src, '-o', src + '.o')
+            '-Wall', '-Wframe-larger-than=80', '-Werror', '-c', ROOT / src, '-o', src + '.o')
+    # Frame warnings exclude ABI overhead. Require a single leaf and
+    # include the Xtensa register window in the stock RX stack budget.
+    usage = (Path(tmp) / 'tdma.c.su').read_text().splitlines()
+    if len(usage) != 1 or not usage[0].endswith(':observe_rx\t112\tstatic'):
+        raise SystemExit('unexpected RX call or stack usage')
     run('ld', '--no-relax', '-T', ROOT / 'tdma.ld', 'tdma.S.o', 'tdma.c.o', '-o', 'rx.elf')
     code = b''
     for part in ('rxsite', 'rxtap'):

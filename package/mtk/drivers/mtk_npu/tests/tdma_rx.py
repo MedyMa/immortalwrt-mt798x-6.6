@@ -20,7 +20,7 @@ static unsigned readword(unsigned);
 static unsigned tick,*window;
 '''
 test=r'''
-static unsigned fixture[16],stream,append,extra;
+static unsigned fixture[16],stream,append,extra,from=8,to=5;
 static unsigned h,drx,ring,reads,fault,branch,slots[52],copies[52];
 static unsigned readword(unsigned a) {
  unsigned r=TDMA+0x100+16*ring, b=0x09818000u+0x3250*ring, p=0x09700200u+0x40000*ring;
@@ -36,8 +36,8 @@ static unsigned readword(unsigned a) {
   switch((a-b)%32){
    case 0:return p+2048*slot+(fault==3&&reads!=0);
    case 4:return 0xc0004000+(fault==4&&reads!=0?256:0);
-   case 8:return (5+(fault==5&&reads!=0))<<8;
-   case 16:return (8+(fault==6&&reads!=0))<<16;
+   case 8:return (to+(fault==5&&reads!=0))<<8;
+   case 16:return (from+(fault==6&&reads!=0))<<16;
   }
  }
  if(a>=p&&a<p+2048*52){
@@ -238,6 +238,38 @@ int main(void){
   for(unsigned j=5*32;j<13*32;j++)assert(!ctl[j]);
   append=extra=0;
  }
+ /* Joint selector, caller-owned queuing. A fourth station, an
+  * upstream router MAC and a zero address must never hit a client. */
+ for(ring=0;ring<4;ring++){
+  unsigned gen=201+ring;
+  memset(ctl,0,sizeof ctl); memset(fixture,0,sizeof fixture);
+  struct stats *r=(void*)(ctl+32*(1+ring));
+  struct hits *v=(void*)(ctl+32*(13+ring));
+  h=51; fault=0; ctl[0]=ctl[3]=gen; ctl[5]=~gen;
+  for(unsigned i=0;i<8;i++){
+   from=i==4||i==6?8:5;to=i==6?5:13;drx=i+1;
+   fixture[0]=i==5?0:i==7?1:2;
+   fixture[1]=(i<4?i:i==5?0:2)|0xbaba0000;
+   observe_rx(ring,ctl,gen);
+   observe_rx(ring,ctl,gen);
+  }
+  assert(v->end==~gen && v->total==7*((1U<<20)+64) && v->egress==6*((1U<<20)+64));
+  assert(r->directions==1+(5<<10)+(1<<20) && r->wdma==8 && r->copied_bytes==448);
+  for(unsigned j=0;j<3;j++)
+   assert(v->dest[j].mac==2 && v->dest[j].tail==j &&
+          v->dest[j].volume==(j==2?2:1)*((1U<<20)+64));
+  for(unsigned k=0;k<4;k++){
+   ++gen;ctl[0]=ctl[3]=gen;ctl[5]=~gen;fixture[0]=4;
+   from=5;to=9;drx=k==0?39:k==1?38:1;fault=k==2?11:0;
+   if(k==3)ctl[5]--;
+   observe_rx(ring,ctl,gen);
+   if(k==1){
+    assert(r->frames==38 && !r->partial && v->generation==gen &&
+           v->dest[0].mac==4 && v->dest[0].volume==38*((1U<<20)+64) && !v->dest[1].volume);
+   }else assert(!r->frames && r->partial && v->generation!=gen);
+  }
+ }
+ puts("PASS joint station limit, uplink/peer, zero and group, 38/39 slots, revocation and new generation");
  puts("PASS repeated bounded RX tails across wrap, train, disabled, deadline, abort and descriptor race");
  puts("PASS pre-arm, group and full-copy separation across a growing RX burst");
  puts("PASS IPv4/IPv6 first-match, partial prefixes, port, duplicate IRQ, bank close and timeout");

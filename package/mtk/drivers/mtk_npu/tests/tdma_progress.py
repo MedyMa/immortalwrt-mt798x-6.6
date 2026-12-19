@@ -408,6 +408,69 @@ int main(void)
    assert(!rx_progress_ioctl(&f,RX_UNICAST_GET,totals));
   }
  }
+ /* The joint ABI never degrades to legacy counters. Distinct
+  * slots with the same visible address across rings count once. */
+ u32 joint[52];
+ unsigned long key=(unsigned long)joint;
+ assert(RX_JOINT_SET==0x40c8527e && RX_JOINT_GET==0x80d0527f);
+ assert(rx_progress_ioctl(&f,RX_JOINT_GET,key)==-ENODATA);
+ for(unsigned k=0;k<=12;k++) {
+  now+=6*NSEC_PER_SEC;
+  assert(!rx_open(NULL,&f));
+  s.buf[0]=0;
+  assert(rx_progress_ioctl(&f,RX_JOINT_GET,key)==-ENODATA);
+  bank[1]=95000;
+  assert(rx_progress_ioctl(&f,RX_JOINT_SET,bankarg)==-EINVAL);
+  bank[1]=5000;
+  assert(!rx_progress_ioctl(&f,RX_JOINT_SET,bankarg));
+  assert(rx_progress_ioctl(&f,RX_TRAIN_SET,set)==-ENODATA);
+  assert(memory[RX_CONTROL/4+5]==~rx_generation);
+  rx_cx_batches=17;
+  for(unsigned i=0;i<4;i++){
+   sample[i]=(struct rx_sample){.generation=rx_generation,.end=~rx_generation,
+    .attempts=4,.candidates=4,.frames=4,.bytes=256,.peak_pending=4,.wdma=4,
+    .from_wdma=2,.to_wdma=3,.both=1,.wifi_bytes=256,.ipv4=1,.wifi_ipv4=1,
+    .tcp=1,.copied_bytes=256,.directions=1+(2U<<10)+(1U<<20)};
+   struct rx_hits *v=(void*)(memory+RX_CONTROL/4+(RX_HITS_LINE+i)*32);
+   *v=(struct rx_hits){.generation=rx_generation,.end=~rx_generation,
+     .total=(4U<<20)+256,.egress=(3U<<20)+192};
+   v->frames[i+1]=1;v->bytes[i+1]=64;
+   v->dest[0]=(struct rx_dest){0x44332202,0x6655,(1U<<20)+64};
+   v->dest[1]=(struct rx_dest){2,i,(1U<<20)+64};
+   if(i==3){
+    if(k==1)v->generation--;
+    if(k==2)v->end=0;
+    if(k==3)v->total++;
+    if(k==4)v->egress+=1U<<20;
+    if(k==5)v->dest[1].mac|=1;
+    if(k==6)v->dest[1]=v->dest[0];
+    if(k==7)v->dest[0].volume++;
+    if(k==7)v->egress=(3U<<20)+144;
+    if(k==8)v->dest[0].tail=65536;
+    if(k==9)v->dest[0].volume=0;
+    if(k==10)v->dest[0]=(struct rx_dest){};
+    if(k==11)v->dest[0].volume=UINT32_MAX;
+    if(k==12)v->dest[0].mac=v->dest[0].tail=0;
+   }
+  }
+  assert(rx_show(&s,NULL)==(k?-ENODATA:0));
+  assert(rx_progress_ioctl(&f,RX_JOINT_GET,key)==(k?-ENODATA:0));
+  if(k)continue;
+  assert(joint[0]==rx_generation && joint[1]==1024 && joint[27]==17);
+  assert(joint[40]==256);
+  for(unsigned i=0;i<4;i++){
+   assert(joint[28+i*3]==(4U<<20)+256 && joint[29+i*3]==(3U<<20)+192);
+   assert(joint[30+i*3]==(2U<<20)+128 && joint[41+i]==64);
+  }
+  for(unsigned i=45;i<52;i++)assert(!joint[i]);
+  assert(!rx_progress_ioctl(&f,RX_RULES_GET,totals)&&!memcmp(total,joint,sizeof(total)));
+  assert(rx_progress_ioctl(&other,RX_JOINT_GET,key)==-ENODATA);
+  assert(rx_progress_ioctl(&f,RX_TRAIN_GET,get)==-ENODATA);
+  admin=0;assert(rx_progress_ioctl(&f,RX_JOINT_GET,key)==-EPERM);admin=1;
+  now+=6*NSEC_PER_SEC;
+  assert(rx_progress_ioctl(&f,RX_JOINT_GET,key)==-ENODATA);
+ }
+ puts("PASS joint seal and private cross-ring destinations, bounds, corruption, owner and age");
  /* A pre-arm unicast and a group frame cannot count as full copies.
   * A new open preserves the previous seal until it closes. */
  u32 live[24];
