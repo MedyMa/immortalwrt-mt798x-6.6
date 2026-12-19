@@ -1,0 +1,68 @@
+--- a/wlan_hwifi/bus/mtk_wed.c
++++ b/wlan_hwifi/bus/mtk_wed.c
+@@ -1191,17 +1191,39 @@
+ wed_start(void *hw)
+ {
+ 	struct wed_trans *trans = to_wed_trans(hw);
++#ifdef CONFIG_MTK_WDMA_SHADOW
++	int ret;
++#endif
+ 
+ 
+ 	if (trans->enable) {
+ 		if (trans->wed_ver == 1)
+ 			wed_v1_compatible_mode_config(to_bus_trans(hw), trans->wifi_hw);
++#ifdef CONFIG_MTK_WDMA_SHADOW
++		ret = warp_ring_init(hw);
++
++		if (ret)
++			return ret;
++#else
+ 		warp_ring_init(hw);
++#endif
+ 		warp_dma_handler(hw, WARP_DMA_TXRX);
+ 	}
+ 
++#ifdef CONFIG_MTK_WDMA_SHADOW
++	if (trans->dma_ops->start) {
++		ret = trans->dma_ops->start(hw);
++
++		if (ret && trans->enable) {
++			warp_dma_handler(hw, WARP_DMA_DISABLE);
++			warp_ring_exit(hw);
++		}
++		return ret;
++	}
++#else
+ 	if (trans->dma_ops->start)
+ 		return trans->dma_ops->start(hw);
++#endif
+ 	return 0;
+ }
+ 
+--- a/wlan_hwifi/bus.c
++++ b/wlan_hwifi/bus.c
+@@ -271,13 +271,23 @@
+ int
+ mtk_bus_start_device(struct mtk_bus_trans *trans)
+ {
++#ifdef CONFIG_MTK_WDMA_SHADOW
++	struct mtk_bus_trans *first = trans;
++	int ret = -EINVAL;
++#else
+ 	int ret;
++#endif
+ 
+ 	while (trans) {
+ 		ret = mtk_bus_dma_start(trans);
+ 		if (ret) {
+ 			dev_err(to_device(trans), "%s(): Bus start failed, ret = %d\n",
+ 				__func__, ret);
++#ifdef CONFIG_MTK_WDMA_SHADOW
++			/* Revoke previously started WED functions before
++			 * shared RX tokens are released by the caller. */
++			mtk_bus_stop_device(first);
++#endif
+ 			break;
+ 		}
+ 		set_bit(BUS_TRANS_FLAG_START, &trans->flag);

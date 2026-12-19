@@ -15,18 +15,20 @@
 #define SH_RING(q) (SHCTL + 0x200 + 32 * (q))
 #define SH_TABLE(b) (SHCTL + 0x1000 + 4 * (b))
 #define SH_STAT(q) (SHCTL + 0x2000 + (q) * 128)
-#define SH_QUEUE(r,i) (SHCTL + 0x3000 + ((r) * SH_SLOTS + (i) % SH_SLOTS) * 32)
+#define SH_QUEUE(r,i) (SHCTL + 0x2800 + ((r) * SH_SLOTS + (i) % SH_SLOTS) * 32)
 #define SH_WORK(r) (0x09724000u + (r) * 8192)
-/* One 64 KiB queue per reader in a separate packet-SRAM bank.
- * Bank 2 leaves the single direct-loop canary untouched. */
-#define SH_TX_BASE(r) ((r) == 0 ? 0x09760000u : (r) == 1 ? 0x097b0000u : 0x097e0000u)
+/* The upper half of each packet-SRAM bank 1..3 holds 64 copies.
+ * Keep the startup canary outside all queues, work and vendor slots.
+ * LOOP_TX is used only by the mutually exclusive inline image. */
+#define SH_CANARY 0x0979c000u
+#define SH_TX_BASE(r) (0x09760000u + (r) * 0x40000u)
 #define SH_TX(r,i) (SH_TX_BASE(r) + ((i) % SH_SLOTS) * 2048)
 #define SH_WED(r) (0x15010000u + (r) * 0x2000)
 #define SH_READY (SHCTL + 0x20)
 #define SH_DRAIN (SHCTL + 0x24)
 #define SH_DRAINED (SHCTL + 0x28)
 #define SH_FROZEN(r) (SHCTL + 0x100 + (r) * 64)
-#define SH_SLOTS 32u
+#define SH_SLOTS 64u
 #define SH_FRESH (1000u * MHZ)
 #define SH_DDONE (D_DDONE | D_LS0)
 #define SH_ACTIVE_MASK 0x1ffu
@@ -34,9 +36,13 @@
 _Static_assert(SH_QUEUE(3, 0) <= SHCTL + 0x4000, "shadow queue");
 _Static_assert(SH_TABLE(1024) <= SH_STAT(0), "grant directory");
 _Static_assert(SH_WORK(4) <= 0x09740200u && SH_SLOTS >= 13, "copy storage");
-_Static_assert(SH_TX(0,31) + 2048 <= 0x09780200u, "bank 1");
-_Static_assert(LOOP_TX + LOOP_LEN <= SH_TX(1,0) && SH_TX(1,31) + 2048 <= 0x097c0200u, "bank 2");
-_Static_assert(SH_TX(2,31) + 2048 <= 0x09800000u, "bank 3");
+_Static_assert(SH_STAT(9) <= SH_QUEUE(0,0), "report area");
+_Static_assert(!(SH_SLOTS & (SH_SLOTS - 1)), "producer wrap");
+_Static_assert(SH_TX(0,0) >= 0x09740200u + 52 * 2048, "bank 1");
+_Static_assert(SH_CANARY >= 0x09780200u + 52 * 2048 &&
+	       SH_CANARY + LOOP_LEN <= SH_TX(1,0), "bank 2");
+_Static_assert(SH_TX(2,0) >= 0x097c0200u + 52 * 2048, "bank 3");
+_Static_assert(SH_TX(2, SH_SLOTS - 1) + 2048 <= 0x09800000u, "packet SRAM");
 _Static_assert(SH_FROZEN(3) < SH_RING(0), "quiescence words");
 
 static inline int sh_enabled(u32 mask)

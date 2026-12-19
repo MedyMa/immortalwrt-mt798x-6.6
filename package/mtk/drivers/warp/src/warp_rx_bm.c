@@ -65,8 +65,13 @@ wed_rx_bm_ring_exit(
 
 	for (i = 0; i < ring_len; i++) {
 #ifdef WED_MEM_LEAK_DBG
+#if defined(CONFIG_MTK_WDMA_SHADOW) && defined(CONFIG_WARP_V3)
+		if (i < res->pkt_num && ring->cell[i].pkt)
+			pkt_free_mem(ring->cell[i].pkt);
+#else
 		if (i < res->pkt_num)
 			pkt_free_mem(ring->cell[i].pkt);
+#endif
 #endif /* WED_MEM_LEAK_DBG */
 		wed_rx_bm_dma_cb_exit(wed, &ring->cell[i]);
 	}
@@ -116,7 +121,13 @@ wed_rx_bm_dma_cb_init(struct platform_device *pdev,
 			else
 				i = 1;
 
-#if (KERNEL_VERSION(4, 10, 0) <= LINUX_VERSION_CODE)
+#if defined(CONFIG_MTK_WDMA_SHADOW) && defined(CONFIG_WARP_V3)
+			pkt = mtk_shadow_frag(&res->rx_page[i],
+						SKB_DATA_ALIGN(SKB_BUF_HEADROOM_RSV + dma_cb->pkt_size)
+						+ SKB_DATA_ALIGN(SKB_BUF_TAILROOM_RSV), GFP_ATOMIC);
+			if (!pkt)
+				return -ENOMEM;
+#elif (KERNEL_VERSION(4, 10, 0) <= LINUX_VERSION_CODE)
 			pkt = page_frag_alloc(&res->rx_page[i],
 						SKB_DATA_ALIGN(SKB_BUF_HEADROOM_RSV + dma_cb->pkt_size)
 						+ SKB_DATA_ALIGN(SKB_BUF_TAILROOM_RSV), GFP_ATOMIC);
@@ -137,6 +148,16 @@ wed_rx_bm_dma_cb_init(struct platform_device *pdev,
 			dma_cb->pkt_pa = dma_map_single(&wdev->dev, dma_cb->pkt_va, dma_cb->pkt_size,
 							DMA_FROM_DEVICE);
 
+#if defined(CONFIG_MTK_WDMA_SHADOW) && defined(CONFIG_WARP_V3)
+			if (dma_mapping_error(&wdev->dev, dma_cb->pkt_pa)) {
+#ifdef WED_MEM_LEAK_DBG
+				pkt_free_mem(pkt);
+#endif
+				page_frag_free(pkt);
+				dma_cb->pkt = NULL;
+				return -EIO;
+			}
+#endif
 			/* advance to next ring descriptor address */
 			rxd = (struct warp_bm_rxdmad *)dma_cb->alloc_va;
 			/* Set SDP0_L to DW0 */
@@ -160,6 +181,29 @@ wed_rx_bm_dma_cb_init(struct platform_device *pdev,
 	return ret;
 }
 
+#if defined(CONFIG_MTK_WDMA_SHADOW) && defined(CONFIG_WARP_V3)
+/* Never free a packet already transferred to an HWIFI token.
+ * Its normal release path unmaps it during device teardown. */
+static void wed_discard_unowned(struct wed_rx_bm_res *res,
+			       struct warp_dma_cb *cb, u32 first, u32 end)
+{
+	struct pci_dev *wdev = res->hif_dev;
+
+	for (; first < end; ++first) {
+		struct warp_dma_cb *b = &cb[first];
+
+		if (!b->pkt)
+			continue;
+		dma_unmap_single(&wdev->dev, b->pkt_pa, b->pkt_size, DMA_FROM_DEVICE);
+#ifdef WED_MEM_LEAK_DBG
+		pkt_free_mem(b->pkt);
+#endif
+		page_frag_free(b->pkt);
+		b->pkt = NULL;
+	}
+}
+#endif
+
 static int
 wed_rx_bm_ring_init(
 	struct wed_entry *wed,
@@ -179,15 +223,32 @@ wed_rx_bm_ring_init(
 	}
 
 	len =  sizeof(struct warp_dma_cb) * res->ring_len;
+#if defined(CONFIG_MTK_WDMA_SHADOW) && defined(CONFIG_WARP_V3)
+	ring->cell = vzalloc(len);
+#else
 	ring->cell = (struct warp_dma_cb *)vmalloc(len);
+#endif
 
 	if (!ring->cell) {
 		warp_dbg(WARP_DBG_ERR, "%s(): allocate ring->cell faild\n", __func__);
+#if defined(CONFIG_MTK_WDMA_SHADOW) && defined(CONFIG_WARP_V3)
+		warp_dma_buf_free(wed->pdev, desc);
+#endif
 		return ret;
 	}
 
+#if defined(CONFIG_MTK_WDMA_SHADOW) && defined(CONFIG_WARP_V3)
+	for (i = 0; i < res->ring_len; i++) {
+		ret = wed_rx_bm_dma_cb_init(wed->pdev, res, desc, i, &ring->cell[i]);
+		if (ret) {
+			wed_discard_unowned(res, ring->cell, 0, i);
+			return ret;
+		}
+	}
+#else
 	for (i = 0; i < res->ring_len; i++)
 		wed_rx_bm_dma_cb_init(wed->pdev, res, desc, i, &ring->cell[i]);
+#endif
 
 	ring->head = NULL;
 
@@ -253,7 +314,21 @@ wed_rx_bm_token_init(
 
 		dmad = (struct warp_bm_rxdmad *)cb[pkt_idx].alloc_va;
 		/* register packet information once switch DMAD bwtween host/warp */
+#if defined(CONFIG_MTK_WDMA_SHADOW) && defined(CONFIG_WARP_V3)
+		ret = wed_acquire_rx_token(wed, &cb[pkt_idx], &tkn_rx_id);
+		/* HWIFI returns a signed errno through the unsigned callback.
+		 * A positive unencodable token still belongs to HWIFI. */
+		if (ret || (s32)tkn_rx_id < 0) {
+			wed_discard_unowned(res, cb, pkt_idx, number);
+			return ret ? ret : (s32)tkn_rx_id;
+		}
+		if (tkn_rx_id > 0xffff) {
+			wed_discard_unowned(res, cb, pkt_idx + 1, number);
+			return -ERANGE;
+		}
+#else
 		if (wed_acquire_rx_token(wed, &cb[pkt_idx], &tkn_rx_id) == 0) {
+#endif
 			rxdmad_dw2 = READ_ONCE(dmad->token) | (tkn_rx_id << TOKEN_ID_SHIFT);
 			WRITE_ONCE(dmad->token, rxdmad_dw2);
 #ifdef WARP_DVT
@@ -265,9 +340,11 @@ wed_rx_bm_token_init(
 				warp_dbg(WARP_DBG_OFF, "%s(): init bm rx ring[%d][%d] end w/ token:%d\n",
 							__func__, ring_idx, pkt_idx, tkn_rx_id);
 #endif
+#if !defined(CONFIG_MTK_WDMA_SHADOW) || !defined(CONFIG_WARP_V3)
 		} else
 			warp_dbg(WARP_DBG_LOU, "%s(): init bm rx ring[%d] pkt[%d] w/o token!\n",
 							__func__, ring_idx, pkt_idx);
+#endif
 	}
 
 	return ret;
@@ -895,6 +972,10 @@ wed_rx_bm_init(struct wed_entry *wed, struct wifi_hw *hw)
 		res->rxd_len = sizeof(struct warp_bm_rxdmad);
 		extra_res->rxd_len = sizeof(struct warp_bm_rxdmad);
 		res->pkt_num = hw->hw_rx_token_num;
+#if defined(CONFIG_MTK_WDMA_SHADOW) && defined(CONFIG_WARP_V3)
+		if (res->pkt_num > res->ring_len)
+			return -EINVAL;
+#endif
 		res->pkt_len = hw->rx_pkt_size;
 		res->hif_dev = hw->hif_dev;
 		extra_res->hif_dev = hw->hif_dev;
@@ -982,7 +1063,12 @@ wed_rx_bm_init(struct wed_entry *wed, struct wifi_hw *hw)
 			warp_dbg(WARP_DBG_ERR, "%s(): init rx bm rx ring faild\n", __func__);
 			goto err;
 		}
+#if defined(CONFIG_MTK_WDMA_SHADOW) && defined(CONFIG_WARP_V3)
+		if (wed_rx_bm_token_init(wed, 0, res, res->pkt_num))
+			goto err;
+#else
 		wed_rx_bm_token_init(wed, 0, res, res->pkt_num);
+#endif
 
 #if defined(WED_DYNAMIC_RXBM_SUPPORT)
 		if (IS_WED_HW_CAP(wed, WED_HW_CAP_DYN_RXBM)) {

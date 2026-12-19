@@ -61,6 +61,10 @@ wed_rx_page_bm_dma_cb_init(struct platform_device *pdev,
 
 		if (idx < bm->page_num) {
 			pkt = page_frag_alloc(&bm->rx_page, dma_cb->pkt_size, GFP_ATOMIC);
+#if defined(CONFIG_MTK_WDMA_SHADOW) && defined(CONFIG_WARP_V3)
+			if (!pkt)
+				return -ENOMEM;
+#endif
 #ifdef WED_MEM_LEAK_DBG
 			pkt_alloc_mem((dma_cb->pkt_size), (void *)pkt, __builtin_return_address(0));
 #endif	/* WED_MEM_LEAK_DBG */
@@ -69,6 +73,16 @@ wed_rx_page_bm_dma_cb_init(struct platform_device *pdev,
 			dma_cb->pkt_va = (unsigned char *)pkt;
 			dma_cb->pkt_pa = dma_map_single(&wdev->dev, dma_cb->pkt_va,
 						dma_cb->pkt_size, DMA_FROM_DEVICE);
+#if defined(CONFIG_MTK_WDMA_SHADOW) && defined(CONFIG_WARP_V3)
+			if (dma_mapping_error(&wdev->dev, dma_cb->pkt_pa)) {
+#ifdef WED_MEM_LEAK_DBG
+				pkt_free_mem(pkt);
+#endif
+				page_frag_free(pkt);
+				dma_cb->pkt = NULL;
+				return -EIO;
+			}
+#endif
 			rxd = (struct warp_bm_rxdmad *)dma_cb->alloc_va;
 			/* Set SDP0_L to DW0 */
 			WRITE_ONCE(rxd->sdp0, (dma_cb->pkt_pa & PARTIAL_RXDMAD_SDP0_L_MASK));
@@ -183,7 +197,11 @@ wed_rx_page_bm_ring_init(
 	/* allocat dma cb for store hif_rxd page location */
 	len = sizeof(struct warp_dma_cb) * bm->ring_len;
 
+#if defined(CONFIG_MTK_WDMA_SHADOW) && defined(CONFIG_WARP_V3)
+	ring->cell = vzalloc(len);
+#else
 	ring->cell = vmalloc(len);
+#endif
 	if (!ring->cell) {
 		warp_dbg(WARP_DBG_ERR, "%s(): allocate ring->cell faild\n", __func__);
 		return -ENOMEM;
@@ -191,8 +209,17 @@ wed_rx_page_bm_ring_init(
 
 	wed_init_msdu_page_hash(bm);
 
+#if defined(CONFIG_MTK_WDMA_SHADOW) && defined(CONFIG_WARP_V3)
+	for (i = 0; i < bm->ring_len; i++) {
+		int err = wed_rx_page_bm_dma_cb_init(wed->pdev, bm, desc, i, &ring->cell[i]);
+
+		if (err)
+			return err;
+	}
+#else
 	for (i = 0; i < bm->ring_len; i++)
 		wed_rx_page_bm_dma_cb_init(wed->pdev, bm, desc, i, &ring->cell[i]);
+#endif
 
 	return 0;
 }
@@ -209,6 +236,10 @@ wed_rx_page_bm_dma_cb_exit(struct wed_entry *wed, struct wed_rx_page_bm *bm,
 {
 	struct pci_dev *wdev = bm->hif_dev;
 
+#if defined(CONFIG_MTK_WDMA_SHADOW) && defined(CONFIG_WARP_V3)
+	if (!dma_cb->pkt)
+		return;
+#endif
 	if (idx < bm->page_num) {
 #ifdef WED_MEM_LEAK_DBG
 		pkt_free_mem((void *)dma_cb->pkt);
@@ -234,6 +265,12 @@ wed_rx_page_bm_ring_exit(
 	struct wed_rx_page_bm *bm = &rx_ctrl->page_bm;
 	u32 i;
 
+#if defined(CONFIG_MTK_WDMA_SHADOW) && defined(CONFIG_WARP_V3)
+	if (!ring->cell) {
+		warp_dma_buf_free(wed->pdev, desc);
+		return;
+	}
+#endif
 	wed_exit_msdu_page_hash(bm);
 
 	for (i = 0; i < ring_len; i++)

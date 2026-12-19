@@ -53,8 +53,10 @@ static int private_tx(u32 a)
 #define MASK 511
 static u32 ddr[0x400000 / 4], cores[0x340000 / 4], wed[0x6000 / 4];
 static u32 netsys[0x8000 / 4], dm[8192], ap[512], wd;
+static u32 hp_delay, drift, drift_events, guarded, end_src, end_dst;
+static u32 expire, at_transfer, seen_transfers;
 static u32 injected, change, transfer_count, flipped, failed, stuck;
-static u32 next_ring, damage, fault, writes, armed, ready, bad, trigger;
+static u32 next_ring, damage, fault, writes, armed, ready, bad, trigger, revoke_word;
 static struct sh_reader x[3];
 static struct sh_out o;
 static u32 *word(u32 a)
@@ -80,6 +82,10 @@ static u32 *word(u32 a)
 #define SET(a, v) (*word(a) = (v))
 static u32 rd(u32 a)
 {
+	if (guarded) {
+		assert((a >= SH_WORK(0) + 2048 && a < end_src) ||
+		       (a >= SH_TX(0,0) && a < end_dst));
+	}
 	if (a == SH_READY && ready == 1 && *word(SH_BEGIN) && !*word(SH_READY)) {
 		ready = 2;
 		assert(!sh_canary(&o));
@@ -108,6 +114,20 @@ static void hp(u32 ch)
 	       (a >= DATA && a + n <= DATA + 0x100000) ||
 	       a + n <= DDR + 0x40000);
 	transfer_count++;
+	if (expire && ++seen_transfers == at_transfer) {
+		SET(expire + 12, rd(expire + 8));
+		expire = 0;
+	}
+	tick += hp_delay;
+	/* Advance the producer without changing descriptor bytes (ABA).
+	 * The second advance reaches the slot being copied. */
+	if (drift && b == SH_WORK(0) + 32) {
+		struct sh_queue *q = &x[0].q[2];
+		if (drift_events++ < 2) {
+			*word(q->mib) += drift;
+			SET(q->regs + 8, (rd(q->regs + 8) + drift) & (q->count-1));
+		}
+	}
 	if (stuck)
 		return;
 	if (failed)
@@ -123,14 +143,14 @@ static void tx(u32 next)
 	u32 a = rd(td), len = D_GETLEN(rd(td + 4)), r = next_ring++ % NRX;
 	u32 n = rd(RX_DRX(r)), d = descriptor(r, n);
 	assert(rd(td + 4) == (D_LEN(len) | D_LS0) && rd(td + 16) == (10u << 16));
-	assert(a == LOOP_TX || private_tx(a));
+	assert(a == SH_CANARY || private_tx(a));
 	assert(rd(d) == packet(r,n) && rd(d + 4) == D_LEN(BUFSZ));
 	assert(next == (rd(TX_DTX) + 1) % TXN);
 	assert(len >= 14 && len <= BUFSZ);
 	if (!rd(SH_READY))
-		assert(a == LOOP_TX);
+		assert(a == SH_CANARY);
 	else
-		assert(a != LOOP_TX);
+		assert(a != SH_CANARY);
 	writes++;
 	if (fault == 1)
 		return;
@@ -157,10 +177,14 @@ static void tx(u32 next)
 	case 12: SET(GLO_CFG, rd(GLO_CFG) | (1u << 24)); break;
 	case 13: SET(d + 4, rd(d + 4) | 1); break;
 	case 14: SET(TX_CTX, 77); break;
+	case 15: SET(SH_READY, 0); break;
+	case 16: SET(SH_TEST, 19); break;
 	}
 }
 static void wr(u32 a, u32 v)
 {
+	if (guarded)
+		assert(a >= SH_TX(0,0) && a < end_dst);
 	/* Every CPU store to source DDR, a WED register, another PSE port
 	 * or the WDMA ring is an error. The emulated DMA owner alone may
 	 * update its own writebacks. */
@@ -169,6 +193,10 @@ static void wr(u32 a, u32 v)
 	assert(a < NETSYS || a >= NETSYS + sizeof(netsys) ||
 	       (a >= TDMA(0) && a < TDMA(0x400)));
 	SET(a,v);
+	if (revoke_word && a == SH_QUEUE(0,0)+12) {
+		SET(revoke_word,0);
+		revoke_word=0;
+	}
 	if (a == INT_STA)
 		SET(a,0);
 	if (a == GO && v == SHADOW_ABI && ready) {
@@ -193,6 +221,8 @@ static void reset_out(void)
 	next_ring = damage = fault = writes = injected = 0;
 	change = flipped = stuck = failed = bad = trigger = ready = 0;
 	step = 17;
+	hp_delay = drift = drift_events = guarded = 0;
+	expire = at_transfer = seen_transfers = 0;
 	SET(GO, SHADOW_ABI);
 	SET(STOP, 0);
 	SET(SH_READY, 0);
@@ -308,7 +338,7 @@ static u32 offer(u32 r, u32 k, u32 len, u32 pad, u32 n)
 	}
 	pos = (pos + 1) % q->count;
 	SET(q->regs + 8, pos);
-	SET(q->regs + 12, pos);
+	SET(q->regs + 12, (pos - 1) & (q->count - 1));
 	++*word(q->mib);
 	return d;
 }
@@ -495,7 +525,7 @@ static void stall(void)
 	for (u32 r = 0; r < 3; r++)
 		SET(SH_FROZEN(r),1);
 	assert(sh_empty(&o));
-	puts("PASS 500 ms stalled consumer, 4096 synthetic frames, 4064 misses recorded, bounded recovery");
+	puts("PASS 500 ms stalled consumer, 4096 synthetic frames, 4032 misses recorded, bounded recovery");
 }
 
 static void triggered(void)
@@ -618,6 +648,119 @@ static u32 host_packet(u32 r, u32 k, u32 generation, u32 n)
 	return rec;
 }
 
+static void ownership(void)
+{
+	for (u32 k = 0; k < 3; ++k) {
+		struct sh_queue *q = &x[0].q[k];
+		u32 d, before;
+
+		/* Even two equal reads of recycled payload would be wrong. */
+		reset_all();
+		d = offer(0,k,128,2,1);
+		SET(q->regs + 12, rd(q->regs + 8));
+		before = transfer_count;
+		assert(!sh_poll(&x[0], q) && q->st.stale == 1);
+		assert(transfer_count == before && !q->st.offered);
+		d = offer(0,k,128,2,1);
+		SET(d + 4, rd(d + 4) | D_DDONE);
+		assert(!sh_poll(&x[0], q) && q->st.stale == 2);
+		assert(transfer_count == before + 1 && !rd(PRODUCED(0)));
+
+		/* Simulate owner retirement at every DMA completion through
+		 * the final descriptor check, leaving all bytes identical. */
+		for (u32 n = 1; ; ++n) {
+			reset_all();
+			if (k == 2)
+				host_packet(0,k,975,1);
+			else
+				offer(0,k,128,2,1);
+			expire = q->regs;
+			at_transfer = n;
+			assert(n <= 32 && !sh_poll(&x[0], q));
+			if (expire) {
+				assert(q->st.offered == 1 && !q->st.stale);
+				break;
+			}
+			assert(q->st.stale == 1 && !rd(PRODUCED(0)));
+		}
+		/* Producer wraps through zero, only the live suffix remains. */
+		reset_all();
+		for (u32 n = 0; n < 9; ++n)
+			offer(0,k,128,0,1);
+		SET(q->regs + 12, (rd(q->regs + 8) - 3) & (q->count - 1));
+		for (u32 n = 0; n < 3; ++n)
+			assert(!sh_poll(&x[0], q));
+		assert(q->st.produced == 9 && q->st.stale == 6);
+		assert(q->st.offered == 3 && !q->st.pending && !q->st.resets);
+	}
+	puts("PASS WED ownership before and during DMA, DDONE, wrap, live suffix only");
+}
+
+static void burst_pressure(void)
+{
+	struct sh_reader *r = &x[0];
+	struct sh_queue *up = &r->q[0], *down = &r->q[1];
+
+	for (u32 host = 0; host < 2; ++host) {
+		reset_all();
+		for (u32 n = 0; n < SH_SLOTS - 1; ++n) {
+			offer(0,0,128,0,1);
+			assert(!sh_poll(r, up));
+		}
+		if (host)
+			host_packet(0,1,17,13);
+		else
+			offer(0,1,128,2,13);
+		assert(!sh_poll(r, down) && down->demand == 13);
+		assert(down->st.pending == 1 && !down->st.full && !down->st.offered);
+		offer(0,0,128,0,1);
+		u32 before = transfer_count;
+		assert(!sh_poll(r, up) && up->st.pending && transfer_count == before);
+		for (u32 j = 0; j < 12; j++) {
+			assert(!sh_consume(&o,0));
+			assert(!sh_poll(r, up) && up->st.pending);
+			assert(!sh_poll(r, down));
+		}
+		assert(!down->demand && !down->st.pending && !down->st.full);
+		assert(down->st.offered == 13 && !down->st.stale);
+		assert(!sh_consume(&o,0) && !sh_poll(r,up));
+		assert(up->st.offered == SH_SLOTS && !up->st.full);
+		for (u32 n = 0; n < SH_SLOTS; ++n)
+			assert(!sh_consume(&o,0));
+		assert(o.frames[0] == SH_SLOTS && o.frames[1] == 13);
+		assert(rd(PRODUCED(0)) == rd(RETIRED(0)));
+	}
+	/* No stalled receiver can indefinitely retain a WED grant. */
+	for (u32 mode = 0; mode < 3; ++mode) {
+		tick = 0xffff0000u;
+		reset_all();
+		for (u32 n = 0; n < SH_SLOTS; ++n) {
+			offer(0,0,64,0,1);
+			assert(!sh_poll(r,up));
+		}
+		offer(0,0,64,0,1);
+		u32 before = transfer_count;
+		assert(!sh_poll(r,up) && up->demand && up->st.pending);
+		assert(transfer_count == before && !up->st.full);
+		if (!mode) {
+			tick += SH_FRESH / 2;
+			assert(!sh_poll(r,up) && up->st.pending);
+			tick += SH_FRESH / 2;
+			assert(!sh_poll(r,up) && up->st.full == 1);
+		} else if (mode == 1) {
+			SET(up->regs+12,rd(up->regs+8));
+			assert(!sh_poll(r,up) && up->st.stale == 1);
+			assert(transfer_count == before && !r->turn);
+		} else {
+			SET(SH_DRAIN,1);
+			assert(!sh_poll(r,up) && up->st.full == 1);
+		}
+		assert(!up->st.pending && !up->st.resets && !up->st.overrun);
+		assert(rd(PRODUCED(0)) == SH_SLOTS && !rd(RETIRED(0)));
+	}
+	puts("PASS bounded pressure, 13-frame PAO and host reservations, timeout, release, drain");
+}
+
 static void host_reuse(void)
 {
 	reset_all();
@@ -654,6 +797,26 @@ static void host_reuse(void)
 	printf("PASS 4096 host TX token reuses, %u MSDUs, stale and cross-queue receipts rejected\n",count);
 }
 
+static void revoke_before_publish(void)
+{
+	const u32 words[] = { SH_ACTIVE, SH_READY, SH_TEST, GO };
+	for (u32 i = 0; i < 4; ++i) {
+		reset_all();
+		revoke_word = words[i];
+		offer(0,0,120,0,1);
+		assert(sh_poll(&x[0], &x[0].q[0]) == STALE);
+		assert(!revoke_word && !rd(PRODUCED(0)) && !x[0].head && writes == 1);
+		for (u32 j = 0; j < 128; j += 4)
+			assert(!rd(SH_TX(0,0) + j));
+		reset_all();
+		offer(0,0,120,0,1);
+		assert(!sh_poll(&x[0], &x[0].q[0]));
+		SET(words[i], 0);
+		assert(sh_consume(&o, 0) && writes == 1 && !rd(RETIRED(0)));
+	}
+	puts("PASS revocation before publish and before TDMA handoff");
+}
+
 static void completion(void)
 {
 	u32 ring;
@@ -676,7 +839,13 @@ static void completion(void)
 	SET(SH_READY,17);
 	SET(TX_BASE,0);
 	assert(sh_trip(&o,0,64,&ring) && !writes);
-	puts("PASS all 1536 single-byte corruptions and 14 TDMA failure modes rejected");
+	for (u32 i = 15; i <= 16; ++i) {
+		reset_all();
+		fault = i;
+		fill(SH_TX(0,0), 64, i);
+		assert(sh_trip(&o,0,64,&ring) == RX_ERROR);
+	}
+	puts("PASS all 1536 single-byte corruptions and 16 TDMA failure modes rejected");
 }
 
 static void control(void)
@@ -715,15 +884,136 @@ static void control(void)
 	puts("PASS management ownership, start, canary, fail closed, heartbeat and controlled drain");
 }
 
+static void host_high(void)
+{
+	/* A 36-bit HIF key can alias a perfectly valid 32-bit PAO grant.
+	 * Populate the matching low header too. It must never be read. */
+	for (u32 hi = 1; hi <= 15; ++hi) {
+		reset_all();
+		struct sh_queue *q = &x[0].q[1];
+		u32 d = offer(0,1,64,0,1);
+		u32 key = HDR | hi;
+		u32 id = (((key >> 4) ^ (key >> 13) ^ (key >> 22) ^
+			   (hi << 7)) & 2047) * 4;
+		u32 rec = HOST + ((id & 127) << 8);
+		SET(SH_HOST_DIR(id >> 7), HOST);
+		SET(d+12, hi);
+		SET(rec, key);
+		SET(rec+4, 37);
+		SET(rec+8, 1);
+		SET(rec+12, ~37u);
+		SET(rec+16, DATA + 0x20000);
+		SET(rec+20, 96);
+		SET(rec+124, 1 << q->id);
+		SET(rec+128+4*q->id, rd(q->mib)-1);
+		fill(DATA+0x20000,96,37);
+		change = HDR;
+		assert(!sh_poll(&x[0],q) && !sh_consume(&o,0));
+		assert(q->st.host==1 && !q->st.pao && o.bytes[1]==96 && !flipped);
+		d = offer(0,1,64,0,1);
+		SET(d+12, hi == 15 ? 1 : hi+1);
+		assert(!sh_poll(&x[0],q) && q->st.denied==1 && !flipped);
+		d = offer(0,1,64,0,1);
+		SET(d+12,16);
+		assert(!sh_poll(&x[0],q) && q->st.unsupported==1 && !flipped);
+		assert(q->st.offered==1);
+	}
+	puts("PASS 36-bit host keys, low PAO aliases, wrong high bits and out-of-range addresses");
+}
+static void alignment(void)
+{
+	u32 a = SH_WORK(0)+2048, b = SH_TX(0,0);
+	unsigned char *src = (void *)word(a), *dst = (void *)word(b);
+	for (u32 i = 0; i < 2048; i++)
+		src[i] = (i * 239u + (i >> 8) + 1) & 255;
+	for (u32 pad = 0; pad < 16; pad++) {
+		for (u32 n = 14; n <= BUFSZ; n++) {
+			u32 size = (pad+n+15) & ~15u;
+			end_src = a + size;
+			end_dst = b + size;
+			memcpy(dst,src,size);
+			memset(dst+size,0xee,4);
+			guarded = 1;
+			sh_align_frame(b,a,pad,n,size);
+			guarded = 0;
+			assert(!memcmp(dst,src+pad,n));
+			for (u32 i = n; i < size; ++i)
+				assert(!dst[i]);
+			assert(rd(b+size) == 0xeeeeeeee);
+		}
+	}
+	puts("PASS 24368 Ethernet lengths/offsets with aligned SRAM bounds and zero padding");
+}
+static void subframes(void)
+{
+	struct sh_queue *q = &x[0].q[2], *u = &x[0].q[0], *v = &x[0].q[1];
+
+	for (u32 host = 0; host < 2; host++) {
+		tick = 0xfffff000u;
+		reset_all();
+		/* More than 1 ms total, less than 1 ms per subframe. */
+		hp_delay = 24 * MHZ;
+		u32 then = tick;
+		if (host)
+			host_packet(0,2,91,13);
+		else
+			offer(0,2,BUFSZ,2,13);
+		offer(0,0,64,2,1);
+		assert(!sh_poll(&x[0],q));
+		assert(tick - then > SH_FRESH);
+		assert(q->st.offered == 13 && !q->st.stale && q->st.produced == 1);
+		assert(!q->st.resets && !u->st.resets && !v->st.resets);
+		assert(u->st.produced == 1 && u->st.pending == 1 && !u->st.offered);
+		assert(!sh_poll(&x[0],u) && !sh_poll(&x[0],v) && !sh_poll(&x[0],q));
+		assert(!q->st.resets && !u->st.resets && !v->st.resets);
+		assert(u->st.offered == 1 && !u->st.pending && !v->st.pending);
+		for (u32 i = 0; i < 14; i++)
+			assert(!sh_consume(&o,0));
+		assert(rd(RETIRED(0)) == 14);
+		reset_all();
+		if (host)
+			host_packet(0,2,91,13);
+		else
+			offer(0,2,BUFSZ,2,13);
+		drift = q->count / 2;
+		assert(!sh_poll(&x[0],q));
+		assert(drift_events == 2 && q->st.offered == 1 && q->st.stale == 12);
+		assert(q->st.pending == drift && q->st.produced == drift + 1);
+		assert(!sh_consume(&o,0) && rd(PRODUCED(0)) == 1);
+		reset_all();
+		hp_delay = SH_FRESH;
+		if (host)
+			host_packet(0,2,91,13);
+		else
+			offer(0,2,BUFSZ,2,13);
+		assert(!sh_poll(&x[0],q) && !q->st.offered && q->st.stale == 13);
+		assert(!rd(PRODUCED(0)));
+	}
+	reset_all();
+	v->count = 0;
+	SET(v->regs, 0);
+	assert(!sh_peers(&x[0],q));
+	SET(SH_WED(0) + 12, (1u << 28) | (1u << 25));
+	trigger = u->mib;
+	assert(sh_peers(&x[0],q) == BAD_INDEX && trigger == u->mib);
+	puts("PASS PAO/host aggregate checkpoints, pending peers, ABA lap, expired samples and read-clear guards");
+}
+
 int main(void)
 {
+	alignment();
+	subframes();
+	host_high();
 	marked();
 	exercise();
 	cursor_tests();
 	stall();
 	triggered();
 	negative();
+	ownership();
+	burst_pressure();
 	host_reuse();
+	revoke_before_publish();
 	completion();
 	control();
 	return 0;

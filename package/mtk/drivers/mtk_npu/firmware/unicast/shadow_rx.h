@@ -10,13 +10,15 @@ struct sh_stats {
 };
 struct sh_queue {
 	u32 id, base, count, stride, regs, mib, up, prev, pos, time, valid;
+	u32 demand;
 	struct sh_stats st;
 };
 struct sh_desc {
-	u32 idx, pos, mib, time, addr, ctrl;
+	u32 idx, pos, live, mib, time, addr, ctrl;
 };
 struct sh_reader {
 	u32 r, hp, work, mask, head, last, wl, next;
+	u32 turn, retired, since;
 	struct sh_queue q[3];
 };
 struct sh_out {
@@ -37,17 +39,46 @@ static inline u32 sh_delta(const struct sh_queue *q, u32 a, u32 b)
 	return q->up ? (a - b) & 65535 : a - b;
 }
 
+/* Only for packet SRAM after acquiring ownership or completing DMA.
+ * Never use these for registers or shared descriptors.
+ * xtensa-gcc emits a MEMW per volatile access. Here transfer(), the
+ * release of a slot and the producer/consumer handoff fence the whole
+ * range. Keep one explicit fence after clearing a range. */
+#ifdef __XTENSA__
+static inline u32 sh_load(u32 p) { return *(const u32 *)p; }
+static inline void sh_store(u32 p, u32 v) { *(u32 *)p = v; }
+#else
+#define sh_load rd
+#define sh_store wr
+#endif
+
 static inline void sh_wipe(u32 p, u32 n)
 {
+	while (n >= 16) {
+		sh_store(p, 0);
+		sh_store(p + 4, 0);
+		sh_store(p + 8, 0);
+		sh_store(p + 12, 0);
+		p += 16;
+		n -= 16;
+	}
 	for (u32 i = 0; i < n; i += 4)
-		wr(p + i, 0);
+		sh_store(p + i, 0);
 	memw();
 }
 
 static int sh_equal(u32 a, u32 b, u32 n)
 {
+	while (n >= 16) {
+		if (sh_load(a) != sh_load(b) || sh_load(a + 4) != sh_load(b + 4) ||
+		    sh_load(a + 8) != sh_load(b + 8) || sh_load(a + 12) != sh_load(b + 12))
+			return 0;
+		a += 16;
+		b += 16;
+		n -= 16;
+	}
 	for (u32 i = 0; i < n; i += 4)
-		if (rd(a + i) != rd(b + i))
+		if (sh_load(a + i) != sh_load(b + i))
 			return 0;
 	return 1;
 }
@@ -77,7 +108,7 @@ static u32 sh_init_queue(struct sh_reader *x, u32 k)
 /* Use only a whitelisted WED V3 register window, never supplied MMIO. */
 static int sh_cursor(struct sh_reader *x, struct sh_queue *q, struct sh_desc *d)
 {
-	u32 g = q->regs, ctl, before;
+	u32 g = q->regs, ctl, before, consumer;
 
 	if (!sh_enabled(x->mask))
 		return STALE;
@@ -91,8 +122,13 @@ static int sh_cursor(struct sh_reader *x, struct sh_queue *q, struct sh_desc *d)
 	d->time = ccount();
 	d->mib = sh_delta(q, before, 0);
 	d->pos = rd(g + 8) & 4095;
-	if (d->pos >= q->count || (rd(g + 12) & 4095) >= q->count)
+	/* WED V3 uses the low 12 bits of DTX_IDX / DMA_IDX_MIRO for
+	 * the next slot to consume. A pinned pool page does not keep
+	 * an individual packet live after this cursor passes it. */
+	consumer = rd(g + 12) & 4095;
+	if (d->pos >= q->count || consumer >= q->count)
 		return BAD_INDEX;
+	d->live = (d->pos - consumer) & (q->count - 1);
 	memw();
 	if (rd(SH_WED(x->r) + 12) & (1u << 28))
 		return BAD_INDEX;
@@ -112,10 +148,12 @@ static void sh_advance(struct sh_queue *q, const struct sh_desc *d)
 		q->st.resets += q->valid;
 		q->st.overrun += q->st.pending;
 		q->st.pending = 0;
+		q->demand = 0;
 	} else {
 		q->st.produced += n;
 		q->st.pending += n;
 		if (q->st.pending > mask) {
+			q->demand = 0;
 			q->st.overrun += q->st.pending - mask;
 			q->st.pending = mask;
 		}
@@ -126,7 +164,7 @@ static void sh_advance(struct sh_queue *q, const struct sh_desc *d)
 	q->time = d->time;
 }
 
-static u32 sh_stable(struct sh_reader *x, struct sh_queue *q, const struct sh_desc *d)
+static u32 sh_stable(struct sh_reader *x, struct sh_queue *q, struct sh_desc *d)
 {
 	struct sh_desc now;
 	u32 gap = (d->idx - d->pos) & (q->count - 1);
@@ -140,9 +178,38 @@ static u32 sh_stable(struct sh_reader *x, struct sh_queue *q, const struct sh_de
 		return ret;
 	u32 n = sh_delta(q, now.mib, d->mib);
 	if (now.time - d->time >= SH_FRESH || n >= gap ||
+	    ((now.pos - d->idx) & (q->count - 1)) > now.live ||
 	    ((d->pos + n) & (q->count - 1)) != now.pos ||
 	    !sh_equal(x->work, x->work + 32, q->stride))
 		return SH_REUSED;
+	/* A TX descriptor can contain up to 13 frames. Only a successful
+	 * descriptor + cursor recheck advances this sample. Keep idx fixed:
+	 * each advance reduces the remaining distance to slot reuse. */
+	sh_advance(q, &now);
+	d->pos = now.pos;
+	d->mib = now.mib;
+	d->time = now.time;
+	return 0;
+}
+
+/* Sample the other WED queues during a copy without touching the
+ * outstanding descriptor, grant, work buffers or retirement ticket. */
+static u32 sh_peers(struct sh_reader *x, struct sh_queue *q)
+{
+	for (u32 k = 0; k < 3; ++k) {
+		struct sh_queue *other = &x->q[k];
+		struct sh_desc now;
+		u32 ret;
+
+		if (other == q || !other->count)
+			continue;
+		ret = sh_cursor(x, other, &now);
+		if (ret == SH_REUSED)
+			continue;
+		if (ret)
+			return ret;
+		sh_advance(other, &now);
+	}
 	return 0;
 }
 
@@ -239,8 +306,11 @@ _Static_assert(SH_SEEN(3,0) <= STATS(0), "host receipts");
 static u32 sh_host_find(struct sh_reader *x, struct sh_queue *q, const struct sh_desc *d,
 			struct sh_host *host)
 {
-	u32 key = d->addr, h = x->work + 512;
-	u32 id = (((key >> 4) ^ (key >> 13) ^ (key >> 22)) & 2047) * 4;
+	/* The host key preserves all 36 bits in a 32-bit word. Only the
+	 * registered payload addresses, never the key, can reach HPDMA. */
+	u32 key = d->addr | (rd(x->work + 12) & 15), h = x->work + 512;
+	u32 id = (((key >> 4) ^ (key >> 13) ^ (key >> 22) ^
+		   ((key & 15) << 7)) & 2047) * 4;
 	u32 table = rd(SH_HOST_DIR(id >> 7));
 
 	if (!table || table < 0x40000000u || (table & 15) || table > 0xffff8000u ||
@@ -278,7 +348,59 @@ static u32 sh_host_find(struct sh_reader *x, struct sh_queue *q, const struct sh
 	return SH_DENIED;
 }
 
-static u32 sh_offer(struct sh_reader *x, struct sh_queue *q, const struct sh_desc *d,
+/* Drop the leading offset in private SRAM after both DMA reads agree.
+ * The cluster permits aligned words only. Combine two adjacent words once
+ * per output word, including the final partial word without overreading
+ * the rounded HPDMA extent. For pad == 0 the verified TX buffer is ready. */
+static inline __attribute__((always_inline)) void sh_shift_frame(u32 tx, u32 tmp, u32 pad, u32 len)
+{
+	u32 src = tmp + (pad & ~3u), tail = len & 3;
+	u32 skip = pad & 3, shift = skip * 8;
+
+	if (shift) {
+		u32 low = sh_load(src), n = (len + skip - 1) >> 2, i;
+
+		for (i = 0; i < n; ++i) {
+			u32 high = sh_load(src + 4 + i * 4);
+
+			sh_store(tx + i * 4, (low >> shift) | (high << (32 - shift)));
+			low = high;
+		}
+		if (n * 4 < len)
+			sh_store(tx + n * 4, low >> shift);
+	} else if (pad) {
+		for (u32 i = 0; i < len; i += 4)
+			sh_store(tx + i, sh_load(src + i));
+	}
+	if (tail) {
+		u32 last = tx + (len & ~3u);
+
+		sh_store(last, sh_load(last) & ((1u << (tail * 8)) - 1));
+	}
+}
+
+static void sh_align_frame(u32 tx, u32 tmp, u32 pad, u32 len, u32 size)
+{
+	/* Constant shifts avoid setting up the Xtensa shift register per word. */
+	switch (pad & 3) {
+	case 0: sh_shift_frame(tx, tmp, pad & ~3u, len); break;
+	case 1: sh_shift_frame(tx, tmp, (pad & ~3u) | 1, len); break;
+	case 2: sh_shift_frame(tx, tmp, (pad & ~3u) | 2, len); break;
+	default: sh_shift_frame(tx, tmp, (pad & ~3u) | 3, len); break;
+	}
+	sh_wipe(tx + ((len + 3) & ~3u), size - ((len + 3) & ~3u));
+}
+
+/* Only the dedicated canary may run before SH_READY. Recheck the
+ * session immediately before publication as well as on TX and RX. */
+static int sh_live(u32 mask)
+{
+	u32 nonce = rd(SH_READY);
+
+	return nonce && nonce == rd(SH_TEST) && sh_enabled(mask);
+}
+
+static u32 sh_offer(struct sh_reader *x, struct sh_queue *q, struct sh_desc *d,
 		    u32 addr, u32 len, const struct sh_grant *hdr,
 		    const struct sh_host *host)
 {
@@ -310,15 +432,13 @@ static u32 sh_offer(struct sh_reader *x, struct sh_queue *q, const struct sh_des
 	ret = transfer(x->hp, a, tx, size >> 4);
 	if (ret)
 		return ret;
-	if (!sh_equal(tmp, tx, size))
-		ret = SH_REUSED;
-	if (!ret && host) {
+	if (host) {
 		u32 h = x->work + 512;
 
 		ret = transfer(x->hp, host->addr, h + 256, 12);
 		if (!ret && !sh_equal(h, h + 256, 192))
 			ret = SH_REUSED;
-	} else if (!ret) {
+	} else {
 		ret = sh_confirm(x, a, size, kind, &g);
 	}
 	if (!ret && hdr) {
@@ -332,6 +452,10 @@ static u32 sh_offer(struct sh_reader *x, struct sh_queue *q, const struct sh_des
 		ret = sh_stable(x, q, d);
 	if (ret == HP_STUCK || ret == HP_ERROR)
 		return ret;
+	/* The consumer can return the payload while we compare two
+	 * private SRAM copies. Close the source interval first. */
+	if (!ret && !sh_equal(tmp, tx, size))
+		ret = SH_REUSED;
 	if (!ret && ((octet(tmp + pad) | octet(tmp + pad + 6)) & 1))
 		ret = SH_GROUP;
 	if (!ret && (!((be16(tmp + pad) | be16(tmp + pad + 2) | be16(tmp + pad + 4))) ||
@@ -341,20 +465,15 @@ static u32 sh_offer(struct sh_reader *x, struct sh_queue *q, const struct sh_des
 		sh_wipe(tx, size);
 		return ret;
 	}
-	/* Normalize a non-beat-aligned Ethernet offset only in private SRAM.
-	 * Never expose DMA alignment padding to the TDMA consumer. */
-	if (pad) {
-		for (u32 i = 0; i < len; i += 4) {
-			u32 word = 0;
-			for (u32 j = 0; j < 4 && i + j < len; j++)
-				word |= octet(tmp + pad + i + j) << (8 * j);
-			wr(tx + i, word);
-		}
-	} else if (len & 3) {
-		u32 last = tx + (len & ~3u);
-		wr(last, rd(last) & ((1u << ((len & 3) * 8)) - 1));
+	/* A large single frame can occupy a reader long enough to miss
+	 * the 16-bit MIB window of its siblings. Take a cursor checkpoint
+	 * before realignment. Never extend an unvalidated sample. */
+	ret = sh_peers(x, q);
+	if (ret) {
+		sh_wipe(tx, size);
+		return ret;
 	}
-	sh_wipe(tx + ((len + 3) & ~3u), size - ((len + 3) & ~3u));
+	sh_align_frame(tx, tmp, pad, len, size);
 	wr(slot, head);
 	wr(slot + 4, q->id);
 	wr(slot + 8, len);
@@ -362,6 +481,10 @@ static u32 sh_offer(struct sh_reader *x, struct sh_queue *q, const struct sh_des
 	wr(slot + 16, phase);
 	wr(slot + 12, ~(head ^ q->id ^ len ^ phase));
 	memw();
+	if (!sh_live(x->mask)) {
+		sh_wipe(tx, size);
+		return STALE;
+	}
 	wr(PRODUCED(x->r), ++x->head);
 	q->st.offered++;
 	q->st.host += !!host;
@@ -369,19 +492,64 @@ static u32 sh_offer(struct sh_reader *x, struct sh_queue *q, const struct sh_des
 	return 0;
 }
 
-static u32 sh_host_down(struct sh_reader *x, struct sh_queue *q, const struct sh_desc *d)
+/* Keep polling WED and acknowledging retirements while CX3 makes
+ * room for an entire descriptor. Never carry a token, grant, or
+ * packet address across polls. Revalidate from scratch on retry. */
+static int sh_defer(struct sh_reader *x, struct sh_queue *q, const struct sh_desc *d,
+		    u32 need)
+{
+	u32 done = rd(RETIRED(x->r)), used = x->head - done;
+	u32 turn = q->id + 1;
+
+	/* Reserve the next available slots across polls. A competing
+	 * single-frame queue must not starve a waiting aggregate. */
+	if (used > SH_SLOTS || rd(SH_PAUSED) == 1 || rd(SH_DRAIN) ||
+	    q->st.pending >= q->count / 2) {
+		x->turn = 0;
+		return 0;
+	}
+	if (!x->turn || done != x->retired) {
+		x->retired = done;
+		x->since = d->time;
+	} else if (d->time - x->since >= SH_FRESH) {
+		/* No retirement for a whole window. Account saturation
+		 * instead of spinning on a stalled consumer. */
+		return 0;
+	}
+	if (!x->turn || x->turn == turn) {
+		if (SH_SLOTS - used >= need) {
+			x->turn = 0;
+			return 0;
+		}
+		x->turn = turn;
+	}
+	q->demand = need;
+	return 1;
+}
+
+static u32 sh_host_down(struct sh_reader *x, struct sh_queue *q, struct sh_desc *d)
 {
 	struct sh_host host;
 	u32 ret = sh_host_find(x, q, d, &host);
 
 	if (ret)
 		return ret;
+	if (host.n > 1 && sh_defer(x, q, d, host.n)) {
+		q->st.pending++;
+		return 0;
+	}
 	/* Consume each submitted host token once. A missed frame must not
 	 * be replayed just because its original descriptor remains valid. */
 	wr(SH_SEEN(x->r, host.id), host.generation);
 	memw();
 	for (u32 i = 0; i < host.n; ++i) {
 		u32 p = x->work + 512 + 16 + 8 * i;
+
+		if (i) {
+			ret = sh_peers(x, q);
+			if (ret)
+				return ret;
+		}
 		ret = sh_offer(x, q, d, rd(p), rd(p + 4), 0, &host);
 		if (ret && ret < SH_REUSED)
 			return ret;
@@ -394,15 +562,18 @@ static u32 sh_host_down(struct sh_reader *x, struct sh_queue *q, const struct sh
 	return 0;
 }
 
-static u32 sh_down(struct sh_reader *x, struct sh_queue *q, const struct sh_desc *d)
+static u32 sh_down(struct sh_reader *x, struct sh_queue *q, struct sh_desc *d)
 {
 	struct sh_grant hdr;
 	u32 h = x->work + 128, n, flags, counts, ret;
 
 	/* MT7990 WPDMA TXDMAD, then HIF TXD v2.1 and TXP v2. */
 	if ((d->ctrl & 0x7fff) || ((d->ctrl >> 16) & 0x3fff) != 128 ||
-	    (rd(x->work + 12) & 65535) || (d->addr & 15))
+	    (rd(x->work + 12) & 0xfff0) || (d->addr & 15))
 		return SH_FORMAT;
+	/* Above 4 GiB, never try a truncated lookup against the PAO pool. */
+	if (rd(x->work + 12) & 15)
+		return sh_host_down(x, q, d);
 	ret = sh_lookup(x, d->addr, 128, 3, &hdr);
 	if (ret == SH_DENIED)
 		return sh_host_down(x, q, d);
@@ -419,11 +590,20 @@ static u32 sh_down(struct sh_reader *x, struct sh_queue *q, const struct sh_desc
 	if (n != ((counts >> 21) & 31) ||
 	    ((rd(h + 124) >> 16) & ((1u << n) - 1)) != ((1u << n) - 1))
 		return SH_SPLIT;
+	if (n > 1 && sh_defer(x, q, d, n)) {
+		q->st.pending++;
+		return 0;
+	}
 	for (u32 i = 0; i < n; ++i) {
 		u32 pair = h + 48 + (i / 2) * 12;
 		u32 extent = (rd(pair + 4) >> ((i & 1) * 16)) & 0xffff;
 		u32 addr = rd(pair + (i & 1) * 8);
 
+		if (i) {
+			ret = sh_peers(x, q);
+			if (ret)
+				return ret;
+		}
 		ret = (extent & 0xf000) ? SH_FORMAT : sh_offer(x, q, d, addr, extent, &hdr, 0);
 		if (ret && ret < SH_REUSED)
 			return ret;
@@ -446,8 +626,19 @@ static u32 sh_poll(struct sh_reader *x, struct sh_queue *q)
 	if (ret)
 		return ret;
 	sh_advance(q, &d);
-	if (!q->st.pending)
+	/* Only the suffix between the hardware consumer and producer
+	 * can still refer to a live original. Count earlier descriptors
+	 * as missed without touching their headers or payloads. */
+	if (q->st.pending > d.live) {
+		q->st.stale += q->st.pending - d.live;
+		q->st.pending = d.live;
+		q->demand = 0;
+	}
+	if (!q->demand && x->turn == q->id + 1)
+		x->turn = 0;
+	if (!q->st.pending || sh_defer(x, q, &d, q->demand ? q->demand : 1))
 		return 0;
+	q->demand = 0;
 	d.idx = (d.pos - q->st.pending) & (q->count - 1);
 	q->st.pending--;
 	ret = transfer(x->hp, q->base + d.idx * q->stride, x->work, q->stride >> 4);
@@ -455,7 +646,9 @@ static u32 sh_poll(struct sh_reader *x, struct sh_queue *q)
 		return ret;
 	d.addr = rd(x->work);
 	d.ctrl = rd(x->work + 4);
-	if (!(d.ctrl & D_LS0))
+	if (d.ctrl & D_DDONE)
+		ret = SH_REUSED;
+	else if (!(d.ctrl & D_LS0))
 		ret = SH_SPLIT;
 	else if (!q->up)
 		ret = sh_down(x, q, &d);
@@ -547,10 +740,10 @@ static u32 sh_trip(struct sh_out *o, u32 r, u32 len, u32 *ring)
 	u32 tx, d, flags, buf, next, start, hit, ret, td = TXRING + 32 * o->tx;
 	u32 copy = SH_WORK(3);
 
-	if (r < 3)
+	if (r < 3 && sh_live(o->mask))
 		tx = SH_TX(r, o->done[r]);
 	else if (r == 3 && len == LOOP_LEN && !rd(SH_READY))
-		tx = LOOP_TX;
+		tx = SH_CANARY;
 	else
 		return INVALID_DESC;
 	if (len < 14 || len > BUFSZ || !sh_enabled(o->mask) || !sh_geometry() ||
@@ -570,7 +763,8 @@ static u32 sh_trip(struct sh_out *o, u32 r, u32 len, u32 *ring)
 	memw();
 	wr(td + 4, D_LEN(len) | D_LS0);
 	memw();
-	if (!sh_enabled(o->mask) || rd(td) != tx || rd(td + 16) != 10u << 16 ||
+	if (!(r == 3 ? sh_enabled(o->mask) : sh_live(o->mask)) ||
+	    rd(td) != tx || rd(td + 16) != 10u << 16 ||
 	    rd(td + 4) != (D_LEN(len) | D_LS0) || rd(TX_CTX) != o->tx)
 		return TX_ERROR;
 	next = (o->tx + 1) % TXN;
@@ -614,7 +808,8 @@ static u32 sh_trip(struct sh_out *o, u32 r, u32 len, u32 *ring)
 		    !!(rd(p + 4) & D_DDONE) != (j == hit))
 			return RX_ERROR;
 	}
-	if (!sh_enabled(o->mask) || rd(d) != buf || rd(d + 4) != flags ||
+	if (!(r == 3 ? sh_enabled(o->mask) : sh_live(o->mask)) ||
+	    rd(d) != buf || rd(d + 4) != flags ||
 	    rd(TX_DTX) != next || rd(TX_CTX) != next || !sh_geometry())
 		return RX_ERROR;
 	/* No DMA write to DDR from our HPDMA channels. The host scrubs
@@ -640,7 +835,7 @@ static u32 sh_canary(struct sh_out *o)
 	if (!nonce || rd(SH_READY) || !sh_enabled(o->mask))
 		return START_ERROR;
 	for (u32 i = 0; i < LOOP_LEN; i += 4)
-		wr(LOOP_TX + i, loop_word(i, nonce));
+		wr(SH_CANARY + i, loop_word(i, nonce));
 	memw();
 	ret = sh_trip(o, 3, LOOP_LEN, &hit);
 	if (ret)
@@ -648,7 +843,7 @@ static u32 sh_canary(struct sh_out *o)
 	for (u32 i = 0; i < LOOP_LEN; i += 4)
 		if (rd(SH_WORK(3) + i) != loop_word(i, nonce))
 			return START_ERROR;
-	sh_wipe(LOOP_TX, LOOP_LEN);
+	sh_wipe(SH_CANARY, LOOP_LEN);
 	sh_wipe(SH_WORK(3), LOOP_LEN);
 	memw();
 	wr(SH_READY, nonce);

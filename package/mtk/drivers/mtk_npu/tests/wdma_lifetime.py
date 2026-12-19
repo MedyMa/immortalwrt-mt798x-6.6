@@ -152,7 +152,7 @@ static struct mtk_shadow_ring set[3];
 static struct mtk_shadow_session *s;
 static struct mtk_shadow_buffer rx, tx, hif, spare[5];
 static u32 regs[3][2], mib[3], fmt = BIT(25);
-static u32 denied;
+static u32 denied, phase = WED_SHADOW_READY;
 static dma_addr_t header = 0x4abce000;
 static struct sk_buff skb = { .data = ram+66, .len = 1500, .truesize = 2048,
                               .head = 66, .tail = 32 };
@@ -189,7 +189,14 @@ static void faults(void)
         set[i] = (struct mtk_shadow_ring){ regs[i], regs[i], &mib[i], &fmt, &pcie,
                                             &owner, regs[i][0], 512, i ? 16 : 32 };
     }
-    mtk_shadow_online(0, set);
+    for (phase=WED_SHADOW_OFF; phase<WED_SHADOW_READY; ++phase) {
+        mtk_shadow_online(0, set, &phase);
+        assert(claim()==-ENODEV);
+        ok();
+    }
+    mtk_shadow_online(0, set, NULL);
+    assert(claim()==-ENODEV);
+    mtk_shadow_online(0, set, &phase);
     assert(claim() == -ESTALE);
     ok();
     add(&rx, 0, 2048, 1);
@@ -271,6 +278,40 @@ static void grants(void)
     ok();
     printf("PASS grant reuse, partial ACK, wrap, all %u pin credits, re-arm\n", SH_MAX_PINS);
 }
+static void high_keys(void)
+{
+    assert(!claim());
+    dma[0] = virt_to_phys(skb.data);
+    dma_addr_t saved = header;
+    u32 ids[16];
+    for (u32 i = 0; i < 16; ++i) {
+        header = saved | ((dma_addr_t)i << 32);
+        u32 key = host_key(header);
+        assert(key == ((u32)saved | i));
+        host();
+        ids[i] = host_group(key) * SH_HOST_WAYS + SH_HOST_WAYS - 1;
+        assert(record(s, ids[i])->address == key && skb.refs == (int)i + 1);
+    }
+    header = 1ULL << 36;
+    host();
+    assert(!host_key(header) && !host_key(saved | 1) && !host_key(0));
+    assert(host_key(1ULL << 32) == 1 && skb.refs == 16);
+    for (u32 i = 0; i < 16; ++i) {
+        mtk_shadow_host_done(saved | ((dma_addr_t)i << 32));
+        assert(!record(s, ids[i])->address);
+        if (i != 15) assert(record(s, ids[i+1])->address);
+    }
+    assert(!mtk_shadow_reap(s, &denied));
+    ack(3);
+    assert(!mtk_shadow_reap(s, &denied) && !skb.refs && !s->host_packets);
+    header = saved;
+    dma[0] |= 1ULL << 32;
+    host();
+    assert(!skb.refs);
+    mtk_shadow_drop(s, true);
+    ok();
+    puts("PASS 16 distinct equal-low-word host keys and completions, high payload rejected");
+}
 static void hosts(void)
 {
     assert(!claim());
@@ -310,7 +351,11 @@ static void hosts(void)
     host();
     assert(!ctrl[0] && skb.refs == 1);
     fmt = BIT(25);
+    phase=WED_SHADOW_OFF;
     mtk_shadow_offline(0);
+    mtk_shadow_online(0,set,&phase);
+    phase=WED_SHADOW_READY;
+    assert(!rings[0].desc);
     host();
     assert(!ctrl[0] && skb.refs == 1 && mtk_shadow_reap(s, &denied) == -ESTALE);
     mtk_shadow_drop(s, true);
@@ -319,7 +364,7 @@ static void hosts(void)
 }
 static void fragmented(void)
 {
-    mtk_shadow_online(0, set);
+    mtk_shadow_online(0, set, &phase);
     assert(!claim() && s->pins == 3);
     /* Model a long-lived RX token freshly added after claim. For this
      * fixture only, move its physical address to another DDR block. */
@@ -359,7 +404,7 @@ static void unbind(bool idle)
     void *p = make(&owner, len, &base);
     regs[0][0] = set[0].base = base;
     set[0].desc = p;
-    mtk_shadow_online(0, set);
+    mtk_shadow_online(0, set, &phase);
     assert(!claim());
     int before = live_allocs;
     assert(!mtk_shadow_defer(&other, p, base, len));
@@ -380,6 +425,7 @@ int main(void)
 {
     faults();
     grants();
+    high_keys();
     hosts();
     fragmented();
     unbind(true);

@@ -1025,7 +1025,7 @@ hif_txd_init(struct wed_entry *wed)
 		/* each segment is 64K */
 		hif_txd_ctrl->hif_txd_addr[i] =
 #if defined(CONFIG_MTK_WDMA_SHADOW) && defined(CONFIG_WARP_V3)
-			(void *)__get_free_pages(GFP_ATOMIC | __GFP_ZERO | __GFP_COMP, 4);
+			mtk_shadow_hif_pages();
 #else
 			(void *)__get_free_pages(GFP_ATOMIC | __GFP_ZERO, 4);
 #endif

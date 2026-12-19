@@ -47,7 +47,11 @@ wed_tx_bm_dma_cb_init(struct platform_device *pdev,
 		dma_cb->next = NULL;
 
 		if (idx < bm->pkt_num) {
+#if defined(CONFIG_MTK_WDMA_SHADOW) && defined(CONFIG_WARP_V3)
+			pkt = mtk_shadow_frag(&bm->tx_page, dma_cb->pkt_size, GFP_ATOMIC);
+#else
 			pkt = page_frag_alloc(&bm->tx_page, dma_cb->pkt_size, GFP_ATOMIC);
+#endif
 			if (!pkt) {
 				warp_dbg(WARP_DBG_ERR, "%s(): allocate pkt fail!\n", __func__);
 				return -1;
@@ -56,6 +60,17 @@ wed_tx_bm_dma_cb_init(struct platform_device *pdev,
 			pkt_alloc_mem(dma_cb->pkt_size, (void *)pkt, __builtin_return_address(0));
 #endif	/* WED_MEM_LEAK_DBG */
 			skb_id = idr_alloc(&bm->id, pkt, 0, bm->pkt_num, GFP_ATOMIC);
+#if defined(CONFIG_MTK_WDMA_SHADOW) && defined(CONFIG_WARP_V3)
+			if (skb_id != idx) {
+				if (skb_id >= 0)
+					idr_remove(&bm->id, skb_id);
+#ifdef WED_MEM_LEAK_DBG
+				pkt_free_mem(pkt);
+#endif
+				page_frag_free(pkt);
+				return skb_id < 0 ? skb_id : -EINVAL;
+			}
+#endif
 
 			dma_cb->pkt = (struct sk_buff *)(pkt);
 			dma_cb->pkt_va = (unsigned char *)pkt;
@@ -63,6 +78,15 @@ wed_tx_bm_dma_cb_init(struct platform_device *pdev,
 						dma_cb->pkt_size, DMA_TO_DEVICE);
 
 #if defined(CONFIG_MTK_WDMA_SHADOW) && defined(CONFIG_WARP_V3)
+			if (dma_mapping_error(&wdev->dev, dma_cb->pkt_pa)) {
+				idr_remove(&bm->id, skb_id);
+#ifdef WED_MEM_LEAK_DBG
+				pkt_free_mem(pkt);
+#endif
+				page_frag_free(pkt);
+				dma_cb->pkt = NULL;
+				return -EIO;
+			}
 			if (bm->shadow)
 				mtk_shadow_add(&bm->shadow[idx], &wdev->dev, dma_cb->pkt_va,
 					       dma_cb->pkt_pa, dma_cb->pkt_size, MTK_SHADOW_WLAN_TX);
@@ -232,6 +256,10 @@ wed_txbm_init(struct wed_entry *wed, struct wifi_hw *hw)
 	bm->hif_dev = hw->hif_dev;
 
 	idr_init(&bm->id);
+#if defined(CONFIG_MTK_WDMA_SHADOW) && defined(CONFIG_WARP_V3)
+	if (bm->pkt_num > bm->ring_len)
+		goto err;
+#endif
 
 	warp_os_alloc_mem((unsigned char **)&bm->desc,
 		sizeof(struct warp_dma_buf), GFP_ATOMIC);

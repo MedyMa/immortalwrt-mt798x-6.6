@@ -12,7 +12,7 @@
 
 struct warp_dma_shape {
 	u32 stable, changing, head, last, v3, legacy, overlap;
-	u32 port3, v3_port3, legacy_port3, header, high;
+	u32 port3, v3_port3, legacy_port3, header, high, high_header;
 };
 
 static void warp_dma_shape_read(struct warp_dma_shape *s, const __le32 *p, bool up)
@@ -35,7 +35,7 @@ static void warp_dma_shape_read(struct warp_dma_shape *s, const __le32 *p, bool 
 		return;
 	}
 	s->stable++;
-	if (!lo)
+	if (!lo && (up || !(hi & 15)))
 		return;
 	s->head++;
 	if (!(ctrl & BIT(30)))
@@ -43,8 +43,12 @@ static void warp_dma_shape_read(struct warp_dma_shape *s, const __le32 *p, bool 
 	s->last++;
 	if (!up) {
 		s->high += !!(hi & 65535);
-		s->header += !(lo & 15) && !(hi & 65535) &&
-			     (ctrl & 0x3fff7fff) == (128u << 16);
+		if (!(lo & 15) && !(hi & 0xfff0) && (ctrl & 0x3fff7fff) == (128u << 16)) {
+			if (hi & 15)
+				s->high_header++;
+			else
+				s->header++;
+		}
 		return;
 	}
 
@@ -77,7 +81,8 @@ static void warp_dma_shape_dump(struct seq_file *seq, struct warp_dma_buf *d,
 	seq_printf(seq, "wdma_shape q=%u slots=%u stable=%u changing=%u populated=%u last=%u",
 		   q, count, s.stable, s.changing, s.head, s.last);
 	if (q)
-		seq_printf(seq, " hif128=%u upper=%u\n", s.header, s.high);
+		seq_printf(seq, " hif128=%u upper=%u hif128_hi=%u\n",
+			   s.header, s.high, s.high_header);
 	else
 		seq_printf(seq, " len8=%u len16=%u both=%u port3=%u len8_port3=%u len16_port3=%u\n",
 			   s.v3, s.legacy, s.overlap, s.port3, s.v3_port3, s.legacy_port3);

@@ -563,6 +563,7 @@ warp_remove(struct platform_device *pdev)
 
 	/* Drain diagnostic readers while their WED/WDMA storage is still live. */
 #if defined(CONFIG_MTK_WDMA_SHADOW) && defined(CONFIG_WARP_V3)
+	WRITE_ONCE(warp->wed.shadow_stage, WED_SHADOW_OFF);
 	mtk_shadow_offline(warp->idx);
 #endif
 	warp_entry_proc_quiesce(warp);
@@ -1239,8 +1240,13 @@ warp_ring_init(void *priv_data)
 	struct wifi_entry *wifi = NULL;
 	struct warp_bus *bus = warp_bus_get();
 
+#if defined(CONFIG_MTK_WDMA_SHADOW) && defined(CONFIG_WARP_V3)
+	if (!check_and_update_warp(&warp, &wed, &wdma, &wifi, priv_data))
+		return -ENODEV;
+#else
 	if (check_and_update_warp(&warp, &wed, &wdma, &wifi, priv_data) == false)
 		goto end;
+#endif
 
 #ifdef WED_INTER_AGENT_SUPPORT
 	warp_dbg(WARP_DBG_INF, "%s(): wed:%p, wdma:%p, wifi:%p\n", __func__, wed, wdma,
@@ -1249,6 +1255,7 @@ warp_ring_init(void *priv_data)
 	warp_dbg(WARP_DBG_INF, "%s(): set warp %p hw setting,idx=%d\n", __func__, warp,
 		 warp->idx);
 #if defined(CONFIG_MTK_WDMA_SHADOW) && defined(CONFIG_WARP_V3)
+	WRITE_ONCE(wed->shadow_stage, WED_SHADOW_PREPARING);
 	mtk_shadow_offline(warp->idx);
 #endif
 	/*hw setting for wdma enable*/
@@ -1307,16 +1314,28 @@ warp_ring_init(void *priv_data)
 #endif
 
 #ifdef WED_HIF_TXD_SUPPORT
+#if defined(CONFIG_MTK_WDMA_SHADOW) && defined(CONFIG_WARP_V3)
+	ret = hif_txd_init(wed);
+	if (ret)
+		goto end;
+#else
 	hif_txd_init(wed);
+#endif
 	hif_txd_init_hw(wed, wifi);
 #endif
 #ifdef WED_PAO_SUPPORT
 	warp_pao_init_hw(wed, wifi);
 #endif
 #if defined(CONFIG_MTK_WDMA_SHADOW) && defined(CONFIG_WARP_V3)
-	warp_shadow_online(warp);
+	cmpxchg(&wed->shadow_stage, WED_SHADOW_PREPARING, WED_SHADOW_PREPARED);
 #endif
 end:
+#if defined(CONFIG_MTK_WDMA_SHADOW) && defined(CONFIG_WARP_V3)
+	/* The failed bus has no START flag. Its normal stop path will
+	 * skip it, so tear down any partial allocations here. */
+	if (ret)
+		warp_ring_exit(priv_data);
+#endif
 	return ret;
 }
 EXPORT_SYMBOL(warp_ring_init);
@@ -1340,6 +1359,7 @@ warp_ring_exit(void *priv_data)
 
 
 #if defined(CONFIG_MTK_WDMA_SHADOW) && defined(CONFIG_WARP_V3)
+	WRITE_ONCE(warp->wed.shadow_stage, WED_SHADOW_OFF);
 	mtk_shadow_offline(warp->idx);
 #endif
 	/*Reset Ring and HW setting*/
@@ -1465,6 +1485,13 @@ warp_dma_handler(void *priv_data, int dma_cfg)
 		return;
 
 	warp_dbg(WARP_DBG_LOU, "%s(): Set DMA =%d\n", __func__, dma_cfg);
+#if defined(CONFIG_MTK_WDMA_SHADOW) && defined(CONFIG_WARP_V3)
+	if (dma_cfg == WARP_DMA_DISABLE || dma_cfg == WARP_DMA_TX_DISABLE ||
+	    dma_cfg == WARP_DMA_RX_DISABLE) {
+		WRITE_ONCE(warp->wed.shadow_stage, WED_SHADOW_OFF);
+		mtk_shadow_offline(warp->idx);
+	}
+#endif
 	warp_dma_ctrl_hw(&warp->wed, dma_cfg);
 #endif
 }
@@ -1482,6 +1509,13 @@ warp_dma_handler_after_fwdl(void *priv_data, int dma_cfg)
 
 	warp_dbg(WARP_DBG_LOU, "%s(): Set DMA =%d after FWDL\n", __func__, dma_cfg);
 	warp_dma_ctrl_hw_after_fwdl(&warp->wed, dma_cfg);
+#if defined(CONFIG_MTK_WDMA_SHADOW) && defined(CONFIG_WARP_V3)
+	/* Registration is the final step after WFDMA, WDMA and the
+	 * post-FWDL RRO check. A reset may revoke the rings concurrently. */
+	if (dma_cfg == WARP_DMA_TXRX &&
+	    READ_ONCE(warp->wed.shadow_stage) == WED_SHADOW_READY)
+		warp_shadow_online(warp);
+#endif
 #endif
 }
 EXPORT_SYMBOL(warp_dma_handler_after_fwdl);
@@ -1564,6 +1598,7 @@ warp_suspend_handler(void *priv_data)
 		return;
 
 #if defined(CONFIG_MTK_WDMA_SHADOW) && defined(CONFIG_WARP_V3)
+	WRITE_ONCE(warp->wed.shadow_stage, WED_SHADOW_OFF);
 	mtk_shadow_offline(warp->idx);
 #endif
 	warp_woctrl_enter_state(warp, WO_STATE_GATING);

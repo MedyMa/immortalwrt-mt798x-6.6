@@ -45,7 +45,7 @@ static void warp_shadow_online(struct warp_entry *warp)
 		rings[i].mib = wed + (i ? WED_WPDMA_TX0_MIB + 4 * (i - 1) :
 				      WED_WDMA_TX0_MIB);
 	}
-	mtk_shadow_online(warp->idx, rings);
+	mtk_shadow_online(warp->idx, rings, &warp->wed.shadow_stage);
 }
 #endif
 #endif

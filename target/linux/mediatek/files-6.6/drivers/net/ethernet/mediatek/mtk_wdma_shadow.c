@@ -125,9 +125,20 @@ static struct sh_host_record *record(struct mtk_shadow_session *s, u32 i)
 	return s->host[i / SH_HOST_BLOCK].records + i % SH_HOST_BLOCK;
 }
 
-static u32 host_group(u32 addr)
+/* A host TXD pointer is a lookup key, never an HPDMA source. Pack
+ * address bits 35:32 into the guaranteed zero alignment nibble. This
+ * also distinguishes two tokens with identical low words. */
+static u32 host_key(dma_addr_t header)
 {
-	return ((addr >> 4) ^ (addr >> 13) ^ (addr >> 22)) & (SH_HOST_GROUPS - 1);
+	if (!IS_ALIGNED(header, 16) || header < 0x40000000 || upper_32_bits(header) > 15)
+		return 0;
+	return (u32)header | upper_32_bits(header);
+}
+
+static u32 host_group(u32 key)
+{
+	return ((key >> 4) ^ (key >> 13) ^ (key >> 22) ^
+		((key & 15) << 7)) & (SH_HOST_GROUPS - 1);
 }
 
 static void retire_host(struct mtk_shadow_session *s, u32 i)
@@ -149,17 +160,17 @@ void mtk_shadow_host_done(dma_addr_t header)
 {
 	struct mtk_shadow_session *s;
 	unsigned long flags;
-	u32 i, group;
+	u32 i, group, key = host_key(header);
 
-	if (!READ_ONCE(holder) || !header || upper_32_bits(header))
+	if (!READ_ONCE(holder) || !key)
 		return;
 	spin_lock_irqsave(&pool_lock, flags);
 	s = holder;
 	if (!s || !s->hosting || s->revoked)
 		goto out;
-	group = host_group(header) * SH_HOST_WAYS;
+	group = host_group(key) * SH_HOST_WAYS;
 	for (i = group; i < group + SH_HOST_WAYS; ++i)
-		if (le32_to_cpu(READ_ONCE(record(s, i)->address)) == header)
+		if (le32_to_cpu(READ_ONCE(record(s, i)->address)) == key)
 			retire_host(s, i);
 out:
 	spin_unlock_irqrestore(&pool_lock, flags);
@@ -175,9 +186,10 @@ void mtk_shadow_host_tx(struct device *dev, dma_addr_t header,
 	struct sk_buff *skb, *list[MTK_SHADOW_MSDUS];
 	unsigned long flags;
 	u32 group, id, i = 0, bytes = 0, floor[MTK_SHADOW_MAX];
+	u32 key = host_key(header);
 
 	if (!READ_ONCE(holder) || !dev || !queue || !dma || !n || n > MTK_SHADOW_MSDUS ||
-	    !IS_ALIGNED(header, 16) || header < 0x40000000 || upper_32_bits(header))
+	    !key)
 		return;
 	/* TX has not yet been offered to the device. Only metadata is
 	 * inspected. Rounded DMA beats stay inside the retained skb head. */
@@ -205,10 +217,10 @@ void mtk_shadow_host_tx(struct device *dev, dma_addr_t header,
 	s = holder;
 	if (!s || !s->hosting || s->revoked || !participating(s, dev))
 		goto out;
-	group = host_group(header) * SH_HOST_WAYS;
+	group = host_group(key) * SH_HOST_WAYS;
 	id = SH_HOST_SLOTS;
 	for (i = group; i < group + SH_HOST_WAYS; ++i) {
-		if (le32_to_cpu(READ_ONCE(record(s, i)->address)) == header)
+		if (le32_to_cpu(READ_ONCE(record(s, i)->address)) == key)
 			retire_host(s, i);
 		if (!s->slots[i].count)
 			id = i;
@@ -252,7 +264,7 @@ void mtk_shadow_host_tx(struct device *dev, dma_addr_t header,
 		rec->data[i][1] = cpu_to_le32(list[i]->len);
 	}
 	dma_wmb();
-	WRITE_ONCE(rec->address, cpu_to_le32(header));
+	WRITE_ONCE(rec->address, cpu_to_le32(key));
 out:
 	spin_unlock_irqrestore(&pool_lock, flags);
 }
@@ -419,7 +431,8 @@ static void cancel_session(struct mtk_shadow_session *s)
 	}
 }
 
-static void update(unsigned int radio, const struct mtk_shadow_ring *set)
+static void update(unsigned int radio, const struct mtk_shadow_ring *set,
+		   const unsigned int *stage)
 {
 	unsigned long flags;
 	int i;
@@ -427,6 +440,12 @@ static void update(unsigned int radio, const struct mtk_shadow_ring *set)
 	if (radio >= MTK_SHADOW_RADIOS)
 		return;
 	spin_lock_irqsave(&pool_lock, flags);
+	/* Reset clears the stage before taking pool_lock. Never reinstall
+	 * stale descriptors after offline, even for a late FWDL callback. */
+	if (set && (!stage || READ_ONCE(*stage) != WED_SHADOW_READY)) {
+		spin_unlock_irqrestore(&pool_lock, flags);
+		return;
+	}
 	if (holder)
 		cancel_session(holder);
 	for (i = 0; i < MTK_SHADOW_RINGS; i++) {
@@ -437,15 +456,17 @@ static void update(unsigned int radio, const struct mtk_shadow_ring *set)
 	spin_unlock_irqrestore(&pool_lock, flags);
 }
 
-void mtk_shadow_online(unsigned int radio, const struct mtk_shadow_ring *set)
+void mtk_shadow_online(unsigned int radio, const struct mtk_shadow_ring *set,
+		       const unsigned int *stage)
 {
-	update(radio, set);
+	if (set)
+		update(radio, set, stage);
 }
 EXPORT_SYMBOL_GPL(mtk_shadow_online);
 
 void mtk_shadow_offline(unsigned int radio)
 {
-	update(radio, NULL);
+	update(radio, NULL, NULL);
 }
 EXPORT_SYMBOL_GPL(mtk_shadow_offline);
 

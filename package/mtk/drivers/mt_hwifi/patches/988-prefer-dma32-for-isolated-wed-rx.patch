@@ -1,0 +1,29 @@
+--- a/wlan_hwifi/bus/mtk_pci_dma.c
++++ b/wlan_hwifi/bus/mtk_pci_dma.c
+@@ -29,6 +29,9 @@
+  */
+ 
+ #include <linux/interrupt.h>
++#ifdef CONFIG_MTK_WDMA_SHADOW
++#include <linux/mtk_wdma_shadow_mem.h>
++#endif
+ #include <linux/version.h>
+ #include "mac_ops.h"
+ #include "bus.h"
+@@ -632,7 +635,15 @@
+ 	void *pkt = NULL;
+ 	dma_addr_t addr;
+ 
+-#if (KERNEL_VERSION(4, 10, 0) <= LINUX_VERSION_CODE)
++#ifdef CONFIG_MTK_WDMA_SHADOW
++	if (rq->q.q_attr == Q_RX_DATA_WED || rq->q.q_attr == Q_RX_DATA_RRO ||
++	    test_bit(RQ_FLAG_RX_DATA_TKID, &rq->rq_flags))
++		pkt = mtk_shadow_frag(&rq->rx_page, rx_pkt_total_size(buf->alloc_size),
++				      rq->gfp_flags);
++	else
++		pkt = page_frag_alloc(&rq->rx_page, rx_pkt_total_size(buf->alloc_size),
++				      rq->gfp_flags);
++#elif (KERNEL_VERSION(4, 10, 0) <= LINUX_VERSION_CODE)
+ 	pkt = page_frag_alloc(&rq->rx_page,
+ 			rx_pkt_total_size(buf->alloc_size),
+ 			rq->gfp_flags);

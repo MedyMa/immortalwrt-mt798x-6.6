@@ -226,7 +226,7 @@ def compare(tx, rx, before, after, direction):
                     'missing pause or post-recovery evidence')
     if stall:
         # One same-radio peer exchange can use *four* entries including
-        # the echo. 6*4 plus the trigger leaves room in 32 slots.
+        # the echo. 6*4 plus the trigger leaves room in 64 slots.
         require(not (b['up']['paused'] & b['down']['paused'] & 1), 'no initial trigger')
         require(tx['rows'][6]['end'] - tx['rows'][1]['begin'] < 500_000_000,
                 'peer echo window too long')

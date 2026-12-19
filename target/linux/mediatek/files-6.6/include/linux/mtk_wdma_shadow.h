@@ -28,6 +28,16 @@ struct mtk_shadow_buffer {
 	u8 kind;
 };
 
+/* Observer eligibility only. Never change the driver's DMA decisions. */
+enum wed_shadow_stage {
+	WED_SHADOW_OFF,
+	WED_SHADOW_PREPARING,
+	WED_SHADOW_PREPARED,
+	WED_SHADOW_RX_READY,
+	WED_SHADOW_WDMA_READY,
+	WED_SHADOW_READY,
+};
+
 struct mtk_shadow_ring {
 	const void *desc;
 	const void __iomem *regs;
@@ -46,7 +56,8 @@ void mtk_shadow_host_done(dma_addr_t header);
 void mtk_shadow_add(struct mtk_shadow_buffer *b, struct device *dev,
 		    const void *va, dma_addr_t addr, u32 size, u8 kind);
 void mtk_shadow_del(struct mtk_shadow_buffer *b);
-void mtk_shadow_online(unsigned int radio, const struct mtk_shadow_ring *rings);
+void mtk_shadow_online(unsigned int radio, const struct mtk_shadow_ring *rings,
+		       const unsigned int *stage);
 void mtk_shadow_offline(unsigned int radio);
 bool mtk_shadow_defer(struct device *owner, void *va, dma_addr_t addr, size_t len);
 int mtk_shadow_claim(struct mtk_shadow_session **session, struct device *dev,

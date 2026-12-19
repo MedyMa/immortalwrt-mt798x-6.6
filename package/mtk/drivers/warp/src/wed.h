@@ -166,6 +166,7 @@ struct wed_buf_res {
 
 #if defined(CONFIG_MTK_WDMA_SHADOW) && defined(CONFIG_WARP_V3)
 #include <linux/mtk_wdma_shadow.h>
+#include <linux/mtk_wdma_shadow_mem.h>
 #endif
 struct wed_tx_bm {
 #if defined(CONFIG_MTK_WDMA_SHADOW) && defined(CONFIG_WARP_V3)
@@ -413,6 +414,9 @@ struct wed_entry {
 	struct sw_conf_t *sw_conf;
 	struct wed_ser_ctrl ser_ctrl;
 	struct wed_res_ctrl res_ctrl;
+#if defined(CONFIG_MTK_WDMA_SHADOW) && defined(CONFIG_WARP_V3)
+	unsigned int shadow_stage;
+#endif
 	void *proc;
 	void *warp;
 };

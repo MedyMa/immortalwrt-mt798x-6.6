@@ -92,10 +92,10 @@ void wdma_shadow_release(struct wdma_shadow *s, bool idle)
 	if (idle) {
 		/* Cores held in reset and all DMA fenced by the caller. */
 		memset_io(s->base + CLUST_L2SRAM_PKT + 0x24000, 0, 0x8000);
-		memset_io(s->base + CLUST_L2SRAM_PKT + 0x60000, 0, 0x10000);
-		memset_io(s->base + CLUST_L2SRAM_PKT + 0xb0000, 0, 0x10000);
-		memset_io(s->base + CLUST_L2SRAM_PKT + 0xe0000, 0, 0x10000);
-		memset_io(s->base + CLUST_L2SRAM_PKT + 0xa4000, 0, 128);
+		memset_io(s->base + CLUST_L2SRAM_PKT + 0x60000, 0, 0x20000);
+		memset_io(s->base + CLUST_L2SRAM_PKT + 0xa0000, 0, 0x20000);
+		memset_io(s->base + CLUST_L2SRAM_PKT + 0xe0000, 0, 0x20000);
+		memset_io(s->base + CLUST_L2SRAM_PKT + 0x9c000, 0, 128);
 		memset_io(s->ctl, 0, 0x1c000);
 		readl(s->ctl);
 	}

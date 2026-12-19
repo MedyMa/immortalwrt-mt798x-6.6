@@ -39,7 +39,7 @@ int main(void)
         set[i] = (struct mtk_shadow_ring){ regs[i], regs[i], &mib[i], &fmt, &pcie,
                    &owner, regs[i][0], regs[i][1], i ? 16 : 32 };
     }
-    mtk_shadow_online(0, set);
+    mtk_shadow_online(0, set, &phase);
     add(&rx, 0, 2048, 1);
     add(&tx, 4096, 2048, 2);
     add(&hif, 0x100000, 65536, 3);
@@ -117,7 +117,12 @@ int main(void)
     warp_dma_shape_read(&s,word(d),false);
     SET(d,0);
     warp_dma_shape_read(&s,word(d),false);
-    assert(s.stable==5 && s.header==1 && s.high==1 && s.head==4);
+    SET(d+12,0);
+    warp_dma_shape_read(&s,word(d),false);
+    SET(d,KEY);
+    SET(d+12,16);
+    warp_dma_shape_read(&s,word(d),false);
+    assert(s.stable==7 && s.header==1 && s.high==3 && s.high_header==2 && s.head==6);
     sh_report(&x[0]);
     sh_output_report(&o);
     assert(fwrite(word(SHCTL),0x1c000,1,stdout)==1);
