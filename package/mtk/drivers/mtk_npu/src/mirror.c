@@ -927,6 +927,61 @@ out:
 	return ret;
 }
 
+/* The receipt covers the SRAM bytes, not their meaning. Recompute the
+ * v6 reduction from the original private copy before accepting a batch.
+ */
+static unsigned int account_rule(const struct dpdk_rule *rules,
+				 const struct dpdk_tuple *t)
+{
+	unsigned int i;
+
+	for (i = 0; i < DPDK_RULES; i++) {
+		const struct dpdk_rule *r = &rules[i];
+		unsigned int n = r->bits / 8, tail = r->bits % 8;
+
+		if (r->family != t->family || (r->proto && r->proto != t->proto) ||
+		    memcmp(t->dport, r->first, 2) < 0 || memcmp(t->dport, r->last, 2) > 0 ||
+		    memcmp(t->dst, r->dst, n))
+			continue;
+		if (!tail || !((t->dst[n] ^ r->dst[n]) >> (8 - tail)))
+			return i + 1;
+	}
+	return 0;
+}
+
+static void account_add(u32 pair[2], const struct dpdk_delta *delta)
+{
+	/* The ABI guarantees only word alignment. */
+	pair[0] += delta->lo;
+	pair[1] += delta->hi + (pair[0] < delta->lo);
+}
+
+static bool account_matches(const struct dpdk_delta_batch *a)
+{
+	struct dpdk_totals expected = {};
+	unsigned int i;
+
+	for (i = 0; i < a->count; i++) {
+		const struct dpdk_delta *d = &a->delta[i];
+		const struct dpdk_tuple *t = &d->tuple;
+		unsigned int id = account_rule(a->rule, t);
+
+		expected.match[i] = id;
+		account_add(expected.client[t->pad[0]], d);
+		account_add(expected.protocol[t->proto == IPPROTO_UDP], d);
+		account_add(expected.rule[id], d);
+	}
+	/* Equal totals select the lowest slot, including an all-zero batch. */
+	for (i = 1; i < a->count; i++) {
+		const u32 *cur = expected.client[i];
+		const u32 *best = expected.client[expected.largest];
+
+		if (cur[1] > best[1] || (cur[1] == best[1] && cur[0] > best[0]))
+			expected.largest = i;
+	}
+	return !memcmp(&expected, &a->totals, sizeof(expected));
+}
+
 static int classify(struct dpdk_batch *b, struct dpdk_flow_batch *f, const u32 *expected,
 		    struct dpdk_delta_batch *a)
 {
@@ -948,7 +1003,10 @@ static int classify(struct dpdk_batch *b, struct dpdk_flow_batch *f, const u32 *
 	/* Bound mailbox traffic even if several clients sample concurrently. */
 	next_ns = now + 4 * NSEC_PER_MSEC;
 	if (a) {
-		ret = exchange(a->rule, a->count, &result, false, &a->totals);
+		ret = exchange((const u8 *)a + offsetof(struct dpdk_delta_batch, rule),
+			       a->count, &result, false, &a->totals);
+		if (!ret && !account_matches(a))
+			ret = -EBADMSG;
 		if (ret)
 			goto quarantine;
 		goto out;
