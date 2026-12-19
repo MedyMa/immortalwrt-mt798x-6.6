@@ -192,6 +192,8 @@ static u32 loop_receive(u32 r, u32 nonce)
 	return ret;
 }
 
+#include "shadow_rx.h"
+
 void tops_main(void)
 {
 	u32 r = prid() & 3, wl = ccount(), head = 0, ch = HP_CH(r);
@@ -207,7 +209,7 @@ void tops_main(void)
 	while (!rd(GO))
 		wdt_kick(r, &wl);
 	memw();
-	if (rd(GO) != ABI || !valid_chunks(rd(CHUNK(0)), rd(CHUNK(1))) ||
+	if ((rd(GO) != ABI && rd(GO) != SHADOW_ABI) || !valid_chunks(rd(CHUNK(0)), rd(CHUNK(1))) ||
 	    !hp_idle(ch) || hp_error(ch))
 		s.fault = START_ERROR;
 	else {
@@ -217,6 +219,18 @@ void tops_main(void)
 			s.fault = HP_ERROR;
 		else
 			s.fault = check_path(r);
+	}
+	if (rd(GO) == SHADOW_ABI) {
+		u32 mask = rd(SH_ACTIVE);
+
+		if (!s.fault)
+			s.fault = r == 3 ? sh_output_loop(mask) : sh_read_loop(r, mask);
+		if (s.fault) {
+			memw();
+			wr(FAULT(r), s.fault);
+		}
+		for (;;)
+			wdt_kick(r, &wl);
 	}
 	for (u32 i = 0; i < 48; ++i)
 		s.local.bank[i] = be32(RULES + i * 4);

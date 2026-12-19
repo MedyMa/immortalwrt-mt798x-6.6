@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /* MT7988 exclusive TOPS image. One offload core per TDMA RX ring.
- * Management is the only writer of TX descriptors and CRX. The original
+ * Management owns TX and CRX during inline forwarding. CX3 alone owns
+ * the private TX and CRX in isolated shadow mode. During forwarding the original
  * RX slot stays owned until its corresponding TX has actually completed.
  * The copy lives only in packet SRAM and can never be a TX address.
  */
@@ -125,3 +126,5 @@ static inline int same_rx(u32 d, u32 saved)
 			return 0;
 	return 1;
 }
+
+#include "shadow.h"

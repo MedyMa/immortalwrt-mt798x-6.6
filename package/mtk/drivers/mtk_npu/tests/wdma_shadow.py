@@ -1,0 +1,742 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-2.0-only
+"""Run the real TOPS observer against synthetic WED, HPDMA and TDMA.
+
+Tests control-flow and counters only. They cannot prove the descriptor
+formats, visibility of writes, packet rate, or independence on silicon.
+"""
+from pathlib import Path
+import os
+import subprocess
+import tempfile
+
+root = Path(__file__).resolve().parents[1]
+fw = root / 'firmware/unicast'
+platform = (fw / 'platform.h').read_text()
+# Replace the five Xtensa primitives. Keep the transport, parser and rings.
+platform = platform[:platform.index('static inline u32 ccount')] + r'''
+static u32 tick, step = 17;
+static u32 ccount(void) { return tick += step; }
+static u32 prid(void) { return 0; }
+static void memw(void) { __asm__ volatile("" ::: "memory"); }
+static u32 rd(u32);
+static void wr(u32, u32);
+''' + platform[platform.index('#define WDT_KEY'):]
+mgmt = (fw / 'mgmt.c').read_text()
+offload = (fw / 'offload.c').read_text()
+source = r'''
+#include <assert.h>
+#include <stdint.h>
+#include <stdlib.h>
+#include <stdio.h>
+#include <string.h>
+#define MGMT
+''' + platform + (fw / 'unicast.h').read_text().replace('#include "platform.h"', '') + '''
+#include "flow.h"
+''' + offload[offload.index('struct counters {'):offload.index('void tops_main(')] + \
+    mgmt[mgmt.index('struct state {'):mgmt.index('void tops_main(')] + r'''
+#define DDR 0x44000000u
+#define HOST (DDR + 0x340000)
+#define KEY (DDR + 0x39f000)
+static int private_tx(u32 a)
+{
+	for (u32 i = 0; i < 3; ++i)
+		if (a >= SH_TX(i,0) && a < SH_TX(i,0) + 2048 * SH_SLOTS && !(a & 2047))
+			return 1;
+	return 0;
+}
+#define DIR (DDR + 0x380000)
+#define HDR (DDR + 0x300000)
+#define RINGS (DDR + 0x80000)
+#define DATA (DDR + 0x200000)
+#define DRAM (DDR + 0x400000)
+#define MASK 511
+static u32 ddr[0x400000 / 4], cores[0x340000 / 4], wed[0x6000 / 4];
+static u32 netsys[0x8000 / 4], dm[8192], ap[512], wd;
+static u32 injected, change, transfer_count, flipped, failed, stuck;
+static u32 next_ring, damage, fault, writes, armed, ready, bad, trigger;
+static struct sh_reader x[3];
+static struct sh_out o;
+static u32 *word(u32 a)
+{
+	assert(!(a & 3));
+	if (a >= DDR && a < DRAM)
+		return &ddr[(a - DDR) / 4];
+	if (a >= 0x09600000u && a < 0x09940000u)
+		return &cores[(a - 0x09600000u) / 4];
+	if (a >= SH_WED(0) && a < SH_WED(3))
+		return &wed[(a - SH_WED(0)) / 4];
+	if (a >= NETSYS && a < NETSYS + sizeof(netsys))
+		return &netsys[(a - NETSYS) / 4];
+	if (a >= DTCM && a < DTCM + sizeof(dm))
+		return &dm[(a - DTCM) / 4];
+	if (a >= 0x09110000 && a < 0x09110000 + sizeof(ap))
+		return &ap[(a - 0x09110000) / 4];
+	if (a == WDT_RESTART(4))
+		return &wd;
+	fprintf(stderr, "unknown address %x\n", a);
+	abort();
+}
+#define SET(a, v) (*word(a) = (v))
+static u32 rd(u32 a)
+{
+	if (a == SH_READY && ready == 1 && *word(SH_BEGIN) && !*word(SH_READY)) {
+		ready = 2;
+		assert(!sh_canary(&o));
+	}
+	if (a == SH_DRAINED && ready == 2 && *word(SH_DRAIN)) {
+		for (u32 r = 0; r < 3; r++)
+			SET(SH_FROZEN(r), 1);
+		if (sh_empty(&o))
+			SET(SH_DRAINED, 1);
+	}
+	if (a == trigger) {
+		trigger = 0;
+		return (*word(a))++;
+	}
+	return *word(a);
+}
+static void hp(u32 ch)
+{
+	u32 a = rd(ch + HP_SRC), b = rd(ch + HP_DST), n = rd(ch + HP_NUM) * 16;
+	assert(a >= DDR && a < DRAM && !(a & 15) && n && n <= 1552 && a + n <= DRAM);
+	assert(!(b & 15) && ((b >= 0x09720000u && b + n <= 0x0972c000u) || private_tx(b)));
+	assert((a >= DIR && a + n <= DIR + 32768) ||
+	       (a >= HOST && a + n <= HOST + 32768) ||
+	       (a >= RINGS && a + n <= RINGS + 9 * 0x10000) ||
+	       (a >= HDR && a + n <= HDR + 65536) ||
+	       (a >= DATA && a + n <= DATA + 0x100000) ||
+	       a + n <= DDR + 0x40000);
+	transfer_count++;
+	if (stuck)
+		return;
+	if (failed)
+		SET(ch + HP_ERR, 1);
+	if (a == change && ++flipped == 2)
+		*word(a) ^= 0x400;
+	memcpy(word(b),word(a),n);
+	SET(ch + HP_START, 0);
+}
+static void tx(u32 next)
+{
+	u32 td = TXRING + 32 * rd(TX_DTX);
+	u32 a = rd(td), len = D_GETLEN(rd(td + 4)), r = next_ring++ % NRX;
+	u32 n = rd(RX_DRX(r)), d = descriptor(r, n);
+	assert(rd(td + 4) == (D_LEN(len) | D_LS0) && rd(td + 16) == (10u << 16));
+	assert(a == LOOP_TX || private_tx(a));
+	assert(rd(d) == packet(r,n) && rd(d + 4) == D_LEN(BUFSZ));
+	assert(next == (rd(TX_DTX) + 1) % TXN);
+	assert(len >= 14 && len <= BUFSZ);
+	if (!rd(SH_READY))
+		assert(a == LOOP_TX);
+	else
+		assert(a != LOOP_TX);
+	writes++;
+	if (fault == 1)
+		return;
+	memcpy(word(rd(d)), word(a), len);
+	if (damage) {
+		assert(damage <= len);
+		((unsigned char *)word(rd(d)))[damage-1] ^= 1;
+	}
+	SET(td + 4, rd(td + 4) | D_DDONE);
+	SET(TX_DTX, next);
+	SET(RX_DRX(r), (n + 1) % RXN);
+	SET(d + 4, SH_DDONE | D_LEN(len));
+	switch (fault) {
+	case 2: SET(RX_DRX((r + 1) % NRX), 1); break;
+	case 3: SET(d + 4, D_DDONE | D_LEN(len)); break;
+	case 4: SET(d, DATA); break;
+	case 5: SET(RX_DRX(r), (n + 2) % RXN); break;
+	case 6: SET(d + 4, SH_DDONE | D_LEN(len - 1)); break;
+	case 7: SET(td + 4, D_LS0 | D_LEN(len)); break;
+	case 8: SET(INT_STA, 1u << 29); break;
+	case 9: SET(SH_ACTIVE, 0); break;
+	case 10: SET(TX_DTX, (next + 1) % TXN); break;
+	case 11: SET(RX_CNT(2), 52); break;
+	case 12: SET(GLO_CFG, rd(GLO_CFG) | (1u << 24)); break;
+	case 13: SET(d + 4, rd(d + 4) | 1); break;
+	case 14: SET(TX_CTX, 77); break;
+	}
+}
+static void wr(u32 a, u32 v)
+{
+	/* Every CPU store to source DDR, a WED register, another PSE port
+	 * or the WDMA ring is an error. The emulated DMA owner alone may
+	 * update its own writebacks. */
+	assert(a < DDR || a >= DRAM);
+	assert(a < SH_WED(0) || a >= SH_WED(3));
+	assert(a < NETSYS || a >= NETSYS + sizeof(netsys) ||
+	       (a >= TDMA(0) && a < TDMA(0x400)));
+	SET(a,v);
+	if (a == INT_STA)
+		SET(a,0);
+	if (a == GO && v == SHADOW_ABI && ready) {
+		for (u32 i = 0; i < NRX; i++)
+			SET(READY(i), bad ? ABI : SHADOW_ABI);
+	}
+	if (a == TX_CTX && armed && (rd(GLO_CFG) & GLO_TX_EN))
+		tx(v);
+	if (a >= HP_CH(0) && a < HP_CH(4) && (a & 255) == HP_START)
+		hp(a - HP_START);
+}
+static void grant(u32 p, u32 n, u32 kind)
+{
+	u32 e = DIR + ((p >> 12) & 1023) * 32;
+	SET(e, (p & 4095) | kind | ((n - 1) << 12));
+	SET(e + 4, 1);
+}
+static void reset_out(void)
+{
+	memset(&o, 0, sizeof(o));
+	o.mask = MASK;
+	next_ring = damage = fault = writes = injected = 0;
+	change = flipped = stuck = failed = bad = trigger = ready = 0;
+	step = 17;
+	SET(GO, SHADOW_ABI);
+	SET(STOP, 0);
+	SET(SH_READY, 0);
+	SET(SH_ACTIVE, MASK);
+	SET(SH_TEST, 17);
+	SET(PSE_OQ_TDMA, 0);
+	SET(GLO_CFG, GLO_TX_EN | GLO_RX_EN);
+	SET(INT_STA, 0);
+	SET(TX_BASE, TXRING);
+	SET(TX_CNT, TXN);
+	SET(TX_DTX, 0);
+	SET(TX_CTX, 0);
+	SET(TXRING + 4, D_DDONE);
+	SET(CHUNK(0), DDR);
+	SET(CHUNK(1), DDR + CHSIZE);
+	for (u32 r = 0; r < NRX; ++r) {
+		SET(RX_BASE(r), RXRING(r));
+		SET(RX_CNT(r), RXN);
+		SET(RX_CRX(r), RXN-1);
+		SET(RX_DRX(r), 0);
+		SET(HP_CH(r) + HP_START, 0);
+		SET(HP_CH(r) + HP_ERR, 0);
+		SET(HP_CH(r) + HP_CTRL, HP_CTRL_VAL);
+		SET(PRODUCED(r), 0);
+		SET(RETIRED(r), 0);
+		post(r, 0);
+	}
+	armed = 1;
+}
+static void reset_all(void)
+{
+	memset(ddr, 0, sizeof(ddr));
+	memset(cores, 0, sizeof(cores));
+	memset(wed, 0, sizeof(wed));
+	memset(netsys, 0, sizeof(netsys));
+	memset(dm, 0, sizeof(dm));
+	memset(ap, 0, sizeof(ap));
+	memset(x, 0, sizeof(x));
+	reset_out();
+	for (u32 j = 0; j < TXN; ++j)
+		SET(TXRING + j * 32 + 4, D_DDONE);
+	for (u32 r = 0; r < NRX; ++r)
+		for (u32 n = 0; n < RXN; n++)
+			post(r, n);
+	SET(SH_TABLE(DDR >> 22), DIR);
+	grant(HDR, 65536, 3);
+	for (u32 i = 0; i < 32; i++)
+		grant(DATA + 4096 * i, 2048, i ? 2 : 1);
+	for (u32 r = 0; r < 3; ++r) {
+		x[r].r = r;
+		x[r].hp = HP_CH(r);
+		x[r].mask = MASK;
+		x[r].work = SH_WORK(r);
+		SET(SH_WED(r) + 12, 1u << 25);
+		for (u32 k = 0; k < 3; k++) {
+			u32 q = r*3+k, base = RINGS + q*0x10000, n = k ? 2048 : 512;
+			u32 h = SH_RING(q);
+			SET(h, base);
+			SET(h + 4, n);
+			SET(h + 8, ~base);
+			SET(h + 12, ~n);
+			assert(!sh_init_queue(&x[r], k));
+			struct sh_queue *s = &x[r].q[k];
+			SET(s->regs, base);
+			SET(s->regs + 4, n);
+			SET(s->mib, 0xfffffffeu);
+			SET(s->regs + 8, n - 2);
+			SET(s->regs + 12, n - 2);
+			assert(!sh_poll(&x[r], s));
+		}
+	}
+	assert(!sh_canary(&o) && writes == 1 && rd(SH_READY) == 17);
+	assert(!o.count[0] && !o.frames[0]);
+}
+static void fill(u32 address, u32 len, u32 serial)
+{
+	unsigned char *p = (void *)word(address & ~3u);
+	p += address & 3;
+	for (u32 i = 0; i < len; i++)
+		p[i] = (i * 37 + serial) & 255;
+	p[0] = p[6] = 2;
+	p[12] = 8;
+	p[13] = 0;
+}
+static u32 offer(u32 r, u32 k, u32 len, u32 pad, u32 n)
+{
+	struct sh_queue *q = &x[r].q[k];
+	u32 pos = rd(q->regs + 8), d = q->base + q->stride * pos;
+
+	assert(pos < q->count);
+	++injected;
+	if (!k) {
+		fill(DATA + pad, len, injected);
+		SET(d, DATA + pad);
+		SET(d + 4, D_LS0 | D_LEN(len));
+		SET(d + 16, 3u << 16);
+	} else {
+		SET(d, HDR);
+		SET(d + 4, D_LS0 | (128u << 16));
+		SET(HDR, 2 << 19);
+		SET(HDR + 32, 0);
+		SET(HDR + 36, (n << 16) | (n << 21));
+		SET(HDR + 124, ((1u << n) - 1) << 16);
+		for (u32 i = 0; i < n; ++i) {
+			u32 a = DATA + 4096 * (i + 1) + pad, p = HDR + 48 + 12 * (i/2);
+			fill(a, len, injected + i);
+			SET(p + (i & 1)*8, a);
+			if (i & 1)
+				*word(p + 4) |= len << 16;
+			else
+				SET(p + 4, len | (i == 12 ? ((1u << n) - 1) << 16 : 0));
+		}
+	}
+	pos = (pos + 1) % q->count;
+	SET(q->regs + 8, pos);
+	SET(q->regs + 12, pos);
+	++*word(q->mib);
+	return d;
+}
+'''
+source += r'''
+static void put16(unsigned char *p, u32 v)
+{
+	p[0] = v >> 8;
+	p[1] = v;
+}
+static void little(unsigned char *p, u32 v)
+{
+	for (u32 i = 0; i < 4; ++i)
+		p[i] = v >> (8 * i);
+}
+/* Create the same 32-datagram train as tools/s07/sequence.py. Exercise
+ * both IP versions, 0..2 VLAN tags, every queue, and cross-queue reuse. */
+static void marker(u32 seq, u32 r, u32 k, u32 value, int broken)
+{
+	const u32 sizes[] = {50, 126, 510, 1402};
+	u32 tags = seq % 3, v6 = (seq >> 2) & 1, l3 = v6 ? 40 : 20;
+	u32 n = sizes[seq % 4], len = n + 8 + l3 + 14 + tags * 4;
+	u32 pad = (seq * 5) & 15;
+	offer(r,k,len,pad,1);
+	unsigned char *p = (unsigned char *)word(DATA + (k ? 4096 : 0)) + pad + 12;
+	for (u32 j = 0; j < tags; j++,p+=4)
+		put16(p, j ? 0x8100 : 0x88a8);
+	put16(p,v6 ? 0x86dd : 0x0800);
+	p += 2;
+	memset(p,0,l3 + 8);
+	p[0] = v6 ? 0x60 : 0x45;
+	put16(p+(v6 ? 4 : 2),n + 8 + (v6 ? 0 : 20));
+	p[v6 ? 6 : 9] = 17;
+	p += l3;
+	put16(p+2,47988);
+	put16(p+4,n+8);
+	put16(p+8,0x5444);
+	little(p+10,value);
+	little(p+14,seq);
+	little(p+18,n);
+	value ^= seq * 0x01010101u;
+	for (u32 j=22; j<n+8; j+=4)
+		little(p+j,value += 0x9e3779b9u);
+	if (broken)
+		p[n+7] ^= 0x80;
+	assert(!sh_poll(&x[r], &x[r].q[k]));
+	assert(!sh_consume(&o,r));
+}
+static void marked(void)
+{
+	reset_all();
+	o.token = 0xfedcba98;
+	for (u32 q = 0; q < 9; ++q)
+		o.mark[q].token = o.token;
+	for (u32 seq=0; seq<32; seq++) {
+		SET(SH_PAUSED,seq/12);
+		marker(seq,seq%3,0,o.token,0);
+		marker(seq,(seq+1)%3,1+seq%2,o.token,0);
+	}
+	for (u32 i = 0; i < 2; ++i) {
+		assert(o.train[i] == 0xffffffffu && !o.bad && !o.repeats[i]);
+		assert(o.stalled[i] == 0x00fff000u);
+	}
+	marker(0,0,0,o.token,0);
+	marker(1,2,0,o.token,0);
+	marker(2,1,1,o.token,0);
+	marker(3,2,0,o.token,1);
+	marker(5,0,0,o.token+1,0);
+	sh_output_report(&o);
+	assert(rd(SH_RESULT + 72) == o.token && rd(SH_RESULT + 68) == 1);
+	assert(rd(SH_RESULT + 60) == 2 && rd(SH_RESULT + 64) == 1);
+	for (u32 k = 0; k < 2; ++k) {
+		u32 mask = 0;
+		for (u32 i = 0; i < 4; ++i)
+			mask |= rd(SH_RESULT + 20 + k * 16 + i * 4);
+		assert(mask == 0xffffffffu);
+	}
+	puts("PASS S07 32 bidirectional IDs, IPv4/6, VLAN/QinQ, stall stamps, cross-queue repeats, corruption");
+}
+
+static void exercise(void)
+{
+	u32 bytes[9] = {}, frames[9] = {}, count = 0;
+	tick = 0xfffff000u;
+	reset_all();
+	for (u32 i = 0; i < 65536; ++i) {
+		u32 r = i / 3 % 3, k = i % 3, q = r * 3 + k;
+		u32 n = k && i % 25 == 0 ? 8 : 1, len = 14 + (i * 71 % 1523);
+		struct sh_queue *s = &x[r].q[k];
+		offer(r, k, len, i & 15, n);
+		assert(!sh_poll(&x[r], s));
+		assert(rd(PRODUCED(r)) == frames[r*3] + frames[r*3+1] + frames[r*3+2] + n);
+		for (u32 j = 0; j < n; j++) {
+			assert(!sh_consume(&o, r));
+			frames[q]++;
+			bytes[q] += len;
+			count++;
+			assert(o.frames[q] == frames[q] && o.bytes[q] == bytes[q]);
+		}
+		assert(!sh_poll(&x[r],s) && !sh_consume(&o, r));
+		assert(rd(RETIRED(r)) == rd(PRODUCED(r)));
+		assert(writes == count + 1);
+	}
+	sh_output_report(&o);
+	for (u32 r = 0; r < 3; ++r) {
+		sh_report(&x[r]);
+		for (u32 k = 0; k < 3; k++) {
+			struct sh_stats *s = &x[r].q[k].st;
+			u32 q = r*3 + k, p = SH_STAT(q);
+			assert(rd(p) && !(rd(p) & 1) && rd(p+64) && !(rd(p+64) & 1));
+			assert(rd(p+68) == frames[q] && rd(p+72) == bytes[q]);
+			assert(s->produced == 65536/9 + (q < 65536 % 9));
+			assert(!s->full && !s->denied && !s->overrun && !s->resets);
+			assert(s->offered == frames[q]);
+		}
+	}
+	assert(o.count[0]+o.count[1]+o.count[2]+o.count[3] == count);
+	printf("PASS 65536 WED descriptors, %u independent TDMA receipts, 9 queues, 4 RX rings\n",count);
+}
+
+static void cursor_tests(void)
+{
+	struct sh_queue q = { .up = 1, .count = 512 };
+	struct sh_desc d = { .mib = 65000, .pos = 65000 % 512 };
+	sh_advance(&q, &d);
+	u32 seed = 13, produced = 0;
+	for (u32 i = 0; i < 65536; ++i) {
+		seed = seed*1664525u + 1013904223u;
+		u32 n = (seed >> 18) % 4097;
+		d.mib = (d.mib + n) & 65535;
+		d.pos = (d.pos + n) & 511;
+		d.time += 100;
+		sh_advance(&q, &d);
+		produced += n;
+		assert(q.st.pending <= 511 && q.st.produced == produced);
+		assert(q.st.pending + q.st.overrun == produced);
+	}
+	d.time += SH_FRESH;
+	sh_advance(&q, &d);
+	assert(q.st.overrun == produced && !q.st.pending && q.st.resets == 1);
+	d.pos ^= 1;
+	sh_advance(&q, &d);
+	assert(q.st.resets == 2);
+	reset_all();
+	struct sh_queue *s = &x[0].q[0];
+	trigger = s->mib;
+	SET(SH_WED(0)+12, (1u<<25) | (1u<<28));
+	assert(sh_cursor(&x[0],s,&d) == BAD_INDEX && trigger == s->mib);
+	SET(SH_WED(0)+12, 1u<<25);
+	assert(sh_cursor(&x[0],s,&d) == SH_REUSED);
+	SET(s->regs + 12, s->count);
+	assert(sh_cursor(&x[0],s,&d) == BAD_INDEX);
+	SET(s->regs + 12, 0);
+	SET(s->regs, 0);
+	assert(sh_cursor(&x[0],s,&d) == BAD_INDEX);
+	SET(SH_ACTIVE, 0);
+	assert(sh_cursor(&x[0],s,&d) == STALE);
+	puts("PASS 65536 variable cursor advances, laps, resets and stale ring ownership");
+}
+
+static void stall(void)
+{
+	reset_all();
+	o.first = 0xf0000000u;
+	u32 start = o.first + 2000000u * MHZ;
+	SET(SH_PAUSE, SH_STALL_MS);
+	assert(!sh_paused(&o,start-1));
+	assert(sh_paused(&o,start));
+	for (u32 i = 0; i < 4096; i++) {
+		offer(0, 0, 64, 2, 1);
+		assert(!sh_poll(&x[0], &x[0].q[0]));
+		assert(sh_paused(&o,start+10*i));
+	}
+	assert(!sh_paused(&o, start + 500000u * MHZ) && rd(SH_PAUSED)==2);
+	assert(writes == 1 && rd(PRODUCED(0)) == SH_SLOTS);
+	assert(x[0].q[0].st.full == 4096 - SH_SLOTS);
+	for (u32 i = 0; i < SH_SLOTS; i++)
+		assert(!sh_consume(&o, 0));
+	assert(o.frames[0]==SH_SLOTS && writes==SH_SLOTS+1 && !sh_empty(&o));
+	offer(0, 0, 120, 2, 1);
+	assert(!sh_poll(&x[0], &x[0].q[0]));
+	assert(!sh_consume(&o, 0) && o.frames[0]==SH_SLOTS+1);
+	assert(!sh_paused(&o,start));
+	for (u32 r = 0; r < 3; r++)
+		SET(SH_FROZEN(r),1);
+	assert(sh_empty(&o));
+	puts("PASS 500 ms stalled consumer, 4096 synthetic frames, 4064 misses recorded, bounded recovery");
+}
+
+static void triggered(void)
+{
+	for (u32 k = 0; k < 3; ++k) {
+		reset_all();
+		o.token = o.mark[k].token = 0x12345678;
+		u32 t = 0xfffff000u, stop = t + 500000u * MHZ;
+		SET(SH_PAUSE, SH_STALL_MS);
+		assert(!sh_paused(&o,t));
+		marker(0,0,k,o.token+1,0);
+		marker(0,0,k,o.token,1);
+		marker(1,0,k,o.token,0);
+		assert(!sh_paused(&o,t) && !rd(SH_PAUSED));
+		marker(0,0,k,o.token,0);
+		assert(sh_paused(&o,t) && rd(SH_PAUSED)==1);
+		assert(sh_paused(&o,stop-1));
+		assert(!sh_paused(&o,stop) && rd(SH_PAUSED)==2);
+		marker(0,0,k,o.token,0);
+		assert(!sh_paused(&o,t) && rd(SH_PAUSED)==2);
+	}
+	reset_all();
+	SET(SH_PAUSE,SH_STALL_MS);
+	SET(SH_DRAIN,1);
+	assert(!sh_paused(&o,0xffffffffu) && !rd(SH_PAUSED));
+	puts("PASS token-triggered pause after validated sequence 0 only, timer wrap, no rearm, drain");
+}
+
+static void negative(void)
+{
+	reset_all();
+	struct sh_queue *up = &x[0].q[0], *down = &x[0].q[1];
+	u32 d = offer(0,0,512,0,1);
+	SET(d, 0x15100000);
+	assert(!sh_poll(&x[0],up) && up->st.denied == 1);
+	d = offer(0,0,512,0,1);
+	SET(d, DATA + 0x1000);
+	assert(!sh_poll(&x[0],up) && up->st.denied == 2);
+	d = offer(0,0,512,0,1);
+	SET(d, DATA + 2048-16);
+	assert(!sh_poll(&x[0],up) && up->st.denied == 3);
+	d = offer(0,0,64,0,1);
+	SET(d+4, D_LEN(64));
+	assert(!sh_poll(&x[0],up) && up->st.split == 1);
+	d = offer(0,0,64,0,1);
+	SET(d+4, D_LEN(64) | D_LS0 | 1);
+	assert(!sh_poll(&x[0],up) && up->st.unsupported == 1);
+	offer(0,0,64,0,1);
+	*word(DATA) |= 1;
+	assert(!sh_poll(&x[0],up) && up->st.group == 1);
+	offer(0,0,64,0,1);
+	change = DATA;
+	assert(!sh_poll(&x[0],up) && up->st.stale == 1);
+	change = offer(0,0,64,0,1);
+	flipped = 0;
+	assert(!sh_poll(&x[0],up) && up->st.stale == 2);
+	offer(0,1,128,0,1);
+	change = HDR;
+	flipped = 0;
+	assert(!sh_poll(&x[0],down) && down->st.stale == 1);
+	offer(0,1,128,0,1);
+	SET(HDR + 32, 0x80);
+	assert(!sh_poll(&x[0],down) && down->st.unsupported == 1);
+	offer(0,1,128,0,2);
+	*word(HDR+36) ^= 1u << 21;
+	assert(!sh_poll(&x[0],down) && down->st.split == 1);
+	assert(!rd(PRODUCED(0)) && writes==1);
+	offer(0,1,128,0,13);
+	assert(!sh_poll(&x[0],down) && !down->st.full && down->st.offered == 13);
+	SET(SH_QUEUE(0,0)+4, 8);
+	assert(sh_consume(&o, 0) == INVALID_DESC && writes==1);
+	SET(PRODUCED(1), SH_SLOTS+1);
+	assert(sh_consume(&o, 1) == INVALID_DESC && writes==1);
+	stuck = 1;
+	offer(0,0,64,0,1);
+	assert(sh_poll(&x[0],up) == HP_STUCK);
+	stuck = 0;
+	failed = 1;
+	offer(0,1,64,0,1);
+	SET(HP_CH(0)+HP_START, 0);
+	assert(sh_poll(&x[0],down) == HP_ERROR);
+	reset_all();
+	struct sh_grant g;
+	u32 slot = DIR + ((DATA >> 12) & 1023) * 32;
+	assert(!sh_lookup(&x[0], DATA, 1536, 1, &g));
+	SET(slot + 4, 2);
+	assert(sh_confirm(&x[0], DATA, 1536, 1, &g) == SH_REUSED);
+	grant(DATA+1024, 1024, 1);
+	SET(slot + 4, 0xffffffffu);
+	assert(sh_lookup(&x[0], DATA + 1024, 1536, 1, &g) == SH_DENIED);
+	assert(!sh_lookup(&x[0], DATA + 1024, 1024, 1, &g));
+	SET(slot, 0);
+	assert(sh_confirm(&x[0], DATA + 1024, 1024, 1, &g) == SH_DENIED);
+	grant(DATA + 3968, 2048, 1);
+	assert(!sh_lookup(&x[0], DATA + 4096, 1536, 1, &g));
+	assert(sh_lookup(&x[0], DATA + 4096, 2048, 1, &g) == SH_DENIED);
+	puts("PASS atomic range, grant reuse, direction, descriptor, payload, HPDMA, 13 subframes");
+}
+
+static u32 host_packet(u32 r, u32 k, u32 generation, u32 n)
+{
+	struct sh_queue *s = &x[r].q[k];
+	u32 id = (((KEY >> 4) ^ (KEY >> 13) ^ (KEY >> 22)) & 2047) * 4;
+	u32 rec = HOST + (((id & 127)+3) << 8);
+	SET(SH_HOST_DIR(id >> 7),HOST);
+	SET(rec, KEY);
+	SET(rec+4, generation);
+	SET(rec+8, n);
+	SET(rec+12, ~generation);
+	SET(rec+124, 1u << s->id);
+	SET(rec+128+4*s->id, rd(s->mib));
+	for (u32 i = 0; i < n; i++) {
+		u32 a = DATA + 0x20000 + 4096*i + (i & 15);
+		SET(rec+16+8*i, a);
+		SET(rec+20+8*i, 48+i);
+		fill(a,48+i, generation+i);
+	}
+	u32 d = offer(r,k,64,0,1);
+	SET(d,KEY);
+	return rec;
+}
+
+static void host_reuse(void)
+{
+	reset_all();
+	struct sh_queue *s = &x[2].q[1];
+	for (u32 i = 1; i <= 4096; i++) {
+		u32 n = 1 + i % 13;
+		host_packet(2,1,i,n);
+		assert(!sh_poll(&x[2],s));
+		for (u32 j=0; j<n; j++)
+			assert(!sh_consume(&o,2));
+		assert(o.frames[s->id] == s->st.offered && !s->st.pao && s->st.host == s->st.offered);
+	}
+	assert(!s->st.stale && !s->st.denied && !s->st.full && s->st.host > 28000);
+	u32 count = s->st.host;
+	host_packet(2,1,4096,1);
+	assert(!sh_poll(&x[2],s) && s->st.stale == 1);
+	u32 rec = host_packet(2,1,4097,1);
+	SET(rec+128+4*s->id, rd(s->mib));
+	assert(!sh_poll(&x[2],s) && s->st.stale == 2);
+	rec = host_packet(2,1,4098,1);
+	SET(rec+124,1);
+	assert(!sh_poll(&x[2],s) && s->st.stale == 3);
+	rec = host_packet(2,1,4099,1);
+	SET(rec+12,0);
+	assert(!sh_poll(&x[2],s) && s->st.stale == 4);
+	rec = host_packet(2,1,4100,1);
+	SET(rec,0);
+	assert(!sh_poll(&x[2],s) && s->st.denied == 1);
+	host_packet(2,1,4101,1);
+	change = rec;
+	flipped = 0;
+	assert(!sh_poll(&x[2],s) && s->st.stale == 5);
+	assert(count == s->st.host && rd(RETIRED(2)) == rd(PRODUCED(2)));
+	printf("PASS 4096 host TX token reuses, %u MSDUs, stale and cross-queue receipts rejected\n",count);
+}
+
+static void completion(void)
+{
+	u32 ring;
+	reset_all();
+	for (u32 i = 1; i <= BUFSZ; ++i) {
+		reset_out();
+		SET(SH_READY, 17);
+		damage = i;
+		fill(SH_TX(0,0), BUFSZ, i);
+		assert(sh_trip(&o,0,BUFSZ,&ring) == INVALID_DESC);
+		assert(!o.tx && !o.frames[0] && !rd(RETIRED(0)));
+	}
+	for (u32 i = 1; i <= 14; ++i) {
+		reset_out();
+		fault = i;
+		step = 2000;
+		assert(sh_canary(&o) && !rd(SH_READY) && !o.tx);
+	}
+	reset_out();
+	SET(SH_READY,17);
+	SET(TX_BASE,0);
+	assert(sh_trip(&o,0,64,&ring) && !writes);
+	puts("PASS all 1536 single-byte corruptions and 14 TDMA failure modes rejected");
+}
+
+static void control(void)
+{
+	for (u32 i = 0; i < 3; ++i) {
+		struct state m = {};
+		reset_all();
+		reset_out();
+		SET(GO,0);
+		SET(GLO_CFG,0);
+		assert(command(&m,0x24,ABI) && !m.started);
+		assert(!command(&m,0x16,ABI));
+		assert(!command(&m,0x1c,DDR));
+		assert(!command(&m,0x1c,(DDR + CHSIZE) | 1));
+		ready=1;
+		bad=i==1;
+		step=50000;
+		if (i==2)
+			SET(SH_ACTIVE, 0x200);
+		if (i) {
+			assert(command(&m,0x24,SHADOW_ABI) && !m.active && !writes);
+			continue;
+		}
+		assert(!command(&m,0x24,SHADOW_ABI) && m.active && m.shadow==MASK);
+		assert(rd(SH_READY) && rd(DTCM_WORD(75))==SHADOW_ABI && writes==1);
+		assert(command(&m,0x22,0) && command(&m,0x20,0));
+		assert(!sh_health(&m));
+		tick += TIMEOUT;
+		assert(sh_health(&m)==STALE);
+		for (u32 j=0;j<NRX;j++)
+			SET(PULSE(j), 1);
+		assert(!sh_health(&m));
+		assert(!command(&m,0x21,0) && !m.active && rd(STOP));
+		assert(!(rd(GLO_CFG)&(GLO_TX_EN|GLO_RX_EN)) && !rd(DTCM_WORD(75)));
+	}
+	puts("PASS management ownership, start, canary, fail closed, heartbeat and controlled drain");
+}
+
+int main(void)
+{
+	marked();
+	exercise();
+	cursor_tests();
+	stall();
+	triggered();
+	negative();
+	host_reuse();
+	completion();
+	control();
+	return 0;
+}
+'''
+
+
+if __name__ == '__main__':
+    with tempfile.TemporaryDirectory() as tmp:
+        prog = Path(tmp) / 'shadow'
+        subprocess.run([os.environ.get('CC', 'cc'), '-std=gnu11', '-Werror', '-Wall', '-Wextra',
+                        '-Wno-unused-function', '-fno-strict-aliasing', '-O1', '-no-pie',
+                        '-fno-sanitize-recover=all', '-fsanitize=undefined,address',
+                        '-I', str(fw), '-x', 'c', '-', '-o', prog],
+                       text=True, input=source, check=True)
+        subprocess.run([prog], check=True)

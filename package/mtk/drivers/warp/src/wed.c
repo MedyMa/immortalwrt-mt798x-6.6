@@ -1024,7 +1024,11 @@ hif_txd_init(struct wed_entry *wed)
 	for (i = 0; i < hif_txd_ctrl->hif_txd_segment_nums; i++) {
 		/* each segment is 64K */
 		hif_txd_ctrl->hif_txd_addr[i] =
+#if defined(CONFIG_MTK_WDMA_SHADOW) && defined(CONFIG_WARP_V3)
+			(void *)__get_free_pages(GFP_ATOMIC | __GFP_ZERO | __GFP_COMP, 4);
+#else
 			(void *)__get_free_pages(GFP_ATOMIC | __GFP_ZERO, 4);
+#endif
 
 		if (!hif_txd_ctrl->hif_txd_addr[i])
 			goto err_alloc;
@@ -1044,6 +1048,12 @@ hif_txd_init(struct wed_entry *wed)
 	}
 
 	hif_txd_ctrl->hif_txd_segment_nums = i;
+#if defined(CONFIG_MTK_WDMA_SHADOW) && defined(CONFIG_WARP_V3)
+	for (i = 0; i < hif_txd_ctrl->hif_txd_segment_nums; ++i)
+		mtk_shadow_add(&hif_txd_ctrl->shadow[i], &wdev->dev,
+			       hif_txd_ctrl->hif_txd_addr[i], hif_txd_ctrl->hif_txd_addr_pa[i],
+			       64 * 1024, MTK_SHADOW_TX_HEADER);
+#endif
 
 	return 0;
 
@@ -1062,6 +1072,9 @@ err_alloc:
 		free_pages((unsigned long)hif_txd_ctrl->hif_txd_addr[i], 4);
 	}
 
+#if defined(CONFIG_MTK_WDMA_SHADOW) && defined(CONFIG_WARP_V3)
+	hif_txd_ctrl->hif_txd_segment_nums = 0;
+#endif
 	return -ENOMEM;
 }
 
@@ -1076,7 +1089,9 @@ hif_txd_exit(struct wed_entry *wed)
 	struct pci_dev *wdev = hw->hif_dev;
 
 	for (i = 0; i < hif_txd_ctrl->hif_txd_segment_nums; i++) {
-
+#if defined(CONFIG_MTK_WDMA_SHADOW) && defined(CONFIG_WARP_V3)
+		mtk_shadow_del(&hif_txd_ctrl->shadow[i]);
+#endif
 		dma_unmap_single(&wdev->dev, hif_txd_ctrl->hif_txd_addr_pa[i],
 				64 * 1024, DMA_TO_DEVICE);
 #ifdef WED_MEM_LEAK_DBG
@@ -1084,6 +1099,9 @@ hif_txd_exit(struct wed_entry *wed)
 #endif
 		free_pages((unsigned long)hif_txd_ctrl->hif_txd_addr[i], 4);
 	}
+#if defined(CONFIG_MTK_WDMA_SHADOW) && defined(CONFIG_WARP_V3)
+	hif_txd_ctrl->hif_txd_segment_nums = 0;
+#endif
 };
 
 #endif

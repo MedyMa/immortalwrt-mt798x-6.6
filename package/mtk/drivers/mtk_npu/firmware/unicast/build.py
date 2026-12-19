@@ -10,11 +10,11 @@ import subprocess
 import tempfile
 
 ROOT = Path(__file__).resolve().parent
-SOURCES = ('start.S', 'link.ld', 'platform.h', 'unicast.h', 'flow.h', 'mgmt.c', 'offload.c')
+SOURCES = ('start.S', 'link.ld', 'platform.h', 'unicast.h', 'flow.h', 'shadow.h', 'shadow_rx.h', 'mgmt.c', 'offload.c')
 IMAGES = ('mgmt', 'offload')
 # SHA-256 of the ordered binary SHA-256 digests of SOURCES, mgmt.bin and
 # offload.bin. Keep the source and prebuilt images pinned as a unit.
-EXPECTED = 'edd350c79ae3cd6c5e57080b479a0afa738045fb162d4a10db3dca83de87769d'
+EXPECTED = '170af9507c258cd1c96ae505cd9bfc40b1d62ba2f3d0cde78ad367f9056dd588'
 FLAGS = ('-O2 -mabi=call0 -mtext-section-literals -ffreestanding -fno-builtin '
          '-fno-jump-tables -fno-tree-loop-distribute-patterns -fno-strict-aliasing '
          '-nostdlib -Wall -Werror -Wextra').split()

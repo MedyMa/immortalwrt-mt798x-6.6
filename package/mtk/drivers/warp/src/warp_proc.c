@@ -31,6 +31,7 @@
 #include "mcu/warp_woif.h"
 #include "mcu/warp_wo.h"
 #include "warp_meminfo_list.h"
+#include "warp_wdma_format.h"
 
 #if LINUX_VERSION_CODE >= KERNEL_VERSION(5,6,0)
 #define HAVE_PROC_OPS
@@ -142,6 +143,9 @@ wdma_proc_show(struct seq_file *seq, void *v)
 	seq_printf(seq, "wdma: %p\n", wdma);
 	seq_puts(seq, "WDMA_PROC_BASIC\t: echo 0 > wdma\n");
 	seq_puts(seq, "WDMA_PROC_RX_CELL\t: echo 1 [ringid] [idx] > wdma\n");
+#if defined(CONFIG_WARP_V3) && defined(WED_HW_RX_SUPPORT)
+	warp_wdma_format(seq, wdma);
+#endif
 
 	return 0;
 }

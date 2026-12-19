@@ -70,6 +70,7 @@ endif
 ifeq ($(CONFIG_MTK_UNICAST_BUILD),y)
 obj-m += mtk-wdma-copy.o
 mtk-wdma-copy-y := unicast.o
+mtk-wdma-copy-$(CONFIG_MTK_WDMA_SHADOW) += wdma-shadow.o
 else
 obj-m += npu.o
 endif

@@ -164,7 +164,13 @@ struct wed_buf_res {
 	struct page_frag_cache tx_page;
 };
 
+#if defined(CONFIG_MTK_WDMA_SHADOW) && defined(CONFIG_WARP_V3)
+#include <linux/mtk_wdma_shadow.h>
+#endif
 struct wed_tx_bm {
+#if defined(CONFIG_MTK_WDMA_SHADOW) && defined(CONFIG_WARP_V3)
+	struct mtk_shadow_buffer *shadow;
+#endif
 	void *hif_dev;
 	u32 ring_len;
 	u32 pkt_num;
@@ -184,6 +190,9 @@ struct wed_tx_ring_ctrl {
 };
 
 struct wed_hif_txd_ctrl {
+#if defined(CONFIG_MTK_WDMA_SHADOW) && defined(CONFIG_WARP_V3)
+	struct mtk_shadow_buffer shadow[32];
+#endif
 	u32 hif_txd_segment_nums;
 	u8 hif_txd_src;
 	void *hif_txd_addr[32];

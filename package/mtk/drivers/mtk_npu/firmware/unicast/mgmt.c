@@ -8,7 +8,7 @@
 struct state {
 	u32 requested, active, started, fault, chunks[2];
 	u32 submit[NRX], retire[NRX], sent, done, last, notified;
-	u32 owner[TXN], pulse[NRX], checked, first;
+	u32 owner[TXN], pulse[NRX], checked, first, shadow;
 };
 
 static void post(u32 r, u32 n)
@@ -137,11 +137,18 @@ static u32 setup(struct state *m, u32 nonce)
 	wr(LOOP_NONCE, nonce);
 	wr(STOP, 0);
 	memw();
-	wr(GO, ABI);
+	if (m->shadow) {
+		if (rd(GO) || rd(SH_READY) || rd(SH_BEGIN) || rd(SH_DRAIN) ||
+		    rd(SH_DRAINED) || (rd(PSE_OQ_TDMA) & 0xfff))
+			return START_ERROR;
+		wr(SH_TEST, ccount() | 1);
+		memw();
+	}
+	wr(GO, m->shadow ? SHADOW_ABI : ABI);
 	memw();
 	now = ccount();
 	for (u32 r = 0; r < NRX; ++r) {
-		while (rd(READY(r)) != ABI)
+		while (rd(READY(r)) != (m->shadow ? SHADOW_ABI : ABI))
 			if (rd(FAULT(r)) || ccount() - now > TIMEOUT)
 				return START_ERROR;
 	}
@@ -158,6 +165,22 @@ static u32 setup(struct state *m, u32 nonce)
 		return START_ERROR;
 	if (nonce)
 		return loopback(nonce);
+	if (m->shadow) {
+		now = ccount();
+		wr(SH_BEGIN, SHADOW_ABI);
+		memw();
+		while (rd(SH_READY) != rd(SH_TEST)) {
+			for (u32 r = 0; r < NRX; ++r)
+				if (rd(FAULT(r)))
+					return rd(FAULT(r));
+			if (ccount() - now > TIMEOUT || !sh_enabled(m->shadow))
+				return START_ERROR;
+		}
+		if (!rd(SH_READY) || !sh_geometry())
+			return START_ERROR;
+		wr(DTCM_WORD(75), SHADOW_ABI);
+		memw();
+	}
 	m->active = 1;
 	m->checked = ccount();
 	m->last = ccount();
@@ -336,13 +359,65 @@ static u32 drain(struct state *m)
 	return tdma_stop() ? TX_ERROR : 0;
 }
 
+/* Only the owner handles RX_CRX/TX_CTX. Do not enter the ordinary
+ * forward or drain loops while the observer owns private traffic. */
+static u32 sh_health(struct state *m)
+{
+	u32 now = ccount();
+
+	if (!sh_enabled(m->shadow) || !sh_geometry() ||
+	    !rd(SH_READY) || rd(SH_READY) != rd(SH_TEST))
+		return STALE;
+	for (u32 r = 0; r < NRX; ++r)
+		if (rd(FAULT(r)))
+			return rd(FAULT(r));
+	if (now - m->checked >= TIMEOUT / 2) {
+		for (u32 r = 0; r < NRX; ++r) {
+			u32 p = rd(PULSE(r));
+			if (p == m->pulse[r])
+				return STALE;
+			m->pulse[r] = p;
+		}
+		m->checked = now;
+	}
+	return 0;
+}
+
+static u32 sh_drain(struct state *m)
+{
+	u32 start = ccount(), kick = start;
+
+	wr(SH_DRAIN, 1);
+	memw();
+	while (!rd(SH_DRAINED)) {
+		for (u32 r = 0; r < NRX; ++r)
+			if (rd(FAULT(r)))
+				return rd(FAULT(r));
+		if (ccount() - start > TIMEOUT || !sh_enabled(m->shadow))
+			return TX_TIMEOUT;
+		wdt_kick(4, &kick);
+	}
+	memw();
+	for (u32 r = 0; r < NRX; ++r)
+		if (!hp_idle(HP_CH(r)) || hp_error(HP_CH(r)) ||
+		    (r < 3 && (!rd(SH_FROZEN(r)) || rd(PRODUCED(r)) != rd(RETIRED(r)))))
+			return RX_ERROR;
+	if (rd(TX_DTX) != rd(TX_CTX) || (rd(PSE_OQ_TDMA) & 0xfff))
+		return TX_ERROR;
+	wr(DTCM_WORD(75), 0);
+	wr(STOP, 1);
+	memw();
+	m->active = 0;
+	return tdma_stop() ? TX_ERROR : 0;
+}
+
 static u32 command(struct state *m, u32 cmd, u32 arg)
 {
 	if (cmd == 0x21 && m->active && !m->fault) {
-		m->fault = drain(m);
+		m->fault = m->shadow ? sh_drain(m) : drain(m);
 		return m->fault;
 	}
-	if (cmd == 0x22 && m->started)
+	if (cmd == 0x22 && m->started && !m->shadow)
 		return status(m);
 	if (m->started || m->fault)
 		return 0x10;
@@ -353,6 +428,15 @@ static u32 command(struct state *m, u32 cmd, u32 arg)
 	case 0x1c:
 		m->chunks[arg & 1] = arg & ~1u;
 		return 0;
+	case 0x24:
+		if (arg != SHADOW_ABI || !rd(SH_ACTIVE) ||
+		    (rd(SH_ACTIVE) & ~SH_ACTIVE_MASK))
+			return 0x11;
+		m->shadow = rd(SH_ACTIVE);
+		if (!m->shadow)
+			return 0x11;
+		m->fault = setup(m, 0);
+		return m->fault;
 	case 0x20:
 	case 0x23:
 		if ((cmd == 0x23) != !!arg)
@@ -385,7 +469,7 @@ void tops_main(void)
 			wr(HB, rd(HB) + 1);
 		}
 		if (m.active && !m.fault)
-			m.fault = forward(&m);
+			m.fault = m.shadow ? sh_health(&m) : forward(&m);
 		if (m.fault && !m.notified) {
 			m.active = 0;
 			wr(STOP, 1);

@@ -30,6 +30,7 @@
 /*wo interface*/
 #include "mcu/warp_woif.h"
 #include "mcu/warp_wo.h"
+#include "warp_shadow.h"
 
 /*
 * extern functions from other files
@@ -561,6 +562,9 @@ warp_remove(struct platform_device *pdev)
 	hw = &wifi->hw;
 
 	/* Drain diagnostic readers while their WED/WDMA storage is still live. */
+#if defined(CONFIG_MTK_WDMA_SHADOW) && defined(CONFIG_WARP_V3)
+	mtk_shadow_offline(warp->idx);
+#endif
 	warp_entry_proc_quiesce(warp);
 	/* Stop the monitor before clearing IRQ, Wi-Fi or WDMA resources. */
 	wed_ser_exit(wed);
@@ -1244,6 +1248,9 @@ warp_ring_init(void *priv_data)
 
 	warp_dbg(WARP_DBG_INF, "%s(): set warp %p hw setting,idx=%d\n", __func__, warp,
 		 warp->idx);
+#if defined(CONFIG_MTK_WDMA_SHADOW) && defined(CONFIG_WARP_V3)
+	mtk_shadow_offline(warp->idx);
+#endif
 	/*hw setting for wdma enable*/
 	warp_wdma_ring_init_hw(wed, wdma);
 	/*initial wed*/
@@ -1306,6 +1313,9 @@ warp_ring_init(void *priv_data)
 #ifdef WED_PAO_SUPPORT
 	warp_pao_init_hw(wed, wifi);
 #endif
+#if defined(CONFIG_MTK_WDMA_SHADOW) && defined(CONFIG_WARP_V3)
+	warp_shadow_online(warp);
+#endif
 end:
 	return ret;
 }
@@ -1329,6 +1339,9 @@ warp_ring_exit(void *priv_data)
 
 
 
+#if defined(CONFIG_MTK_WDMA_SHADOW) && defined(CONFIG_WARP_V3)
+	mtk_shadow_offline(warp->idx);
+#endif
 	/*Reset Ring and HW setting*/
 	warp_eint_ctrl_hw(wed, false);
 	warp_int_ctrl_hw(wed, wifi, wdma, ALL_INT_AGENT,
@@ -1550,6 +1563,9 @@ warp_suspend_handler(void *priv_data)
 	if (!warp)
 		return;
 
+#if defined(CONFIG_MTK_WDMA_SHADOW) && defined(CONFIG_WARP_V3)
+	mtk_shadow_offline(warp->idx);
+#endif
 	warp_woctrl_enter_state(warp, WO_STATE_GATING);
 #endif
 }

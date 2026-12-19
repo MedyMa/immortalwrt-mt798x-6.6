@@ -20,6 +20,7 @@
 #include "npu/mcu.h"
 #include "npu/tdma.h"
 #include "unicast_code.h"
+#include "wdma-shadow.h"
 
 #define ABI 0x57444301u
 /* Older drivers ignore unknown module parameters. A different arm value
@@ -49,10 +50,12 @@ static bool existing_flows;
 module_param(existing_flows, bool, 0);
 MODULE_PARM_DESC(existing_flows, "One bounded pass over eligible existing bindings after startup");
 
-static bool loopback;
+static bool loopback, shadow, shadow_stall;
+module_param(shadow_stall, bool, 0);
+MODULE_PARM_DESC(shadow_stall, "Pause the lab TDMA consumer once for 500 ms");
 static unsigned int arm;
 module_param(arm, uint, 0);
-MODULE_PARM_DESC(arm, "Exclusive TOPS: 0x57444301 forwarding or 0x57444c01 single TDMA loopback");
+MODULE_PARM_DESC(arm, "Exclusive TOPS: 0x57444301 inline, 0x57444c01 loopback, 0x57445301 independent WDMA observer");
 
 /* Optional, immutable destination rules. Never install forwarding policy. */
 static u8 bank[8 * 24];
@@ -93,6 +96,7 @@ struct copy_dev {
 	void *mem[2];
 	dma_addr_t dma[2];
 	struct delayed_work watch;
+	struct wdma_shadow *observer;
 	struct completion response;
 	struct mutex reader;
 	unsigned long init;
@@ -357,6 +361,12 @@ static void release(struct copy_dev *c)
 		idle = release_idle(c);
 		c->owned = false;
 	}
+	wdma_shadow_release(c->observer, idle);
+	c->observer = NULL;
+	if (shadow && idle)
+		for (i = 0; i < 2; ++i)
+			if (c->mem[i])
+				memzero_explicit(c->mem[i], DRAM_SIZE);
 	for (i = 1; i >= 0; --i) {
 		if (c->mem[i] && idle)
 			dma_free_coherent(c->dev, DRAM_SIZE, c->mem[i], c->dma[i]);
@@ -556,6 +566,21 @@ static int startup(struct copy_dev *c, struct platform_device *pdev)
 	c->armed = true;
 	if (loopback)
 		return loop_once(c);
+	if (shadow) {
+		ret = wdma_shadow_start(&c->observer, c->dev, c->base, shadow_stall);
+		if (ret)
+			return ret;
+		if (READ_ONCE(c->failed) || !copy_quiet(c))
+			return -EBUSY;
+		if (command(c, 0x24, SHADOW_ARM) || !READ_ONCE(c->live) ||
+		    readl(c->base + DM(75)) != SHADOW_ARM ||
+		    readl(c->base + CONTROL_OFFSET) != SHADOW_ARM || !copy_state(c, true))
+			return -EPROTO;
+		seq = readl(c->base + DM(126));
+		if (readl_poll_timeout(c->base + DM(126), v, v != seq, 50, 10000))
+			return -ETIMEDOUT;
+		return wdma_shadow_monitor(c->observer);
+	}
 	if (command(c, 0x20, 0) || !READ_ONCE(c->live))
 		return -EIO;
 	seq = readl(c->base + DM(126));
@@ -585,19 +610,29 @@ static void watch(struct work_struct *work)
 		return;
 	if (READ_ONCE(c->failed) || c->misses >= 3 ||
 	    !copy_state(c, true) ||
-	    mtk_hnat_unicast_control(ABI, existing_flows && !c->misses ? -2 : -1,
-				      &bindings)) {
+	    (shadow ? (readl(c->base + DM(75)) != SHADOW_ARM ||
+		       readl(c->base + CONTROL_OFFSET) != SHADOW_ARM ||
+		       wdma_shadow_monitor(c->observer)) :
+	     mtk_hnat_unicast_control(ABI, existing_flows && !c->misses ? -2 : -1,
+				       &bindings))) {
 		WRITE_ONCE(c->failed, true);
 		withdraw(c);
 		mutex_lock(&c->reader);
 		c->idle = fence(c);
 		c->fenced = true;
+		if (shadow) {
+			/* A failed observer can stay loaded. Release its packet
+			 * references immediately after a successful DMA fence. */
+			wdma_shadow_release(c->observer, c->idle);
+			c->observer = NULL;
+		}
 		mutex_unlock(&c->reader);
-		dev_err(c->dev, "TOPS offline, unicast steering withdrawn\n");
+		dev_err(c->dev, "TOPS offline, DMA fence requested\n");
 		return;
 	}
-	WRITE_ONCE(c->bindings, bindings);
-	schedule_delayed_work(&c->watch, msecs_to_jiffies(25));
+	if (!shadow)
+		WRITE_ONCE(c->bindings, bindings);
+	schedule_delayed_work(&c->watch, msecs_to_jiffies(shadow ? 10 : 25));
 }
 
 /* The single reader also serialises management mailbox commands. */
@@ -610,6 +645,11 @@ static ssize_t stats_show(struct device *dev, struct device_attribute *attr, cha
 
 	if (!mutex_trylock(&c->reader))
 		return -EBUSY;
+	if (shadow) {
+		n = wdma_shadow_stats(c->observer, buf,
+				      READ_ONCE(c->running) && !READ_ONCE(c->failed));
+		goto out;
+	}
 	if (READ_ONCE(c->failed) || !READ_ONCE(c->running)) {
 		n = sysfs_emit(buf, "active=0 failed=1\n");
 		goto out;
@@ -703,7 +743,7 @@ static int copy_probe(struct platform_device *pdev)
 	struct copy_dev *c;
 	int ret;
 
-	if (xchg(&arm, 0) != (loopback ? LOOP_ARM : ABI) || !of_root ||
+	if (xchg(&arm, 0) != (shadow ? SHADOW_ARM : loopback ? LOOP_ARM : ABI) || !of_root ||
 	    of_property_match_string(of_root, "compatible", "bananapi,bpi-r4") ||
 	    check_fuse() || of_count_phandle_with_args(dev->of_node, "power-domains",
 						       "#power-domain-cells") != 2)
@@ -753,12 +793,12 @@ static int copy_probe(struct platform_device *pdev)
 	if (!ret) {
 		if (READ_ONCE(c->failed) || !copy_state(c, true))
 			ret = -EPROTO;
-		else
+		else if (!shadow)
 			ret = mtk_hnat_unicast_control(ABI, 1, &c->bindings);
 		if (ret)
 			device_remove_file(dev, &dev_attr_stats);
 		else {
-			c->steering = true;
+			c->steering = !shadow;
 			c->last_hb = readl(c->base + DM(126));
 			WRITE_ONCE(c->running, true);
 		}
@@ -767,7 +807,7 @@ static int copy_probe(struct platform_device *pdev)
 		release(c);
 		return ret;
 	}
-	schedule_delayed_work(&c->watch, msecs_to_jiffies(25));
+	schedule_delayed_work(&c->watch, msecs_to_jiffies(shadow ? 10 : 25));
 	return 0;
 }
 
@@ -810,7 +850,13 @@ static struct platform_driver copy_driver = {
 static int __init copy_init(void)
 {
 	loopback = arm == LOOP_ARM;
-	if (loopback) {
+	shadow = IS_ENABLED(CONFIG_MTK_WDMA_SHADOW) && arm == SHADOW_ARM;
+	if (!shadow && shadow_stall)
+		return -EINVAL;
+	if (shadow) {
+		if (existing_flows || rules[0])
+			return -EINVAL;
+	} else if (loopback) {
 		if (existing_flows || token || rules[0])
 			return -EINVAL;
 	} else if (arm != ABI || parse_bank()) {

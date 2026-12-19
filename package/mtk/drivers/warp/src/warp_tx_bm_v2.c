@@ -62,6 +62,11 @@ wed_tx_bm_dma_cb_init(struct platform_device *pdev,
 			dma_cb->pkt_pa = dma_map_single(&wdev->dev, dma_cb->pkt_va,
 						dma_cb->pkt_size, DMA_TO_DEVICE);
 
+#if defined(CONFIG_MTK_WDMA_SHADOW) && defined(CONFIG_WARP_V3)
+			if (bm->shadow)
+				mtk_shadow_add(&bm->shadow[idx], &wdev->dev, dma_cb->pkt_va,
+					       dma_cb->pkt_pa, dma_cb->pkt_size, MTK_SHADOW_WLAN_TX);
+#endif
 			txd = (struct warp_bm_txdmad *)dma_cb->alloc_va;
 			WRITE_ONCE(txd->sdp0, (dma_cb->pkt_pa & PARTIAL_TXDMAD_SDP0_L_MASK));
 
@@ -107,6 +112,9 @@ wed_tx_bm_ring_init(
 		return -ENOMEM;
 	}
 
+#if defined(CONFIG_MTK_WDMA_SHADOW) && defined(CONFIG_WARP_V3)
+	bm->shadow = vzalloc(array_size(bm->pkt_num, sizeof(*bm->shadow)));
+#endif
 	for (i = 0; i < bm->ring_len; i++) {
 		if (wed_tx_bm_dma_cb_init(wed->pdev, bm, desc, i, &ring->cell[i]) < 0) {
 			warp_dbg(WARP_DBG_ERR, "%s(): init tx bm dma cb failed\n", __func__);
@@ -155,6 +163,14 @@ wed_tx_bm_ring_exit(
 	struct wed_tx_bm *bm = &tx_ctrl->tx_bm;
 	u32 i;
 
+#if defined(CONFIG_MTK_WDMA_SHADOW) && defined(CONFIG_WARP_V3)
+	if (bm->shadow) {
+		for (i = 0; i < bm->pkt_num; ++i)
+			mtk_shadow_del(&bm->shadow[i]);
+		vfree(bm->shadow);
+		bm->shadow = NULL;
+	}
+#endif
 	if (ring->cell) {
 		for (i = 0; i < ring_len; i++)
 			wed_tx_bm_dma_cb_exit(wed, bm, i, &ring->cell[i]);

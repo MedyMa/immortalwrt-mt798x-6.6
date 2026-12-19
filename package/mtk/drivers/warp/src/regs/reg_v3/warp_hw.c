@@ -4468,6 +4468,9 @@ warp_reset_hw(struct wed_entry *wed, u32 reset_type)
 	struct warp_entry *warp = wed->warp;
 	struct wdma_entry *wdma = &warp->wdma;
 
+#ifdef CONFIG_MTK_WDMA_SHADOW
+	mtk_shadow_offline(warp->idx);
+#endif
 	switch (reset_type) {
 	case WARP_RESET_IDX_ONLY:
 
