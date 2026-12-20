@@ -31,7 +31,7 @@
 #define REPORT_WORDS    54u
 #define REPORT_BASE(r)  (128 + REPORT_WORDS * (r))
 #define REPORT_ABI      0x464c5701u
-#define STATS(r)        (0x0983c000u + 512 * (r))
+#define STATS(r)        (CTL + 0x900u + 384 * (r))
 #define COPY(r)         (0x09720000u + 2048 * (r))
 #define CHSIZE          0x20000u
 /* The shortest supported unpadded HNAT frame is Ethernet + IPv4
@@ -51,7 +51,8 @@
 #define HP_CH(r)        (HP_CLUST + 0x100 * (r))
 #define TIMEOUT         (100000u * MHZ)
 
-_Static_assert((16 + REPORT_WORDS) * 4 <= 512 && STATS(NRX) <= 0x09840000u, "reports");
+_Static_assert(COOKIE + 4 <= STATS(0) && STATS(NRX) <= RECEIVED(0,0), "report area");
+_Static_assert((16 + REPORT_WORDS) * 4 <= STATS(1) - STATS(0), "reports");
 _Static_assert(RXRING(NRX) <= TXRING && TXRING + TXN * 32 <= CTL, "rings");
 _Static_assert(COOKIE + 4 <= RECEIVED(0,0) && RECEIVED(NRX,0) <= 0x09818000u, "vendor RX descriptors");
 _Static_assert(COPY(0) >= 0x09700200u + 52 * 2048 && COPY(NRX) <= 0x09740200u, "vendor RX 0/1");

@@ -32,7 +32,7 @@ define KernelPackage/npu-unicast/config
 	default n
 	help
 	  Rebuild the kernel, WARP and HWIFI together. Lab BPI-R4 only.
-	  Enables arm=0x57445301 without moving originals through TOPS.
+	  Enables arm=0x57445302 without moving originals through TOPS.
 	  TOPS schedules HPDMA copies and verifies TDMA completions.
 	  This is a separate diagnostic image. No guaranteed line rate.
 endef

@@ -4,8 +4,10 @@
  * CX0..2 follow one WED each. CX3 owns the dedicated TDMA clone rings.
  * The management core gates the session, and checks every heartbeat.
  */
-#define SHADOW_ABI 0x57445301u
-#define SHCTL 0x09820000u
+#define SHADOW_ABI 0x57445302u
+/* The old mailbox above 0x09820000 overlapped stock RX3. Bound all
+ * control writes to the gap between the dedicated RX and TX rings. */
+#define SHCTL 0x09811000u
 #define SH_ACTIVE SHCTL
 #define SH_TICKET (SHCTL + 4)
 #define SH_TEST (SHCTL + 8)
@@ -14,8 +16,9 @@
 #define SH_ACK(r) (SHCTL + 0x40 + 64 * (r))
 #define SH_RING(q) (SHCTL + 0x200 + 32 * (q))
 #define SH_TABLE(b) (SHCTL + 0x1000 + 4 * (b))
-#define SH_STAT(q) (SHCTL + 0x2000 + (q) * 128)
-#define SH_QUEUE(r,i) (SHCTL + 0x2800 + ((r) * SH_SLOTS + (i) % SH_SLOTS) * 32)
+#define SH_STAT(q) (SHCTL + 0x900 + (q) * 128)
+/* Five CPU words per slot. Never a DMA descriptor. */
+#define SH_QUEUE(r,i) (SHCTL + 0x2000 + ((r) * SH_SLOTS + (i) % SH_SLOTS) * 20)
 #define SH_WORK(r) (0x09724000u + (r) * 8192)
 /* The upper half of each packet-SRAM bank 1..3 holds 64 copies.
  * Keep the startup canary outside all queues, work and vendor slots.
@@ -33,10 +36,11 @@
 #define SH_DDONE (D_DDONE | D_LS0)
 #define SH_ACTIVE_MASK 0x1ffu
 
-_Static_assert(SH_QUEUE(3, 0) <= SHCTL + 0x4000, "shadow queue");
-_Static_assert(SH_TABLE(1024) <= SH_STAT(0), "grant directory");
+_Static_assert(RXRING(NRX) <= SHCTL && SHCTL + 0x3000 == TXRING, "mailbox");
+_Static_assert(SH_QUEUE(3, 0) <= TXRING, "shadow queue");
+_Static_assert(SH_TABLE(1024) <= SH_QUEUE(0,0), "grant directory");
 _Static_assert(SH_WORK(4) <= 0x09740200u && SH_SLOTS >= 13, "copy storage");
-_Static_assert(SH_STAT(9) <= SH_QUEUE(0,0), "report area");
+_Static_assert(SH_STAT(9) <= SH_TABLE(0), "report area");
 _Static_assert(!(SH_SLOTS & (SH_SLOTS - 1)), "producer wrap");
 _Static_assert(SH_TX(0,0) >= 0x09740200u + 52 * 2048, "bank 1");
 _Static_assert(SH_CANARY >= 0x09780200u + 52 * 2048 &&

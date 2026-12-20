@@ -2,7 +2,7 @@
 #ifndef _MTK_UNICAST_WDMA_SHADOW_H
 #define _MTK_UNICAST_WDMA_SHADOW_H
 
-#define SHADOW_ARM 0x57445301u
+#define SHADOW_ARM 0x57445302u
 
 struct wdma_shadow;
 

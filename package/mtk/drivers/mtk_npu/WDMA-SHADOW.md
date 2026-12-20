@@ -6,6 +6,16 @@
 
 默认固件继续使用原厂 NPU。实验模式单独编译、手工加载，不能与原厂 NPU 并行。该模式不调用 HNAT 引流，不改原环索引、预算或 FOE。Linux 负责缓冲区生存期和主机发送元数据，仍有锁、引用、内存和总线开销。未验证实机覆盖率、吞吐或原包无损，禁止在唯一的主路由上切换。
 
+## 专用固件的共享内存边界
+
+旧的控制区初始化范围与原厂 RX3 的 52 个描述符重叠。两种固件仍互斥，未在生产机同时运行。
+从 v2 起，专用控制区限定在专用 RX 与 TX 环之间的 12 KiB，地址为
+`[0x09811000, 0x09814000)`。会话申请使用 `mtk_shadow_claim_v2`，旧版与新版内核模块不能混装。
+三个读取核各保留 8,192 个 32 位代次。每核 6,144 个保存在自己的 DTCM，
+其余 2,048 个分别放在包 SRAM 的 `[0x0972c000, 0x09732000)` 中，每核 8 KiB。
+初始化和空闲释放只清理约定范围。寄存器、管理核和复位仍由一个所有者独占。
+测试覆盖内存边界与代次隔离，无法据此确认原厂固件的全部私有内存用途或两套固件并行。
+
 ## 普通固件的只读检查
 
 只在需要时以管理员身份读一次原有节点，限定输出为聚合统计。
@@ -40,7 +50,7 @@ done
 
 每轮重新生成十进制 TOKEN，只在同一轮的两台终端和路由器之间共用。把 tools/verify_shadow.py 和固件树 package/mtk/applications/luci-app-dpdk/tools/s07/sequence.py 放在两端同一目录。使用 Python 3.9 或更新版本。地址使用私网单播 IPv4 或 fd00::/8，每轮两端同一地址族，使用 UDP 47988 和 47989 端口。
 
-1. 在终端用 `python3 verify_shadow.py token` 取得 TOKEN。在专用测试板等 WARP 和无线就绪后，加载 `insmod mtk-wdma-copy.ko arm=0x57445301 token="$TOKEN" shadow_stall=0`。模块路径按镜像实际位置填写。不要传 existing_flows 或 rules。
+1. 在终端用 `python3 verify_shadow.py token` 取得 TOKEN。在专用测试板等 WARP 和无线就绪后，加载 `insmod mtk-wdma-copy.ko arm=0x57445302 token="$TOKEN" shadow_stall=0`。模块路径按镜像实际位置填写。不要传 existing_flows 或 rules。
 2. 在测试板执行 `cat /sys/bus/platform/drivers/mt7988-unicast/*/stats >before.txt`。检查 active=1、canary=1、s07_token 对应本轮、pending=0，且每个队列的 offered 等于 rx。遇到 EAGAIN 时在空闲时重读。任何启动失败、设备重置、DMA 超时或计数异常都要停止验收。
 3. 先在独立有线端执行 `python3 verify_shadow.py receive "$WIRED" "$WIRELESS" "$TOKEN" >rx.json`，再在无线端执行 `python3 verify_shadow.py send "$WIRELESS" "$WIRED" "$TOKEN" >tx.json`。每个请求必须收到对端的完整回显才会发送下一包。
 4. 两端完成后，等队列清空，以相同方式保存 after.txt。将四个文件放在一起，执行 `python3 verify_shadow.py compare up tx.json rx.json before.txt after.txt`。原包、TDMA 环与生产队列分别对账。下行调换收发端和地址，使用 down。两台独立无线终端经同一 R4 转发时使用 peer，并确认双向位图。不能使用同机回环代替设备。

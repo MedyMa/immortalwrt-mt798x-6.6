@@ -77,7 +77,7 @@ static void hash_del(struct hlist_node *n)
 }
 
 static int alloc_calls, fail_at, live_allocs, bad_dma, drop_mmio;
-static u32 next_dma = 0x80000000, ctrl[0x1c000 / 4];
+static u32 next_dma = 0x80000000, ctrl[0x3000 / 4];
 static u32 readl(const void *p) { return *(const u32 *)p; }
 static void writel(u32 v, void *p)
 {
@@ -168,7 +168,7 @@ static int claim(void)
 {
     alloc_calls = 0;
     next_dma = 0x80000000;
-    return mtk_shadow_claim(&s, &tops, ctrl);
+    return mtk_shadow_claim_v2(&s, &tops, ctrl);
 }
 static void ack(int n)
 {

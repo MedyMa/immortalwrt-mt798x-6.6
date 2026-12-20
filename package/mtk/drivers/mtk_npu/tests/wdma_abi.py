@@ -131,8 +131,11 @@ static void layout(void)
 int main(void)
 {
     layout();
+    assert(SHCTL == 0x09811000u && SHCTL + 0x3000 == TXRING);
+    assert(SH_STAT(0) - SHCTL == 0x900 && SH_QUEUE(3,0) <= TXRING);
+    assert(STATS(0) > COOKIE && STATS(NRX) <= RECEIVED(0,0));
     reset_all();
-    assert(fread(word(SHCTL), 0x1c000, 1, stdin) == 1);
+    assert(fread(word(SHCTL), 0x3000, 1, stdin) == 1);
     assert(fread(word(DIR), 32768, 1, stdin) == 1);
     assert(fread(word(HOST), 32768, 1, stdin) == 1 && getchar() == EOF);
     assert(rd(SH_ACTIVE) == 7);
@@ -173,7 +176,7 @@ int main(void)
     assert(s.stable==7 && s.header==1 && s.high==3 && s.high_header==2 && s.head==6);
     sh_report(&x[0]);
     sh_output_report(&o);
-    assert(fwrite(word(SHCTL),0x1c000,1,stdout)==1);
+    assert(fwrite(word(SHCTL),0x3000,1,stdout)==1);
     return 0;
 }
 '''
@@ -205,7 +208,9 @@ int main(void)
 {
     char text[PAGE_SIZE];
     struct wdma_shadow s = { .base = space, .ctl = space + SH_MAILBOX/4, .active = 7 };
-    assert(fread(s.ctl,0x1c000,1,stdin)==1 && getchar()==EOF);
+    assert(SH_MAILBOX == 0x11000 && SH_STATS(0) == 0x900);
+    assert(MTK_SHADOW_CONTROL_BYTES == 0x3000);
+    assert(fread(s.ctl,MTK_SHADOW_CONTROL_BYTES,1,stdin)==1 && getchar()==EOF);
     assert(wdma_shadow_stats(&s,text,true) > 0);
     fputs(text,stdout);
     u32 *seq = s.ctl + SH_STATS(1);
@@ -225,6 +230,64 @@ int main(void)
 '''
 
 
+# Exercise the complete AP claim/release in one synthetic address space.
+# Mark everything except the compact mailbox and the exclusive packet windows.
+# The entire stock control area, including RX3, must survive both operations.
+guard = report.split('static u32 space[')[0] + code(impl)
+guard += registry['TEST'].split('int main(void)')[0] + r'''
+static u8 sram[0x200000];
+
+static void check_guard(bool released)
+{
+    for (unsigned i = 0; i < sizeof(sram); i++) {
+        unsigned p = i - CLUST_L2SRAM_PKT;
+        bool mailbox = i >= 0x11000 && i < 0x14000;
+        bool packets = (p >= 0x24000 && p < 0x32000) ||
+                       (p >= 0x60000 && p < 0x80000) ||
+                       (p >= 0x9c000 && p < 0x9c080) ||
+                       (p >= 0xa0000 && p < 0xc0000) ||
+                       (p >= 0xe0000 && p < 0x100000);
+
+        if (released || !mailbox)
+            assert(sram[i] == (released && (mailbox || packets) ? 0 : 0xa5));
+    }
+}
+
+int main(void)
+{
+    struct wdma_shadow *shadow = NULL;
+
+    memset(sram, 0xa5, sizeof(sram));
+    for (int i = 0; i < 3; i++) {
+        regs[i][0] = 0x60000000 + i * 65536;
+        regs[i][1] = 512;
+        set[i] = (struct mtk_shadow_ring){ regs[i], regs[i], &mib[i], &fmt, &pcie,
+                   &owner, regs[i][0], 512, i ? 16 : 32 };
+    }
+    mtk_shadow_online(0, set, &phase);
+    add(&rx, 0, 2048, 1);
+    add(&tx, 65536, 2048, 2);
+    add(&hif, 131072, 65536, 3);
+    assert(!wdma_shadow_start(&shadow, &tops, sram, true));
+    assert(shadow->ctl == sram + 0x11000);
+    check_guard(false);
+    /* A clean start must not hide a short release after a queue was used. */
+    for (unsigned i = 0x13000; i < 0x14000; i++) {
+        assert(!sram[i]);
+        sram[i] = 0x5a;
+    }
+    wdma_shadow_release(shadow, true);
+    check_guard(true);
+    mtk_shadow_del(&rx);
+    mtk_shadow_del(&tx);
+    mtk_shadow_del(&hif);
+    mtk_shadow_offline(0);
+    ok();
+    return 0;
+}
+'''
+
+
 def run(tmp, name, src, data=b''):
     exe = Path(tmp) / name
     subprocess.run([os.environ.get('HOSTCC', 'cc'), '-std=gnu11', '-Wall', '-Wextra',
@@ -238,6 +301,8 @@ def run(tmp, name, src, data=b''):
 
 if __name__ == '__main__':
     with tempfile.TemporaryDirectory(prefix='wdma-abi-') as tmp:
+        run(tmp, 'guard', guard)
+        print('PASS compact control, packet windows and stock RX guards on start/release')
         msg = run(tmp, 'registry', producer)
         stats = run(tmp, 'observer', reader, msg)
         output = run(tmp, 'ap', report, stats).decode()

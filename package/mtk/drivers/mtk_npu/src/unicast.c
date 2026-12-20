@@ -55,7 +55,7 @@ module_param(shadow_stall, bool, 0);
 MODULE_PARM_DESC(shadow_stall, "Pause the lab TDMA consumer once for 500 ms");
 static unsigned int arm;
 module_param(arm, uint, 0);
-MODULE_PARM_DESC(arm, "Exclusive TOPS: 0x57444301 inline, 0x57444c01 loopback, 0x57445301 independent WDMA observer");
+MODULE_PARM_DESC(arm, "Exclusive TOPS: 0x57444301 inline, 0x57444c01 loopback, 0x57445302 independent WDMA observer");
 
 /* Optional, immutable destination rules. Never install forwarding policy. */
 static u8 bank[8 * 24];

@@ -14,7 +14,7 @@ SOURCES = ('start.S', 'link.ld', 'platform.h', 'unicast.h', 'flow.h', 'shadow.h'
 IMAGES = ('mgmt', 'offload')
 # SHA-256 of the ordered binary SHA-256 digests of SOURCES, mgmt.bin and
 # offload.bin. Keep the source and prebuilt images pinned as a unit.
-EXPECTED = '405e42e3dc29c0181f1e399a4a34275844edf22a08ea58634eb0a03fd4a8dad4'
+EXPECTED = 'b63ce40646b753396b95dfea03c5f25372f32a02cb1a7266e584e4782116a34e'
 FLAGS = ('-O2 -mabi=call0 -mtext-section-literals -ffreestanding -fno-builtin '
          '-fno-jump-tables -fno-tree-loop-distribute-patterns -fno-strict-aliasing '
          '-nostdlib -Wall -Werror -Wextra').split()
@@ -29,8 +29,19 @@ def rebuild(folder, inputs):
     for name in SOURCES:
         (folder / name).write_bytes(inputs[name])
         if name.endswith(('.c', '.S')):
-            run('gcc', *FLAGS, '-c', name, '-o', Path(name).stem + '.o')
+            run('gcc', *FLAGS, '-fstack-usage', '-c', name, '-o', Path(name).stem + '.o')
     for name in IMAGES:
+        # call0, interrupts masked, no recursion. Sum even mutually exclusive
+        # frames and keep the bottom 3 KiB of each 32 KiB DTCM off the stack.
+        frames = (folder / (name + '.su')).read_text().splitlines()
+        used = 0
+        for line in frames:
+            _, size, kind = line.rsplit('\t', 2)
+            if kind != 'static':
+                raise SystemExit('Non-static stack in ' + name)
+            used += int(size)
+        if not used or used > 32768 - 3072:
+            raise SystemExit(f'Invalid stack budget for {name}: {used}')
         run('ld', '-nostdlib', '-T', 'link.ld', '-o', name + '.elf', 'start.o', name + '.o')
         run('objcopy', '-O', 'binary', '-j', '.text', name + '.elf', name + '.bin')
         if (folder / (name + '.bin')).read_bytes() != inputs[name + '.bin']:

@@ -16,11 +16,21 @@ struct sh_queue {
 struct sh_desc {
 	u32 idx, pos, live, mib, time, addr, ctrl;
 };
+/* Each reader owns a full 8192-entry host generation ledger. Keep 24 KiB
+ * in that core's DTCM and the remaining 8 KiB per reader after SH_WORK.
+ * No shared host generation state in the stock control area. */
+#define SH_PRIVATE_WORDS 6144u
+#define SH_HOST_IDS 8192u
+#define SH_SPILL_BYTES ((SH_HOST_IDS - SH_PRIVATE_WORDS) * 4u)
+#define SH_SPILL(r) (SH_WORK(4) + (r) * SH_SPILL_BYTES)
+_Static_assert(SH_SPILL(3) <= 0x09732000u && SH_SPILL_BYTES % 16 == 0, "host spill");
 struct sh_reader {
 	u32 r, hp, work, mask, head, last, wl, next;
 	u32 turn, retired, since;
 	struct sh_queue q[3];
+	u32 seen[SH_PRIVATE_WORDS];
 };
+_Static_assert(sizeof(struct sh_reader) <= 26 * 1024, "reader stack");
 struct sh_out {
 	u32 tx, rx[NRX], last, wl, first, mask, done[3], count[NRX], bytes[9];
 	u32 frames[9], hi[9];
@@ -292,8 +302,22 @@ static void sh_record(struct sh_stats *st, u32 ret)
  * the driver's pinned directory. Serial, MIB floor and the final
  * descriptor read guard token recycling across a producer lap. */
 #define SH_HOST_DIR(i) (SHCTL + 0x800 + 4 * (i))
-#define SH_SEEN(r,i) (SHCTL + 0x4000 + 0x8000 * (r) + 4 * (i))
-_Static_assert(SH_SEEN(3,0) <= STATS(0), "host receipts");
+_Static_assert(SH_HOST_DIR(SH_HOST_IDS / 128) <= SH_STAT(0), "host directory");
+
+static inline u32 sh_seen_generation(const struct sh_reader *x, u32 id)
+{
+	if (id < SH_PRIVATE_WORDS)
+		return x->seen[id];
+	return rd(SH_SPILL(x->r) + 4 * (id - SH_PRIVATE_WORDS));
+}
+
+static inline void sh_remember(struct sh_reader *x, u32 id, u32 generation)
+{
+	if (id < SH_PRIVATE_WORDS)
+		x->seen[id] = generation;
+	else
+		wr(SH_SPILL(x->r) + 4 * (id - SH_PRIVATE_WORDS), generation);
+}
 
 static u32 sh_host_find(struct sh_reader *x, struct sh_queue *q, const struct sh_desc *d,
 			struct sh_host *host)
@@ -328,7 +352,7 @@ static u32 sh_host_find(struct sh_reader *x, struct sh_queue *q, const struct sh
 
 		if (rd(h) != key || !generation || rd(h + 12) != ~generation ||
 		    !n || n > 13 || !(rd(h + 124) & (1u << q->id)) ||
-		    !delta || delta > q->count || rd(SH_SEEN(x->r,id)) == generation)
+		    !delta || delta > q->count || sh_seen_generation(x, id) == generation)
 			return SH_REUSED;
 		ret = transfer(x->hp, addr, h + 256, 12);
 		if (ret)
@@ -536,7 +560,7 @@ static u32 sh_host_down(struct sh_reader *x, struct sh_queue *q, struct sh_desc 
 	}
 	/* Consume each submitted host token once. A missed frame must not
 	 * be replayed just because its original descriptor remains valid. */
-	wr(SH_SEEN(x->r, host.id), host.generation);
+	sh_remember(x, host.id, host.generation);
 	memw();
 	for (u32 i = 0; i < host.n; ++i) {
 		u32 p = x->work + 512 + 16 + 8 * i;
@@ -658,7 +682,7 @@ static u32 sh_poll(struct sh_reader *x, struct sh_queue *q)
 	return 0;
 }
 
-static u32 sh_read_loop(u32 r, u32 mask)
+static __attribute__((noinline)) u32 sh_read_loop(u32 r, u32 mask)
 {
 	struct sh_reader x;
 	u32 paused = 0;
@@ -669,6 +693,7 @@ static u32 sh_read_loop(u32 r, u32 mask)
 	x.mask = mask;
 	x.hp = HP_CH(r);
 	x.work = SH_WORK(r);
+	sh_wipe(SH_SPILL(r), SH_SPILL_BYTES);
 	x.wl = x.last = ccount();
 	for (u32 k = 0; k < 3; ++k) {
 		u32 ret = sh_init_queue(&x, k);
@@ -713,6 +738,7 @@ static u32 sh_read_loop(u32 r, u32 mask)
 		x.next = x.next == 2 ? 0 : x.next + 1;
 	}
 	sh_wipe(x.work, 4096);
+	sh_wipe(SH_SPILL(r), SH_SPILL_BYTES);
 	return 0;
 }
 

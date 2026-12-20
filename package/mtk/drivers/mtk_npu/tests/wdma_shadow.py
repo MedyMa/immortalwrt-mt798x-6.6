@@ -1138,8 +1138,35 @@ static void subframes(void)
 	puts("PASS PAO/host aggregate checkpoints, pending peers, ABA lap, expired samples and read-clear guards");
 }
 
+static void host_ledger(void)
+{
+	reset_all();
+	/* Exercise both sides of the private/spill boundary and all readers.
+	 * A combined 13-bit hash must never alias the next reader's ledger. */
+	assert(SH_HOST_IDS == 8192);
+	SET(SH_SPILL(0) - 4, 17);
+	SET(SH_SPILL(3), 23);
+	for (u32 r = 0; r < 3; r++)
+		for (u32 i = 0; i < SH_HOST_IDS; i++) {
+			assert(!sh_seen_generation(&x[r], i));
+			sh_remember(&x[r], i, 0xffffffffu - (r * SH_HOST_IDS + i));
+		}
+	for (u32 r = 0; r < 3; r++)
+		for (u32 i = 0; i < SH_HOST_IDS; i++)
+			assert(sh_seen_generation(&x[r], i) == 0xffffffffu - (r * SH_HOST_IDS + i));
+	sh_wipe(SH_SPILL(1), SH_SPILL_BYTES);
+	for (u32 r = 0; r < 3; r++)
+		for (u32 i = 0; i < SH_HOST_IDS; i++) {
+			u32 expected = r == 1 && i >= SH_PRIVATE_WORDS ?
+				0 : 0xffffffffu - (r * SH_HOST_IDS + i);
+			assert(sh_seen_generation(&x[r], i) == expected);
+		}
+	assert(rd(SH_SPILL(0) - 4) == 17 && rd(SH_SPILL(3)) == 23);
+}
+
 int main(void)
 {
+	host_ledger();
 	alignment();
 	subframes();
 	host_high();

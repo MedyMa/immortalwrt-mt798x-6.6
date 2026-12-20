@@ -5,6 +5,9 @@
 #include <linux/list.h>
 #include <linux/types.h>
 
+/* V2 has a compact control window. Keep old callers and providers
+ * from pairing up across the incompatible mailbox clear size. */
+#define MTK_SHADOW_CONTROL_BYTES 0x3000u
 #define MTK_SHADOW_RADIOS 3
 #define MTK_SHADOW_RINGS 3
 #define MTK_SHADOW_MAX (MTK_SHADOW_RADIOS * MTK_SHADOW_RINGS)
@@ -60,7 +63,7 @@ void mtk_shadow_online(unsigned int radio, const struct mtk_shadow_ring *rings,
 		       const unsigned int *stage);
 void mtk_shadow_offline(unsigned int radio);
 bool mtk_shadow_defer(struct device *owner, void *va, dma_addr_t addr, size_t len);
-int mtk_shadow_claim(struct mtk_shadow_session **session, struct device *dev,
+int mtk_shadow_claim_v2(struct mtk_shadow_session **session, struct device *dev,
 		     void __iomem *control);
 int mtk_shadow_reap(struct mtk_shadow_session *session, u32 *denied);
 void mtk_shadow_drop(struct mtk_shadow_session *session, bool idle);

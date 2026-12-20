@@ -20,7 +20,7 @@
 #define SH_TABLE_BYTES 32768u
 #define SH_MAX_PINS 131072u
 #define SH_BUCKETS 13
-/* Offsets from cluster SRAM + 0x20000. Only mailbox words are writable
+/* Offsets from cluster SRAM + 0x11000. Only mailbox words are writable
  * by Linux. TOPS reads the directory through HPDMA, never as an address
  * taken from the wire. Only existing 32-bit identity DMA mappings qualify. */
 /* WED v3 CTRL. Reading a clear-on-read MIB would consume the owner's
@@ -694,7 +694,7 @@ void mtk_shadow_drop(struct mtk_shadow_session *s, bool idle)
 }
 EXPORT_SYMBOL_GPL(mtk_shadow_drop);
 
-int mtk_shadow_claim(struct mtk_shadow_session **out, struct device *dev,
+int mtk_shadow_claim_v2(struct mtk_shadow_session **out, struct device *dev,
 		     void __iomem *control)
 {
 	struct mtk_shadow_session *s;
@@ -745,7 +745,7 @@ int mtk_shadow_claim(struct mtk_shadow_session **out, struct device *dev,
 	WRITE_ONCE(holder, s);
 	spin_unlock_irqrestore(&pool_lock, flags);
 	/* Called only after clearing retained state and before GO. */
-	memset_io(control, 0, 0x1c000);
+	memset_io(control, 0, MTK_SHADOW_CONTROL_BYTES);
 	ret = install_host(s);
 	if (!ret)
 		ret = scan(s, 1);
@@ -788,4 +788,4 @@ fail:
 	mtk_shadow_drop(s, true);
 	return ret;
 }
-EXPORT_SYMBOL_GPL(mtk_shadow_claim);
+EXPORT_SYMBOL_GPL(mtk_shadow_claim_v2);

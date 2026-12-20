@@ -10,14 +10,14 @@
 #include "npu/mcu.h"
 #include "wdma-shadow.h"
 
-#define SH_MAILBOX (CLUST_L2SRAM_COM + 0x20000)
+#define SH_MAILBOX (CLUST_L2SRAM_COM + 0x11000)
 #define SH_ACTIVE 0
 #define SH_TEST 8
 #define SH_PAUSE 12
 #define SH_PAUSED 16
 #define SH_READY 0x20
 #define SH_RESULT 0x400
-#define SH_STATS(i) (0x2000 + 128 * (i))
+#define SH_STATS(i) (0x900 + 128 * (i))
 #define SH_FAULT(i) (CLUST_L2SRAM_COM + 0x16400 + 64 * (i))
 #define SH_STALL_MS 500
 
@@ -38,7 +38,7 @@ int wdma_shadow_start(struct wdma_shadow **out, struct device *dev,
 		return -ENOMEM;
 	s->base = base;
 	s->ctl = base + SH_MAILBOX;
-	ret = mtk_shadow_claim(&s->session, dev, s->ctl);
+	ret = mtk_shadow_claim_v2(&s->session, dev, s->ctl);
 	if (ret) {
 		kfree(s);
 		return ret;
@@ -91,12 +91,12 @@ void wdma_shadow_release(struct wdma_shadow *s, bool idle)
 	mtk_shadow_drop(s->session, idle);
 	if (idle) {
 		/* Cores held in reset and all DMA fenced by the caller. */
-		memset_io(s->base + CLUST_L2SRAM_PKT + 0x24000, 0, 0x8000);
+		memset_io(s->base + CLUST_L2SRAM_PKT + 0x24000, 0, 0xe000);
 		memset_io(s->base + CLUST_L2SRAM_PKT + 0x60000, 0, 0x20000);
 		memset_io(s->base + CLUST_L2SRAM_PKT + 0xa0000, 0, 0x20000);
 		memset_io(s->base + CLUST_L2SRAM_PKT + 0xe0000, 0, 0x20000);
 		memset_io(s->base + CLUST_L2SRAM_PKT + 0x9c000, 0, 128);
-		memset_io(s->ctl, 0, 0x1c000);
+		memset_io(s->ctl, 0, MTK_SHADOW_CONTROL_BYTES);
 		readl(s->ctl);
 	}
 	kfree(s);
