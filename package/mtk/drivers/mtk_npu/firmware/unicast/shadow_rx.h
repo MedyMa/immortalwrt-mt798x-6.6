@@ -313,6 +313,10 @@ static u32 sh_host_find(struct sh_reader *x, struct sh_queue *q, const struct sh
 		   ((key & 15) << 7)) & 2047) * 4;
 	u32 table = rd(SH_HOST_DIR(id >> 7));
 
+	/* Match the host_key() address range. Zero retires an entry before
+	 * its metadata is cleared. A high nibble still allows a zero low word. */
+	if (!(key & 15) && key < 0x40000000u)
+		return SH_DENIED;
 	if (!table || table < 0x40000000u || (table & 15) || table > 0xffff8000u ||
 	    !sh_enabled(x->mask))
 		return SH_DENIED;

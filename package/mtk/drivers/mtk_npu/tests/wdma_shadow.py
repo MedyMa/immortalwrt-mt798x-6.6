@@ -648,6 +648,29 @@ static u32 host_packet(u32 r, u32 k, u32 generation, u32 n)
 	return rec;
 }
 
+static void retired_host(void)
+{
+	/* A released entry can retain valid fields while the key is zero. */
+	reset_all();
+	struct sh_queue *q = &x[0].q[1];
+	SET(SH_HOST_DIR(0), HOST);
+	SET(HOST, 0);
+	SET(HOST+4, 234);
+	SET(HOST+8, 1);
+	SET(HOST+12, ~234u);
+	SET(HOST+16, DATA+0x20000);
+	SET(HOST+20, 128);
+	SET(HOST+124, 1u<<q->id);
+	SET(HOST+128+4*q->id,rd(q->mib));
+	fill(DATA+0x20000,128,37);
+	u32 d = offer(0,1,64,0,1);
+	SET(d,0);
+	SET(d+12,0);
+	assert(!sh_poll(&x[0],q));
+	assert(q->st.denied == 1 && !q->st.offered && !rd(PRODUCED(0)));
+	puts("PASS retired host key and residual metadata");
+}
+
 static void ownership(void)
 {
 	for (u32 k = 0; k < 3; ++k) {
@@ -888,15 +911,17 @@ static void host_high(void)
 {
 	/* A 36-bit HIF key can alias a perfectly valid 32-bit PAO grant.
 	 * Populate the matching low header too. It must never be read. */
-	for (u32 hi = 1; hi <= 15; ++hi) {
+	for (u32 n = 0; n < 30; ++n) {
+		u32 hi = n % 15 + 1, low = n < 15 ? HDR : 0;
 		reset_all();
 		struct sh_queue *q = &x[0].q[1];
 		u32 d = offer(0,1,64,0,1);
-		u32 key = HDR | hi;
+		u32 key = low | hi;
 		u32 id = (((key >> 4) ^ (key >> 13) ^ (key >> 22) ^
 			   (hi << 7)) & 2047) * 4;
 		u32 rec = HOST + ((id & 127) << 8);
 		SET(SH_HOST_DIR(id >> 7), HOST);
+		SET(d,low);
 		SET(d+12, hi);
 		SET(rec, key);
 		SET(rec+4, 37);
@@ -911,6 +936,7 @@ static void host_high(void)
 		assert(!sh_poll(&x[0],q) && !sh_consume(&o,0));
 		assert(q->st.host==1 && !q->st.pao && o.bytes[1]==96 && !flipped);
 		d = offer(0,1,64,0,1);
+		SET(d,low);
 		SET(d+12, hi == 15 ? 1 : hi+1);
 		assert(!sh_poll(&x[0],q) && q->st.denied==1 && !flipped);
 		d = offer(0,1,64,0,1);
@@ -1010,6 +1036,7 @@ int main(void)
 	stall();
 	triggered();
 	negative();
+	retired_host();
 	ownership();
 	burst_pressure();
 	host_reuse();
