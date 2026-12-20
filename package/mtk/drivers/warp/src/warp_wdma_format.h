@@ -13,7 +13,41 @@
 struct warp_dma_shape {
 	u32 stable, changing, head, last, v3, legacy, overlap;
 	u32 port3, v3_port3, legacy_port3, header, high, high_header;
+	u32 done, split, port_mismatch, extended, size_mismatch;
+	u32 metadata, unaligned, below, crossing, low_ok, high_ok;
 };
+
+/* Classify each stable slot once, in the order checked by the
+ * dedicated reader. This is format evidence only. DDONE supersedes
+ * fields left over from an earlier packet. Never resolve a grant. */
+static void warp_dma_layout(struct warp_dma_shape *s, bool up, u32 lo,
+			    u32 ctrl, u32 hi, u32 port)
+{
+	u32 len = (ctrl >> 8) & 65535;
+
+	if (ctrl & BIT(31))
+		s->done++;
+	else if (!(ctrl & BIT(30)) || (!up && (ctrl & 0x7fff)))
+		s->split++;
+	else if (up && ((port >> 16) & 15) != WDMA_PORT3)
+		s->port_mismatch++;
+	else if (up && (ctrl & 15))
+		s->extended++;
+	else if (up ? (len < 14 || len > 1536) : (((ctrl >> 16) & 16383) != 128))
+		s->size_mismatch++;
+	else if (!up && (hi & 0xfff0))
+		s->metadata++;
+	else if (!up && (lo & 15))
+		s->unaligned++;
+	else if (!up && (hi & 15))
+		s->high_ok++;
+	else if (lo < 0x40000000u)
+		s->below++;
+	else if (up && lo > 0u - len)
+		s->crossing++;
+	else
+		s->low_ok++;
+}
 
 static void warp_dma_shape_read(struct warp_dma_shape *s, const __le32 *p, bool up)
 {
@@ -35,6 +69,7 @@ static void warp_dma_shape_read(struct warp_dma_shape *s, const __le32 *p, bool 
 		return;
 	}
 	s->stable++;
+	warp_dma_layout(s, up, lo, ctrl, hi, port);
 	if (!lo && (up || !(hi & 15)))
 		return;
 	s->head++;
@@ -86,6 +121,12 @@ static void warp_dma_shape_dump(struct seq_file *seq, struct warp_dma_buf *d,
 	else
 		seq_printf(seq, " len8=%u len16=%u both=%u port3=%u len8_port3=%u len16_port3=%u\n",
 			   s.v3, s.legacy, s.overlap, s.port3, s.v3_port3, s.legacy_port3);
+	seq_printf(seq, "wdma_layout q=%u stable=%u done=%u split=%u wrong_port=%u "
+		   "extended=%u size_mismatch=%u metadata=%u unaligned=%u "
+		   "below=%u crossing=%u low_candidate=%u high_key=%u\n",
+		   q, s.stable, s.done, s.split, s.port_mismatch, s.extended,
+		   s.size_mismatch, s.metadata, s.unaligned, s.below, s.crossing,
+		   s.low_ok, s.high_ok);
 }
 
 static void warp_wdma_format(struct seq_file *seq, struct wdma_entry *wdma)

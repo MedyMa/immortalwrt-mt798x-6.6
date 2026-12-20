@@ -81,8 +81,56 @@ typedef u32 __le32;
 #define dma_rmb() memw()
 #define READ_ONCE(x) (x)
 ''' + shape + r'''
+static void layout(void)
+{
+    struct warp_dma_shape s = {};
+    const u32 rx = D_LS0 | D_LEN(64), tx = D_LS0 | (128u << 16);
+    u32 a[8] = { DATA, rx, 0, 0, WDMA_PORT3 << 16 };
+    u32 b[4] = { HDR, tx };
+
+    warp_dma_shape_read(&s, a, true);
+    a[1] |= D_DDONE;
+    warp_dma_shape_read(&s, a, true);
+    a[1] = 0;
+    warp_dma_shape_read(&s, a, true);
+    a[1] = rx | 4;
+    warp_dma_shape_read(&s, a, true);
+    a[4] = 0;
+    warp_dma_shape_read(&s, a, true);
+    a[4] = WDMA_PORT3 << 16;
+    a[1] = D_LS0 | D_LEN(1537);
+    warp_dma_shape_read(&s, a, true);
+    a[1] = rx;
+    a[0] = 0u - 64;
+    warp_dma_shape_read(&s, a, true);
+    a[0]++;
+    warp_dma_shape_read(&s, a, true);
+    assert(s.stable == 8 && s.done == 1 && s.split == 1 && s.port_mismatch == 1);
+    assert(s.extended == 1 && s.size_mismatch == 1 && s.crossing == 1 && s.low_ok == 2);
+    warp_dma_shape_read(&s, b, false);
+    b[1] = tx | 1;
+    warp_dma_shape_read(&s, b, false);
+    b[1] = D_LS0 | (96u << 16);
+    warp_dma_shape_read(&s, b, false);
+    b[1] = tx;
+    b[0] |= 1;
+    warp_dma_shape_read(&s, b, false);
+    b[0] = 0;
+    warp_dma_shape_read(&s, b, false);
+    b[3] = 1;
+    warp_dma_shape_read(&s, b, false);
+    b[3] = 16;
+    warp_dma_shape_read(&s, b, false);
+    b[1] |= D_DDONE;
+    warp_dma_shape_read(&s, b, false);
+    assert(s.stable == 16 && s.done == 2 && s.split == 2 && s.size_mismatch == 2);
+    assert(s.unaligned == 1 && s.metadata == 1 && s.low_ok == 3 && s.high_ok == 1 && s.below == 1);
+    assert(s.stable == s.done + s.split + s.port_mismatch + s.extended + s.size_mismatch +
+           s.metadata + s.unaligned + s.below + s.crossing + s.low_ok + s.high_ok);
+}
 int main(void)
 {
+    layout();
     reset_all();
     assert(fread(word(SHCTL), 0x1c000, 1, stdin) == 1);
     assert(fread(word(DIR), 32768, 1, stdin) == 1);

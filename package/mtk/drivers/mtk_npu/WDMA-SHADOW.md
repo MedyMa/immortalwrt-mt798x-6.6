@@ -13,11 +13,17 @@
 ```sh
 for f in /proc/warp_ctrl/warp*/wdma; do
     [ -r "$f" ] || continue
-    grep '^wdma_shape ' "$f"
+    grep -E '^wdma_(shape|layout) ' "$f"
 done
 ```
 
 每台 WED 的 q=0 为 WDMA TX 上行，q=1、2 为两个 WPDMA TX 下行。stable 与 changing 是两次读取相符和变化的槽数。populated 是地址非空的槽数，last 是其中带结束标记的槽数。len8、len16 是两种候选长度编码的匹配数，both 表示有歧义。上行只接受 len8_port3 格式，下行的 hif128 和 hif128_hi 分别统计符合 128 字节格式的低地址和高地址槽。upper 统计第四个字的低 16 位非零的槽，包含不能当作地址扩展的位。三项不能直接相加。占用槽可能保留历史内容。这里不读取帧内容，不输出地址，不累计包数，不证明副本送达。无输出时先核对驱动版本、权限和环布局。不要据此猜测描述符写入格式。
+
+同一次读取的 wdma_layout 行把 stable 逐槽分组，每个稳定槽只计入一项。先分出硬件已完成的 done 和缺少结束标记或下行带第二段的 split。其余按以下顺序判断，不能将旧的 wdma_shape 字段与本行相加。
+
+* wrong_port 和 extended 分别表示上行端口不匹配、上行地址扩展位非零。当前 HPDMA 不能直接使用高地址。size_mismatch 表示上行长度不在 14 至 1536 字节，或下行首段长度不等于 128。
+* metadata 和 unaligned 表示下行扩展字段与预期不符或首地址未按 16 字节对齐。high_key 只能尝试完整的主机登记键，不能作为低地址。below 和 crossing 分别表示低地址低于直映范围、上行数据越过 4 GiB 边界。
+* low_candidate 只满足上述格式筛选。所有候选仍须核对实时游标、主机授权和两次内容一致性。这是瞬时槽位分布，不能换算为复制率。done 占比高时，单次读数不能还原在途格式。
 
 ## 专用构建的缓冲区和队列
 
