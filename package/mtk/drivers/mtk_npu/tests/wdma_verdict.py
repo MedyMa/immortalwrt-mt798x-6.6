@@ -6,6 +6,7 @@ import concurrent.futures
 import copy
 import runpy
 import socket
+import tempfile
 
 
 tool = runpy.run_path(str(Path(__file__).resolve().parents[1] / 'tools/verify_shadow.py'))
@@ -20,9 +21,42 @@ def exchange(stall):
             s.bind(('127.0.0.1', 0))
         a.connect(b.getsockname())
         b.connect(a.getsockname())
-        rx = pool.submit(tool['exchange'], b, token, 'rx', stall)
-        tx = tool['exchange'](a, token, 'tx', stall)
+        rx = pool.submit(tool['exchange'], b, token, 'rx', stall, 19)
+        tx = tool['exchange'](a, token, 'tx', stall, 19)
         return tx, rx.result(timeout=5)
+
+
+class Echo:
+    family = socket.AF_INET
+
+    def __init__(self, fault):
+        self.fault = fault
+        self.n = 0
+
+    def settimeout(self, value):
+        pass
+
+    def send(self, data):
+        self.data = data
+        return len(data)
+
+    def recv(self, size):
+        if self.n == 32:
+            if self.fault == 'extra':
+                return self.ack
+            raise socket.timeout
+        self.n += 1
+        nonce = b'A' * 16
+        if self.fault == 'switch' and self.n == 12:
+            nonce = b'B' * 16
+        if self.fault == 'empty':
+            nonce = bytes(16)
+        if self.fault == 'v1':
+            return b'OK' + self.data
+        self.ack = tool['echo_bytes'](20 if self.fault == 'wrong' else 19, nonce, self.data)
+        if self.fault == 'tail' and self.n == 32:
+            return self.ack[:-1] + bytes([self.ack[-1] ^ 1])
+        return self.ack
 
 
 def report(stall, direction, start=False):
@@ -54,6 +88,14 @@ def reject(*args):
 
 def main():
     bad = 0
+    assert len(tool['exchange'](Echo(None), token, 'tx', False, 19)['rows']) == 32
+    for fault in ('switch', 'empty', 'v1', 'wrong', 'tail', 'extra'):
+        try:
+            tool['exchange'](Echo(fault), token, 'tx', False, 19)
+        except ValueError:
+            bad += 1
+        else:
+            raise AssertionError('invalid echo accepted: ' + fault)
     tool['pair']('192.168.2.9', '192.168.1.5')
     tool['pair']('fd00:1::3', 'fd00:2::4')
     for a in ('0.0.0.0', '127.0.0.1', '2001:db8::1', '192.168.1.5', '224.0.0.1'):
@@ -64,11 +106,33 @@ def main():
         raise AssertionError('invalid endpoint accepted')
     for stall in (True, False):
         tx, rx = exchange(stall)
+        other_tx, other_rx = exchange(stall)
+        assert tx['exchange_id'] == rx['exchange_id'] != other_rx['exchange_id']
         for direction in ('up', 'down', 'peer'):
             before = report(stall, direction, True)
             after = report(stall, direction)
             verdict = tool['compare'](tx, rx, before, after, direction)
-            assert not verdict['hardware_fork_verified']
+            assert not verdict['hardware_fork_verified'] and verdict['exchange_matched']
+            bad += reject(tx, other_rx, before, after, direction)
+            bad += reject(other_tx, rx, before, after, direction)
+            bad += reject(tx, dict(other_rx, exchange_id=tx['exchange_id']), before, after, direction)
+            for key, value in [('version', 1), ('canary_id', 20), ('exchange_id', '0'*32),
+                               ('exchange_id', 'xy'), ('exchange_id', None)]:
+                bad += reject(tx, dict(rx, **{key: value}), before, after, direction)
+            bad += reject(tx, rx, before.replace('canary_id=19', 'canary_id=20'),
+                          after.replace('canary_id=19', 'canary_id=20'), direction)
+            for item in (tx, rx):
+                no_time = copy.deepcopy(item)
+                for row in no_time['rows']:
+                    row['begin'] = row['end'] = 0
+                bad += reject(no_time if item is tx else tx, no_time if item is rx else rx,
+                              before, after, direction)
+            if stall:
+                late = copy.deepcopy(rx)
+                for row in late['rows'][6:]:
+                    row['begin'] += 500_000_000
+                    row['end'] += 500_000_000
+                bad += reject(tx, late, before, after, direction)
             assert verdict['original_echoes'] == 32 and verdict['during_pause_echo_chain'] == stall
             cases = [('full=0', 'full=1'), ('q=0', 'q=2'), ('canary_id=19', 'canary_id=18'),
                      ('mask=3', 'mask=7'), ('dup_up=0', 'dup_up=1'), ('corrupt=0', 'corrupt=1'),
@@ -82,13 +146,22 @@ def main():
                 bad += reject(tx, rx, before, after.replace(key, value, 1), direction)
             bad += reject(tx, rx, after, after, direction)
             bad += reject(tx, rx, before, after, 'up' if direction != 'up' else 'down')
-            for key, value in [('sha256', '0'*64), ('seq', True), ('begin', -1)]:
+            for key, value in [('sha256', '0'*64), ('echo_sha256', '0'*64), ('seq', True), ('begin', -1)]:
                 alt = copy.deepcopy(rx)
                 alt['rows'][1][key] = value
                 bad += reject(tx, alt, before, after, direction)
             bad += reject(tx, dict(rx, rows=rx['rows'][1:]), before, after, direction)
             bad += reject(rx, tx, before, after, direction)
             bad += reject(dict(tx, stall=not stall), rx, before, after, direction)
+    with tempfile.TemporaryDirectory() as tmp:
+        path = Path(tmp) / 'rx.json'
+        path.write_text('{"rows":[{"seq":1,"seq":0}]}')
+        try:
+            tool['read_report'](path)
+        except ValueError:
+            bad += 1
+        else:
+            raise AssertionError('duplicate JSON key accepted')
     print(f'PASS local UDP echo and post-recovery, 6 synthetic direction/pause cases, {bad} false claims rejected')
 
 

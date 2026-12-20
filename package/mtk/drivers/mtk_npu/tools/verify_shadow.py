@@ -7,6 +7,7 @@ supplies stats, never a synthetic original or an endpoint acknowledgement.
 No administrative operations, configuration changes or packet captures.
 """
 import argparse
+import hashlib
 import ipaddress
 import json
 from pathlib import Path
@@ -49,7 +50,26 @@ def pair(local, peer):
     return socket.AF_INET if a.version == 4 else socket.AF_INET6
 
 
-def exchange(sock, token, side, stall):
+# Preserve the original S07 payload. Only the return datagram carries
+# the observer's canary ID and a fresh receiver-generated exchange ID.
+# These correlate lab records. They do not authenticate a device.
+reply = struct.Struct('<2sI16s')
+
+
+def echo_bytes(canary_id, exchange_id, data):
+    return reply.pack(b'OK', canary_id, exchange_id) + data
+
+
+def row_for(token, i, data, side, begin, end, acknowledgement):
+    return dict(receipt(token, i, data, side), begin=begin, end=end,
+                echo_sha256=hashlib.sha256(acknowledgement).hexdigest())
+
+
+def exchange(sock, token, side, stall, canary_id):
+    require(type(canary_id) is int and 0 < canary_id <= full, 'invalid observer ID')
+    require(side in ('tx', 'rx'), 'invalid endpoint')
+    exchange_id = secrets.token_bytes(16) if side == 'rx' else None
+    require(exchange_id != bytes(16), 'invalid exchange ID')
     rows = []
     start = time.monotonic_ns()
     if side == 'tx':
@@ -64,11 +84,24 @@ def exchange(sock, token, side, stall):
             data = packet(token, i)
             begin = time.monotonic_ns() - start
             require(sock.send(data) == len(data), 'short send')
-            require(sock.recv(2048) == b'OK' + data, 'missing or mismatched peer echo')
-            rows.append(dict(receipt(token, i, data, side), begin=begin, end=time.monotonic_ns()-start))
-        # Leave the receiver a short duplicate-detection window.
+            ack = sock.recv(2048)
+            end = time.monotonic_ns()-start
+            require(len(ack) == reply.size + len(data), 'wrong echo length or old endpoint')
+            if exchange_id is None:
+                exchange_id = reply.unpack_from(ack)[2]
+                require(exchange_id != bytes(16), 'invalid exchange ID')
+            require(ack == echo_bytes(canary_id, exchange_id, data), 'mismatched exchange or peer echo')
+            rows.append(row_for(token, i, data, side, begin, end, ack))
+        # A duplicate of the final echo has no following request to catch it.
+        sock.settimeout(0.5)
+        try:
+            sock.recv(2048)
+        except socket.timeout:
+            pass
+        else:
+            raise ValueError('unexpected trailing echo')
     else:
-        end = start + 60_000_000_000
+        limit = end = start + 60_000_000_000
         while time.monotonic_ns() < end:
             sock.settimeout(max(0.001, (end-time.monotonic_ns()) / 1e9))
             try:
@@ -79,12 +112,17 @@ def exchange(sock, token, side, stall):
             require(len(data) >= 14 and data[:2] == b'TD', 'unexpected datagram')
             tok, i = struct.unpack_from('<II', data, 2)
             require(tok == token and i < 32 and data == packet(token, i), 'unexpected token or payload')
-            require(len(rows) < 64, 'unexpected duplicate traffic')
-            require(sock.send(b'OK'+data) == len(data)+2, 'short echo')
-            rows.append(dict(receipt(token, i, data, side), begin=begin, end=time.monotonic_ns()-start))
-            end = min(end, time.monotonic_ns() + (2_000_000_000 if i < 31 else 500_000_000))
-    return dict(version=1, side=side, token=token, stall=stall, ipv6=sock.family == socket.AF_INET6,
-                rows=rows)
+            require(i == len(rows), 'duplicate or reordered request')
+            ack = echo_bytes(canary_id, exchange_id, data)
+            require(sock.send(ack) == len(ack), 'short echo')
+            rows.append(row_for(token, i, data, side, begin, time.monotonic_ns()-start, ack))
+            # Refresh the inter-packet deadline. A slow train must still
+            # receive the complete duplicate window after its final packet.
+            now = time.monotonic_ns()
+            end = min(limit, now + 2_000_000_000) if i < 31 else now + 500_000_000
+    require(len(rows) == 32, 'incomplete exchange')
+    return dict(version=2, side=side, token=token, stall=stall, ipv6=sock.family == socket.AF_INET6,
+                canary_id=canary_id, exchange_id=exchange_id.hex(), rows=rows)
 
 
 def endpoint(args):
@@ -94,7 +132,7 @@ def endpoint(args):
     with socket.socket(af, socket.SOCK_DGRAM) as sock:
         sock.bind((args.local, port+int(side == 'tx')))
         sock.connect((args.peer, port+int(side == 'rx')))
-        return exchange(sock, args.token, side, args.stall)
+        return exchange(sock, args.token, side, args.stall, args.canary_id)
 
 
 def parse_line(line, required):
@@ -165,9 +203,13 @@ def snapshot(text):
     return result
 
 
-def check_endpoint(e, side, token, stall):
-    require(e.keys() == {'version', 'side', 'token', 'stall', 'ipv6', 'rows'} and
-            type(e['version']) is int and e['version'] == 1 and e['side'] == side and
+def check_endpoint(e, side, token, stall, canary_id):
+    require(type(e) is dict and e.keys() == {'version', 'side', 'token', 'stall', 'ipv6',
+                                            'canary_id', 'exchange_id', 'rows'} and
+            type(e['version']) is int and e['version'] == 2 and e['side'] == side and
+            type(e['canary_id']) is int and e['canary_id'] == canary_id and
+            type(e['exchange_id']) is str and re.fullmatch('[0-9a-f]{32}', e['exchange_id']) and
+            e['exchange_id'] != '0'*32 and
             type(e['token']) is int and e['token'] == token and e['stall'] is stall and
             type(e['ipv6']) is bool and type(e['rows']) is list, 'wrong endpoint or session')
     require(len(e['rows']) == 32, 'incomplete endpoint or duplicate')
@@ -175,14 +217,16 @@ def check_endpoint(e, side, token, stall):
     for i, row in enumerate(e['rows']):
         require(isinstance(row, dict) and all(type(row.get(k)) is int
                 for k in ('begin', 'end', 'seq', 'token', 'size')), 'invalid endpoint report')
-        require(end <= row['begin'] <= row['end'] < 65_000_000_000, 'invalid endpoint timing')
+        require(end <= row['begin'] < row['end'] < 65_000_000_000, 'invalid endpoint timing')
         if side == 'tx' and stall and i == 1:
             require(row['begin']-end >= 20_000_000, 'missing trigger interval')
         if side == 'tx' and stall and i == 7:
             require(row['begin']-end >= 600_000_000, 'missing recovery interval')
         end = row['end']
-        require(row == dict(receipt(token, i, packet(token, i), side), begin=row['begin'], end=end),
-                'wrong payload digest, duplicate or reordered endpoint')
+        data = packet(token, i)
+        ack = echo_bytes(canary_id, bytes.fromhex(e['exchange_id']), data)
+        require(row == row_for(token, i, data, side, row['begin'], end, ack),
+                'wrong payload or echo digest, duplicate or reordered endpoint')
 
 
 def compare(tx, rx, before, after, direction):
@@ -192,7 +236,8 @@ def compare(tx, rx, before, after, direction):
     stall = b['stall'] == 500
     require(a['phase'] == 0 and b['phase'] == (2 if stall else 0), 'pause not observed to completion')
     for side, endpoint_data in (('tx', tx), ('rx', rx)):
-        check_endpoint(endpoint_data, side, a['token'], stall)
+        check_endpoint(endpoint_data, side, a['token'], stall, a['nonce'])
+    require(tx['exchange_id'] == rx['exchange_id'], 'reports from different exchanges')
     require(tx['ipv6'] == rx['ipv6'], 'different address families')
     require(a['denied'] == b['denied'] and not a['bad'] and not b['bad'], 'denial or corrupt marker')
     deltas = [y-x for x, y in zip(a['rings'], b['rings'])]
@@ -228,12 +273,21 @@ def compare(tx, rx, before, after, direction):
         # One same-radio peer exchange can use *four* entries including
         # the echo. 6*4 plus the trigger leaves room in 64 slots.
         require(not (b['up']['paused'] & b['down']['paused'] & 1), 'no initial trigger')
-        require(tx['rows'][6]['end'] - tx['rows'][1]['begin'] < 500_000_000,
-                'peer echo window too long')
-    return dict(original_echoes=32, direction=direction, tdma_up=pop(b['up']['bits']),
+        for e in (tx, rx):
+            require(e['rows'][6]['end'] - e['rows'][1]['begin'] < 500_000_000,
+                    'peer echo window too long')
+    return dict(original_echoes=32, exchange_matched=True, direction=direction, tdma_up=pop(b['up']['bits']),
                 tdma_down=pop(b['down']['bits']), ring_deltas=deltas,
                 during_pause_echo_chain=stall, after_resume=25 if stall else None,
                 hardware_fork_verified=False)
+
+
+def read_report(path):
+    def checked(pairs):
+        values = dict(pairs)
+        require(len(values) == len(pairs), 'duplicate JSON key')
+        return values
+    return json.loads(path.read_text(encoding='utf-8'), object_pairs_hook=checked)
 
 
 def main():
@@ -245,6 +299,7 @@ def main():
         q.add_argument('local')
         q.add_argument('peer')
         q.add_argument('token', type=int)
+        q.add_argument('--canary-id', type=int, required=True, help='canary_id in the live before report')
         q.add_argument('--stall', action='store_true')
     c = sub.add_parser('compare')
     c.add_argument('direction', choices=['up', 'down', 'peer'])
@@ -255,7 +310,7 @@ def main():
         print(secrets.randbelow(full)+1)
         return
     if args.command == 'compare':
-        result = compare(json.loads(args.tx.read_text()), json.loads(args.rx.read_text()),
+        result = compare(read_report(args.tx), read_report(args.rx),
                          args.before.read_text(), args.after.read_text(), args.direction)
     else:
         result = endpoint(args)
