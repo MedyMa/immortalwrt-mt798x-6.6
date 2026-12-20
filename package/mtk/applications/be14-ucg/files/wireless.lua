@@ -170,8 +170,11 @@ local function station_table(stations, hosts, ap)
     local rows, seen = {}, {}
     for _, sta in ipairs(stations) do
         local mac = type(sta.mac) == "string" and sta.mac:lower() or ""
+        -- Preserve duplicate evidence for InformIdentity.finish(). Picking
+        -- the first row can attach a stale PHY sample to the current peer.
         if mac:match("^%x%x:%x%x:%x%x:%x%x:%x%x:%x%x$") and mac ~= "00:00:00:00:00:00"
-            and tonumber(mac:sub(1, 2), 16) % 2 == 0 and not seen[mac] then
+            and tonumber(mac:sub(1, 2), 16) % 2 == 0
+            and (req.op == "snapshot" or not seen[mac]) then
             seen[mac] = true
             local host = hosts[mac] or {}
             local override = label(cursor:get("be14_ucg", "client_" .. mac:gsub(":", ""), "model"))
@@ -197,9 +200,13 @@ local function station_table(stations, hosts, ap)
                 local stats = sta[dir] or {}
                 row[dir .. "_bytes"] = stats.bytes
                 row[dir .. "_packets"] = stats.packets
-                if stats.mcs then row[dir .. "_mcs"] = stats.mcs end
-                if type(stats.nss) == "number" and stats.nss > 0 then row[dir .. "_nss"] = stats.nss end
                 local mode, contradictory = sampled_phy(stats)
+                -- MTK clears rate, NSS and MCS together on an invalid HE/EHT
+                -- tuple. A real MCS 0 can still be present without a bitrate.
+                local unknown = req.op == "snapshot" and mode and mode[1] >= 6
+                    and stats.nss == 0 and stats.rate == 0 and stats.mcs == 0
+                if stats.mcs and not unknown then row[dir .. "_mcs"] = stats.mcs end
+                if type(stats.nss) == "number" and stats.nss > 0 then row[dir .. "_nss"] = stats.nss end
                 if mode then
                     row[mode[2]] = true
                     if req.op == "overview" then row[dir .. "_wifi"] = mode[1] end
@@ -387,7 +394,10 @@ local function fixed_network(cfg, applied, ordinary)
                 or k == "auth_server" or k == "auth_servers" or k == "wpa_psk_file" or k == "wpa_psk_radius"
                 or k == "hostapd_options" or k == "hostapd_bss_options" or k == "psk_file" or k == "sae_password" or k == "sae_password_file" or k == "ppsk"
                 or k == "per_sta_vif" or k == "wds" or k == "mwds" or k == "mac_repeater") then
-                local off = ordinary and k == "mac_repeater" and v == "false" and applied[k] == false
+                -- For inform, accept the same explicit disabled state as L3
+                -- only when netifd independently confirms the boolean.
+                local off = (ordinary or req.op == "snapshot") and k == "mac_repeater"
+                    and v == "false" and applied[k] == false
                 if not off and v ~= "0" and v ~= 0 and v ~= false and v ~= "" then return end
             end
         end
