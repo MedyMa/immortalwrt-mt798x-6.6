@@ -572,7 +572,8 @@ local function snapshot()
                     other_ssids[c.ssid] = true
                     if observed then other_ssids[observed] = true end
                 end
-                if owned[section] then
+                local bound = owned[section]
+                if bound then
                     assert(automatic or (c.mldgroup == "0" and not defs.disabled(c.mlo) and not defs.disabled(c.disabled)),
                         "bind an enabled independent test AP with mldgroup 0")
                     assert(not bindings[code], "multiple AP bindings on one band")
@@ -623,10 +624,31 @@ local function snapshot()
                     if (req.op == "snapshot" or req.op == "overview") and req.stations ~= false and not radio.pending and not radio.setup_failed
                         and not radio.retry_setup_failed and vif and vif.config
                         and c.ssid == observed and vif.config.ssid == observed then
-                        if profile_group(dev, iface, radio_profile(), observed) == "1" then
-                            ap.identity_network = fixed_network(c, vif.config)
-                        end
+                        local group = profile_group(dev, iface, radio_profile(), observed)
+                        if group == "1" then ap.identity_network = fixed_network(c, vif.config) end
                         local n = not radio.teardown_failed and fixed_network(c, vif.config, true)
+                        -- A catalogue match cannot prove ownership during a
+                        -- change between local and managed APs of one name.
+                        if req.op == "snapshot" and n and not iface_disabled(c.disabled)
+                            and not iface_disabled(vif.config.disabled) then
+                            local applied = vif.config.mldgroup
+                            if applied == nil and defs.disabled(vif.config.mlo) then applied = 1 end
+                            local grouped = group == "1" and ap.identity_network and eht
+                                and (c.mldgroup == "1" or legacy_group) and tostring(applied) == "1"
+                            if bound and (not automatic or (c.be14_ucg_managed == "1" and n == provision_net)) then
+                                if grouped and controller_mlo(c) and c.be14_ucg_mlo == config.wlan_id then
+                                    ap.inform_binding, ap.inform_mlo = config.wlan_id, c.encryption
+                                elseif group == "0" and not c.be14_ucg_mlo and not legacy_group
+                                    and (not c.mldgroup or c.mldgroup == "0")
+                                    and (applied == nil or tostring(applied) == "0") then
+                                    ap.inform_binding = config.wlan_id
+                                end
+                            elseif not bound and not c.be14_ucg_managed and not c.be14_ucg_mlo
+                                and not c.be14_ucg_scheduled and not previous_networks[section] then
+                                ap.inform_binding = "local"
+                                if grouped then ap.inform_mlo = c.encryption end
+                            end
+                        end
                         if n then
                             if l3_devices[n] == nil then
                                 local state = call("network.interface." .. n, "status")

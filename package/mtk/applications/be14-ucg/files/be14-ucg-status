@@ -26,6 +26,7 @@ def main():
     else:
         print("UCG identity: BML2 unavailable; client keys/counts omitted from strict informs, not zero")
     print("Local associations below are raw per-link observations, not the normalized UCG client list.")
+    bindings = {a["name"]: a.get("inform_binding") for a in snapshot["aps"]}
     for radio in report["radio_table_stats"]:
         band = radio["radio"]
         row = snapshot["radios"][band]
@@ -41,8 +42,14 @@ def main():
                 match = "awaiting adoption"
             elif "id" in ap:
                 match = "matched"
+            elif bindings.get(ap["name"]) == "local":
+                match = "local (no WLAN ID)"
             elif not received:
                 match = "awaiting controller WLAN settings"
+            elif not bindings.get(ap["name"]):
+                match = "binding unconfirmed"
+            elif profiles.get(ssid) and profiles[ssid] != bindings[ap["name"]]:
+                match = "different assignment"
             elif ssid in profiles:
                 match = "ambiguous SSID on this band"
             else:

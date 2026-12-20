@@ -879,8 +879,14 @@ class InformIdentity:
         return {p: (self.ports[p], v) for p, v in self._snapshot(self.ports).items()}
 
     def remember(self, aps):
-        # Only the identities of AP interfaces are kept between polls.
-        self.ports = {p: v.get("identity_network") for v in aps if (p := _port(v))}
+        # Bracket ownership and security as well as the SSID and bridge.
+        self.ports = {}
+        for ap in aps:
+            if (port := _port(ap)):
+                network = ap.get("identity_network")
+                if self.controller and ap.get("inform_binding"):
+                    network = (network, (ap["inform_binding"], ap.get("inform_mlo")))
+                self.ports[port] = network
 
     def discover(self, aps, before):
         self.remember(aps)
@@ -942,6 +948,22 @@ class InformIdentity:
             getattr(item[3], "uplink6", None) for _, item in before.values())
         learned = _learned_ports() if cache or observe or display_v6 or has_v6 else {}
         after = self._snapshot(ports)
+        proof = getattr(report, "bindings", {}) if self.controller else {}
+
+        def realm_for(vap, port, scope):
+            network = static_networks.get(port[:2])
+            ident = vap.get("id")
+            if self.controller:
+                # A local group has no WLAN ID. A managed group requires
+                # an exact catalogue match as well as the live group.
+                binding = proof.get(port[:2])
+                if (binding and binding[1] and binding[0] == (ident or "local") and port in l3_domains
+                        and report.address_domains.get(port[:2]) == (network, l3_domains[port])):
+                    ident = (binding, l3_domains[port])
+                else:
+                    ident = None
+            return port[2], ident, scope, network
+
         # The first observation or a conflict may arrive between the two
         # reads. Check it before falling back to an older neighbor entry.
         if cache and not observe:
@@ -966,8 +988,10 @@ class InformIdentity:
                         or (previous is not None and (previous[1][0], previous[1][2]) != (after[p][0], after[p][2]))):
                     bad.add(i)
                 continue
-            if (p not in before or p not in after
-                    or before[p] != (static_networks.get((p[0], p[1])), after[p])):
+            network = static_networks.get(p[:2])
+            if p[:2] in proof:
+                network = (network, proof[p[:2]])
+            if p not in before or p not in after or before[p] != (network, after[p]):
                 bad.add(i)
                 continue
             _, net, _, records = after[p]
@@ -988,7 +1012,7 @@ class InformIdentity:
                 if role not in (1, 2) or not gen or key in bssids or link in bssids:
                     bad.add(i)
                     continue
-                group = (p[2], v.get("id"), net, static_networks.get((p[0], p[1])))
+                group = realm_for(v, p, net)
                 if role == 2 and (not net or not group[3] or (self.controller and not group[1])):
                     bad.add(i)
                     continue
@@ -1007,7 +1031,7 @@ class InformIdentity:
                 if p not in census:
                     continue
                 _, net, _, records = census[p]
-                realm = (p[2], v.get("id"), net, static_networks.get((p[0], p[1])))
+                realm = realm_for(v, p, net)
                 for role, key, gen, ticket in records.values():
                     if role:
                         claims[key].add((ticket, realm))

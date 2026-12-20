@@ -86,6 +86,9 @@ def local(op, **data):
                 pass
             else:
                 snap, before, start = fresh, current, now
+    if op == "overview":
+        # The local UI shows catalogue matches, independently of ownership.
+        snap["_be14_overview"] = True
     if measure:
         INFORM_IDENTITY.remember(snap.get("aps", ()))
         snap["_be14_before"] = before  # private metadata, not a wire field

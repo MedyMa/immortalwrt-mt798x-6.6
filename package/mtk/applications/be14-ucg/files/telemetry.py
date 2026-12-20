@@ -204,7 +204,7 @@ def wireless_report(snapshot, learned, surveys=None):
         # which WLAN this interface is broadcasting during a transition.
         if names[band, ssid] == 1:
             ident = learned.get(band, {}).get(ssid)
-            if ident:
+            if ident and (snapshot.get("_be14_overview") or ap.get("inform_binding") == ident):
                 entry["id"] = ident
         # Network derives operating channel, width and AP traffic from active VAPs,
         # including local BSSes for which it has no WLAN record.
@@ -242,6 +242,9 @@ def wireless_report(snapshot, learned, surveys=None):
         vaps.append(entry)
     report = WirelessReport(radio_table=radios, radio_table_stats=stats, vap_table=vaps)
     report.radio_width_layouts = layouts
+    # Private evidence for InformIdentity, never a WLAN ID or a wire field.
+    report.bindings = {(a["name"], a.get("bssid")): (a["inform_binding"], a.get("inform_mlo"))
+                       for a in aps if a.get("inform_binding")}
     report.model_addresses = model_addresses
     report.mld_models = snapshot.get("mld_models") or {}
     report.address_domains = {(a["name"], a.get("bssid")): (a["address_network"], a["address_device"])
