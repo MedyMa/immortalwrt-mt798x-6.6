@@ -15,10 +15,12 @@ _Static_assert(__builtin_offsetof(struct counters, flow) == 60, "stats ABI");
 
 /* START can clear before BUSY. Wait for both, then check AXI responses
  * before acknowledging. Do not clear or retry an in-flight job on timeout. */
-static u32 transfer(u32 ch, u32 src, u32 dst, u32 beats)
+static u32 transfer(u32 ch, u32 src, u32 dst, u32 beats, u32 id, u32 owner)
 {
 	u32 start;
 
+	if (!session_matches(id, owner))
+		return STALE;
 	if (!hp_idle(ch))
 		return HP_STUCK;
 	if (hp_error(ch) || rd(ch + HP_CTRL) != HP_CTRL_VAL)
@@ -27,6 +29,8 @@ static u32 transfer(u32 ch, u32 src, u32 dst, u32 beats)
 	wr(ch + HP_DST, dst);
 	wr(ch + HP_NUM, beats);
 	memw();
+	if (!session_matches(id, owner))
+		return STALE;
 	wr(ch + HP_START, HP_GO);
 	memw();
 	start = ccount();
@@ -34,6 +38,8 @@ static u32 transfer(u32 ch, u32 src, u32 dst, u32 beats)
 		if (ccount() - start > HP_WAIT)
 			return HP_STUCK;
 	memw();
+	if (!session_matches(id, owner))
+		return STALE;
 	if (hp_error(ch))
 		return HP_ERROR;
 	wr(ch + HP_CLRIRQ, 1);
@@ -78,7 +84,7 @@ static void consume(u32 buf, u32 len, u32 from, u32 to, struct counters *s)
 
 /* Every completed slot is processed once. No sampling bit, UDP marker,
  * specific IP address, VLAN, transport protocol or multicast entry needed. */
-static u32 receive(u32 ring, u32 seq, struct counters *s)
+static u32 receive(u32 ring, u32 seq, struct counters *s, u32 id)
 {
 	u32 d = descriptor(ring, seq), buf = packet(ring, seq);
 	u32 ch = HP_CH(ring), dst = COPY(ring), w1 = rd(d + 4);
@@ -111,7 +117,7 @@ static u32 receive(u32 ring, u32 seq, struct counters *s)
 		s->wired++;
 		return 0;
 	}
-	ret = transfer(ch, buf, dst, (len + 15) >> 4);
+	ret = transfer(ch, buf, dst, (len + 15) >> 4, id, id);
 	if (ret)
 		return ret;
 	if (!same_rx(d, saved)) {
@@ -150,9 +156,9 @@ static void publish(u32 r, const struct counters *s)
 
 /* TDMA is still disabled. Check the host's entire per-ring canary
  * through the real HPDMA channel before granting READY. */
-static u32 check_path(u32 r)
+static u32 check_path(u32 r, u32 id)
 {
-	u32 ret = transfer(HP_CH(r), packet(r, 0), COPY(r), BUFSZ / 16);
+	u32 ret = transfer(HP_CH(r), packet(r, 0), COPY(r), BUFSZ / 16, id, 0);
 
 	if (ret)
 		return ret;
@@ -167,7 +173,7 @@ static u32 check_path(u32 r)
 
 /* One slot only. The management core stops the engine instead of
  * recycling this buffer so the host can independently read the RX bytes. */
-static u32 loop_receive(u32 r, u32 nonce)
+static u32 loop_receive(u32 r, u32 nonce, u32 id)
 {
 	u32 d = descriptor(r, 0), buf = packet(r, 0), dst = COPY(r);
 	u32 w1 = rd(d + 4), w2, w4, ret;
@@ -178,7 +184,7 @@ static u32 loop_receive(u32 r, u32 nonce)
 	memw();
 	w2 = rd(d + 8);
 	w4 = rd(d + 16);
-	ret = transfer(HP_CH(r), buf, dst, LOOP_LEN / 16);
+	ret = transfer(HP_CH(r), buf, dst, LOOP_LEN / 16, id, id);
 	if (ret)
 		return ret;
 	for (u32 i = 0; i < LOOP_LEN; i += 4) {
@@ -198,7 +204,7 @@ void tops_main(void)
 {
 	u32 r = prid() & 3, wl = ccount(), head = 0, ch = HP_CH(r);
 	struct counters s;
-	u32 pulse = wl;
+	u32 pulse = wl, id, mode;
 
 	for (u32 i = 0; i < sizeof(s) / 4; ++i)
 		((volatile u32 *)&s)[i] = 0;
@@ -209,7 +215,12 @@ void tops_main(void)
 	while (!rd(GO))
 		wdt_kick(r, &wl);
 	memw();
-	if ((rd(GO) != ABI && rd(GO) != SHADOW_ABI) || !valid_chunks(rd(CHUNK(0)), rd(CHUNK(1))) ||
+	/* Latch this boot locally. Equal shared words after a restart do not
+	 * give an old worker permission to touch the new session. */
+	id = rd(START_ID);
+	mode = rd(GO);
+	if ((mode != ABI && mode != SHADOW_ABI) || !session_matches(id, 0) ||
+	    !valid_chunks(rd(CHUNK(0)), rd(CHUNK(1))) ||
 	    !hp_idle(ch) || hp_error(ch))
 		s.fault = START_ERROR;
 	else {
@@ -218,13 +229,13 @@ void tops_main(void)
 		if (rd(ch + HP_CTRL) != HP_CTRL_VAL)
 			s.fault = HP_ERROR;
 		else
-			s.fault = check_path(r);
+			s.fault = check_path(r, id);
 	}
-	if (rd(GO) == SHADOW_ABI) {
+	if (mode == SHADOW_ABI) {
 		u32 mask = rd(SH_ACTIVE);
 
 		if (!s.fault)
-			s.fault = r == 3 ? sh_output_loop(mask) : sh_read_loop(r, mask);
+			s.fault = r == 3 ? sh_output_loop(mask, id) : sh_read_loop(r, mask, id);
 		if (s.fault) {
 			memw();
 			wr(FAULT(r), s.fault);
@@ -239,7 +250,10 @@ void tops_main(void)
 	publish(r, &s);
 	if (!s.fault) {
 		memw();
-		wr(READY(r), ABI);
+		if (session_matches(id, 0))
+			wr(READY(r), ABI);
+		else
+			s.fault = STALE;
 	}
 	if (rd(LOOP_NONCE) && !s.fault) {
 		u32 nonce = rd(LOOP_NONCE);
@@ -247,7 +261,7 @@ void tops_main(void)
 		while (!rd(STOP) && !(rd(descriptor(r, 0) + 4) & D_DDONE))
 			wdt_kick(r, &wl);
 		if (!rd(STOP)) {
-			s.fault = loop_receive(r, nonce);
+			s.fault = loop_receive(r, nonce, id);
 			memw();
 			wr(s.fault ? FAULT(r) : RECEIPT(r), s.fault ? s.fault : nonce);
 		}
@@ -274,7 +288,9 @@ void tops_main(void)
 		if (outstanding + 1 > s.flow.depth)
 			s.flow.depth = outstanding + 1;
 		s.local.pressure = outstanding >= RXN * 3 / 4;
-		s.fault = receive(r, head, &s);
+		s.fault = dma_owned(id) ? receive(r, head, &s, id) : STALE;
+		if (!s.fault && !session_matches(id, id))
+			s.fault = STALE;
 		if (!s.fault) {
 			memw();
 			wr(PRODUCED(r), ++head);

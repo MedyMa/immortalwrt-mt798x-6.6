@@ -26,14 +26,14 @@ struct sh_desc {
 _Static_assert(SH_SPILL(3) <= 0x09732000u && SH_SPILL_BYTES % 16 == 0, "host spill");
 struct sh_reader {
 	u32 r, hp, work, mask, head, last, wl, next;
-	u32 turn, retired, since;
+	u32 turn, retired, since, start_id;
 	struct sh_queue q[3];
 	u32 seen[SH_PRIVATE_WORDS];
 };
 _Static_assert(sizeof(struct sh_reader) <= 26 * 1024, "reader stack");
 struct sh_out {
 	u32 tx, rx[NRX], last, wl, first, mask, done[3], count[NRX], bytes[9];
-	u32 frames[9], hi[9];
+	u32 frames[9], hi[9], start_id;
 	struct report mark[9];
 	/* Data comes only from a completed and byte-checked TDMA RX. */
 	u32 rings[2][NRX], train[2], stalled[2], repeats[2], bad, token;
@@ -91,6 +91,11 @@ static int sh_equal(u32 a, u32 b, u32 n)
 		if (sh_load(a + i) != sh_load(b + i))
 			return 0;
 	return 1;
+}
+
+static inline u32 sh_fetch(const struct sh_reader *x, u32 src, u32 dst, u32 beats)
+{
+	return transfer(x->hp, src, dst, beats, x->start_id, x->start_id);
 }
 
 static u32 sh_init_queue(struct sh_reader *x, u32 k)
@@ -178,7 +183,7 @@ static u32 sh_stable(struct sh_reader *x, struct sh_queue *q, struct sh_desc *d)
 {
 	struct sh_desc now;
 	u32 gap = (d->idx - d->pos) & (q->count - 1);
-	u32 ret = transfer(x->hp, q->base + d->idx * q->stride,
+	u32 ret = sh_fetch(x, q->base + d->idx * q->stride,
 			   x->work + 32, q->stride >> 4);
 
 	if (ret)
@@ -242,7 +247,7 @@ static u32 sh_lookup(struct sh_reader *x, u32 a, u32 size, u32 kind, struct sh_g
 			continue;
 		if ((table & 15) || table < 0x40000000u || table > 0xffff8000u)
 			return SH_DENIED;
-		ret = transfer(x->hp, table + (p & 1023) * 32, dst, 2);
+		ret = sh_fetch(x, table + (p & 1023) * 32, dst, 2);
 		if (ret)
 			return ret;
 		for (u32 j = 0; j < 32; j += 8) {
@@ -338,12 +343,12 @@ static u32 sh_host_find(struct sh_reader *x, struct sh_queue *q, const struct sh
 		return SH_DENIED;
 	for (u32 j = 0; j < 4; j++, id++) {
 		u32 addr = table + ((id & 127) << 8);
-		u32 ret = transfer(x->hp, addr, h, 1);
+		u32 ret = sh_fetch(x, addr, h, 1);
 		if (ret)
 			return ret;
 		if (rd(h) != key)
 			continue;
-		ret = transfer(x->hp, addr, h, 12);
+		ret = sh_fetch(x, addr, h, 12);
 		if (ret)
 			return ret;
 		u32 generation = rd(h + 4), n = rd(h + 8);
@@ -354,7 +359,7 @@ static u32 sh_host_find(struct sh_reader *x, struct sh_queue *q, const struct sh
 		    !n || n > 13 || !(rd(h + 124) & (1u << q->id)) ||
 		    !delta || delta > q->count || sh_seen_generation(x, id) == generation)
 			return SH_REUSED;
-		ret = transfer(x->hp, addr, h + 256, 12);
+		ret = sh_fetch(x, addr, h + 256, 12);
 		if (ret)
 			return ret;
 		if (!sh_equal(h, h + 256, 192))
@@ -446,23 +451,23 @@ static u32 sh_offer(struct sh_reader *x, struct sh_queue *q, struct sh_desc *d,
 	}
 	/* Read twice into packet SRAM. Only the independent copy can reach
 	 * the TX owner. A reused slot never enters the published queue. */
-	ret = transfer(x->hp, a, tmp, size >> 4);
+	ret = sh_fetch(x, a, tmp, size >> 4);
 	if (ret)
 		return ret;
-	ret = transfer(x->hp, a, tx, size >> 4);
+	ret = sh_fetch(x, a, tx, size >> 4);
 	if (ret)
 		return ret;
 	if (host) {
 		u32 h = x->work + 512;
 
-		ret = transfer(x->hp, host->addr, h + 256, 12);
+		ret = sh_fetch(x, host->addr, h + 256, 12);
 		if (!ret && !sh_equal(h, h + 256, 192))
 			ret = SH_REUSED;
 	} else {
 		ret = sh_confirm(x, a, size, kind, &g);
 	}
 	if (!ret && hdr) {
-		ret = transfer(x->hp, d->addr, x->work + 256, 8);
+		ret = sh_fetch(x, d->addr, x->work + 256, 8);
 		if (!ret && !sh_equal(x->work + 128, x->work + 256, 128))
 			ret = SH_REUSED;
 		if (!ret)
@@ -470,7 +475,7 @@ static u32 sh_offer(struct sh_reader *x, struct sh_queue *q, struct sh_desc *d,
 	}
 	if (!ret)
 		ret = sh_stable(x, q, d);
-	if (ret == HP_STUCK || ret == HP_ERROR)
+	if (ret == HP_STUCK || ret == HP_ERROR || ret == STALE)
 		return ret;
 	/* The consumer can return the payload while we compare two
 	 * private SRAM copies. Close the source interval first. */
@@ -501,7 +506,7 @@ static u32 sh_offer(struct sh_reader *x, struct sh_queue *q, struct sh_desc *d,
 	wr(slot + 16, phase);
 	wr(slot + 12, ~(head ^ q->id ^ len ^ phase));
 	memw();
-	if (!sh_live(x->mask)) {
+	if (!sh_live(x->mask) || !session_matches(x->start_id, x->start_id)) {
 		sh_wipe(tx, size);
 		return STALE;
 	}
@@ -599,7 +604,7 @@ static u32 sh_down(struct sh_reader *x, struct sh_queue *q, struct sh_desc *d)
 		return sh_host_down(x, q, d);
 	if (ret)
 		return ret;
-	ret = transfer(x->hp, d->addr, h, 8);
+	ret = sh_fetch(x, d->addr, h, 8);
 	if (ret)
 		return ret;
 	flags = rd(h + 32);
@@ -661,7 +666,7 @@ static u32 sh_poll(struct sh_reader *x, struct sh_queue *q)
 	q->demand = 0;
 	d.idx = (d.pos - q->st.pending) & (q->count - 1);
 	q->st.pending--;
-	ret = transfer(x->hp, q->base + d.idx * q->stride, x->work, q->stride >> 4);
+	ret = sh_fetch(x, q->base + d.idx * q->stride, x->work, q->stride >> 4);
 	if (ret)
 		return ret;
 	d.addr = rd(x->work);
@@ -682,7 +687,7 @@ static u32 sh_poll(struct sh_reader *x, struct sh_queue *q)
 	return 0;
 }
 
-static __attribute__((noinline)) u32 sh_read_loop(u32 r, u32 mask)
+static __attribute__((noinline)) u32 sh_read_loop(u32 r, u32 mask, u32 id)
 {
 	struct sh_reader x;
 	u32 paused = 0;
@@ -691,6 +696,7 @@ static __attribute__((noinline)) u32 sh_read_loop(u32 r, u32 mask)
 		((volatile u32 *)&x)[i] = 0;
 	x.r = r;
 	x.mask = mask;
+	x.start_id = id;
 	x.hp = HP_CH(r);
 	x.work = SH_WORK(r);
 	sh_wipe(SH_SPILL(r), SH_SPILL_BYTES);
@@ -701,6 +707,8 @@ static __attribute__((noinline)) u32 sh_read_loop(u32 r, u32 mask)
 			return ret;
 	}
 	memw();
+	if (!session_matches(id, 0))
+		return STALE;
 	wr(READY(r), SHADOW_ABI);
 	while (!rd(STOP)) {
 		u32 ticket = rd(SH_TICKET);
@@ -710,6 +718,11 @@ static __attribute__((noinline)) u32 sh_read_loop(u32 r, u32 mask)
 		if (!hp_idle(x.hp) || hp_error(x.hp))
 			return HP_ERROR;
 		memw();
+		/* No ticket of a replacement session may be acknowledged. */
+		if (!rd(SH_READY))
+			continue;
+		if (!session_matches(id, id))
+			return STALE;
 		if (ticket != rd(SH_ACK(r)))
 			wr(SH_ACK(r), ticket);
 		if (ccount() - x.last > 1000u * MHZ) {
@@ -726,8 +739,6 @@ static __attribute__((noinline)) u32 sh_read_loop(u32 r, u32 mask)
 			}
 			continue;
 		}
-		if (!rd(SH_READY))
-			continue;
 		if (!sh_enabled(mask))
 			return STALE;
 		if (x.q[x.next].count) {
@@ -769,6 +780,7 @@ static u32 sh_trip(struct sh_out *o, u32 r, u32 len, u32 *ring)
 	else
 		return INVALID_DESC;
 	if (len < 14 || len > BUFSZ || !sh_enabled(o->mask) || !sh_geometry() ||
+	    !session_matches(o->start_id, o->start_id) ||
 	    rd(TX_CTX) != o->tx || rd(TX_DTX) != o->tx || !(rd(td + 4) & D_DDONE) ||
 	    (rd(PSE_OQ_TDMA) & 0xfff))
 		return TX_ERROR;
@@ -787,7 +799,8 @@ static u32 sh_trip(struct sh_out *o, u32 r, u32 len, u32 *ring)
 	memw();
 	if (!(r == 3 ? sh_enabled(o->mask) : sh_live(o->mask)) ||
 	    rd(td) != tx || rd(td + 16) != 10u << 16 ||
-	    rd(td + 4) != (D_LEN(len) | D_LS0) || rd(TX_CTX) != o->tx)
+	    rd(td + 4) != (D_LEN(len) | D_LS0) || rd(TX_CTX) != o->tx ||
+	    !dma_owned(o->start_id))
 		return TX_ERROR;
 	next = (o->tx + 1) % TXN;
 	wr(TX_CTX, next);
@@ -818,7 +831,7 @@ static u32 sh_trip(struct sh_out *o, u32 r, u32 len, u32 *ring)
 	    (flags & 15) || rd(d) != buf || rd(td) != tx ||
 	    rd(TX_CTX) != next || !sh_geometry())
 		return RX_ERROR;
-	ret = transfer(HP_CH(3), buf, copy, (len + 15) >> 4);
+	ret = transfer(HP_CH(3), buf, copy, (len + 15) >> 4, o->start_id, o->start_id);
 	if (ret)
 		return ret;
 	if (!sh_frame_equal(copy, tx, len))
@@ -832,7 +845,8 @@ static u32 sh_trip(struct sh_out *o, u32 r, u32 len, u32 *ring)
 	}
 	if (!(r == 3 ? sh_enabled(o->mask) : sh_live(o->mask)) ||
 	    rd(d) != buf || rd(d + 4) != flags ||
-	    rd(TX_DTX) != next || rd(TX_CTX) != next || !sh_geometry())
+	    rd(TX_DTX) != next || rd(TX_CTX) != next || !sh_geometry() ||
+	    !session_matches(o->start_id, o->start_id))
 		return RX_ERROR;
 	/* No DMA write to DDR from our HPDMA channels. The host scrubs
 	 * the reserved TDMA RX pool after fencing at shutdown. */
@@ -841,9 +855,12 @@ static u32 sh_trip(struct sh_out *o, u32 r, u32 len, u32 *ring)
 	memw();
 	wr(d + 4, D_LEN(BUFSZ));
 	memw();
-	if (rd(d + 4) != D_LEN(BUFSZ))
+	if (rd(d + 4) != D_LEN(BUFSZ) || !dma_owned(o->start_id))
 		return RX_ERROR;
 	wr(RX_CRX(hit), o->rx[hit]);
+	memw();
+	if (!session_matches(o->start_id, o->start_id))
+		return STALE;
 	o->rx[hit] = (o->rx[hit] + 1) % RXN;
 	o->tx = next;
 	*ring = hit;
@@ -994,7 +1011,7 @@ static int sh_paused(struct sh_out *o, u32 now)
 	return 0;
 }
 
-static u32 sh_output_loop(u32 mask)
+static u32 sh_output_loop(u32 mask, u32 id)
 {
 	struct sh_out o;
 	u32 ret;
@@ -1002,14 +1019,19 @@ static u32 sh_output_loop(u32 mask)
 	for (u32 i = 0; i < sizeof(o) / 4; ++i)
 		((volatile u32 *)&o)[i] = 0;
 	o.mask = mask;
+	o.start_id = id;
 	o.wl = ccount();
 	o.token = rd(COOKIE);
 	for (u32 i = 0; i < 9; ++i)
 		o.mark[i].token = o.token;
 	memw();
+	if (!session_matches(id, 0))
+		return STALE;
 	wr(READY(3), SHADOW_ABI);
 	while (!rd(STOP) && rd(SH_BEGIN) != SHADOW_ABI)
 		wdt_kick(3, &o.wl);
+	if (!session_matches(id, id))
+		return STALE;
 	ret = sh_canary(&o);
 	if (ret)
 		return ret;
@@ -1017,7 +1039,7 @@ static u32 sh_output_loop(u32 mask)
 	while (!rd(STOP)) {
 		u32 now = ccount();
 		wdt_kick(3, &o.wl);
-		if (!sh_enabled(mask))
+		if (!sh_enabled(mask) || !session_matches(id, id))
 			return STALE;
 		if (now - o.last >= 1000 * MHZ) {
 			o.last = now;

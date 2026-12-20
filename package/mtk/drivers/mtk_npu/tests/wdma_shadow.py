@@ -34,7 +34,7 @@ source = r'''
 ''' + platform + (fw / 'unicast.h').read_text().replace('#include "platform.h"', '') + '''
 #include "flow.h"
 ''' + offload[offload.index('struct counters {'):offload.index('void tops_main(')] + \
-    mgmt[mgmt.index('#define START_ID'):mgmt.index('void tops_main(')] + r'''
+    mgmt[mgmt.index('struct state {'):mgmt.index('void tops_main(')] + r'''
 #define DDR 0x44000000u
 #define HOST (DDR + 0x340000)
 #define KEY (DDR + 0x39f000)
@@ -193,12 +193,14 @@ static void tx(u32 next)
 	}
 }
 static unsigned int track_arm, arm_writes;
-static u32 change_at, change_reg, change_to, after_change;
+static u32 change_at, change_reg, change_to, after_change, nth_store, no_ack;
 
 static void wr(u32 a, u32 v)
 {
 	if (track_arm)
 		arm_writes++;
+	if (no_ack)
+		assert(a != no_ack);
 	if (change_reg && !change_at && a >= TDMA(0) && a < TDMA(0x400))
 		after_change++;
 	if (guarded)
@@ -213,6 +215,8 @@ static void wr(u32 a, u32 v)
 	SET(a,v);
 	if (a == sticky_reg && *word(STOP))
 		*word(a) |= sticky_en;
+	if (nth_store && a >= TDMA(0) && a < TDMA(0x400) && !--nth_store)
+		change_at = a;
 	if (change_reg && a == change_at) {
 		SET(change_reg, change_to);
 		change_at = 0;
@@ -247,6 +251,7 @@ static void reset_out(void)
 {
 	memset(&o, 0, sizeof(o));
 	o.mask = MASK;
+	o.start_id = 0x1a75;
 	next_ring = damage = fault = writes = injected = 0;
 	teardown_race = stuck_reader = delay_ack = 0;
 	late_reg = late_bits = sticky_reg = sticky_en = 0;
@@ -308,6 +313,7 @@ static void reset_all(void)
 		x[r].r = r;
 		x[r].hp = HP_CH(r);
 		x[r].mask = MASK;
+		x[r].start_id = 0x1a75;
 		x[r].work = SH_WORK(r);
 		SET(SH_WED(r) + 12, 1u << 25);
 		for (u32 k = 0; k < 3; k++) {
@@ -327,6 +333,7 @@ static void reset_all(void)
 			assert(!sh_poll(&x[r], s));
 		}
 	}
+	SET(DMA_OWNER, o.start_id);
 	assert(!sh_canary(&o) && writes == 1 && rd(SH_READY) == 17);
 	assert(!o.count[0] && !o.frames[0]);
 }
@@ -861,8 +868,8 @@ static void host_reuse(void)
 
 static void revoke_before_publish(void)
 {
-	const u32 words[] = { SH_ACTIVE, SH_READY, SH_TEST, GO };
-	for (u32 i = 0; i < 4; ++i) {
+	const u32 words[] = { SH_ACTIVE, SH_READY, SH_TEST, GO, START_ID, DMA_OWNER };
+	for (u32 i = 0; i < sizeof(words) / sizeof(words[0]); ++i) {
 		reset_all();
 		revoke_word = words[i];
 		offer(0,0,120,0,1);
@@ -885,6 +892,7 @@ static void completion(void)
 	reset_all();
 	for (u32 i = 1; i <= BUFSZ; ++i) {
 		reset_out();
+		SET(DMA_OWNER, o.start_id);
 		SET(SH_READY, 17);
 		damage = i;
 		fill(SH_TX(0,0), BUFSZ, i);
@@ -893,11 +901,13 @@ static void completion(void)
 	}
 	for (u32 i = 1; i <= 14; ++i) {
 		reset_out();
+		SET(DMA_OWNER, o.start_id);
 		fault = i;
 		step = 2000;
 		assert(sh_canary(&o) && !rd(SH_READY) && !o.tx);
 	}
 	reset_out();
+	SET(DMA_OWNER, o.start_id);
 	SET(SH_READY,17);
 	SET(TX_BASE,0);
 	assert(sh_trip(&o,0,64,&ring) && !writes);
@@ -932,6 +942,7 @@ static void startup_ownership(void)
 			struct state m = {};
 			reset_all();
 			SET(GO, 0);
+			SET(DMA_OWNER, 0);
 			SET(GLO_CFG, 0);
 			if (i < faults) {
 				SET(regs[i], bits[i]);
@@ -1005,6 +1016,141 @@ static void takeover_races(void)
 		}
 	}
 	puts("PASS 24 session/geometry changes during descriptor fill, READY, grant and teardown");
+}
+
+/* Count actual TDMA MMIO stores, including repeated writes to the
+ * same register. Inject immediately after each store, before readback. */
+static void setup_boundaries(void)
+{
+	static const u32 targets[] = { START_ID, DMA_OWNER, RX_CNT(3) };
+	const u32 stores = 3 + NRX * 3 + 25 + 8;
+	u32 runs = 0;
+
+	for (u32 cold = 0; cold < 2; ++cold) {
+		for (u32 t = 0; t < 3; ++t) {
+			for (u32 i = 1; i <= stores + 1; ++i) {
+				struct state m = { .requested = 1, .chunks = {DDR, DDR + CHSIZE} };
+				reset_all();
+				reset_out();
+				SET(GO, 0);
+				SET(GLO_CFG, 0);
+				if (cold) {
+					SET(TX_BASE, 0);
+					SET(TX_CNT, 17);
+					for (u32 j = 0; j < NRX; ++j) {
+						SET(RX_BASE(j), 0);
+						SET(RX_CNT(j), 9 + j);
+					}
+				}
+				ready = 1;
+				step = 50000;
+				nth_store = i;
+				change_at = ~0u;
+				change_reg = targets[t];
+				change_to = t == 2 ? 52 : 0x22;
+				after_change = 0;
+				/* Do not inject at the later canary TX doorbell in
+				 * the positive control. */
+				if (i > stores)
+					change_reg = 0;
+				u32 ret = command(&m, 0x24, SHADOW_ABI);
+				if (i <= stores) {
+					assert(ret && m.fault && !m.active && !writes);
+					assert(!nth_store && !change_at && !after_change);
+					++runs;
+				} else {
+					assert(!ret && !m.fault && m.active && writes == 1);
+					assert(!nth_store && change_at == TX_CTX);
+				}
+				change_reg = 0;
+			}
+		}
+	}
+	printf("PASS %u cold/warm handovers across %u TDMA stores and 6 positive controls\n", runs, stores);
+}
+
+static void revoke_after(u32 where, u32 what)
+{
+	change_at = where;
+	change_reg = what;
+	change_to = what == RX_CNT(3) ? 52 : 0x22;
+	after_change = 0;
+}
+
+static void refused(void)
+{
+	assert(!change_at && !after_change);
+	change_reg = 0;
+}
+
+static void live_boundaries(void)
+{
+	static const u32 targets[] = { START_ID, DMA_OWNER, RX_CNT(3) };
+
+	for (u32 t = 0; t < 3; ++t) {
+		u32 hit, d = descriptor(0, 0), copy = RECEIVED(0, 0);
+		struct state m = { .active = 1, .start_id = 0x1a75 };
+
+		/* TX and RX in the ordinary path use the original buffer. */
+		reset_all();
+		armed = 0;
+		SET(TX_CTX, 0);
+		SET(TX_DTX, 0);
+		SET(d + 4, SH_DDONE | D_LEN(64));
+		SET(d + 8, 2u << 8);
+		for (u32 i = 0; i < 32; i += 4)
+			SET(copy + i, rd(d + i));
+		revoke_after(TXRING + 4, targets[t]);
+		assert(submit(&m, 0) == STALE && !m.sent && !rd(TX_CTX));
+		refused();
+		SET(START_ID, m.start_id);
+		SET(DMA_OWNER, m.start_id);
+		SET(RX_CNT(3), RXN);
+		SET(TXRING + 4, D_DDONE);
+		assert(!submit(&m, 0) && m.sent == 1 && rd(TX_CTX) == 1);
+		SET(TXRING + 4, D_DDONE);
+		SET(PRODUCED(0), 1);
+		m.checked = tick;
+		revoke_after(d + 4, targets[t]);
+		assert(forward(&m) == STALE && !m.done && !rd(RETIRED(0)));
+		refused();
+
+		/* Private-copy path with a real emulated canary already retired. */
+		reset_all();
+		fill(SH_TX(0, 0), 64, 19);
+		revoke_after(TXRING + 32 * o.tx + 4, targets[t]);
+		assert(sh_trip(&o, 0, 64, &hit) && writes == 1);
+		refused();
+		reset_all();
+		fill(SH_TX(0, 0), 64, 21);
+		u32 r = next_ring % NRX;
+		revoke_after(descriptor(r, o.rx[r]) + 4, targets[t]);
+		assert(sh_trip(&o, 0, 64, &hit) && writes == 2);
+		refused();
+	}
+
+	for (u32 r = 0; r < 3; ++r) {
+		reset_all();
+		offer(r, 0, 120, 0, 1);
+		u32 before = transfer_count;
+		revoke_after(HP_CH(r) + HP_NUM, DMA_OWNER);
+		assert(sh_poll(&x[r], &x[r].q[0]) == STALE && transfer_count == before);
+		refused();
+		reset_all();
+		before = transfer_count;
+		revoke_after(HP_CH(r) + HP_START, START_ID);
+		no_ack = HP_CH(r) + HP_CLRIRQ;
+		assert(sh_fetch(&x[r], DATA, x[r].work, 1) == STALE && transfer_count == before + 1);
+		no_ack = 0;
+		refused();
+		before = transfer_count;
+		/* Two matching shared words still do not identify our boot. */
+		SET(DMA_OWNER, 0x22);
+		assert(sh_fetch(&x[r], DATA, x[r].work, 1) == STALE && transfer_count == before);
+		u32 hit;
+		assert(sh_trip(&o, 0, 64, &hit) && writes == 1);
+	}
+	puts("PASS live TX, recycle, pre-HPDMA and replacement session fences");
 }
 
 static void control(void)
@@ -1298,6 +1444,8 @@ int main(void)
 	completion();
 	startup_ownership();
 	takeover_races();
+	setup_boundaries();
+	live_boundaries();
 	control();
 	report_wrap();
 	final_writeback();

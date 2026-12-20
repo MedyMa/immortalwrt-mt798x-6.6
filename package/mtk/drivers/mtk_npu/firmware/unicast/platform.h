@@ -152,7 +152,6 @@ static int to_host(u32 core, u32 msg1, u32 msg2)
 #define HP_WAIT		(100u * MHZ)	/* 100 us; a 96-byte job takes about 0.3 us */
 
 #ifdef MGMT
-static inline void setb(u32 reg, u32 m) { wr(reg, rd(reg) | m); }
 static inline void clrb(u32 reg, u32 m) { wr(reg, rd(reg) & ~m); }
 
 static u32 wait_clear(u32 reg, u32 mask, u32 max_us)
@@ -164,40 +163,4 @@ static u32 wait_clear(u32 reg, u32 mask, u32 max_us)
 			return 1;
 	return 0;
 }
-
-static void tdma_reset(void)
-{
-	u32 x;
-
-	setb(PREF_TX_FIFO, 1);
-	setb(PREF_RX_FIFO0, 1 | (1u << 16));
-	setb(PREF_RX_FIFO1, 1 | (1u << 16));
-	memw();
-	clrb(PREF_TX_FIFO, 1);
-	clrb(PREF_RX_FIFO0, 1 | (1u << 16));
-	clrb(PREF_RX_FIFO1, 1 | (1u << 16));
-	setb(TX_XDMA_FIFO, XDMA_TX_CLR);
-	setb(RX_XDMA_FIFO, XDMA_RX_CLR);
-	memw();
-	clrb(TX_XDMA_FIFO, XDMA_TX_CLR);
-	clrb(RX_XDMA_FIFO, XDMA_RX_CLR);
-	setb(WRBK_TX_FIFO, 1);
-	for (x = 0; x < NRX; x++)
-		setb(WRBK_RX_FIFO(x), 1);
-	memw();
-	clrb(WRBK_TX_FIFO, 1);
-	for (x = 0; x < NRX; x++)
-		clrb(WRBK_RX_FIFO(x), 1);
-	setb(RST_IDX, 1u | (0xfu << 16));
-	memw();
-	setb(PREF_SIDX, SIDX_CLR);
-	memw();
-	clrb(PREF_SIDX, SIDX_CLR);
-	setb(WRBK_SIDX, SIDX_CLR);
-	memw();
-	clrb(WRBK_SIDX, SIDX_CLR);
-	memw();
-}
-
-
 #endif

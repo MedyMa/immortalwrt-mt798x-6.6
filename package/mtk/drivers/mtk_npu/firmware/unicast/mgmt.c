@@ -5,11 +5,6 @@
 #define MGMT
 #include "unicast.h"
 
-/* Shared SRAM survives a core-only reset. The host clears DMA_OWNER
- * and posts a new ID before releasing any of the cores. */
-#define START_ID (CTL + 0xc4)
-#define DMA_OWNER (CTL + 0xc8)
-
 struct state {
 	u32 requested, active, started, fault, chunks[2];
 	u32 submit[NRX], retire[NRX], sent, done, last, notified;
@@ -26,24 +21,6 @@ static void post(u32 r, u32 n)
 		wr(d + i, 0);
 	memw();
 	wr(d + 4, D_LEN(BUFSZ));
-}
-
-/* A single direct PSE port 10 TX, following tops-aqm inject(). Never
- * steer PPE or resubmit RX. The TX slot was zeroed during ring setup. */
-static int dedicated_rings(void)
-{
-	if (rd(TX_BASE) != TXRING || rd(TX_CNT) != TXN)
-		return 0;
-	for (u32 r = 0; r < NRX; ++r)
-		if (rd(RX_BASE(r)) != RXRING(r) || rd(RX_CNT(r)) != RXN)
-			return 0;
-	return 1;
-}
-
-static int dma_owned(u32 id)
-{
-	return id && id != ~0u && rd(DMA_OWNER) == id && rd(START_ID) == id &&
-	       dedicated_rings();
 }
 
 /* Never use a pre-poll snapshot as a grant after a DMA wait. */
@@ -85,11 +62,13 @@ static u32 tdma_stop(u32 id)
 	return dma_owned(id) ? err : STALE;
 }
 
-static u32 loop_once(u32 nonce)
+/* A single direct PSE port 10 TX, following tops-aqm inject(). Never
+ * steer PPE or resubmit RX. The TX slot was zeroed during ring setup. */
+static u32 loop_once(u32 nonce, u32 id)
 {
 	u32 start, mask = 0;
 
-	if (rd(TX_DTX) || rd(TX_CTX) || !(rd(TXRING + 4) & D_DDONE) ||
+	if (!dma_owned(id) || rd(TX_DTX) || rd(TX_CTX) || !(rd(TXRING + 4) & D_DDONE) ||
 	    (rd(PSE_OQ_TDMA) & 0xfff))
 		return START_ERROR;
 	for (u32 r = 0; r < NRX; ++r)
@@ -102,9 +81,13 @@ static u32 loop_once(u32 nonce)
 	memw();
 	wr(TXRING + 4, D_LEN(LOOP_LEN) | D_LS0);
 	memw();
+	if (!dma_owned(id))
+		return STALE;
 	wr(TX_CTX, 1);
 	start = ccount();
 	for (;;) {
+		if (!dma_owned(id))
+			return STALE;
 		if (rd(INT_STA) & (1u << 29))
 			return TX_ERROR;
 		for (u32 r = 0; r < NRX; ++r) {
@@ -123,7 +106,7 @@ static u32 loop_once(u32 nonce)
 
 static u32 loopback(u32 nonce, u32 id)
 {
-	u32 ret = loop_once(nonce), mask = 0;
+	u32 ret = loop_once(nonce, id), mask = 0;
 
 	wr(STOP, 1);
 	memw();
@@ -150,14 +133,24 @@ static u32 loopback(u32 nonce, u32 id)
 
 /* Ownership may change between the host's final poll and the mailbox
  * command. Never try to stop a foreign engine to make setup succeed. */
-static int setup_available(void)
+static int channels_quiet(void)
 {
-	u32 base = rd(TX_BASE);
-
 	if ((rd(GLO_CFG) & (GLO_TX_EN | GLO_RX_EN | GLO_TX_BUSY | GLO_RX_BUSY |
 			    (1u << 24))) || (rd(PSE_OQ_TDMA) & 0xfff) ||
 	    ((rd(PREF_TX) | rd(PREF_RX)) & (PREF_EN | PREF_BUSY)) ||
 	    ((rd(WRBK_TX) | rd(WRBK_RX)) & (WRBK_EN | WRBK_BUSY)))
+		return 0;
+	for (u32 r = 0; r < NRX; ++r)
+		if (!hp_idle(HP_CH(r)))
+			return 0;
+	return 1;
+}
+
+static int setup_available(void)
+{
+	u32 base = rd(TX_BASE);
+
+	if (!channels_quiet())
 		return 0;
 	if (base) {
 		if (!dedicated_rings() || rd(TX_CTX) >= TXN || rd(TX_DTX) >= TXN)
@@ -166,8 +159,6 @@ static int setup_available(void)
 		return 0;
 	}
 	for (u32 r = 0; r < NRX; ++r) {
-		if (rd(HP_CH(r) + HP_START) & (HP_GO | HP_BUSY))
-			return 0;
 		if (base) {
 			if (rd(RX_CRX(r)) >= RXN || rd(RX_DRX(r)) >= RXN)
 				return 0;
@@ -176,6 +167,138 @@ static int setup_available(void)
 		}
 	}
 	return rd(TX_BASE) == base;
+}
+
+/* During a cold start the old counts need not be zero. Preserve the
+ * snapshot of every unprogrammed ring and refuse a partial takeover.
+ * A stopped warm layout must already be entirely dedicated. */
+struct layout {
+	u32 base[NRX + 1], count[NRX + 1];
+};
+
+static int program(struct layout *l, u32 id, u32 reg, u32 value)
+{
+	for (u32 i = 0; i <= NRX; i++) {
+		u32 addr = i == NRX ? TX_BASE : RX_BASE(i);
+
+		if (rd(addr) != l->base[i] || rd(addr + 4) != l->count[i])
+			return 0;
+		if (reg == addr)
+			l->base[i] = value;
+		if (reg == addr + 4)
+			l->count[i] = value;
+	}
+	if (rd(STOP) || rd(GO) || !channels_quiet() || !session_matches(id, 0))
+		return 0;
+	wr(reg, value);
+	memw();
+	return rd(reg) == value;
+}
+
+static int program_rings(u32 id)
+{
+	struct layout l;
+	u32 base = rd(TX_BASE);
+
+	for (u32 i = 0; i <= NRX; i++) {
+		u32 reg = i == NRX ? TX_BASE : RX_BASE(i);
+
+		l.base[i] = rd(reg);
+		l.count[i] = rd(reg + 4);
+		if (base) {
+			if (l.base[i] != (i == NRX ? TXRING : RXRING(i)) ||
+			    l.count[i] != (i == NRX ? TXN : RXN))
+				return 0;
+		} else if (l.base[i] || l.count[i] == ~0u) {
+			return 0;
+		}
+	}
+	if (!program(&l, id, TX_BASE, TXRING) || !program(&l, id, TX_CNT, TXN) ||
+	    !program(&l, id, TX_CTX, 0))
+		return 0;
+	for (u32 r = 0; r < NRX; ++r)
+		if (!program(&l, id, RX_BASE(r), RXRING(r)) ||
+		    !program(&l, id, RX_CNT(r), RXN) ||
+		    !program(&l, id, RX_CRX(r), RXN - 1))
+			return 0;
+	return 1;
+}
+
+static int reset_bit(u32 id, u32 reg, u32 mask, int set)
+{
+	u32 old = rd(reg);
+
+	if (old == ~0u || rd(STOP) || rd(GO) || !channels_quiet() ||
+	    !dedicated_rings() || !session_matches(id, 0))
+		return 0;
+	wr(reg, set ? old | mask : old & ~mask);
+	return 1;
+}
+
+static int tdma_reset(u32 id)
+{
+	u32 x;
+
+	if (!reset_bit(id, PREF_TX_FIFO, 1, 1))
+		return 0;
+	if (!reset_bit(id, PREF_RX_FIFO0, 1 | (1u << 16), 1))
+		return 0;
+	if (!reset_bit(id, PREF_RX_FIFO1, 1 | (1u << 16), 1))
+		return 0;
+	memw();
+	if (!reset_bit(id, PREF_TX_FIFO, 1, 0))
+		return 0;
+	if (!reset_bit(id, PREF_RX_FIFO0, 1 | (1u << 16), 0))
+		return 0;
+	if (!reset_bit(id, PREF_RX_FIFO1, 1 | (1u << 16), 0))
+		return 0;
+	if (!reset_bit(id, TX_XDMA_FIFO, XDMA_TX_CLR, 1))
+		return 0;
+	if (!reset_bit(id, RX_XDMA_FIFO, XDMA_RX_CLR, 1))
+		return 0;
+	memw();
+	if (!reset_bit(id, TX_XDMA_FIFO, XDMA_TX_CLR, 0))
+		return 0;
+	if (!reset_bit(id, RX_XDMA_FIFO, XDMA_RX_CLR, 0))
+		return 0;
+	if (!reset_bit(id, WRBK_TX_FIFO, 1, 1))
+		return 0;
+	for (x = 0; x < NRX; x++)
+		if (!reset_bit(id, WRBK_RX_FIFO(x), 1, 1))
+			return 0;
+	memw();
+	if (!reset_bit(id, WRBK_TX_FIFO, 1, 0))
+		return 0;
+	for (x = 0; x < NRX; x++)
+		if (!reset_bit(id, WRBK_RX_FIFO(x), 1, 0))
+			return 0;
+	if (!reset_bit(id, RST_IDX, 1u | (0xfu << 16), 1))
+		return 0;
+	memw();
+	if (!reset_bit(id, PREF_SIDX, SIDX_CLR, 1))
+		return 0;
+	memw();
+	if (!reset_bit(id, PREF_SIDX, SIDX_CLR, 0))
+		return 0;
+	if (!reset_bit(id, WRBK_SIDX, SIDX_CLR, 1))
+		return 0;
+	memw();
+	if (!reset_bit(id, WRBK_SIDX, SIDX_CLR, 0))
+		return 0;
+	memw();
+	return 1;
+}
+
+static int enable_step(u32 id, u32 reg, u32 keep, u32 set)
+{
+	/* INT_STA is write-one-to-clear, all others require a valid read. */
+	u32 old = keep ? rd(reg) : 0;
+
+	if (old == ~0u || rd(STOP) || !dma_owned(id))
+		return 0;
+	wr(reg, (old & keep) | set);
+	memw();
+	return 1;
 }
 
 static int initial_rings(void)
@@ -222,21 +345,12 @@ static u32 setup(struct state *m, u32 nonce)
 	/* Filling 384 descriptors takes time. Revalidate before NETSYS. */
 	if (!setup_available() || rd(START_ID) != id || rd(DMA_OWNER))
 		return START_ERROR;
-	wr(TX_BASE, TXRING);
-	wr(TX_CNT, TXN);
-	wr(TX_CTX, 0);
-	for (u32 r = 0; r < NRX; ++r) {
-		wr(RX_BASE(r), RXRING(r));
-		wr(RX_CNT(r), RXN);
-		wr(RX_CRX(r), RXN - 1);
-	}
-	memw();
-	tdma_reset();
+	if (!program_rings(id) || !tdma_reset(id))
+		return START_ERROR;
 	/* Check actual ownership before enabling even a single DMA channel. */
-	if (!initial_rings())
+	if (!initial_rings() || rd(STOP) || rd(GO) || !session_matches(id, 0))
 		return START_ERROR;
 	wr(LOOP_NONCE, nonce);
-	wr(STOP, 0);
 	memw();
 	if (m->shadow) {
 		if (rd(GO) || rd(SH_READY) || rd(SH_BEGIN) || rd(SH_DRAIN) ||
@@ -247,6 +361,8 @@ static u32 setup(struct state *m, u32 nonce)
 		wr(SH_CANARY_RING, NRX);
 		memw();
 	}
+	if (rd(STOP) || rd(GO) || !session_matches(id, 0))
+		return START_ERROR;
 	wr(GO, m->shadow ? SHADOW_ABI : ABI);
 	memw();
 	now = ccount();
@@ -267,17 +383,15 @@ static u32 setup(struct state *m, u32 nonce)
 	m->start_id = id;
 	wr(DMA_OWNER, id);
 	memw();
-	if (!dma_owned(id))
+	if (!enable_step(id, WRBK_TX, 0xfff03fffu, 1u << 14) ||
+	    !enable_step(id, WRBK_RX, 0xfff03fffu, 1u << 14) ||
+	    !enable_step(id, INT_STA, 0, ~0u) ||
+	    !enable_step(id, PREF_TX, ~0u, PREF_EN) ||
+	    !enable_step(id, PREF_RX, ~0u, PREF_EN) ||
+	    !enable_step(id, GLO_CFG, ~0u, GLO_TX_EN | GLO_RX_EN) ||
+	    !enable_step(id, WRBK_TX, ~0u, WRBK_EN) ||
+	    !enable_step(id, WRBK_RX, ~0u, WRBK_EN))
 		return START_ERROR;
-	wr(WRBK_TX, (rd(WRBK_TX) & 0xfff03fffu) | (1u << 14));
-	wr(WRBK_RX, (rd(WRBK_RX) & 0xfff03fffu) | (1u << 14));
-	wr(INT_STA, 0xffffffffu);
-	setb(PREF_TX, PREF_EN);
-	setb(PREF_RX, PREF_EN);
-	setb(GLO_CFG, GLO_TX_EN | GLO_RX_EN);
-	setb(WRBK_TX, WRBK_EN);
-	setb(WRBK_RX, WRBK_EN);
-	memw();
 	if (!dma_owned(id) ||
 	    (rd(GLO_CFG) & (GLO_TX_EN | GLO_RX_EN | (1u << 24))) != (GLO_TX_EN | GLO_RX_EN) ||
 	    !(rd(PREF_TX) & rd(PREF_RX) & PREF_EN) || !(rd(WRBK_TX) & rd(WRBK_RX) & WRBK_EN))
@@ -297,11 +411,14 @@ static u32 setup(struct state *m, u32 nonce)
 		}
 		memw();
 		m->canary_ring = rd(SH_CANARY_RING);
-		if (m->canary_ring >= NRX || rd(SH_TEST) != m->session || !sh_geometry())
+		if (m->canary_ring >= NRX || rd(SH_TEST) != m->session ||
+		    !sh_geometry() || !dma_owned(id))
 			return START_ERROR;
 		wr(DTCM_WORD(75), SHADOW_ABI);
 		memw();
 	}
+	if (!dma_owned(id))
+		return START_ERROR;
 	m->active = 1;
 	m->checked = ccount();
 	m->last = ccount();
@@ -318,7 +435,7 @@ static u32 submit(struct state *m, u32 r)
 	u32 w1 = rd(d + 4), w2 = rd(d + 8), port = (w2 >> 8) & 15;
 	u32 len = D_GETLEN(w1), buf = packet(r, seq);
 
-	if (!same_rx(descriptor(r, seq), d))
+	if (!same_rx(descriptor(r, seq), d) || !dma_owned(m->start_id))
 		return STALE;
 	if ((w1 & (D_DDONE | D_LS0)) != (D_DDONE | D_LS0) ||
 	    len < MIN_FRAME || len > BUFSZ || rd(d) != buf ||
@@ -341,16 +458,22 @@ static u32 submit(struct state *m, u32 r)
 	m->owner[slot] = r;
 	memw();
 	wr(t + 4, D_LEN(len) | D_LS0);
+	memw();
+	if (!dma_owned(m->start_id))
+		return STALE;
 	m->submit[r]++;
 	if (m->sent++ == m->done)
 		m->last = ccount();
 	memw();
 	wr(TX_CTX, m->sent % TXN);
-	return 0;
+	memw();
+	return session_matches(m->start_id, m->start_id) ? 0 : STALE;
 }
 
 static u32 forward(struct state *m)
 {
+	if (!session_matches(m->start_id, m->start_id))
+		return STALE;
 	if (ccount() - m->checked > TIMEOUT / 2) {
 		if (!dma_owned(m->start_id))
 			return STALE;
@@ -379,10 +502,16 @@ static u32 forward(struct state *m)
 			return BAD_INDEX;
 		if (!same_rx(descriptor(r, m->retire[r]), RECEIVED(r, m->retire[r])))
 			return STALE;
+		if (!dma_owned(m->start_id))
+			return STALE;
 		post(r, m->retire[r]);
 		memw();
+		if (!dma_owned(m->start_id))
+			return STALE;
 		wr(RX_CRX(r), m->retire[r] % RXN);
 		memw();
+		if (!session_matches(m->start_id, m->start_id))
+			return STALE;
 		wr(RETIRED(r), ++m->retire[r]);
 		m->done++;
 		m->last = ccount();
@@ -489,14 +618,13 @@ static u32 sh_health(struct state *m)
 	u32 now = ccount();
 
 	if (!sh_enabled(m->shadow) || !sh_geometry() ||
+	    !session_matches(m->start_id, m->start_id) ||
 	    rd(SH_READY) != m->session || rd(SH_TEST) != m->session)
 		return STALE;
 	for (u32 r = 0; r < NRX; ++r)
 		if (rd(FAULT(r)))
 			return rd(FAULT(r));
 	if (now - m->checked >= TIMEOUT / 2) {
-		if (!dma_owned(m->start_id))
-			return STALE;
 		for (u32 r = 0; r < NRX; ++r) {
 			u32 p = rd(PULSE(r));
 			if (p == m->pulse[r])

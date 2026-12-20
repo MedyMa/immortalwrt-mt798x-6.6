@@ -128,4 +128,31 @@ static inline int same_rx(u32 d, u32 saved)
 	return 1;
 }
 
+/* Shared SRAM survives a core-only reset. The host clears DMA_OWNER
+ * and posts a new ID before releasing any of the cores. */
+#define START_ID (CTL + 0xc4)
+#define DMA_OWNER (CTL + 0xc8)
+
+static inline int dedicated_rings(void)
+{
+	if (rd(TX_BASE) != TXRING || rd(TX_CNT) != TXN)
+		return 0;
+	for (u32 r = 0; r < NRX; ++r)
+		if (rd(RX_BASE(r)) != RXRING(r) || rd(RX_CNT(r)) != RXN)
+			return 0;
+	return 1;
+}
+
+static inline int session_matches(u32 id, u32 owner)
+{
+	return id && id != ~0u && rd(START_ID) == id && rd(DMA_OWNER) == owner;
+}
+
+/* Recheck the local ID after reading the shared layout. Never adopt a
+ * different session, even when both shared words change together. */
+static inline int dma_owned(u32 id)
+{
+	return dedicated_rings() && session_matches(id, id);
+}
+
 #include "shadow.h"

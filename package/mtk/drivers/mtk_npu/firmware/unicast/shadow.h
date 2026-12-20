@@ -60,11 +60,8 @@ static inline int sh_geometry(void)
 {
 	if ((rd(GLO_CFG) & (GLO_TX_EN | GLO_RX_EN | (1u << 24))) !=
 	    (GLO_TX_EN | GLO_RX_EN) || (rd(INT_STA) & (1u << 29)) ||
-	    rd(TX_BASE) != TXRING || rd(TX_CNT) != TXN)
+	    !dedicated_rings())
 		return 0;
-	for (u32 r = 0; r < NRX; ++r)
-		if (rd(RX_BASE(r)) != RXRING(r) || rd(RX_CNT(r)) != RXN)
-			return 0;
 	return 1;
 }
 
