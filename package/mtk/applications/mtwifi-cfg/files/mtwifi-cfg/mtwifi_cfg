@@ -27,7 +27,19 @@ local uci = require "uci"
 
 local removed_slot = os.getenv("MTWIFI_REMOVED_SLOT")
 local unclaimed = removed_slot and removed_slot ~= "" and {} or nil
-local l1dat = l1parser.load_l1_profile(l1parser.L1_DAT_PATH, unclaimed)
+local owner_slot = os.getenv("MTWIFI_OWNER_SLOT")
+if owner_slot == "" then owner_slot = nil end
+local claimed = (unclaimed or owner_slot) and {} or nil
+local l1dat = l1parser.load_l1_profile(l1parser.L1_DAT_PATH, unclaimed, claimed)
+
+-- A radio may be removed and re-added before the old script exits. Require
+-- an actual UCI owner on the original physical slot, never a fallback alias.
+local function current_owner(devname, expected)
+    if not claimed or not claimed[devname] then return false end
+    local _, slots = l1parser.radio_order(l1dat)
+    local slot = slots and slots[rawget(l1dat.devname_ridx, devname)]
+    return slot and slot.card .. ":" .. slot.slot == expected
+end
 
 local function command_ok(command)
     local result = os.execute(command)
@@ -1103,6 +1115,7 @@ function mtwifi_cfg_setup(argv)
         type(cfg.interfaces) ~= "table" or not l1dat then return false end
 
     local devname = cfg.device
+    if owner_slot and not current_owner(devname, owner_slot) then return false, 75 end
     -- Only a configured owner can be the target in the ordered radio list.
     local dev = rawget(l1dat.devname_ridx, devname)
     if not dev then return false end
@@ -1700,7 +1713,9 @@ end
 
 function mtwifi_cfg_down(devname, unwind)
     if not l1dat then return false end
+    if owner_slot and (unclaimed or not current_owner(devname, owner_slot)) then return false end
     if unclaimed then
+        if current_owner(devname, removed_slot) then return false, 79 end
         devname = removed_radio(devname, removed_slot)
         if not devname then return false end
     end
@@ -1734,10 +1749,13 @@ local action = {
         if not mtwifi_cfg_whnat(mode == "force") then os.exit(1) end
     end,
     ["unwind"] = function(devname)
-        if not devname or not mtwifi_cfg_down(devname, true) then os.exit(1) end
+        if not devname then os.exit(1) end
+        local ok, reason = mtwifi_cfg_down(devname, true)
+        if not ok then os.exit(reason or 1) end
     end,
     ["down"] = function(devname)
-        if not mtwifi_cfg_down(devname) then os.exit(1) end
+        local ok, reason = mtwifi_cfg_down(devname)
+        if not ok then os.exit(reason or 1) end
     end,
 
     ["setup"] = function()

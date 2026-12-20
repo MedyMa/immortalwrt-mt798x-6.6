@@ -131,7 +131,9 @@ mtwifi_setup_locked() {
 	APCLI_IDX=0
 	for_each_interface sta mtwifi_vif_sta_set_data
 
-	json_dump | /sbin/mtwifi_cfg setup || result=$?
+	local owner_slot
+	json_get_var owner_slot mtwifi_owner_slot
+	json_dump | MTWIFI_OWNER_SLOT="$owner_slot" /sbin/mtwifi_cfg setup || result=$?
 	# Keep these results distinct all the way to wdev_setup_cb().
 	# 75 untouched, 77 needs primary setup, 78 unsafe to unwind.
 	case "$result" in
@@ -155,7 +157,7 @@ mtwifi_setup_locked() {
 
 	if [ "$MTWIFI_NOTIFY_FAILED" = 1 ] || ! mtwifi_notify _wireless_set_up; then
 		# A successful Lua setup may already have reopened a later slot.
-		/sbin/mtwifi_cfg unwind "$dev" || return 78
+		MTWIFI_OWNER_SLOT="$owner_slot" /sbin/mtwifi_cfg unwind "$dev" || return 78
 		wireless_setup_failed "MTWIFI_NETIFD_NOTIFY_FAILED"
 		return 1
 	fi
@@ -171,11 +173,15 @@ mtwifi_teardown_locked() {
 
 	logger -t "netifd-mtwifi" "down: $dev"
 
-	local result=0 unwind retired op=down
+	local result=0 unwind retired owner_slot op=down
 	json_get_var unwind mtwifi_unwind
 	json_get_var retired mtwifi_removed_slot
 	[ "$unwind" = 1 ] && op=unwind
-	MTWIFI_REMOVED_SLOT="$retired" /sbin/mtwifi_cfg "$op" "$dev" || result=1
+	json_get_var owner_slot mtwifi_owner_slot
+	MTWIFI_REMOVED_SLOT="$retired" MTWIFI_OWNER_SLOT="$owner_slot" /sbin/mtwifi_cfg "$op" "$dev" || result=$?
+	# A stale removal did not touch the radio. A new checked job owns it.
+	[ "$result" != 79 ] || return 79
+	[ "$result" = 0 ] || result=1
 	# A disabled primary radio can still change the chip's WHNAT setting.
 	/sbin/mtwifi_cfg whnat || logger -t netifd-mtwifi "WHNAT update failed"
 

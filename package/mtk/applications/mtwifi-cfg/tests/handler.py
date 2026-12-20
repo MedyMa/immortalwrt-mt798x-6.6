@@ -14,6 +14,7 @@ lib = "\n".join(line for line in lib.splitlines() if not line.startswith(". "))
 mocks = """
 cfg() {
     case "$1" in down|unwind) [ "$test_op" != teardown ] || [ "$MTWIFI_REMOVED_SLOT" = "1:1" ] || return 1;; esac
+    case "$1" in setup|unwind) [ "$test_op" != setup ] || [ "$MTWIFI_OWNER_SLOT" = "1:1" ] || return 1;; esac
     echo "$1" >>calls
     case "$1" in
         setup) return "$setup" ;;
@@ -26,7 +27,7 @@ l1util() { :; }
 json_load() { :; }
 json_select() { :; }
 json_get_vars() { :; }
-json_get_var() { case "$2" in mtwifi_unwind) unwind="$retry";; mtwifi_removed_slot) retired="1:1";; esac; }
+json_get_var() { case "$2" in mtwifi_owner_slot) [ "$test_op" != setup ] || owner_slot="1:1";; mtwifi_unwind) unwind="$retry";; mtwifi_removed_slot) retired="1:1";; esac; }
 json_add_string() { :; }
 json_dump() { echo '{}'; }
 for_each_interface() { :; }
@@ -44,6 +45,7 @@ cases = [
     ("setup", 0, 1, 1, 0, 78, "setup unwind"),
     ("setup", 0, 1, 0, 0, 1, "setup unwind failed"),
     ("setup", 0, 0, 0, 0, 0, "setup"),
+    ("teardown", 0, 0, 79, 1, 79, "unwind"),
     ("teardown", 0, 0, 1, 1, 1, "unwind whnat"),
     ("teardown", 0, 0, 0, 1, 0, "unwind whnat"),
     ("teardown", 0, 0, 0, 0, 0, "down whnat"),

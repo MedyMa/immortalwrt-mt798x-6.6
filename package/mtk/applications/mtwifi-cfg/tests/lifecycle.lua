@@ -374,6 +374,34 @@ test("removed alias only tears down its saved unclaimed slot", function()
     expect("ra0/down")
 end)
 
+test("stale removal yields only to the same live UCI owner and physical slot", function()
+    faults.aliases = {MT7990_1_1 = "zzz"}
+    for _, unwind in ipairs({true, false}) do
+        local ok, reason = remove_slot("zzz", "1:1", unwind)
+        assert(not ok and reason == 79)
+        assert(select(2, remove_slot("zzz", "1:2", unwind)) == nil)
+    end
+    expect("")
+    local function readd(name, slot)
+        local getenv = os.getenv
+        os.getenv = function(key)
+            if key == "MTWIFI_OWNER_SLOT" then return slot end
+            return getenv(key)
+        end
+        load()
+        os.getenv = getenv
+        return mtwifi_cfg_down(name)
+    end
+    assert(not readd("zzz", "1:2"))
+    assert(not readd("MT7990_1_1", "1:1"))
+    faults.unreadable_uci = true
+    assert(not readd("zzz", "1:1"))
+    faults.unreadable_uci = false
+    expect("")
+    assert(readd("zzz", "1:1"))
+    expect("ra0/down")
+end)
+
 test("never tear down a replacement owner or rely on unreadable UCI", function()
     faults.aliases = {MT7990_1_1 = "replacement"}
     assert(not remove_slot("zzz", "1:1"))
