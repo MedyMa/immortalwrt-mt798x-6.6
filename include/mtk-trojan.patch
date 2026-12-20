@@ -734,6 +734,15 @@
  		outbound.tlsConfig, err = tls.NewClientWithOptions(tls.ClientOptions{
  			Context:        ctx,
  			Logger:         logger,
+@@ -74,7 +83,7 @@
+ 		}
+ 	}
+ 	if options.Transport != nil {
+-		outbound.transport, err = v2ray.NewClientTransport(ctx, outbound.dialer, outbound.serverAddr, common.PtrValueOrDefault(options.Transport), outbound.tlsConfig)
++		outbound.transport, err = v2ray.NewClientTransport(ctx, outbound.dialer, outbound.serverAddr, common.PtrValueOrDefault(options.Transport), outbound.mtkTransportTLS(options))
+ 		if err != nil {
+ 			return nil, E.Cause(err, "create client transport: ", options.Transport.Type)
+ 		}
 @@ -187,6 +196,11 @@
  	}
  	switch N.NetworkName(network) {
@@ -746,3 +755,344 @@
  		return trojan.NewClientConn(conn, h.key, destination), nil
  	case N.NetworkUDP:
  		return bufio.NewBindPacketConn(trojan.NewClientPacketConn(conn, h.key), destination), nil
+--- /dev/null
++++ b/common/ktls/mtk_transport.go
+@@ -0,0 +1,95 @@
++//go:build linux && go1.25 && badlinkname && (mtk_trojan_ws_rx || (mtk_trojan_grpc_rx && !with_grpc))
++
++package ktls
++
++import (
++	"context"
++	"crypto/tls"
++	"net"
++	"os"
++	"syscall"
++
++	"github.com/sagernet/sing-box/common/badtls"
++	"github.com/sagernet/sing/common/logger"
++	N "github.com/sagernet/sing/common/network"
++	aTLS "github.com/sagernet/sing/common/tls"
++	"golang.org/x/sys/unix"
++)
++
++// transportRX owns only the authenticated record reader. Keep Go's writer,
++// deadlines and close_notify, including when HTTP/2 sends while reading.
++type transportRX struct {
++	aTLS.Conn
++	rx *Conn
++}
++
++func (c *transportRX) Read(p []byte) (int, error) {
++	return c.rx.readMTK(p)
++}
++
++// Only borrow the descriptor if both directions explicitly support
++// replacement and resolve to the same TCP connection. Leave ownership,
++// deadlines and Close (including connection tracking) with the outer conn.
++func transportTCP(c net.Conn) *net.TCPConn {
++	r, ok := N.CastReader[*net.TCPConn](c)
++	if !ok || r == nil {
++		return nil
++	}
++	w, ok := N.CastWriter[*net.TCPConn](c)
++	if !ok || r != w {
++		return nil
++	}
++	return r
++}
++
++// TryTransportRX is called once, after a verified handshake, before the
++// transport publishes the socket. Never drop bytes buffered by crypto/tls.
++// No TX setup, read-ahead, redial or replay is allowed on this path.
++func TryTransportRX(ctx context.Context, log logger.ContextLogger, c aTLS.Conn) (aTLS.Conn, bool) {
++	std, ok := c.(*tls.Conn)
++	if !ok {
++		return c, false
++	}
++	state := std.ConnectionState()
++	if !state.HandshakeComplete || state.Version != tls.VersionTLS13 || len(state.VerifiedChains) == 0 ||
++		(state.CipherSuite != tls.TLS_AES_128_GCM_SHA256 && state.CipherSuite != tls.TLS_AES_256_GCM_SHA384) {
++		return c, false
++	}
++	tcp := transportTCP(std.NetConn())
++	if tcp == nil {
++		return c, false
++	}
++	if _, err := os.Stat("/proc/net/tls_stat"); err != nil {
++		return c, false
++	}
++	raw, err := tcp.SyscallConn()
++	if err != nil {
++		return c, false
++	}
++	hc, err := badtls.NewRawConn(std)
++	if err != nil {
++		return c, false
++	}
++	hc.In.Lock()
++	defer hc.In.Unlock()
++	if *hc.Vers != state.Version || *hc.CipherSuite != state.CipherSuite ||
++		!*hc.IsClient || !hc.IsHandshakeComplete.Load() || *hc.In.Err != nil ||
++		len(*hc.In.TrafficSecret) == 0 || hc.Input.Len() != 0 || hc.RawInput.Len() != 0 || hc.Hand.Len() != 0 {
++		return c, false
++	}
++	var setup error
++	err = raw.Control(func(fd uintptr) {
++		setup = syscall.SetsockoptString(int(fd), unix.SOL_TCP, unix.TCP_ULP, "tls")
++	})
++	if err != nil || setup != nil {
++		return c, false
++	}
++	rx := &Conn{Conn: std, ctx: ctx, logger: log, conn: std.NetConn(), rawConn: hc, syscallConn: tcp, rawSyscallConn: raw}
++	// startMTKRead requires the private RX capability before installing
++	// TLS_RX. Before installation the ULP passes Go's ciphertext through.
++	if !rx.startMTKRead() {
++		return c, false
++	}
++	rx.mtkRX = true
++	return &transportRX{Conn: std, rx: rx}, true
++}
+--- /dev/null
++++ b/common/ktls/mtk_transport_test.go
+@@ -0,0 +1,45 @@
++//go:build linux && go1.25 && badlinkname && (mtk_trojan_ws_rx || (mtk_trojan_grpc_rx && !with_grpc))
++
++package ktls
++
++import (
++	"net"
++	"testing"
++)
++
++type mtkTracked struct{ net.Conn }
++
++func (c mtkTracked) Upstream() any         { return c.Conn }
++func (mtkTracked) ReaderReplaceable() bool { return true }
++func (mtkTracked) WriterReplaceable() bool { return true }
++
++type mtkDirectional struct {
++	mtkTracked
++	w           net.Conn
++	read, write bool
++}
++
++func (c mtkDirectional) UpstreamWriter() any     { return c.w }
++func (c mtkDirectional) ReaderReplaceable() bool { return c.read }
++func (c mtkDirectional) WriterReplaceable() bool { return c.write }
++
++func TestMTKTransportTCP(t *testing.T) {
++	a, b := new(net.TCPConn), new(net.TCPConn)
++	tracked := mtkTracked{a}
++	for _, tc := range []struct {
++		name string
++		c    net.Conn
++		want *net.TCPConn
++	}{
++		{"direct", a, a}, {"tracked", tracked, a}, {"nested", mtkTracked{tracked}, a},
++		{"opaque", struct{ net.Conn }{a}, nil}, {"read-only", mtkDirectional{tracked, a, true, false}, nil},
++		{"write-only", mtkDirectional{tracked, a, false, true}, nil},
++		{"mismatch", mtkDirectional{tracked, b, true, true}, nil},
++		{"same", mtkDirectional{tracked, a, true, true}, a},
++		{"nil", (*net.TCPConn)(nil), nil},
++	} {
++		if got := transportTCP(tc.c); got != tc.want {
++			t.Errorf("%s: got %p, want %p", tc.name, got, tc.want)
++		}
++	}
++}
+--- /dev/null
++++ b/protocol/trojan/mtk_transport.go
+@@ -0,0 +1,82 @@
++//go:build linux && go1.25 && badlinkname && (mtk_trojan_ws_rx || (mtk_trojan_grpc_rx && !with_grpc))
++
++package trojan
++
++import (
++	"context"
++	"net"
++
++	"github.com/sagernet/sing-box/common/ktls"
++	"github.com/sagernet/sing-box/common/tls"
++	C "github.com/sagernet/sing-box/constant"
++	"github.com/sagernet/sing-box/option"
++	"github.com/sagernet/sing/common"
++	"github.com/sagernet/sing/common/logger"
++	N "github.com/sagernet/sing/common/network"
++)
++
++// Each candidate requires its own non-default build tag, a TCP-only
++// Trojan outbound, and EIP preference at the time of this handshake.
++var mtkWebsocketRX, mtkGRPCLiteRX string
++
++func (h *Outbound) mtkTransportTLS(o option.TrojanOutboundOptions) tls.Config {
++	cfg, t, v := h.tlsConfig, o.TLS, o.Transport
++	if _, ok := cfg.(*tls.STDClientConfig); !ok || t == nil || v == nil || !t.Enabled ||
++		o.Network != N.NetworkTCP || o.Detour != "" || common.PtrValueOrDefault(o.Multiplex).Enabled ||
++		t.Insecure || t.DisableSNI || t.KernelTx || t.KernelRx || t.Fragment || t.RecordFragment || t.Spoof != "" ||
++		common.PtrValueOrDefault(t.Reality).Enabled || common.PtrValueOrDefault(t.UTLS).Enabled ||
++		common.PtrValueOrDefault(t.ECH).Enabled {
++		return cfg
++	}
++	switch v.Type {
++	case C.V2RayTransportTypeWebsocket:
++		if mtkWebsocketRX == "" || v.WebsocketOptions.MaxEarlyData != 0 || v.WebsocketOptions.EarlyDataHeaderName != "" {
++			return cfg
++		}
++	case C.V2RayTransportTypeGRPC:
++		if mtkGRPCLiteRX == "" {
++			return cfg
++		}
++	default:
++		return cfg
++	}
++	return &mtkTransportConfig{cfg, h.logger, v.Type}
++}
++
++type mtkTransportConfig struct {
++	tls.Config
++	log      logger.ContextLogger
++	protocol string
++}
++
++var _ tls.ConfigCompat = (*mtkTransportConfig)(nil)
++
++func (cfg *mtkTransportConfig) Clone() tls.Config {
++	return &mtkTransportConfig{cfg.Config.Clone(), cfg.log, cfg.protocol}
++}
++
++func (cfg *mtkTransportConfig) ClientHandshake(ctx context.Context, conn net.Conn) (tls.Conn, error) {
++	// sing/common/tls has already installed the configured handshake timeout.
++	c, err := cfg.Client(conn)
++	if err != nil {
++		return nil, err
++	}
++	if err = c.HandshakeContext(ctx); err != nil {
++		return nil, err
++	}
++	alpn := c.ConnectionState().NegotiatedProtocol
++	if (cfg.protocol == C.V2RayTransportTypeGRPC && alpn != "h2") ||
++		(cfg.protocol == C.V2RayTransportTypeWebsocket && alpn != "" && alpn != "http/1.1") ||
++		txMode() != "eip\n" {
++		return c, nil
++	}
++	switched, active := ktls.TryTransportRX(ctx, cfg.log, c)
++	if cfg.log != nil {
++		marker := mtkWebsocketRX
++		if cfg.protocol == C.V2RayTransportTypeGRPC {
++			marker = mtkGRPCLiteRX
++		}
++		cfg.log.DebugContext(ctx, "Trojan transport kTLS RX ", marker, " installed=", active)
++	}
++	return switched, nil
++}
+--- /dev/null
++++ b/protocol/trojan/mtk_transport_gate_test.go
+@@ -0,0 +1,76 @@
++//go:build linux && go1.25 && badlinkname && (mtk_trojan_ws_rx || (mtk_trojan_grpc_rx && !with_grpc))
++
++package trojan
++
++import (
++	"testing"
++
++	boxTLS "github.com/sagernet/sing-box/common/tls"
++	"github.com/sagernet/sing-box/option"
++)
++
++func TestMTKTransportGates(t *testing.T) {
++	type opts = option.TrojanOutboundOptions
++	tests := []struct {
++		name   string
++		mutate func(*opts)
++	}{
++		{"udp", func(o *opts) { o.Network = "udp" }},
++		{"implicit-network", func(o *opts) { o.Network = "" }},
++		{"detour", func(o *opts) { o.Detour = "other" }},
++		{"mux", func(o *opts) { o.Multiplex = &option.OutboundMultiplexOptions{Enabled: true} }},
++		{"missing-tls", func(o *opts) { o.TLS = nil }},
++		{"tls-disabled", func(o *opts) { o.TLS.Enabled = false }},
++		{"no-sni", func(o *opts) { o.TLS.DisableSNI = true }},
++		{"insecure", func(o *opts) { o.TLS.Insecure = true }},
++		{"fragment", func(o *opts) { o.TLS.Fragment = true }},
++		{"record-fragment", func(o *opts) { o.TLS.RecordFragment = true }},
++		{"spoof", func(o *opts) { o.TLS.Spoof = "invalid.test" }},
++		{"ech", func(o *opts) { o.TLS.ECH = &option.OutboundECHOptions{Enabled: true} }},
++		{"utls", func(o *opts) { o.TLS.UTLS = &option.OutboundUTLSOptions{Enabled: true} }},
++		{"reality", func(o *opts) { o.TLS.Reality = &option.OutboundRealityOptions{Enabled: true} }},
++		{"kernel-tx", func(o *opts) { o.TLS.KernelTx = true }},
++		{"kernel-rx", func(o *opts) { o.TLS.KernelRx = true }},
++		{"no-transport", func(o *opts) { o.Transport = nil }},
++		{"other", func(o *opts) { o.Transport.Type = "http" }},
++	}
++	for _, kind := range []string{"ws", "grpc"} {
++		t.Run(kind, func(t *testing.T) {
++			h := &Outbound{tlsConfig: &boxTLS.STDClientConfig{}}
++			base := func() opts {
++				o := opts{Network: "tcp"}
++				o.TLS = &option.OutboundTLSOptions{Enabled: true}
++				o.Transport = &option.V2RayTransportOptions{Type: kind}
++				return o
++			}
++			allowed := kind == "ws" && mtkWebsocketRX != "" || kind == "grpc" && mtkGRPCLiteRX != ""
++			if (h.mtkTransportTLS(base()) != h.tlsConfig) != allowed {
++				t.Fatal("unexpected candidate")
++			}
++			for _, tc := range tests {
++				o := base()
++				tc.mutate(&o)
++				if h.mtkTransportTLS(o) != h.tlsConfig {
++					t.Errorf("claimed %s", tc.name)
++				}
++			}
++			if kind == "ws" {
++				o := base()
++				o.Transport.WebsocketOptions.MaxEarlyData = 32
++				if h.mtkTransportTLS(o) != h.tlsConfig {
++					t.Error("early data")
++				}
++				o = base()
++				o.Transport.WebsocketOptions.EarlyDataHeaderName = "Sec-WebSocket-Protocol"
++				if h.mtkTransportTLS(o) != h.tlsConfig {
++					t.Error("early data header")
++				}
++			}
++			h.tlsConfig = nil
++			if h.mtkTransportTLS(base()) != nil {
++				t.Fatal("missing config")
++			}
++			t.Logf("%s active=%t rejected=%d common configurations", kind, allowed, len(tests))
++		})
++	}
++}
+--- /dev/null
++++ b/protocol/trojan/mtk_transport_grpc.go
+@@ -0,0 +1,5 @@
++//go:build linux && go1.25 && badlinkname && mtk_trojan_grpc_rx && !with_grpc
++
++package trojan
++
++func init() { mtkGRPCLiteRX = "MTK-GRPCLite-RX/1" }
+--- /dev/null
++++ b/protocol/trojan/mtk_transport_stub.go
+@@ -0,0 +1,12 @@
++//go:build !linux || !go1.25 || !badlinkname || (!mtk_trojan_ws_rx && (!mtk_trojan_grpc_rx || with_grpc))
++
++package trojan
++
++import (
++	"github.com/sagernet/sing-box/common/tls"
++	"github.com/sagernet/sing-box/option"
++)
++
++func (h *Outbound) mtkTransportTLS(_ option.TrojanOutboundOptions) tls.Config {
++	return h.tlsConfig
++}
+--- /dev/null
++++ b/protocol/trojan/mtk_transport_ws.go
+@@ -0,0 +1,5 @@
++//go:build linux && go1.25 && badlinkname && mtk_trojan_ws_rx
++
++package trojan
++
++func init() { mtkWebsocketRX = "MTK-WS-RX/1" }
