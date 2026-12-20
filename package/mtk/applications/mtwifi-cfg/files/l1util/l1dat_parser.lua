@@ -227,7 +227,7 @@ end
 --   3. devs.devname_ridx[devname] similar to devs.ifnameridx, but use devname.
 --      devname = INDEX#_value.mainidx(.subidx)
 -- Using *_ridx do not need to handle name=k1;k2 case of DBDC card.
-function l1dat_parser.load_l1_profile(path)
+function l1dat_parser.load_l1_profile(path, unclaimed)
     local devs = setmetatable({}, {__index=
                      function(tbl, key)
                            --local util = require("luci.util")
@@ -383,6 +383,8 @@ function l1dat_parser.load_l1_profile(path)
         local cursor = uci.cursor()
         local physical = devs[dridx]
         local names, canonical, ambiguous, blocked, mapped = {}, {}, {}, {}, {}
+        -- foreach returns false for a valid package with no radios too.
+        local listed = unclaimed and cursor:load("wireless")
         cursor:foreach("wireless", "wifi-device", function(section)
             if section.type ~= "mtwifi" then return end
             local by_name = physical[section[".name"]]
@@ -411,6 +413,8 @@ function l1dat_parser.load_l1_profile(path)
             -- Conflicting aliases without a canonical owner must not create
             -- a new default AP beside the saved configuration.
             if owner and not blocked[dev] then
+                -- A deleted UCI alias can only be retired on an unowned slot.
+                if unclaimed and listed and not names[dev] then unclaimed[name] = true end
                 mapped[owner] = dev
                 aliases[name] = dev
             end

@@ -13,6 +13,7 @@ handler = handler.replace("/tmp/mtwifi.lock", "lock")
 lib = "\n".join(line for line in lib.splitlines() if not line.startswith(". "))
 mocks = """
 cfg() {
+    case "$1" in down|unwind) [ "$test_op" != teardown ] || [ "$MTWIFI_REMOVED_SLOT" = "1:1" ] || return 1;; esac
     echo "$1" >>calls
     case "$1" in
         setup) return "$setup" ;;
@@ -25,7 +26,7 @@ l1util() { :; }
 json_load() { :; }
 json_select() { :; }
 json_get_vars() { :; }
-json_get_var() { unwind="$retry"; }
+json_get_var() { case "$2" in mtwifi_unwind) unwind="$retry";; mtwifi_removed_slot) retired="1:1";; esac; }
 json_add_string() { :; }
 json_dump() { echo '{}'; }
 for_each_interface() { :; }
@@ -52,7 +53,7 @@ with tempfile.TemporaryDirectory() as folder:
     calls = Path(folder) / "calls"
     for op, setup, notify, guard, retry, code, events in cases:
         calls.write_text("")
-        opts = f"setup={setup}; notify={notify}; guard={guard}; retry={retry}\n"
+        opts = f"test_op={op}; setup={setup}; notify={notify}; guard={guard}; retry={retry}\n"
         proc = subprocess.run([*shell, "-c", lib + mocks + opts + handler,
                                "mtwifi.sh", "mtwifi", op, "zzz", "{}"], cwd=folder)
         assert (proc.returncode, calls.read_text().split()) == (code, events.split()), (

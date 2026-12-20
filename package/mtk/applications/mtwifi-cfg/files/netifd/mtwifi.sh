@@ -171,10 +171,11 @@ mtwifi_teardown_locked() {
 
 	logger -t "netifd-mtwifi" "down: $dev"
 
-	local result=0 unwind op=down
+	local result=0 unwind retired op=down
 	json_get_var unwind mtwifi_unwind
+	json_get_var retired mtwifi_removed_slot
 	[ "$unwind" = 1 ] && op=unwind
-	/sbin/mtwifi_cfg "$op" "$dev" || result=1
+	MTWIFI_REMOVED_SLOT="$retired" /sbin/mtwifi_cfg "$op" "$dev" || result=1
 	# A disabled primary radio can still change the chip's WHNAT setting.
 	/sbin/mtwifi_cfg whnat || logger -t netifd-mtwifi "WHNAT update failed"
 

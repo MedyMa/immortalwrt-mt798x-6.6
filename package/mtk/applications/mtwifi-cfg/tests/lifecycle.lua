@@ -130,6 +130,7 @@ package.loaded.uci = { cursor = function()
             if key == "type" then return "mtwifi" end
         end,
         close = success,
+        load = function() return not faults.unreadable_uci end,
         foreach = function(_, _, type, cb)
             if type == "wifi-iface" then
                 for _, name in ipairs(faults.radios or {"MT7990_1_1", "MT7990_1_2", "MT7990_2"}) do
@@ -352,6 +353,39 @@ test("UCI aliases do not change the physical close order", function()
     expect("rax0/down rai0/down ra0/down")
 end)
 
+local function remove_slot(name, slot, unwind)
+    local getenv = os.getenv
+    os.getenv = function(key)
+        if key == "MTWIFI_REMOVED_SLOT" then return slot end
+        return getenv(key)
+    end
+    load()
+    os.getenv = getenv
+    return mtwifi_cfg_down(name, unwind)
+end
+
+test("removed alias only tears down its saved unclaimed slot", function()
+    faults.radios = {"MT7990_1_2", "MT7990_2"}
+    assert(not remove_slot("zzz", "1:2"))
+    assert(not remove_slot("zzz", "9:9"))
+    assert(not remove_slot("zzz", "1:1", true))
+    expect("")
+    assert(remove_slot("zzz", "1:1"))
+    expect("ra0/down")
+end)
+
+test("never tear down a replacement owner or rely on unreadable UCI", function()
+    faults.aliases = {MT7990_1_1 = "replacement"}
+    assert(not remove_slot("zzz", "1:1"))
+    assert(not remove_slot("MT7990_1_1", "1:1"))
+    faults.radios, faults.unreadable_uci = {}, true
+    assert(not remove_slot("zzz", "1:1"))
+    expect("")
+    faults.unreadable_uci = false
+    assert(remove_slot("zzz", "1:1"))
+    expect("ra0/down")
+end)
+
 test("never unload the driver if the active BSS state is unknown", function()
     faults.flags = "rax0"
     disk[target] = disk[target]:gsub("BssidNum=4", "BssidNum=2")
@@ -461,6 +495,14 @@ end)
 test("do not wait on a disabled primary", function()
     faults.primary, faults.off = 200, "MT7990_1_1"
     devices.ra0 = -11
+    assert(reload() and ticks == 0)
+    expect("rax0/down rai0/down unload probe rai0/up rai1/up rai2/up rax0/up rai0=1 rax0=1 reconf/MT7990_2")
+end)
+
+test("reload a secondary without the primary UCI section", function()
+    faults.radios = {"MT7990_1_2", "MT7990_2"}
+    faults.primary, devices.ra0 = 200, -11
+    load()
     assert(reload() and ticks == 0)
     expect("rax0/down rai0/down unload probe rai0/up rai1/up rai2/up rax0/up rai0=1 rax0=1 reconf/MT7990_2")
 end)

@@ -25,7 +25,9 @@ local defs = require "mtwifi_defs"
 local bandwidth = require "mtwifi_bandwidth"
 local uci = require "uci"
 
-local l1dat = l1parser.load_l1_profile(l1parser.L1_DAT_PATH)
+local removed_slot = os.getenv("MTWIFI_REMOVED_SLOT")
+local unclaimed = removed_slot and removed_slot ~= "" and {} or nil
+local l1dat = l1parser.load_l1_profile(l1parser.L1_DAT_PATH, unclaimed)
 
 local function command_ok(command)
     local result = os.execute(command)
@@ -1681,8 +1683,27 @@ function mtwifi_cfg_setup(argv)
     return true
 end
 
+-- A deleted UCI alias may have vanished from the new L1 name map.
+-- Match netifd's saved physical slot, never a guessed interface name.
+local function removed_radio(devname, retired)
+    local names, slots = l1parser.radio_order(l1dat)
+    if not names then return nil end
+    for _, name in ipairs(names) do
+        local dev = l1dat.devname_ridx[name]
+        local slot = slots[dev]
+        if slot.card .. ":" .. slot.slot == retired and unclaimed[name] and
+            (not l1dat.devname_ridx[devname] or l1dat.devname_ridx[devname] == dev) then
+            return name
+        end
+    end
+end
+
 function mtwifi_cfg_down(devname, unwind)
     if not l1dat then return false end
+    if unclaimed then
+        devname = removed_radio(devname, removed_slot)
+        if not devname then return false end
+    end
     if devname then
         if unwind then
             local dev = rawget(l1dat.devname_ridx, devname)
