@@ -1,0 +1,65 @@
+Subject: [PATCH] net: mediatek: allow earlier MT7988 RX producer updates
+
+Allow shorter refill windows on ordinary MT7988 receive rings. Stop at
+the original NAPI budget. Preserve the final barrier and producer write
+for a partial window. Keep the original schedule by default, for
+out-of-range values and on XDP, QDMA, jumbo or LRO rings.
+
+---
+--- a/drivers/net/ethernet/mediatek/mtk_eth_soc.c
++++ b/drivers/net/ethernet/mediatek/mtk_eth_soc.c
+@@ -2766,6 +2766,18 @@
+ 	return act;
+ }
+ 
++static unsigned int mtk_rx_window;
++module_param_named(rx_window, mtk_rx_window, uint, 0444);
++MODULE_PARM_DESC(rx_window, "MT7988 RX publish interval in descriptors (0 disables)");
++
++static bool mtk_rx_linear_ring(struct mtk_eth *eth, struct mtk_rx_ring *ring)
++{
++	return eth->soc->caps == MT7988_CAPS &&
++	       ring != &eth->rx_ring_qdma && !IS_HW_LRO_RING(ring->ring_no) &&
++	       !ring->page_pool && ring->frag_size <= PAGE_SIZE &&
++	       ring->buf_size <= MTK_MAX_RX_LENGTH_2K;
++}
++
+ static int mtk_poll_rx(struct napi_struct *napi, int budget,
+ 		       struct mtk_eth *eth)
+ {
+@@ -2777,11 +2789,16 @@
+ 	struct sk_buff *skb;
+ 	u8 *data, *new_data;
+ 	struct mtk_rx_dma_v2 *rxd, trxd;
+-	int done = 0, bytes = 0;
++	int done = 0, bytes = 0, published = 0;
++	unsigned int window = 0;
+ 	int ppe_idx = 0;
+ 
+ 	if (unlikely(!ring))
+ 		goto rx_done;
++
++	if (mtk_rx_window && mtk_rx_window < MTK_NAPI_WEIGHT &&
++	    mtk_rx_window < ring->dma_size && mtk_rx_linear_ring(eth, ring))
++		window = mtk_rx_window;
+ 
+ 	while (done < budget) {
+ 		unsigned int pktlen, *rxdcsum;
+@@ -3078,10 +3095,16 @@
+ 
+ 		ring->calc_idx = idx;
+ 		done++;
++		if (window && done - published == window) {
++			/* Publish only complete descriptors, including recycled ones. */
++			wmb();
++			mtk_update_rx_cpu_idx(eth, ring);
++			published = done;
++		}
+ 	}
+ 
+ rx_done:
+-	if (done) {
++	if (done != published) {
+ 		/* make sure that all changes to the dma ring are flushed before
+ 		 * we continue
+ 		 */

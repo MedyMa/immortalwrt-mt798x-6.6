@@ -1,0 +1,102 @@
+Subject: [PATCH] net: mediatek: unwind partial rings and clear stale SRAM state
+
+A failed setup can leave an allocated data array or partially filled RX
+ring. Release only buffers owned by the ring and never unmap a page
+pool mapping as a streaming allocation. A valid 36-bit DMA address can
+have a zero low word.
+
+Forget the SRAM range on teardown. Check the same full frame limit at
+XDP attach as on MTU changes, considering every GMAC that shares this
+RX ring. Limit the advertised descriptor capacity to the mapped page.
+
+---
+--- a/drivers/net/ethernet/mediatek/mtk_eth_soc.c
++++ b/drivers/net/ethernet/mediatek/mtk_eth_soc.c
+@@ -3518,15 +3518,25 @@
+ 	if (!ring->data)
+ 		return -ENOMEM;
+ 
+-	if (mtk_page_pool_enabled(eth) && rcu_access_pointer(eth->prog))  {
++	/* The zeroed data array identifies each successfully mapped slot. */
++	ring->dma_size = rx_dma_size;
++	ring->in_sram = false;
++
++	if (mtk_page_pool_enabled(eth) && rcu_access_pointer(eth->prog)) {
+ 		struct page_pool *pp;
+ 
+ 		pp = mtk_create_page_pool(eth, &ring->xdp_q, ring_no,
+ 					  rx_dma_size);
+-		if (IS_ERR(pp))
++		if (IS_ERR(pp)) {
++			kfree(ring->data);
++			ring->data = NULL;
+ 			return PTR_ERR(pp);
++		}
+ 
+ 		ring->page_pool = pp;
++		/* Do not advertise a jumbo buffer for an order-0 pool page. */
++		ring->buf_size = min_t(unsigned int, ring->buf_size,
++				       MTK_PP_MAX_BUF_SIZE);
+ 	}
+ 
+ 	offset = tx_ring_size * (dma_addr_t)eth->soc->tx.desc_size +
+@@ -3598,7 +3608,6 @@
+ 		}
+ 	}
+ 
+-	ring->dma_size = rx_dma_size;
+ 	ring->calc_idx_update = false;
+ 	ring->calc_idx = rx_dma_size - 1;
+ 	if (rx_flag == MTK_RX_FLAGS_QDMA)
+@@ -3646,26 +3655,31 @@
+ 				continue;
+ 
+ 			rxd = ring->dma + i * eth->soc->rx.desc_size;
+-			if (!rxd->rxd1)
+-				continue;
+-
+ 			if (MTK_HAS_CAPS(eth->soc->caps, MTK_36BIT_DMA))
+ 				addr64 = RX_DMA_GET_ADDR64(rxd->rxd2);
+ 
+-			dma_unmap_single(eth->dma_dev, ((u64)rxd->rxd1 | addr64),
+-					 ring->buf_size, DMA_FROM_DEVICE);
++			/* Page Pool owns and releases its persistent DMA mappings. */
++			if (!ring->page_pool)
++				dma_unmap_single(eth->dma_dev,
++						 ((u64)rxd->rxd1 | addr64),
++						 ring->buf_size, DMA_FROM_DEVICE);
+ 			mtk_rx_put_buff(ring, ring->data[i], false);
+ 		}
+-		kfree(ring->data);
+-		ring->data = NULL;
+-	}
++	}
++	/* The pointer array also exists when coherent DMA allocation failed. */
++	kfree(ring->data);
++	ring->data = NULL;
+ 
+ 	if (!in_sram && ring->dma) {
+ 		dma_free_coherent(eth->dma_dev,
+ 				  ring->dma_size * eth->soc->rx.desc_size,
+ 				  ring->dma, ring->phys);
+-		ring->dma = NULL;
+-	}
++	}
++	/* An SRAM-backed ring must also forget its old descriptor range. */
++	ring->dma = NULL;
++	ring->phys = 0;
++	ring->dma_size = 0;
++	ring->in_sram = false;
+ 
+ 	if (ring->page_pool) {
+ 		if (xdp_rxq_info_is_reg(&ring->xdp_q))
+@@ -4866,7 +4880,8 @@
+ 		return -EOPNOTSUPP;
+ 	}
+ 
+-	if (dev->mtu > MTK_PP_MAX_BUF_SIZE) {
++	if (prog && mtk_max_gmac_mtu(eth) + MTK_RX_ETH_HLEN >
++	    MTK_PP_MAX_BUF_SIZE) {
+ 		NL_SET_ERR_MSG_MOD(extack, "MTU too large for XDP");
+ 		return -EOPNOTSUPP;
+ 	}
