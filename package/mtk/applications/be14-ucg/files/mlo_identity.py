@@ -62,17 +62,25 @@ def network_scope(ifaces):
                               timeout=1, stderr=subprocess.DEVNULL))
         except (OSError, ValueError, subprocess.SubprocessError):
             return scope
+        seen = set()
         for row in rows if isinstance(rows, list) else ():
             if not isinstance(row, dict):
                 continue
             iface, vlans = row.get("ifname"), row.get("vlans")
-            if iface not in filtered or not isinstance(vlans, list) or len(vlans) != 1:
+            if not isinstance(iface, str) or iface not in filtered:
+                continue
+            if iface in seen:
+                scope.pop(iface, None)
+                continue
+            seen.add(iface)
+            if not isinstance(vlans, list) or len(vlans) != 1:
                 continue
             v = vlans[0]
             if not isinstance(v, dict):
                 continue
             vid = v.get("vlan")
-            if type(vid) is int and 1 <= vid <= 4094 and v.get("vlanEnd", vid) == vid and "PVID" in (v.get("flags") or []):
+            if (type(vid) is int and 1 <= vid <= 4094 and v.get("vlanEnd", vid) == vid
+                    and isinstance(v.get("flags"), list) and "PVID" in v["flags"]):
                 scope[iface] = (filtered[iface], vid)
     return scope
 
@@ -359,20 +367,21 @@ def _l3_device(scope, device, vlan_cache):
             return False
         rows = [v for v in matches[0] if isinstance(v, dict) and isinstance(v.get("flags"), list)
                 and "PVID" in v["flags"]]
-        return (len(rows) == 1 and rows[0].get("vlan") == vid and rows[0].get("vlanEnd", vid) == vid
+        return (len(rows) == 1 and type(rows[0].get("vlan")) is int
+                and rows[0]["vlan"] == vid and rows[0].get("vlanEnd", vid) == vid
                 and "Egress Untagged" in rows[0]["flags"])
     # Do not guess from a device name: a VLAN upper can be renamed.
     if "links" not in vlan_cache:
         vlan_cache["links"] = _json_rows(["ip", "-j", "-d", "link", "show"], list)
-    for row in vlan_cache["links"]:
-        if not isinstance(row, dict) or row.get("ifname") != device or row.get("link") != bridge:
-            continue
-        info = row.get("linkinfo") or {}
-        if isinstance(info, dict) and info.get("info_kind") == "vlan":
-            data = info.get("info_data") or {}
-            if isinstance(data, dict) and data.get("id") == vid and data.get("protocol") == "802.1Q":
-                return True
-    return False
+    matches = [r for r in vlan_cache["links"] if isinstance(r, dict) and r.get("ifname") == device]
+    if len(matches) != 1 or matches[0].get("link") != bridge:
+        return False
+    info = matches[0].get("linkinfo")
+    if not isinstance(info, dict) or info.get("info_kind") != "vlan":
+        return False
+    data = info.get("info_data")
+    return (isinstance(data, dict) and type(data.get("id")) is int and data["id"] == vid
+            and data.get("protocol") == "802.1Q")
 
 
 def _l3_evidence(devices, cache=None, claims=None, controller=False, display_v6=None, claims6=None):
@@ -860,6 +869,15 @@ def _controller_retries(station, link, prior, current):
         station.update(tx_retries=new[1], wifi_tx_attempts=new[0] - new[1])
 
 
+def inform_binding(ap):
+    # On a cold start discover() may read two snapshots in one poll.
+    # A missing or contradictory mapping in the first must not be erased
+    # by a second read. L3 loss on the *same* proven bridge is harmless.
+    group = ap.get("inform_mlo")
+    device = (ap.get("address_device") or ap.get("bridge_device")) if group else None
+    return ap["inform_binding"], group, device
+
+
 class InformIdentity:
     def __init__(self, sample=None, track_vap_links=False, controller=False):
         self.ports = {}
@@ -885,7 +903,7 @@ class InformIdentity:
             if (port := _port(ap)):
                 network = ap.get("identity_network")
                 if self.controller and ap.get("inform_binding"):
-                    network = (network, (ap["inform_binding"], ap.get("inform_mlo")))
+                    network = (network, inform_binding(ap))
                 self.ports[port] = network
 
     def discover(self, aps, before):
@@ -928,13 +946,19 @@ class InformIdentity:
             elif isinstance(v["sta_table"], list) and p:
                 ports.add(p)
         ports = {p for p in ports if len(names[p[0]]) == 1 and len(bssids[p[1]]) == 1}
-        l3_domains = {}
+        l3_domains, bridge_domains = {}, {}
         vlan_cache, devices = {}, defaultdict(set)
         for p, (_, (_, scope, _, records)) in before.items():
             meta = getattr(report, "address_domains", {}).get(p[:2])
             if records and meta and _l3_device(scope, meta[1], vlan_cache):
                 l3_domains[p] = meta[1]
                 devices[meta[1]].add(meta[0])
+            elif self.controller and records and not meta:
+                # A separately proven network-to-bridge mapping can confirm
+                # MLO membership, never neighbors, leases, or remembered IPs.
+                bridge = getattr(report, "bridge_domains", {}).get(p[:2])
+                if bridge and _l3_device(scope, bridge[1], vlan_cache):
+                    bridge_domains[p] = bridge
         cache, ip_claims = {}, defaultdict(set)
         display_v6 = defaultdict(list) if self.station_view and not self.controller else None
         claims6 = defaultdict(set) if display_v6 is not None else None
@@ -957,11 +981,14 @@ class InformIdentity:
                 # A local group has no WLAN ID. A managed group requires
                 # an exact catalogue match as well as the live group.
                 binding = proof.get(port[:2])
-                if (binding and binding[1] and binding[0] == (ident or "local") and port in l3_domains
-                        and report.address_domains.get(port[:2]) == (network, l3_domains[port])):
-                    ident = (binding, l3_domains[port])
-                else:
-                    ident = None
+                matched = binding and binding[1] and binding[0] == (ident or "local")
+                ident = None
+                if matched:
+                    bridge = bridge_domains.get(port)
+                    if port in l3_domains and report.address_domains.get(port[:2]) == (network, l3_domains[port]):
+                        ident = (binding, "l3", l3_domains[port])
+                    elif bridge and bridge[0] == network:
+                        ident = (binding, "bridge", bridge[1])
             return port[2], ident, scope, network
 
         # The first observation or a conflict may arrive between the two
@@ -1185,13 +1212,15 @@ class InformIdentity:
                     s.update(essid=v["essid"], bssid=v["bssid"])
                 # Scope ordinary hosts independently of cross-link MLD identity.
                 # No raw global hint may escape when an AP has no L3 proof.
-                for field in ("ip", "ipv6", "hostname", "ip_hint", "uplink_ip"):
+                for field in ("ip", "ipv6", "ipv6_addresses", "hostname", "ip_hint", "uplink_ip"):
                     s.pop(field, None)
+                s.pop("device_name", None)  # Manual overrides are restored separately.
                 dev = l3_domains.get(_port(v))
+                if not dev:
+                    continue
                 ips = neighbors.get((dev, key, 4), ())
                 v6 = neighbors.get((dev, key, 6), ())
                 proof = getattr(report, "model_addresses", {}).get((v["name"], link))
-                s.pop("device_name", None)  # Manual overrides are restored separately.
                 if proof and (role != 2 or link == key) and proof[2] == dev:
                     try:
                         src = str(ipaddress.ip_address(proof[1]))

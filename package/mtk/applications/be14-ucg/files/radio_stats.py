@@ -439,7 +439,10 @@ def add_radio_measurements(report, snapshot, surveys):
                     sta.update(counters)
                     if "tx_retries" in counters:
                         surveys.retry_oid_at[key] = time.monotonic()
-                    elif "tx_retries" not in sta:
+                    # InformIdentity only exports paired driver counters.
+                    # Never match a controller association to the LuCI cache,
+                    # whose key cannot prove the controller binding.
+                    elif "tx_retries" not in sta and "_be14_before" not in snapshot:
                         pending.append((vap["radio"], vap["name"], sta))
         # Association snapshots can briefly omit a still-connected link. Retain
         # its newer OID fence until every older fallback sample has expired.

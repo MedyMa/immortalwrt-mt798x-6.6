@@ -102,6 +102,114 @@ class Ownership(unittest.TestCase):
         self.assertNotIn("num_sta", report)
         self.assertFalse(any("id" in v for v in report["vap_table"]))
 
+    def bridge_only(self, device="br-lan"):
+        for ap in self.aps:
+            ap.pop("address_network", None)
+            ap.pop("address_device", None)
+            ap["bridge_device"] = device
+            ap["sta_table"][0].update(ip="192.0.2.3", ipv6=["2001:db8::3"], hostname="unscoped",
+                                      ipv6_addresses=["2001:db8::4"], ip_hint="192.0.2.5",
+                                      uplink_ip="192.0.2.6", tx_retries=888)
+
+    def test_bridge_only_preserves_links_without_addresses(self):
+        for binding in ("local", "42"):
+            self.bridge_only()
+            for ap in self.aps:
+                ap["inform_binding"] = binding
+            # A global host hint, the matching MAC on another interface,
+            # and stale records do not authorize any station L3 fields.
+            with patch.object(identity, "_l3_evidence",
+                              return_value=({("br-lan", self.owner, 4): {"192.0.2.1"},
+                                             (None, self.owner, 4): {"192.0.2.2"}}, {})) as lookup:
+                report = self.report()
+                self.assertFalse(lookup.call_args.args[0])
+            self.assertEqual(report["num_sta"], 1)
+            self.assertNotIn("bridge_device", json.dumps(report))
+            for i, vap in enumerate(report["vap_table"]):
+                sta, = vap["sta_table"]
+                self.assertEqual(vap.get("id"), binding if binding == "42" else None)
+                self.assertEqual(sta["mld_mac"], self.owner)
+                self.assertEqual((sta["rx_rate"], sta["tx_rate"], sta["rx_bytes"], sta["tx_bytes"]),
+                                 (200000+i, 300000+i, 1000+i, 2000+i))
+                self.assertFalse({"ip", "hostname", "ipv6", "ipv6_addresses", "ip_hint", "uplink_ip",
+                                  "tx_retries", "wifi_tx_attempts"} & sta.keys())
+
+    def test_bridge_only_does_not_override_conflicts(self):
+        self.bridge_only()
+        original = deepcopy(self.aps)
+        for change in (dict(bridge_device="br-guest"), dict(bridge_device=None),
+                       dict(address_network="lan", address_device="br-guest"),
+                       dict(address_network="lan", address_device="br-lan"),
+                       dict(address_network="lan"), dict(identity_network="guest"),
+                       dict(inform_binding="42"), dict(inform_mlo="owe")):
+            with self.subTest(change=change):
+                self.aps = deepcopy(original)
+                self.aps[0].update(change)
+                report = self.report()
+                self.assertNotIn("num_sta", report)
+                self.assertFalse(any("sta_table" in v for v in report["vap_table"]))
+
+    def test_first_discovery_conflict_cannot_be_erased_by_an_outage(self):
+        for first in (None, "br-guest", "br-lan"):
+            previous = deepcopy(self.aps)
+            for ap in previous:
+                ap["address_device"] = first
+                ap.pop("bridge_device", None)
+            self.bridge_only()
+            self.assertEqual(self.report(previous).get("num_sta"), 1 if first == "br-lan" else None)
+
+    def test_vlan_and_generation(self):
+        self.bridge_only("lan-vlan")
+        original = self.sample
+
+        def census(ports):
+            return {p: (i, ("br-lan", 20), c, peers) for p, (i, _, c, peers) in original(ports).items()}
+
+        self.sample = census
+        row = dict(ifname="lan-vlan", link="br-lan", linkinfo=dict(
+            info_kind="vlan", info_data=dict(id=20, protocol="802.1Q")))
+        for matches in ([], [row, row], [dict(row, link="br-guest")], [row]):
+            with patch.object(identity, "_json_rows", return_value=matches):
+                self.assertEqual(self.report().get("num_sta"), 1 if matches == [row] else None)
+        with patch.object(identity, "_json_rows", return_value=[row]):
+            for vid, change in ((21, 0), (20, 1)):
+                def changed(ports):
+                    return {p: (i, ("br-lan", vid), c + change, peers)
+                            for p, (i, _, c, peers) in original(ports).items()}
+
+                self.sample = unittest.mock.Mock(side_effect=[census(ports=self.ports_for_test()),
+                                                            changed(self.ports_for_test())])
+                self.assertNotIn("num_sta", self.report())
+
+    def ports_for_test(self):
+        return [identity._port(a) for a in self.aps]
+
+    def test_filtered_port_requires_a_unique_pvid(self):
+        row = dict(ifname="rai1", vlans=[dict(vlan=20, flags=["PVID", "Egress Untagged"])])
+        for rows in ([row], [row, row], [row, dict(row, vlans=[])],
+                     [dict(row, vlans=[dict(vlan=20, flags="PVID")])],
+                     [dict(row, vlans=row["vlans"] * 2)]):
+            with patch.object(Path, "readlink", return_value=Path("br-lan")), \
+                    patch.object(Path, "read_text", return_value="1"), \
+                    patch.object(identity.subprocess, "check_output", return_value=json.dumps(rows)):
+                self.assertEqual(identity.network_scope({"rai1"}),
+                                 {"rai1": ("br-lan", 20)} if rows == [row] else {})
+
+    def test_partial_phy_readings_in_local_receipt(self):
+        import agent
+        from tempfile import TemporaryDirectory
+        with TemporaryDirectory() as d, patch.object(agent, "REPORT_INFO", Path(d) / "report"):
+            state = dict(key="offline", url="offline", adopted_mac=self.owner)
+            payload = dict(default=False, mac=self.owner)
+            for vaps, counts in (([], (None, None, None)), ([dict(sta_table=[])], (0, 0, 0)),
+                                 ([dict(sta_table=[dict(rx_rate=1500), dict(rx_rate=2000, tx_rate=3000)])],
+                                  (0, 2, 1))):
+                agent.observe_report({"_type": "noop"}, dict(payload, vap_table=vaps), state, {})
+                info = agent.report_info(state)
+                self.assertEqual(tuple(info[k] for k in ("measured_links", "rx_rate_links", "tx_rate_links")),
+                                 counts)
+                self.assertNotIn(self.owner, json.dumps(info))
+
 
 if __name__ == "__main__":
     unittest.main()

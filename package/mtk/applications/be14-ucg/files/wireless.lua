@@ -418,6 +418,35 @@ local function iface_disabled(value)
     return defs.disabled(value) or text == "true" or text == "yes" or text == "on"
 end
 
+-- Cache per snapshot only. A network status outage is not evidence that
+-- the BSS went away. Never authorize addresses with a configured device.
+local function network_evidence(name)
+    local ok, state = pcall(bus.call, bus, "network.interface." .. name, "status", {})
+    if not ok or state == nil then state = {} end
+    if type(state) ~= "table" or (next(state) and state.up ~= true)
+        or (state.pending ~= nil and state.pending ~= false)
+        or (state.disabled ~= nil and state.disabled ~= false)
+        or (state.available ~= nil and state.available ~= true) then return false end
+
+    local device = state.device
+    if req.op == "snapshot" then
+        local read, configured = pcall(cursor.get, cursor, "network", name, "device")
+        local known, disabled = pcall(cursor.get, cursor, "network", name, "disabled")
+        if not read or not known or iface_disabled(disabled) then return false end
+        -- A previous L3 device may linger across migration to another bridge.
+        -- Resolve contradictions before considering *either* kind of proof.
+        if device ~= nil and configured ~= nil and device ~= configured then return false end
+        if device == nil then device = configured end
+        if device ~= nil and state.l3_device ~= nil and device ~= state.l3_device then return false end
+    end
+    if state.l3_device ~= nil then
+        if type(state.l3_device) ~= "string" or state.l3_device == "" then return false end
+        return {address=state.l3_device}
+    end
+    if req.op ~= "snapshot" or type(device) ~= "string" or not device:match("^[%w_.-]+$") then return false end
+    return {bridge=device}
+end
+
 local function known_non_ap(mode)
     return mode == "sta" or mode == "mesh" or mode == "adhoc" or mode == "monitor" or mode == "wds"
 end
@@ -488,7 +517,7 @@ local function snapshot()
     local slots, other_ssids, direct_radios = {}, {}, {}
     local mlo_members = {}
     local hosts
-    local l3_devices = {}
+    local networks = {}
     local owned = selected()
     local stale_mlo = {}
     local mlo_busy = automatic and group_reserved() or false
@@ -650,12 +679,12 @@ local function snapshot()
                             end
                         end
                         if n then
-                            if l3_devices[n] == nil then
-                                local state = call("network.interface." .. n, "status")
-                                l3_devices[n] = state.up == true and not state.pending and state.l3_device or false
-                            end
-                            if type(l3_devices[n]) == "string" then
-                                ap.address_network, ap.address_device = n, l3_devices[n]
+                            if networks[n] == nil then networks[n] = network_evidence(n) end
+                            local evidence = networks[n]
+                            if evidence and evidence.address then
+                                ap.address_network, ap.address_device = n, evidence.address
+                            elseif evidence and ap.inform_mlo and ap.identity_network == n then
+                                ap.bridge_device = evidence.bridge
                             end
                         end
                     end

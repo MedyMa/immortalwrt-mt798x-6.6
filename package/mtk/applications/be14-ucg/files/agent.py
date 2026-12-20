@@ -686,6 +686,11 @@ def observe_report(msg, payload, state, domains):
                 measured_links=sum(counted(r) for t in tables for r in t) if tables else None,
                 uplink_counters=any(counted(r) for r in payload.get("if_table", [])),
                 lldp_neighbors=len(payload["lldp_table"]) if "lldp_table" in payload else None)
+    # Count the actual directional PHY samples independently of octet
+    # counters. A protected reply does not certify ingestion of any field.
+    for field in ("rx_rate", "tx_rate"):
+        data[field + "_links"] = (sum(type(s.get(field)) is int and s[field] > 0
+                                      for t in tables for s in t) if tables else None)
     # Only BML2-verified MLD links from the normalized payload. Traffic
     # requires matching bridge, current STA evidence and two stable samples.
     links = []
