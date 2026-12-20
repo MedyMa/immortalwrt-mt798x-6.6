@@ -20,7 +20,7 @@ static unsigned readword(unsigned);
 static unsigned tick,*window;
 '''
 test=r'''
-static unsigned fixture[16],stream,append,extra,from=8,to=5;
+static unsigned fixture[400],length=64,stream,append,extra,from=8,to=5;
 static unsigned h,drx,ring,reads,fault,branch,slots[52],copies[52];
 static unsigned readword(unsigned a) {
  unsigned r=TDMA+0x100+16*ring, b=0x09818000u+0x3250*ring, p=0x09700200u+0x40000*ring;
@@ -35,7 +35,7 @@ static unsigned readword(unsigned a) {
   assert(slots[slot]);
   switch((a-b)%32){
    case 0:return p+2048*slot+(fault==3&&reads!=0);
-   case 4:return 0xc0004000+(fault==4&&reads!=0?256:0);
+   case 4:return 0xc0000000+(length<<8)+(fault==4&&reads!=0?256:0);
    case 8:return (to+(fault==5&&reads!=0))<<8;
    case 16:return (from+(fault==6&&reads!=0))<<16;
   }
@@ -48,7 +48,14 @@ static unsigned readword(unsigned a) {
   if(fault==8)window[0]=0;
   unsigned pos=(a-p)%2048;
   if(stream){
-   assert(pos<64);
+   assert(pos<length);
+   if(pos+4>=length && reads>4+branch){
+    if(fault==12)tick+=32000;
+    if(fault==13)window[0]=0;
+    if(fault==14)window[3]=0;
+    if(fault==15)window[5]=0;
+    if(fault==16)h=0;
+   }
    if(pos==12 && append && !copies[slot]++){
     drx=(drx+append)%52;append=extra;extra=0;
    }
@@ -65,6 +72,61 @@ static unsigned readword(unsigned a) {
   return pos<12+4*branch?0xa888:0x6666dd86;
  }
  assert(0);return 0;
+}
+/* Reference digest is byte-built, independent of the copy loop and
+ * the padding word. Use a dirty tail so an unmasked read cannot pass. */
+static unsigned reference(unsigned prior){
+ const unsigned char *pkt=(const unsigned char *)fixture;
+ unsigned digest=prior^length;
+ for(unsigned i=0;i<length;i+=4){
+  unsigned x=0;
+  for(unsigned j=0;j<4 && i+j<length;j++)x|=(unsigned)pkt[i+j]<<(8*j);
+  digest=((digest<<5)|(digest>>27))^x;
+ }
+ return digest;
+}
+static void copy_boundaries(unsigned *ctl){
+ unsigned n=0,races=0;
+ stream=1; from=8; to=5; append=extra=0; drx=1;
+ memset(slots,0,sizeof slots); slots[0]=1;
+ for(ring=0;ring<4;ring++)for(branch=0;branch<3;branch++){
+  unsigned first=16+4*branch;
+  for(unsigned i=0;i<400;i++)fixture[i]=0x9e3779b9u*(i+1)|0x01010101;
+  fixture[0]=2;
+  for(unsigned i=3;i<3+branch;i++)fixture[i]=0x04000081;
+  fixture[3+branch]=0x00450008;
+  for(length=first;length<=1600;length++){
+   unsigned gen=101+length;
+   unsigned last=(length-1)/4, saved=fixture[last];
+   if(length&3)fixture[last]|=~0u<<(8*(length&3));
+   struct stats *s=(void*)(ctl+32*(ring+1));
+   for(fault=0;fault<=16;fault=fault?fault+1:12){
+    unsigned prior=0xbadc0ffe;
+    memset(ctl,0,32*24*sizeof(*ctl));
+    ctl[0]=ctl[3]=gen; ctl[5]=~gen;
+    s->generation=gen; s->digest=prior;
+    reads=0; tick=~0u-100; h=51;
+    observe_rx(ring,ctl,gen);
+    for(unsigned j=5*32;j<13*32;j++)assert(!ctl[j]);
+    if(fault){
+     assert(!s->frames && s->partial && !s->copied_bytes && s->digest==prior);
+     for(unsigned j=13*32;j<17*32;j++)assert(!ctl[j]);
+     races++;
+    }else{
+     assert(s->frames==1 && !s->partial && s->copied_bytes==length);
+     assert(s->digest==reference(prior));
+     assert(reads==4+branch+(length+3)/4);
+     unsigned saved_reads=reads;
+     observe_rx(ring,ctl,gen);
+     assert(reads==saved_reads && s->frames==1 && s->copied_bytes==length);
+     n++;
+    }
+    if(!fault && length!=first && length!=1600 && (length&127)>1 && (length&127)<125)break;
+   }
+   fixture[last]=saved;
+  }
+ }
+ printf("PASS %u complete copies, every length through 1600, 0-2 tags and 4 rings, %u late revocations\n",n,races);
 }
 int main(void){
  unsigned ctl[32*24],n=0;
@@ -276,6 +338,7 @@ int main(void){
  puts("PASS mixed train, selector isolation, late selector change, deadline and scratch erase");
  puts("PASS wrap, extending prefix, producer reset, deadline with CCOUNT wrap and mid-burst cancellation");
  printf("PASS %u ring layouts, %u ownership/routing changes, repeated IRQ, full scratch wipe\n",n,n*6);
+ copy_boundaries(ctl);
  return 0;
 }
 '''

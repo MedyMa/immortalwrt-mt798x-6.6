@@ -4,6 +4,7 @@
 import argparse
 import hashlib
 import os
+import re
 import struct
 import subprocess
 import tempfile
@@ -13,8 +14,8 @@ import build
 
 ROOT = Path(__file__).resolve().parent
 SITE = 0x5b7f
-SOURCES = '8f24c0b11f07b384b6e8a03b36ecbbac86d3996a7994e5c660dbb89d02b55047'
-EXPECTED = '39fab22053aca5e2d8ac4b29ee469e36d0b12b6524d2027f257539ecedd4622c'
+SOURCES = '7fd2e6a7d7700f9c8a7925a3f2e11aad3bc25354594d197478e45cccca855cfa'
+EXPECTED = '7a9bb87a0878505451ad8e23b441b217677a0524d095b6610ebe89320a7664c8'
 
 
 def assemble(prefix, tmp):
@@ -24,7 +25,8 @@ def assemble(prefix, tmp):
     for src in ('tdma.S', 'tdma.c'):
         # Keep the RX entry at the previous 112 bytes with dc233c SDK 0.17.
         run('gcc', '-Os', '-fno-tree-dominator-opts', '-fno-tree-loop-optimize',
-            '-fno-tree-forwprop', '-fno-code-hoisting', '-fstack-usage',
+            '-fno-tree-forwprop', '-fno-code-hoisting', '-fno-thread-jumps',
+            '-save-temps=obj', '-fstack-usage',
             '-mabi=windowed', '-mtext-section-literals', '-mno-longcalls',
             '-ffreestanding', '-fno-builtin', '-fno-jump-tables', '-nostdlib',
             '-Wall', '-Wframe-larger-than=80', '-Werror', '-c', ROOT / src, '-o', src + '.o')
@@ -33,6 +35,11 @@ def assemble(prefix, tmp):
     usage = (Path(tmp) / 'tdma.c.su').read_text().splitlines()
     if len(usage) != 1 or not usage[0].endswith(':observe_rx\t112\tstatic'):
         raise SystemExit('unexpected RX call or stack usage')
+    # Only the vendor dispatch stub uses sub-word accesses. Use the
+    # compiler output here, since the linked text also embeds literals.
+    asm = (Path(tmp) / 'tdma.c.s').read_text()
+    if re.search(r'(?m)^\s*(?:l8ui|l16ui|l16si|s8i|s16i)\b', asm):
+        raise SystemExit('RX observer must use word-only memory accesses')
     run('ld', '--no-relax', '-T', ROOT / 'tdma.ld', 'tdma.S.o', 'tdma.c.o', '-o', 'rx.elf')
     code = b''
     for part in ('rxsite', 'rxtap'):
