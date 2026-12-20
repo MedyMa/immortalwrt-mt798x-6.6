@@ -34,7 +34,7 @@ source = r'''
 ''' + platform + (fw / 'unicast.h').read_text().replace('#include "platform.h"', '') + '''
 #include "flow.h"
 ''' + offload[offload.index('struct counters {'):offload.index('void tops_main(')] + \
-    mgmt[mgmt.index('struct state {'):mgmt.index('void tops_main(')] + r'''
+    mgmt[mgmt.index('#define START_ID'):mgmt.index('void tops_main(')] + r'''
 #define DDR 0x44000000u
 #define HOST (DDR + 0x340000)
 #define KEY (DDR + 0x39f000)
@@ -192,8 +192,15 @@ static void tx(u32 next)
 	case 16: SET(SH_TEST, 19); break;
 	}
 }
+static unsigned int track_arm, arm_writes;
+static u32 change_at, change_reg, change_to, after_change;
+
 static void wr(u32 a, u32 v)
 {
+	if (track_arm)
+		arm_writes++;
+	if (change_reg && !change_at && a >= TDMA(0) && a < TDMA(0x400))
+		after_change++;
 	if (guarded)
 		assert(a >= SH_TX(0,0) && a < end_dst);
 	/* Every CPU store to source DDR, a WED register, another PSE port
@@ -206,6 +213,10 @@ static void wr(u32 a, u32 v)
 	SET(a,v);
 	if (a == sticky_reg && *word(STOP))
 		*word(a) |= sticky_en;
+	if (change_reg && a == change_at) {
+		SET(change_reg, change_to);
+		change_at = 0;
+	}
 	if (revoke_word && a == SH_QUEUE(0,0)+12) {
 		SET(revoke_word,0);
 		revoke_word=0;
@@ -243,6 +254,8 @@ static void reset_out(void)
 	step = 17;
 	hp_delay = drift = drift_events = guarded = 0;
 	expire = at_transfer = seen_transfers = 0;
+	SET(START_ID, 0x1a75);
+	SET(DMA_OWNER, 0);
 	SET(GO, SHADOW_ABI);
 	SET(STOP, 0);
 	SET(SH_READY, 0);
@@ -897,6 +910,103 @@ static void completion(void)
 	puts("PASS all 1536 single-byte corruptions and 16 TDMA failure modes rejected");
 }
 
+/* Recheck after the AP's last poll and before any management-core
+ * store. An idle vendor ring is still owned by the vendor image. */
+static void startup_ownership(void)
+{
+	static const u32 regs[] = {
+		PREF_TX, PREF_RX, PREF_TX, PREF_RX,
+		WRBK_TX, WRBK_RX, WRBK_TX, WRBK_RX,
+		GLO_CFG, GLO_CFG, GLO_CFG, GLO_CFG, GLO_CFG,
+		TX_BASE, TX_CNT, TX_DTX, TX_CTX, PSE_OQ_TDMA,
+	};
+	static const u32 bits[] = {
+		PREF_EN, PREF_EN, PREF_BUSY, PREF_BUSY,
+		WRBK_EN, WRBK_EN, WRBK_BUSY, WRBK_BUSY,
+		GLO_TX_EN, GLO_RX_EN, GLO_TX_BUSY, GLO_RX_BUSY, 1u << 24,
+		0x098216f0u, 52, TXN, TXN, 1,
+	};
+	u32 cases = 0, faults = sizeof(regs) / sizeof(regs[0]);
+	for (u32 mode = 0; mode < 3; ++mode) {
+		for (u32 i = 0; i < faults + 6 * NRX + 2; ++i) {
+			struct state m = {};
+			reset_all();
+			SET(GO, 0);
+			SET(GLO_CFG, 0);
+			if (i < faults) {
+				SET(regs[i], bits[i]);
+			} else if (i < faults + 6 * NRX) {
+				u32 r = (i - faults) % NRX;
+				switch ((i - faults) / NRX) {
+				case 0: SET(RX_BASE(r), 0x09818000u + 0x3250u * r); break;
+				case 1: SET(RX_CNT(r), 52); break;
+				case 2: SET(RX_CRX(r), RXN); break;
+				case 3: SET(RX_DRX(r), RXN); break;
+				case 4: SET(HP_CH(r) + HP_START, HP_GO); break;
+				case 5: SET(HP_CH(r) + HP_START, HP_BUSY); break;
+				}
+			} else {
+				SET(TX_BASE, 0);
+				for (u32 r = 0; r < NRX; ++r)
+					SET(RX_BASE(r), 0);
+				if (i == faults + 6 * NRX)
+					SET(RX_BASE(3), 0x098216f0u);
+				else
+					SET(RX_CNT(3), ~0u);
+			}
+			assert(!command(&m, 0x16, ABI));
+			assert(!command(&m, 0x1c, DDR));
+			assert(!command(&m, 0x1c, (DDR + CHSIZE) | 1));
+			track_arm = 1;
+			arm_writes = 0;
+			u32 ret = command(&m, mode == 0 ? 0x20 : mode == 1 ? 0x23 : 0x24,
+					  mode == 0 ? 0 : mode == 1 ? 31 : SHADOW_ABI);
+			track_arm = 0;
+			assert(ret && !m.started && !m.active && !arm_writes);
+			cases++;
+		}
+	}
+	printf("PASS %u late ownership conflicts, inline/loopback/observer, no setup stores\n", cases);
+}
+
+static void takeover_races(void)
+{
+	static const u32 at[] = {
+		TXRING + (TXN - 1) * 32 + 28, GO, DMA_OWNER, PREF_TX, PREF_RX,
+		GLO_CFG, WRBK_TX, WRBK_RX,
+	};
+	static const u32 target[] = { START_ID, DMA_OWNER, RX_CNT(3) };
+
+	for (u32 t = 0; t < 3; t++) {
+		for (u32 i = 0; i < 8; ++i) {
+			struct state m = {};
+			reset_all();
+			reset_out();
+			SET(GO, 0);
+			SET(GLO_CFG, 0);
+			ready = 1;
+			step = 50000;
+			assert(!command(&m, 0x16, ABI));
+			assert(!command(&m, 0x1c, DDR));
+			assert(!command(&m, 0x1c, (DDR + CHSIZE) | 1));
+			if (i >= 3)
+				assert(!command(&m, 0x24, SHADOW_ABI) && m.active);
+			change_at = at[i];
+			change_reg = target[t];
+			change_to = t == 2 ? 52 : 0x22;
+			after_change = 0;
+			u32 ret = i >= 3 ? command(&m, 0x21, 0) : command(&m, 0x24, SHADOW_ABI);
+			assert(ret && m.fault && !change_at && !after_change);
+			if (i < 3)
+				assert(!m.active && !rd(GLO_CFG) && !writes);
+			if (i < 2 && t != 1)
+				assert(!rd(DMA_OWNER));
+			change_reg = 0;
+		}
+	}
+	puts("PASS 24 session/geometry changes during descriptor fill, READY, grant and teardown");
+}
+
 static void control(void)
 {
 	for (u32 i = 0; i < 3; ++i) {
@@ -951,7 +1061,7 @@ static void final_writeback(void)
 {
 	static const u32 engines[] = { PREF_TX, PREF_RX, WRBK_TX, WRBK_RX };
 	for (u32 ring = 0; ring < NRX; ++ring) {
-		for (u32 i = 0; i < 34; ++i) {
+		for (u32 i = 0; i < 38; ++i) {
 			struct state m = {};
 			reset_all();
 			reset_out();
@@ -1002,6 +1112,10 @@ static void final_writeback(void)
 			case 31: late_reg = HP_CH(ring) + HP_START; late_bits = HP_BUSY; break;
 			case 32: late_reg = SH_RESULT; late_bits = 4; break;
 			case 33: delay_ack = TIMEOUT; break;
+			case 34: SET(START_ID, 0); break;
+			case 35: SET(DMA_OWNER, 0); break;
+			case 36: SET(DMA_OWNER, 3); SET(START_ID, 3); break;
+			case 37: late_reg = DMA_OWNER; late_bits = 2; break;
 			}
 			u32 ret = command(&m, 0x21, 0);
 			if (!i) {
@@ -1017,7 +1131,7 @@ static void final_writeback(void)
 			assert(writes == 1);
 		}
 	}
-	puts("PASS all 4 canary rings, 132 invalid final states including late stop writeback and drain timeout");
+	puts("PASS all 4 canary rings, 148 invalid final states including late stop writeback and drain timeout");
 }
 
 static void host_high(void)
@@ -1182,6 +1296,8 @@ int main(void)
 	host_reuse();
 	revoke_before_publish();
 	completion();
+	startup_ownership();
+	takeover_races();
 	control();
 	report_wrap();
 	final_writeback();

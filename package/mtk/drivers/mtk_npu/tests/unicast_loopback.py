@@ -18,10 +18,13 @@ test=r"""
 typedef uint32_t u32;
 typedef uint32_t __le32;
 #define BIT(v) (1U<<(v))
+#define test_bit(i,p) (!!(*(p) & BIT(i)))
 #define __iomem
 #define CORE_OFFLOAD_NUM 4
 #define DRAM_SIZE (128*1024)
 #define DM(i) (4*(i))
+#define START_ID 0x388
+#define DMA_OWNER 0x38c
 #define LOOP_RECEIPT(i) (0x600 + (i)*64)
 #define RX_SLOT_ZERO(i) (0x10000 + (i)*0x400)
 #define U32_MAX UINT32_MAX
@@ -43,7 +46,7 @@ typedef uint32_t __le32;
 #define dev_info(dev,...) (logged++)
 static u32 mode,logged,ring_id,nonce;
 static u32 regs[0x11000/4],td[256],dram[2][DRAM_SIZE/4];
-struct copy_dev { void *base,*tdma,*mem[2]; int live,idle,failed,fenced,owned,armed; u32 dma[2]; };
+struct copy_dev { void *base,*tdma,*mem[2]; int live,idle,failed,fenced,owned,armed; unsigned long booting; u32 dma[2],start_id; };
 static u32 get_random_u32(void){return nonce;}
 static unsigned nwrites, resets, flip, cfg_reads;
 static u32 sticky, stale, offsets[16];
@@ -79,10 +82,20 @@ static const u32 busy[]={PREF_BUSY,PREF_BUSY,BUSY,WRBK_BUSY,WRBK_BUSY};
 static void setup(bool run){
  memset(regs,0,sizeof(regs)); memset(td,0,sizeof(td)); geometry();
  nwrites=resets=cfg_reads=flip=stale=sticky=0;
+ regs[START_ID/4]=regs[DMA_OWNER/4]=0x1234;
  for(unsigned i=0;i<5;i++)td[channels[i]/4]=BIT(11)|(run?enable[i]:0);
 }
 static void check_fence(void){
- struct copy_dev c={.base=regs,.tdma=td,.armed=1,.owned=1};
+ struct copy_dev c={.base=regs,.tdma=td,.armed=1,.owned=1,.booting=31,.start_id=0x1234};
+ for(unsigned mask=0;mask<32;mask++){
+  setup(false); c.booting=mask;
+  assert(fence(&c) && !nwrites && resets==2u*__builtin_popcount(mask));
+  for(unsigned i=0;i<5;i++){
+   unsigned ctrl=i==4?TOP_CORE_NPU_CTRL:CLUST_CORE_NPU_CTRL(i);
+   unsigned rst=i==4?TOP_CORE_NPU_SW_RST:CLUST_CORE_NPU_SW_RST(i);
+   assert(regs[ctrl/4]==!!(mask&BIT(i)) && regs[rst/4]==regs[ctrl/4]);
+  }
+ }
  setup(false);
  assert(copy_quiet(&c) && !copy_state(&c,true));
  assert(release_idle(&c) && !nwrites && resets==10);
@@ -114,6 +127,16 @@ static void check_fence(void){
   setup(true);
   td[TDMA_RX_MAX_CNT_X(i)/4]=52;
   assert(!copy_state(&c,true) && !fence(&c) && !nwrites);
+ }
+ for(unsigned scenario=0;scenario<5;scenario++){
+  setup(true);
+  if(scenario==0)regs[DMA_OWNER/4]=0;
+  if(scenario==1)regs[DMA_OWNER/4]++;
+  if(scenario==2)regs[START_ID/4]++;
+  if(scenario==3)regs[DMA_OWNER/4]=regs[START_ID/4]=0xffffffffu;
+  if(scenario==4)c.start_id=0;
+  assert(!fence(&c) && !nwrites);
+  c.start_id=0x1234;
  }
  setup(true);c.owned=0;assert(!fence(&c) && !resets && !nwrites);
  c.owned=1;c.armed=0;assert(!fence(&c) && !nwrites);c.armed=1;
@@ -183,7 +206,7 @@ int main(){
  for(unsigned n=0;n<3;n++)for(ring_id=0;ring_id<4;ring_id++)for(mode=0;mode<60;mode++){
   struct copy_dev d={.base=regs,.tdma=td,.dma={0x41000000,0x51000000},.mem={dram[0],dram[1]}};
   logged=0;nonce=n==0?0:n==1?0xffffffff:0x15439316;
-  setup(false); d.owned=d.armed=1; memset(dram,0,sizeof(dram));
+  setup(false); d.owned=d.armed=1; d.booting=31; d.start_id=0x1234; memset(dram,0,sizeof(dram));
   int status=loop_once(&d);
   assert((!status)==(!mode)&&logged==(!mode));
   trials++;

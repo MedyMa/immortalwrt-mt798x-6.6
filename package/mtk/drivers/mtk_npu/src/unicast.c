@@ -29,6 +29,8 @@
 #define REPORT_ABI 0x464c5701u
 #define REPORT_WORDS 54
 #define CONTROL_OFFSET (CLUST_L2SRAM_COM + 0x16000)
+#define START_ID (CONTROL_OFFSET + 0xc4)
+#define DMA_OWNER (CONTROL_OFFSET + 0xc8)
 #define BANK_OFFSET (CONTROL_OFFSET + 0x800)
 #define LOOP_RECEIPT(i) (CONTROL_OFFSET + 0x600 + (i) * 64)
 #define RX_SLOT_ZERO(i) (CLUST_L2SRAM_COM + 0x10000 + (i) * 0x400)
@@ -99,9 +101,9 @@ struct copy_dev {
 	struct wdma_shadow *observer;
 	struct completion response;
 	struct mutex reader;
-	unsigned long init;
+	unsigned long booting, init;
 	int irq, wdt;
-	u32 want, result, last_hb, misses;
+	u32 want, result, last_hb, misses, start_id;
 	u64 bindings;
 	bool powered, running, live, failed, steering, owned, armed, fenced, idle;
 };
@@ -113,10 +115,14 @@ static irqreturn_t event(int irq, void *data)
 	u32 i, msg, result, bits;
 	bool handled = false;
 
+	/* Only this driver's boot may produce a completion. In particular
+	 * no IRQ may clear a previous owner's mailbox during probe. */
 	if (irq == READ_ONCE(c->wdt)) {
 		bits = readl(b + WDT_STATUS);
 		if (!bits)
 			return IRQ_NONE;
+		if (!READ_ONCE(c->owned) || (bits & ~READ_ONCE(c->booting)))
+			goto unclaimed;
 		for (i = 0; i < CORE_NPU_NUM; i++)
 			if (bits & BIT(i))
 				writel(readl(b + WDT_MODE(i)) | 0x22000000, b + WDT_MODE(i));
@@ -130,6 +136,8 @@ static irqreturn_t event(int irq, void *data)
 		bits = readl(b + set);
 		if (!bits)
 			continue;
+		if (!READ_ONCE(c->owned) || !test_bit(i, &c->booting))
+			goto unclaimed;
 		handled = true;
 		msg = readl(b + set + 12);
 		result = readl(b + set + 16);
@@ -137,10 +145,23 @@ static irqreturn_t event(int irq, void *data)
 		if (bits != 1) {
 			WRITE_ONCE(c->failed, true);
 		} else if (msg == MCU_CMD_TYPE_INIT_DONE) {
-			set_bit(i, &c->init);
-		} else if (i == CORE_MGMT && msg == 0x400) {
-			WRITE_ONCE(c->live, true);
-		} else if (i == CORE_MGMT && msg == READ_ONCE(c->want)) {
+			/* The offload firmware selects its ring by PRID & 3. */
+			if ((i != CORE_MGMT && (result & 3) != i) ||
+			    test_and_set_bit(i, &c->init))
+				WRITE_ONCE(c->failed, true);
+		} else if (i != CORE_MGMT || READ_ONCE(c->init) != CORE_NPU_MASK) {
+			WRITE_ONCE(c->failed, true);
+		} else if (msg == 0x400) {
+			u32 want = READ_ONCE(c->want);
+
+			if (result || READ_ONCE(c->live) ||
+			    (want != 0x320 && want != 0x324))
+				WRITE_ONCE(c->failed, true);
+			else
+				WRITE_ONCE(c->live, true);
+		} else if (msg >= 0x300 && msg <= 0x3ff &&
+			   msg == READ_ONCE(c->want)) {
+			WRITE_ONCE(c->want, 0);
 			c->result = result;
 			complete(&c->response);
 		} else {
@@ -148,6 +169,13 @@ static irqreturn_t event(int irq, void *data)
 		}
 	}
 	return handled ? IRQ_HANDLED : IRQ_NONE;
+
+unclaimed:
+	/* A retained level can be asserted as soon as the IRQ is enabled.
+	 * Suppress that line until devm_free_irq(), without an MMIO ack. */
+	WRITE_ONCE(c->failed, true);
+	disable_irq_nosync(irq);
+	return IRQ_HANDLED;
 }
 
 /* Serialised by probe, then by the stats reader mutex. */
@@ -165,9 +193,11 @@ static int command(struct copy_dev *c, u32 cmd, u32 arg)
 	writel(cmd, b + NPU_TOP_AP_TO_CM_MSG_N(1));
 	writel(arg, b + NPU_TOP_AP_TO_CM_MSG_N(2));
 	writel(1, b + NPU_TOP_AP_TO_CM_CMD_SET);
-	if (!wait_for_completion_timeout(&c->response, msecs_to_jiffies(500)))
+	if (!wait_for_completion_timeout(&c->response, msecs_to_jiffies(500))) {
+		WRITE_ONCE(c->want, 0);
+		WRITE_ONCE(c->failed, true);
 		return -ETIMEDOUT;
-	WRITE_ONCE(c->want, U32_MAX);
+	}
 	if (READ_ONCE(c->failed))
 		return -EIO;
 	if (cmd == 0x22 && c->result == 0x10)
@@ -191,9 +221,10 @@ static void boot(struct copy_dev *c, u32 i)
 	writel(1, b + (mgmt ? TOP_CORE_M_STAT_VECTOR_SEL : CLUST_CORE_X_STAT_VECTOR_SEL(i)));
 	writel(1, b + rst);
 	writel(0, b + rst);
-	for (i = 0; i < n; i++)
-		writel(code[i], b + itcm + 4 * i);
+	for (size_t j = 0; j < n; j++)
+		writel(code[j], b + itcm + 4 * j);
 	readl(b + itcm + 4 * (n - 1));
+	set_bit(i, &c->booting);
 	writel(0, b + ctrl);
 }
 
@@ -271,13 +302,22 @@ static bool copy_quiet(struct copy_dev *c)
 	return copy_state(c, false);
 }
 
+/* The command can time out either side of the DMA enable. Ring
+ * geometry alone cannot distinguish the previous session from ours.
+ * Management echoes the fresh ID just before enabling its channels. */
+static bool copy_confirmed(struct copy_dev *c)
+{
+	return c->armed && c->start_id && readl(c->base + DMA_OWNER) == c->start_id &&
+	       readl(c->base + START_ID) == c->start_id && copy_rings(c);
+}
+
 /* A previous poll may have slept across a NETSYS reset. */
 static bool stop_channel(struct copy_dev *c, u32 offset, u32 enable, u32 busy)
 {
 	void __iomem *reg = c->tdma + offset;
 	u32 v;
 
-	if (!c->armed || !copy_rings(c) || readl(c->tdma + TDMA_GLO_CFG0) == U32_MAX)
+	if (!copy_confirmed(c) || readl(c->tdma + TDMA_GLO_CFG0) == U32_MAX)
 		return false;
 	v = readl(reg);
 	if (v == U32_MAX)
@@ -298,6 +338,9 @@ static bool fence(struct copy_dev *c)
 	if (!c->owned)
 		return false;
 	for (i = 0; i < CORE_NPU_NUM; i++) {
+		/* Probe can abort partway through the boot sequence. */
+		if (!test_bit(i, &c->booting))
+			continue;
 		writel(1, b + (i == CORE_MGMT ? TOP_CORE_NPU_CTRL : CLUST_CORE_NPU_CTRL(i)));
 		writel(1, b + (i == CORE_MGMT ? TOP_CORE_NPU_SW_RST : CLUST_CORE_NPU_SW_RST(i)));
 	}
@@ -318,7 +361,7 @@ static bool fence(struct copy_dev *c)
 	if (!idle)
 		goto failed;
 	if (readl(t + TDMA_GLO_CFG0) & LB_MODE) {
-		if (!c->armed || !copy_rings(c))
+		if (!copy_confirmed(c))
 			goto failed;
 		v = readl(t + TDMA_GLO_CFG0);
 		if (v & (BUSY | ENABLED))
@@ -341,7 +384,7 @@ static bool release_idle(struct copy_dev *c)
 		return fence(c);
 	if (!c->idle)
 		return false;
-	if (copy_quiet(c) && copy_rings(c))
+	if (copy_quiet(c) && copy_confirmed(c))
 		return true;
 	dev_crit(c->dev, "unicast DMA changed after fence, retaining buffers\n");
 	return false;
@@ -358,8 +401,9 @@ static void release(struct copy_dev *c)
 	if (c->wdt > 0)
 		devm_free_irq(c->dev, c->wdt, c);
 	if (c->owned) {
-		idle = release_idle(c);
-		c->owned = false;
+		if (c->booting)
+			idle = release_idle(c);
+		WRITE_ONCE(c->owned, false);
 	}
 	wdma_shadow_release(c->observer, idle);
 	c->observer = NULL;
@@ -434,6 +478,34 @@ static int check_fuse(void)
 	return ret;
 }
 
+/* Quiet DMA alone does not grant ownership. A retained vendor ring,
+ * stale command or pending watchdog bars a warm start. The only allowed
+ * layouts are reset (all bases zero) and our own intact, stopped rings.
+ * Recheck after allocating resources and again before arming. */
+static bool copy_available(struct copy_dev *c)
+{
+	void __iomem *b = c->base;
+	void __iomem *t = c->tdma;
+	unsigned int i;
+
+	if (READ_ONCE(c->failed) || !copy_quiet(c) || readl(b + WDT_STATUS) ||
+	    readl(b + NPU_TOP_AP_TO_CM_CMD_SET) || readl(b + NPU_TOP_CM_TO_AP_CMD_SET))
+		return false;
+	for (i = 0; i < CORE_OFFLOAD_NUM; ++i)
+		if (readl(b + NPU_CLUST0_CX_TO_AP_CMD_SET(i)) ||
+		    readl(b + NPU_CLUST0_AP_TO_CX_CMD_SET(i)))
+			return false;
+	if (readl(t + TDMA_TX_BASE_0))
+		return copy_layout(c) && copy_quiet(c) && !READ_ONCE(c->failed);
+	if (readl(t + TDMA_TX_MAX_CNT_0) == U32_MAX)
+		return false;
+	for (i = 0; i < TDMA_RING_NUM; ++i)
+		if (readl(t + TDMA_RX_BASE_X(i)) ||
+		    readl(t + TDMA_RX_MAX_CNT_X(i)) == U32_MAX)
+			return false;
+	return !readl(t + TDMA_TX_BASE_0) && copy_quiet(c) && !READ_ONCE(c->failed);
+}
+
 /* Exclusive one-shot. Leave slot zero owned by the CPU and verify its
  * coherent DRAM bytes independently after fencing all DMA engines. */
 static int loop_once(struct copy_dev *c)
@@ -446,7 +518,7 @@ static int loop_once(struct copy_dev *c)
 	if (ret)
 		return ret;
 	mask = readl(c->base + DM(74));
-	if (!copy_layout(c) || readl(c->base + DM(73)) != nonce || !is_power_of_2(mask) ||
+	if (!copy_confirmed(c) || !copy_layout(c) || readl(c->base + DM(73)) != nonce || !is_power_of_2(mask) ||
 	    mask >= BIT(CORE_OFFLOAD_NUM) || READ_ONCE(c->live))
 		return -EPROTO;
 	ring = __ffs(mask);
@@ -490,7 +562,7 @@ static int startup(struct copy_dev *c, struct platform_device *pdev)
 	u32 i, seq, v;
 	int irq, ret;
 
-	if (!copy_quiet(c))
+	if (!copy_available(c))
 		return -EBUSY;
 	for (i = 0; i < 2; ++i) {
 		c->mem[i] = dma_alloc_coherent(c->dev, DRAM_SIZE, &c->dma[i], GFP_KERNEL);
@@ -513,7 +585,7 @@ static int startup(struct copy_dev *c, struct platform_device *pdev)
 	irq = platform_get_irq_byname(pdev, "mbox");
 	if (irq <= 0)
 		return -ENODEV;
-	ret = devm_request_irq(c->dev, irq, event, 0, dev_name(c->dev), c);
+	ret = devm_request_irq(c->dev, irq, event, IRQF_NO_AUTOEN, dev_name(c->dev), c);
 	if (ret)
 		return ret;
 	c->irq = irq;
@@ -521,18 +593,30 @@ static int startup(struct copy_dev *c, struct platform_device *pdev)
 	if (irq <= 0)
 		return -ENODEV;
 	WRITE_ONCE(c->wdt, irq);
-	ret = devm_request_irq(c->dev, irq, event, 0, dev_name(c->dev), c);
+	ret = devm_request_irq(c->dev, irq, event, IRQF_NO_AUTOEN, dev_name(c->dev), c);
 	if (ret) {
 		WRITE_ONCE(c->wdt, 0);
 		return ret;
 	}
 	/* DMA allocation and both IRQ requests can sleep. */
-	if (!copy_quiet(c))
+	if (!copy_available(c))
 		return -EBUSY;
-	c->owned = true;
-	/* Clear retained cluster state before starting the management core. */
+	/* Keep both handlers passive through enable. A retained interrupt
+	 * must fail probe without touching WDT, mailboxes or core reset. */
+	enable_irq(c->wdt);
+	if (READ_ONCE(c->failed))
+		return -EBUSY;
+	enable_irq(c->irq);
+	if (!copy_available(c))
+		return -EBUSY;
+	WRITE_ONCE(c->owned, true);
+	/* Clear private cluster state before starting the management core. */
 	writel(0, c->base + CONTROL_OFFSET);
-	if (readl(c->base + CONTROL_OFFSET))
+	c->start_id = (get_random_u32() & 0x7fffffffu) | 1;
+	writel(0, c->base + DMA_OWNER);
+	writel(c->start_id, c->base + START_ID);
+	if (readl(c->base + CONTROL_OFFSET) || readl(c->base + DMA_OWNER) ||
+	    readl(c->base + START_ID) != c->start_id)
 		return -EIO;
 	for (i = 0; i < sizeof(bank); i += 4) {
 		u32 word;
@@ -545,23 +629,27 @@ static int startup(struct copy_dev *c, struct platform_device *pdev)
 	writel(token, c->base + BANK_OFFSET + sizeof(bank));
 	if (readl(c->base + BANK_OFFSET + sizeof(bank)) != token)
 		return -EIO;
-	writel(~0u, c->base + NPU_TOP_AP_TO_CM_CMD_CLR);
-	writel(~0u, c->base + NPU_TOP_CM_TO_AP_CMD_CLR);
-	for (i = 0; i < CORE_OFFLOAD_NUM; ++i)
-		writel(~0u, c->base + NPU_CLUST0_CX_TO_AP_CMD_CLR(i));
+	/* Never discard commands belonging to a previous session. */
+	if (!copy_available(c))
+		return -EBUSY;
 	boot(c, CORE_MGMT);
-	for (i = 0; i < CORE_OFFLOAD_NUM; ++i)
+	for (i = 0; i < CORE_OFFLOAD_NUM; ++i) {
+		if (READ_ONCE(c->failed))
+			return -EIO;
 		boot(c, i);
-	ret = read_poll_timeout(READ_ONCE, v, v == CORE_NPU_MASK, 100, 250000, false, c->init);
-	if (ret)
-		return ret;
+	}
+	ret = read_poll_timeout(READ_ONCE, v, v == CORE_NPU_MASK || READ_ONCE(c->failed),
+				100, 250000, false, c->init);
+	if (ret || READ_ONCE(c->failed))
+		return ret ? ret : -EIO;
 	for (i = 0; i < 2; ++i)
 		if (command(c, 0x1c, (u32)c->dma[i] | i))
 			return -EPROTO;
 	if (command(c, 0x16, ABI))
 		return -EIO;
 	/* Only the following start commands may program dedicated rings. */
-	if (READ_ONCE(c->failed) || !copy_quiet(c))
+	if (!copy_available(c) || readl(c->base + DMA_OWNER) ||
+	    readl(c->base + START_ID) != c->start_id)
 		return -EBUSY;
 	c->armed = true;
 	if (loopback)
@@ -570,9 +658,10 @@ static int startup(struct copy_dev *c, struct platform_device *pdev)
 		ret = wdma_shadow_start(&c->observer, c->dev, c->base, shadow_stall);
 		if (ret)
 			return ret;
-		if (READ_ONCE(c->failed) || !copy_quiet(c))
+		if (!copy_available(c))
 			return -EBUSY;
 		if (command(c, 0x24, SHADOW_ARM) || !READ_ONCE(c->live) ||
+		    !copy_confirmed(c) ||
 		    readl(c->base + DM(75)) != SHADOW_ARM ||
 		    readl(c->base + CONTROL_OFFSET) != SHADOW_ARM || !copy_state(c, true))
 			return -EPROTO;
@@ -581,7 +670,7 @@ static int startup(struct copy_dev *c, struct platform_device *pdev)
 			return -ETIMEDOUT;
 		return wdma_shadow_monitor(c->observer);
 	}
-	if (command(c, 0x20, 0) || !READ_ONCE(c->live))
+	if (command(c, 0x20, 0) || !READ_ONCE(c->live) || !copy_confirmed(c))
 		return -EIO;
 	seq = readl(c->base + DM(126));
 	ret = readl_poll_timeout(c->base + DM(126), v, v != seq, 50, 10000);
@@ -608,7 +697,7 @@ static void watch(struct work_struct *work)
 	c->last_hb = hb;
 	if (!READ_ONCE(c->running))
 		return;
-	if (READ_ONCE(c->failed) || c->misses >= 3 ||
+	if (READ_ONCE(c->failed) || c->misses >= 3 || !copy_confirmed(c) ||
 	    !copy_state(c, true) ||
 	    (shadow ? (readl(c->base + DM(75)) != SHADOW_ARM ||
 		       readl(c->base + CONTROL_OFFSET) != SHADOW_ARM ||
@@ -791,7 +880,7 @@ static int copy_probe(struct platform_device *pdev)
 	else if (!ret)
 		ret = -EIO;
 	if (!ret) {
-		if (READ_ONCE(c->failed) || !copy_state(c, true))
+		if (READ_ONCE(c->failed) || !copy_confirmed(c) || !copy_state(c, true))
 			ret = -EPROTO;
 		else if (!shadow)
 			ret = mtk_hnat_unicast_control(ABI, 1, &c->bindings);
@@ -821,7 +910,8 @@ static void copy_shutdown(struct platform_device *pdev)
 	cancel_delayed_work_sync(&c->watch);
 	withdraw(c);
 	/* Firmware drain writes TDMA registers, too. */
-	if (!READ_ONCE(c->failed) && copy_state(c, true) && command(c, 0x21, 0))
+	if (!READ_ONCE(c->failed) && copy_confirmed(c) && copy_state(c, true) &&
+	    command(c, 0x21, 0))
 		dev_warn(c->dev, "TOPS drain failed, forcing DMA fence\n");
 	release(c);
 }

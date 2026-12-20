@@ -165,30 +165,6 @@ static u32 wait_clear(u32 reg, u32 mask, u32 max_us)
 	return 0;
 }
 
-static u32 tdma_stop(void)
-{
-	u32 err = 0;
-
-	clrb(PREF_TX, PREF_EN);
-	clrb(PREF_RX, PREF_EN);
-	memw();
-	err |= wait_clear(PREF_TX, PREF_BUSY, 10000);
-	err |= wait_clear(PREF_RX, PREF_BUSY, 10000) << 1;
-	err |= wait_clear(GLO_CFG, GLO_RX_BUSY, 10000) << 2;
-	clrb(GLO_CFG, GLO_RX_EN);
-	memw();
-	err |= wait_clear(GLO_CFG, GLO_TX_BUSY, 10000) << 3;
-	clrb(GLO_CFG, GLO_TX_EN);
-	clrb(WRBK_TX, WRBK_EN);
-	clrb(WRBK_RX, WRBK_EN);
-	memw();
-	err |= wait_clear(WRBK_TX, WRBK_BUSY, 10000) << 4;
-	err |= wait_clear(WRBK_RX, WRBK_BUSY, 10000) << 5;
-	clrb(GLO_CFG, 1u << 24);	/* LB_MODE */
-	memw();
-	return err;
-}
-
 static void tdma_reset(void)
 {
 	u32 x;
