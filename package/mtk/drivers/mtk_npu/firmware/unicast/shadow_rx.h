@@ -268,18 +268,10 @@ static void sh_report(struct sh_reader *x)
 {
 	for (u32 k = 0; k < 3; k++) {
 		struct sh_queue *q = &x->q[k];
-		u32 base, gen;
 
-		if (!q->count)
-			continue;
-		base = SH_STAT(q->id);
-		gen = rd(base) | 1;
-		wr(base, gen);
-		memw();
-		for (u32 i = 0; i < sizeof(q->st) / 4; i++)
-			wr(base + 4 + 4 * i, ((u32 *)&q->st)[i]);
-		memw();
-		wr(base, gen + 1);
+		if (q->count)
+			sh_write_stats(SH_STAT(q->id), (const u32 *)&q->st,
+				       sizeof(q->st) / sizeof(u32));
 	}
 }
 
@@ -850,6 +842,8 @@ static u32 sh_canary(struct sh_out *o)
 	sh_wipe(SH_CANARY, LOOP_LEN);
 	sh_wipe(SH_WORK(3), LOOP_LEN);
 	memw();
+	wr(SH_CANARY_RING, hit);
+	memw();
 	wr(SH_READY, nonce);
 	return 0;
 }
@@ -958,9 +952,12 @@ static int sh_paused(struct sh_out *o, u32 now)
 	 * before triggering the single bounded pause. */
 	if (!rd(SH_PAUSED) && (o->token ? ((o->train[0] | o->train[1]) & 1) :
 			       now - o->first >= 2000000u * MHZ)) {
-		o->first = now;
 		wr(SH_PAUSED, 1);
 		memw();
+		/* Reporting since the loop tick can take part of a slot.
+		 * Start timing only once the pause is visible to the readers. */
+		o->first = ccount();
+		return 1;
 	}
 	if (rd(SH_PAUSED) != 1)
 		return 0;

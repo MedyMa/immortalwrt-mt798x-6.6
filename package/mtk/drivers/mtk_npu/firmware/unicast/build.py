@@ -14,7 +14,7 @@ SOURCES = ('start.S', 'link.ld', 'platform.h', 'unicast.h', 'flow.h', 'shadow.h'
 IMAGES = ('mgmt', 'offload')
 # SHA-256 of the ordered binary SHA-256 digests of SOURCES, mgmt.bin and
 # offload.bin. Keep the source and prebuilt images pinned as a unit.
-EXPECTED = 'f9aa73e0e6566f118ca8ddaffc4f1a7fc15f38b21beaf2ed119bd45863ccb580'
+EXPECTED = '405e42e3dc29c0181f1e399a4a34275844edf22a08ea58634eb0a03fd4a8dad4'
 FLAGS = ('-O2 -mabi=call0 -mtext-section-literals -ffreestanding -fno-builtin '
          '-fno-jump-tables -fno-tree-loop-distribute-patterns -fno-strict-aliasing '
          '-nostdlib -Wall -Werror -Wextra').split()

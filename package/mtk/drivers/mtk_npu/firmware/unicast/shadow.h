@@ -65,6 +65,8 @@ static inline int sh_geometry(void)
 }
 
 #define SH_BEGIN (SHCTL + 0x2c)
+#define SH_CANARY_RING (SHCTL + 0x30)
+_Static_assert(SH_CANARY_RING + 4 <= SH_ACK(0), "canary receipt");
 #define SH_RESULT (SHCTL + 0x400)
 #define SH_STALL_MS 500u
 
@@ -73,6 +75,9 @@ static inline void sh_write_stats(u32 base, const u32 *v, u32 words)
 {
 	u32 seq = rd(base) | 1;
 
+	/* Zero denotes an unpublished report, even across rollover. */
+	if (seq == 0xffffffffu)
+		seq = 1;
 	wr(base, seq);
 	memw();
 	for (u32 i = 0; i < words; ++i)

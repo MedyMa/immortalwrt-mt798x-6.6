@@ -59,6 +59,8 @@ static u32 injected, change, transfer_count, flipped, failed, stuck;
 static u32 next_ring, damage, fault, writes, armed, ready, bad, trigger, revoke_word;
 static struct sh_reader x[3];
 static struct sh_out o;
+static u32 teardown_race, stuck_reader, delay_ack;
+static u32 late_reg, late_bits, sticky_reg, sticky_en;
 static u32 *word(u32 a)
 {
 	assert(!(a & 3));
@@ -86,15 +88,24 @@ static u32 rd(u32 a)
 		assert((a >= SH_WORK(0) + 2048 && a < end_src) ||
 		       (a >= SH_TX(0,0) && a < end_dst));
 	}
+	if (a == TXRING + (TXN - 1) * 32 + 4 && late_reg && *word(STOP)) {
+		/* A fault during the last descriptor read must still be observed. */
+		*word(late_reg) |= late_bits;
+		late_reg = 0;
+	}
 	if (a == SH_READY && ready == 1 && *word(SH_BEGIN) && !*word(SH_READY)) {
 		ready = 2;
 		assert(!sh_canary(&o));
 	}
-	if (a == SH_DRAINED && ready == 2 && *word(SH_DRAIN)) {
+	if (a == SH_DRAINED && ready == 2 && *word(SH_DRAIN) && !*word(SH_DRAINED)) {
 		for (u32 r = 0; r < 3; r++)
-			SET(SH_FROZEN(r), 1);
-		if (sh_empty(&o))
+			if (r + 1 != stuck_reader)
+				SET(SH_FROZEN(r), 1);
+		if (sh_empty(&o)) {
+			sh_output_report(&o);
+			tick += delay_ack;
 			SET(SH_DRAINED, 1);
+		}
 	}
 	if (a == trigger) {
 		trigger = 0;
@@ -193,12 +204,19 @@ static void wr(u32 a, u32 v)
 	assert(a < NETSYS || a >= NETSYS + sizeof(netsys) ||
 	       (a >= TDMA(0) && a < TDMA(0x400)));
 	SET(a,v);
+	if (a == sticky_reg && *word(STOP))
+		*word(a) |= sticky_en;
 	if (revoke_word && a == SH_QUEUE(0,0)+12) {
 		SET(revoke_word,0);
 		revoke_word=0;
 	}
 	if (a == INT_STA)
 		SET(a,0);
+	if (a == STOP && v && teardown_race) {
+		/* The last descriptor writeback can follow the CX3 drain ack. */
+		SET(teardown_race, SH_DDONE | D_LEN(64));
+		teardown_race = 0;
+	}
 	if (a == GO && v == SHADOW_ABI && ready) {
 		for (u32 i = 0; i < NRX; i++)
 			SET(READY(i), bad ? ABI : SHADOW_ABI);
@@ -219,6 +237,8 @@ static void reset_out(void)
 	memset(&o, 0, sizeof(o));
 	o.mask = MASK;
 	next_ring = damage = fault = writes = injected = 0;
+	teardown_race = stuck_reader = delay_ack = 0;
+	late_reg = late_bits = sticky_reg = sticky_en = 0;
 	change = flipped = stuck = failed = bad = trigger = ready = 0;
 	step = 17;
 	hp_delay = drift = drift_events = guarded = 0;
@@ -502,11 +522,14 @@ static void cursor_tests(void)
 static void stall(void)
 {
 	reset_all();
-	o.first = 0xf0000000u;
+	o.first = tick - 2000000u * MHZ;
 	u32 start = o.first + 2000000u * MHZ;
 	SET(SH_PAUSE, SH_STALL_MS);
 	assert(!sh_paused(&o,start-1));
-	assert(sh_paused(&o,start));
+	/* Work since the last loop tick must not shorten the visible pause. */
+	tick = start + 5 * MHZ - step;
+	assert(sh_paused(&o,start) && o.first == start + 5 * MHZ);
+	start = o.first;
 	for (u32 i = 0; i < 4096; i++) {
 		offer(0, 0, 64, 2, 1);
 		assert(!sh_poll(&x[0], &x[0].q[0]));
@@ -541,7 +564,8 @@ static void triggered(void)
 		marker(1,0,k,o.token,0);
 		assert(!sh_paused(&o,t) && !rd(SH_PAUSED));
 		marker(0,0,k,o.token,0);
-		assert(sh_paused(&o,t) && rd(SH_PAUSED)==1);
+		tick = t - step;
+		assert(sh_paused(&o,t) && rd(SH_PAUSED)==1 && o.first == t);
 		assert(sh_paused(&o,stop-1));
 		assert(!sh_paused(&o,stop) && rd(SH_PAUSED)==2);
 		marker(0,0,k,o.token,0);
@@ -666,7 +690,9 @@ static void retired_host(void)
 	u32 d = offer(0,1,64,0,1);
 	SET(d,0);
 	SET(d+12,0);
+	u32 before = transfer_count;
 	assert(!sh_poll(&x[0],q));
+	assert(transfer_count == before + 1); /* Descriptor only. */
 	assert(q->st.denied == 1 && !q->st.offered && !rd(PRODUCED(0)));
 	puts("PASS retired host key and residual metadata");
 }
@@ -907,6 +933,93 @@ static void control(void)
 	puts("PASS management ownership, start, canary, fail closed, heartbeat and controlled drain");
 }
 
+/* Exercise the real shadow management command after the last completion.
+ * Do not add a later submission that could hide a missing drain check. */
+static void report_wrap(void)
+{
+	reset_all();
+	SET(SH_STAT(0), 0xfffffffeu);
+	SET(SH_STAT(0) + 64, 0xfffffffeu);
+	SET(SH_RESULT, 0xfffffffeu);
+	sh_report(&x[0]);
+	sh_output_report(&o);
+	assert(rd(SH_STAT(0)) == 2 && rd(SH_STAT(0) + 64) == 2 && rd(SH_RESULT) == 2);
+	puts("PASS report sequence wrap skips reserved generation zero");
+}
+
+static void final_writeback(void)
+{
+	static const u32 engines[] = { PREF_TX, PREF_RX, WRBK_TX, WRBK_RX };
+	for (u32 ring = 0; ring < NRX; ++ring) {
+		for (u32 i = 0; i < 34; ++i) {
+			struct state m = {};
+			reset_all();
+			reset_out();
+			SET(GO, 0);
+			SET(GLO_CFG, 0);
+			next_ring = ring;
+			ready = 1;
+			step = 50000;
+			assert(!command(&m, 0x16, ABI));
+			assert(!command(&m, 0x1c, DDR));
+			assert(!command(&m, 0x1c, (DDR + CHSIZE) | 1));
+			assert(!command(&m, 0x24, SHADOW_ABI));
+			assert(m.active && o.rx[ring] == 1 && writes == 1);
+			tick = ~0u - 3 * step;
+			u32 d = descriptor(ring, 1);
+			switch (i) {
+			case 0: SET(SH_RESULT, 0xfffffffeu); break;
+			case 1: SET(d + 4, SH_DDONE | D_LEN(64)); SET(RX_DRX(ring), 2); break;
+			case 2: SET(d + 4, SH_DDONE | D_LEN(64)); break;
+			case 3: SET(RX_CRX(ring), 1); break;
+			case 4: SET(RX_CRX(ring), 1); SET(RX_DRX(ring), 2); break;
+			case 5: SET(RX_DRX(ring), RXN); break;
+			case 6: SET(descriptor(ring, RXN - 1) + 4, D_DDONE); break;
+			case 7: SET(d, DATA); break;
+			case 8: SET(TX_CTX, 2); SET(TX_DTX, 2); break;
+			case 9: SET(TXRING + (TXN - 1)*32 + 4, 0); break;
+			case 10: SET(SH_DRAINED, 1); break;
+			case 11: SET(SH_FROZEN(ring % 3), 1); break;
+			case 12: SET(HP_CH(ring) + HP_START, HP_BUSY); break;
+			case 13: SET(INT_STA, 1u << 29); break;
+			case 14: teardown_race = d + 4; break;
+			case 15: stuck_reader = (ring % 3) + 1; break;
+			case 16: SET(SH_TEST, 17); SET(SH_READY, 17); break;
+			case 17: SET(PSE_OQ_TDMA, 1); break;
+			case 18: SET(RX_BASE(ring), 0x09818000); break;
+			case 19: SET(CHUNK(0), DDR + 4096); break;
+			case 20: SET(RX_CNT(ring), 52); break;
+			case 21: case 22: case 23: case 24:
+				sticky_reg = engines[i - 21];
+				sticky_en = i < 23 ? PREF_EN : WRBK_EN;
+				break;
+			case 25: case 26: case 27: case 28:
+				late_reg = engines[i - 25];
+				late_bits = i < 27 ? PREF_BUSY : WRBK_BUSY;
+				break;
+			case 29: late_reg = INT_STA; late_bits = 1u << 29; break;
+			case 30: late_reg = PSE_OQ_TDMA; late_bits = 1; break;
+			case 31: late_reg = HP_CH(ring) + HP_START; late_bits = HP_BUSY; break;
+			case 32: late_reg = SH_RESULT; late_bits = 4; break;
+			case 33: delay_ack = TIMEOUT; break;
+			}
+			u32 ret = command(&m, 0x21, 0);
+			if (!i) {
+				assert(!ret && !m.active && rd(STOP) && !rd(DTCM_WORD(75)));
+			} else {
+				assert(ret && m.fault && rd(DTCM_WORD(75)) == SHADOW_ABI);
+				if (i == 15 || i == 33)
+					assert(ret == TX_TIMEOUT);
+				if (i == 18 || i == 20)
+					assert(rd(GLO_CFG) & GLO_RX_EN);
+				assert(command(&m, 0x21, 0));
+			}
+			assert(writes == 1);
+		}
+	}
+	puts("PASS all 4 canary rings, 132 invalid final states including late stop writeback and drain timeout");
+}
+
 static void host_high(void)
 {
 	/* A 36-bit HIF key can alias a perfectly valid 32-bit PAO grant.
@@ -1043,6 +1156,8 @@ int main(void)
 	revoke_before_publish();
 	completion();
 	control();
+	report_wrap();
+	final_writeback();
 	return 0;
 }
 '''

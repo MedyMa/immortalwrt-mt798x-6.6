@@ -9,6 +9,7 @@ struct state {
 	u32 requested, active, started, fault, chunks[2];
 	u32 submit[NRX], retire[NRX], sent, done, last, notified;
 	u32 owner[TXN], pulse[NRX], checked, first, shadow;
+	u32 session, canary_ring;
 };
 
 static void post(u32 r, u32 n)
@@ -141,7 +142,9 @@ static u32 setup(struct state *m, u32 nonce)
 		if (rd(GO) || rd(SH_READY) || rd(SH_BEGIN) || rd(SH_DRAIN) ||
 		    rd(SH_DRAINED) || (rd(PSE_OQ_TDMA) & 0xfff))
 			return START_ERROR;
-		wr(SH_TEST, ccount() | 1);
+		m->session = ccount() | 1;
+		wr(SH_TEST, m->session);
+		wr(SH_CANARY_RING, NRX);
 		memw();
 	}
 	wr(GO, m->shadow ? SHADOW_ABI : ABI);
@@ -169,14 +172,16 @@ static u32 setup(struct state *m, u32 nonce)
 		now = ccount();
 		wr(SH_BEGIN, SHADOW_ABI);
 		memw();
-		while (rd(SH_READY) != rd(SH_TEST)) {
+		while (rd(SH_READY) != m->session) {
 			for (u32 r = 0; r < NRX; ++r)
 				if (rd(FAULT(r)))
 					return rd(FAULT(r));
 			if (ccount() - now > TIMEOUT || !sh_enabled(m->shadow))
 				return START_ERROR;
 		}
-		if (!rd(SH_READY) || !sh_geometry())
+		memw();
+		m->canary_ring = rd(SH_CANARY_RING);
+		if (m->canary_ring >= NRX || rd(SH_TEST) != m->session || !sh_geometry())
 			return START_ERROR;
 		wr(DTCM_WORD(75), SHADOW_ABI);
 		memw();
@@ -366,7 +371,7 @@ static u32 sh_health(struct state *m)
 	u32 now = ccount();
 
 	if (!sh_enabled(m->shadow) || !sh_geometry() ||
-	    !rd(SH_READY) || rd(SH_READY) != rd(SH_TEST))
+	    rd(SH_READY) != m->session || rd(SH_TEST) != m->session)
 		return STALE;
 	for (u32 r = 0; r < NRX; ++r)
 		if (rd(FAULT(r)))
@@ -383,10 +388,83 @@ static u32 sh_health(struct state *m)
 	return 0;
 }
 
+/* CX3 publishes one final report before acknowledging SH_DRAIN. The
+ * canary is deliberately excluded from its counters. Include it once
+ * when checking hardware cursors, including after any counter wrap. */
+static u32 sh_final_state(const struct state *m, int stopped, u32 seq)
+{
+	u32 copies = 0, received = 0;
+	u32 active = GLO_TX_EN | GLO_RX_EN;
+	u32 mask = active | (1u << 24);
+
+	if (stopped) {
+		mask |= GLO_TX_BUSY | GLO_RX_BUSY;
+		if (((rd(PREF_TX) | rd(PREF_RX)) & (PREF_EN | PREF_BUSY)) ||
+		    ((rd(WRBK_TX) | rd(WRBK_RX)) & (WRBK_EN | WRBK_BUSY)))
+			return TX_ERROR;
+	}
+	if ((rd(GLO_CFG) & mask) != (stopped ? 0u : active) ||
+	    (rd(INT_STA) & (1u << 29)) || (rd(PSE_OQ_TDMA) & 0xfff) ||
+	    rd(TX_BASE) != TXRING || rd(TX_CNT) != TXN)
+		return TX_ERROR;
+	if ((seq & 1) || !seq || rd(SH_DRAINED) != 1 || rd(SH_DRAIN) != 1 ||
+	    rd(SH_TEST) != m->session || rd(SH_READY) != m->session ||
+	    rd(SH_CANARY_RING) != m->canary_ring || rd(SH_ACTIVE) != m->shadow ||
+	    rd(GO) != SHADOW_ABI || rd(STOP) != (u32)stopped ||
+	    rd(CHUNK(0)) != m->chunks[0] || rd(CHUNK(1)) != m->chunks[1])
+		return STALE;
+	memw();
+	for (u32 r = 0; r < NRX; ++r) {
+		u32 count = rd(SH_RESULT + 4 + 4 * r);
+		u32 next = (count + (r == m->canary_ring)) % RXN;
+
+		if (rd(FAULT(r)) || !hp_idle(HP_CH(r)) || hp_error(HP_CH(r)))
+			return RX_ERROR;
+		if (r < 3) {
+			u32 n = rd(RETIRED(r));
+
+			if (rd(SH_FROZEN(r)) != 1 || rd(PRODUCED(r)) != n)
+				return RX_ERROR;
+			copies += n;
+		}
+		if (rd(RX_BASE(r)) != RXRING(r) || rd(RX_CNT(r)) != RXN ||
+		    rd(RX_DRX(r)) != next || rd(RX_CRX(r)) != (next - 1) % RXN)
+			return RX_ERROR;
+		received += count;
+	}
+	if (received != copies || rd(TX_CTX) != (copies + 1) % TXN ||
+	    rd(TX_DTX) != (copies + 1) % TXN)
+		return TX_ERROR;
+	memw();
+	return rd(SH_RESULT) == seq ? 0 : STALE;
+}
+
+static u32 sh_descriptors(void)
+{
+	/* The producer index can wrap. A late writeback or an unretired
+	 * descriptor anywhere in a ring must still fail the drain. */
+	for (u32 r = 0; r < NRX; ++r)
+		for (u32 n = 0; n < RXN; ++n) {
+			u32 d = descriptor(r, n);
+			if (rd(d) != packet(r, n) || rd(d + 4) != D_LEN(BUFSZ))
+				return RX_ERROR;
+		}
+	for (u32 i = 0; i < TXN; ++i)
+		if (!(rd(TXRING + 32 * i + 4) & D_DDONE))
+			return TX_ERROR;
+	return 0;
+}
+
 static u32 sh_drain(struct state *m)
 {
-	u32 start = ccount(), kick = start;
+	u32 start = ccount(), kick = start, ret, seq;
 
+	if (!sh_enabled(m->shadow) || !sh_geometry() || rd(SH_DRAIN) ||
+	    rd(SH_DRAINED) || rd(SH_TEST) != m->session || rd(SH_READY) != m->session)
+		return STALE;
+	for (u32 r = 0; r < 3; ++r)
+		if (rd(SH_FROZEN(r)))
+			return STALE;
 	wr(SH_DRAIN, 1);
 	memw();
 	while (!rd(SH_DRAINED)) {
@@ -397,18 +475,34 @@ static u32 sh_drain(struct state *m)
 			return TX_TIMEOUT;
 		wdt_kick(4, &kick);
 	}
+	/* An acknowledgement may arrive only after the deadline. */
+	if (ccount() - start > TIMEOUT)
+		return TX_TIMEOUT;
 	memw();
-	for (u32 r = 0; r < NRX; ++r)
-		if (!hp_idle(HP_CH(r)) || hp_error(HP_CH(r)) ||
-		    (r < 3 && (!rd(SH_FROZEN(r)) || rd(PRODUCED(r)) != rd(RETIRED(r)))))
-			return RX_ERROR;
-	if (rd(TX_DTX) != rd(TX_CTX) || (rd(PSE_OQ_TDMA) & 0xfff))
-		return TX_ERROR;
-	wr(DTCM_WORD(75), 0);
+	seq = rd(SH_RESULT);
+	ret = sh_final_state(m, 0, seq);
+	if (ret)
+		return ret;
 	wr(STOP, 1);
 	memw();
 	m->active = 0;
-	return tdma_stop() ? TX_ERROR : 0;
+	if (tdma_stop())
+		return TX_ERROR;
+	memw();
+	ret = sh_final_state(m, 1, seq);
+	if (ret)
+		return ret;
+	ret = sh_descriptors();
+	if (ret)
+		return ret;
+	/* Recheck the engines and the same snapshot after the SRAM walk. */
+	memw();
+	ret = sh_final_state(m, 1, seq);
+	if (ret)
+		return ret;
+	wr(DTCM_WORD(75), 0);
+	memw();
+	return 0;
 }
 
 static u32 command(struct state *m, u32 cmd, u32 arg)
