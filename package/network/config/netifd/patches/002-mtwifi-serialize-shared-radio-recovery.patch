@@ -1,0 +1,623 @@
+Subject: [PATCH] netifd: serialize MTK shared-radio recovery by physical slot
+
+Wait for fresh primary UP and successful exit without owning the handler.
+
+Leave teardown behind a checked barrier on incomplete or timed-out recovery.
+
+diff --git a/wireless.c b/wireless.c
+index 6a56d64..ca474e9 100644
+--- a/wireless.c
++++ b/wireless.c
+@@ -27,6 +27,7 @@
+  */
+ 
+ #include <signal.h>
++#include <sys/wait.h>
+ #include "netifd.h"
+ #include "wireless.h"
+ #include "handler.h"
+@@ -40,6 +41,86 @@ static struct blob_buf b;
+ static int drv_fd;
+ static LIST_HEAD(handlers);
+ static bool handler_pending;
++static struct uloop_timeout handler_timer;
++static json_object *mtk_order;
++
++enum {
++	MTWIFI_UNTOUCHED = 75,
++	MTWIFI_WAIT_NETDEV,
++	MTWIFI_NEEDS_PRIMARY,
++	MTWIFI_UNWIND_FAILED,
++};
++
++static struct wireless_device *
++mtk_primary(struct wireless_device *wdev)
++{
++	struct wireless_device *peer;
++
++	if (!wdev->mtk.card || wdev->mtk.slot < 2)
++		return NULL;
++	vlist_for_each_element(&wireless_devices, peer, node)
++		if (peer->mtk.card == wdev->mtk.card && peer->mtk.slot == 1)
++			return peer;
++	return NULL;
++}
++
++static void wireless_handler_stop(struct wireless_device *wdev);
++
++/* Release the queue while waiting. A failed owner ends the wait, without
++ * advertising a possibly stale link or losing state needed for cleanup. */
++static void
++mtk_finish_primary(struct wireless_device *wdev, bool success)
++{
++	struct wireless_device *peer;
++
++	if (wdev->mtk.slot != 1)
++		return;
++	vlist_for_each_element(&wireless_devices, peer, node) {
++		if (peer->mtk.card != wdev->mtk.card || peer == wdev ||
++		    !(peer->mtk.wait || peer->mtk.blocked || (!success && peer->mtk.ready)))
++			continue;
++		/* A stop/removal can race a retry still in the FIFO. */
++		if (!success && peer->mtk.ready && peer->handler_pending && peer->handler_action) {
++			wireless_handler_stop(peer);
++			peer->state = peer->mtk.was_up ? IFS_UP : IFS_DOWN;
++			peer->mtk.ready = false;
++		}
++		peer->mtk.wait = false;
++		peer->mtk.blocked = !success;
++		peer->retry_setup_failed = !success;
++		if (success && peer->autostart && !peer->disabled &&
++		    peer->config_state == IFC_NORMAL) {
++			peer->mtk.ready = true;
++			wireless_device_reconf(peer);
++		}
++	}
++}
++
++static void
++mtk_handler_data(struct wireless_device *wdev, bool up)
++{
++	struct wireless_device *peer;
++	void *waiters;
++
++	if (!up) {
++		if (wdev->mtk.unwind)
++			blobmsg_add_u8(&b, "mtwifi_unwind", true);
++		return;
++	}
++	peer = mtk_primary(wdev);
++	wdev->mtk.retried = peer && wdev->mtk.ready;
++	wdev->mtk.ready = false;
++	if (wdev->mtk.retried)
++		blobmsg_add_string(&b, "mtwifi_primary", peer->name);
++	if (wdev->mtk.slot != 1)
++		return;
++	waiters = blobmsg_open_table(&b, "mtwifi_waiters");
++	vlist_for_each_element(&wireless_devices, peer, node)
++		if (peer->mtk.card == wdev->mtk.card &&
++		    (peer->mtk.wait || peer->mtk.blocked))
++			blobmsg_add_u8(&b, peer->name, true);
++	blobmsg_close_table(&b, waiters);
++}
+ 
+ enum {
+ 	WDEV_ATTR_DISABLED,
+@@ -460,7 +541,7 @@ wireless_device_setup_cancel(struct wireless_device *wdev)
+ }
+ 
+ static void
+-wireless_device_run_handler(struct wireless_device *wdev, bool up)
++wireless_device_dispatch(struct wireless_device *wdev, bool up)
+ {
+ 	const char *action = up ? "setup" : "teardown";
+ 	const char *argv[6];
+@@ -468,19 +549,13 @@ wireless_device_run_handler(struct wireless_device *wdev, bool up)
+ 	int i = 0;
+ 	int fds[2] = { -1, -1 };
+ 
+-	wireless_handler_stop(wdev);
++	int err;
+ 
+-	if (handler_pending && wdev->serialize) {
+-		wdev->handler_action = up;
+-		wdev->handler_pending = true;
+-		list_add_tail(&wdev->handler, &handlers);
+-		return;
+-	}
+ 	if (wdev->serialize)
+ 		handler_pending = true;
+ 
+ 	D(WIRELESS, "Wireless device '%s' run %s handler", wdev->name, action);
+-	if (!up && wdev->prev_config) {
++	if (!up && wdev->prev_config && !wdev->mtk.unwind) {
+ 		config = blobmsg_format_json(wdev->prev_config, true);
+ 		free(wdev->prev_config);
+ 		wdev->prev_config = NULL;
+@@ -488,6 +563,8 @@ wireless_device_run_handler(struct wireless_device *wdev, bool up)
+ 		prepare_config(wdev, &b, up);
+ 		free(wdev->prev_config);
+ 		wdev->prev_config = up ? blob_memdup(b.head) : NULL;
++		if (wdev->mtk.enabled)
++			mtk_handler_data(wdev, up);
+ 		config = blobmsg_format_json(b.head, true);
+ 	}
+ 
+@@ -507,27 +584,85 @@ wireless_device_run_handler(struct wireless_device *wdev, bool up)
+ 			     ULOOP_READ | ULOOP_EDGE_TRIGGER);
+ 	}
+ 
+-	netifd_start_process(argv, NULL, &wdev->script_task);
++	err = netifd_start_process(argv, NULL, &wdev->script_task);
+ 
+ 	if (fds[1] >= 0)
+ 		close(fds[1]);
+ 
+ 	free(config);
++	if (wdev->mtk.enabled) {
++		wdev->mtk.setup = up;
++		if (err)
++			wdev->script_task.cb(&wdev->script_task, (up ? MTWIFI_UNTOUCHED : 1) << 8);
++		else
++			uloop_timeout_set(&wdev->timeout, 30000);
++	}
+ }
+ 
++/* Batch simultaneous changes, so UCI order cannot tear down the primary
++ * ahead of a sibling. A waiting radio owns neither the handler nor fd 9. */
+ static void
+-wireless_handler_next(void)
++wireless_handler_next(struct uloop_timeout *t)
+ {
+-	struct wireless_device *wdev;
++	struct wireless_device *wdev, *peer, *next = NULL;
+ 
+ 	if (handler_pending)
+ 		return;
+-	if (list_empty(&handlers))
++	list_for_each_entry(wdev, &handlers, handler) {
++		if (wdev->mtk.enabled) {
++			bool unsafe = false;
++
++			vlist_for_each_element(&wireless_devices, peer, node) {
++				if (peer == wdev || !peer->mtk.failed)
++					continue;
++				if (wdev->handler_action || (wdev->mtk.card == peer->mtk.card &&
++				    wdev->mtk.slot < peer->mtk.slot))
++					unsafe = true;
++			}
++			if (unsafe)
++				continue;
++		}
++		if (!next) {
++			next = wdev;
++			if (!next->mtk.card)
++				break;
++			continue;
++		}
++		if (next->mtk.card != wdev->mtk.card)
++			continue;
++		if (next->handler_action != wdev->handler_action ? !wdev->handler_action :
++		    (wdev->handler_action ? wdev->mtk.slot < next->mtk.slot :
++		     wdev->mtk.slot > next->mtk.slot))
++			next = wdev;
++	}
++	if (!next)
++		return;
++	wireless_handler_stop(next);
++	peer = mtk_primary(next);
++	if (next->handler_action && !next->mtk.was_up && peer && peer->mtk.hotplug &&
++	    peer->autostart && !peer->disabled && peer->config_state == IFC_NORMAL) {
++		next->state = IFS_DOWN;
++		next->mtk.wait = true;
++		if (peer->retry_setup_failed)
++			mtk_finish_primary(peer, false);
++		uloop_timeout_set(&handler_timer, 0);
+ 		return;
+-	wdev = list_first_entry(&handlers, struct wireless_device, handler);
+-	list_del(&wdev->handler);
+-	wdev->handler_pending = false;
+-	wireless_device_run_handler(wdev, wdev->handler_action);
++	}
++	wireless_device_dispatch(next, next->handler_action);
++}
++
++static void
++wireless_device_run_handler(struct wireless_device *wdev, bool up)
++{
++	wireless_handler_stop(wdev);
++	if (!wdev->mtk.enabled && !(handler_pending && wdev->serialize)) {
++		wireless_device_dispatch(wdev, up);
++		return;
++	}
++	wdev->handler_action = up;
++	wdev->handler_pending = true;
++	list_add_tail(&wdev->handler, &handlers);
++	uloop_timeout_set(&handler_timer, 0);
+ }
+ 
+ static void
+@@ -536,7 +671,8 @@ __wireless_device_set_up(struct wireless_device *wdev, int force)
+ 	if (wdev->disabled)
+ 		return;
+ 
+-	if (wdev->retry_setup_failed)
++	if (wdev->retry_setup_failed || wdev->mtk.wait || wdev->mtk.blocked ||
++	    wdev->mtk.failed || (wdev->mtk.enabled && wdev->script_task.uloop.pending))
+ 		return;
+ 
+ 	if (!wdev->autostart)
+@@ -545,6 +681,7 @@ __wireless_device_set_up(struct wireless_device *wdev, int force)
+ 	if ((!force && wdev->state != IFS_DOWN) || config_init)
+ 		return;
+ 
++	wdev->mtk.was_up = wdev->state == IFS_UP;
+ 	wdev->state = IFS_SETUP;
+ 	wireless_device_run_handler(wdev, true);
+ }
+@@ -553,6 +690,11 @@ static void
+ wireless_device_free(struct wireless_device *wdev)
+ {
+ 	wireless_handler_stop(wdev);
++	/* An untouched preflight can restore IFS_DOWN before the script
++	 * pipe has reached EOF. Drop both watchers before freeing. */
++	uloop_timeout_cancel(&wdev->timeout);
++	uloop_timeout_cancel(&wdev->script_check);
++	wireless_close_script_proc_fd(wdev);
+ 	vlist_flush_all(&wdev->interfaces);
+ 	avl_delete(&wireless_devices.avl, &wdev->node.avl);
+ 	free(wdev->config);
+@@ -589,7 +731,6 @@ wireless_device_mark_down(struct wireless_device *wdev)
+ 
+ 	netifd_log_message(L_NOTICE, "Wireless device '%s' is now down\n", wdev->name);
+ 
+-
+ 	vlist_for_each_element(&wdev->interfaces, vif, node) {
+ 		wireless_interface_handle_link(vif, NULL, false);
+ 		vlist_for_each_element(&vif->vlans, vlan, node)
+@@ -601,6 +742,12 @@ wireless_device_mark_down(struct wireless_device *wdev)
+ 	wdev->cancel = false;
+ 	wdev->state = IFS_DOWN;
+ 	wireless_device_free_state(wdev);
++	/* IFC_REMOVE frees wdev. Publish its final state before release. */
++	if (wdev->config_state == IFC_REMOVE) {
++		netifd_ubus_wireless_notify(wdev, false);
++		wdev_handle_config_change(wdev);
++		return;
++	}
+ 	wdev_handle_config_change(wdev);
+ 	netifd_ubus_wireless_notify(wdev, false);
+ }
+@@ -611,13 +758,25 @@ wireless_device_setup_timeout(struct uloop_timeout *timeout)
+ {
+ 	struct wireless_device *wdev = container_of(timeout, struct wireless_device, timeout);
+ 
+-	if (wdev->handler_pending) {
+-		wdev->handler_pending = false;
+-		list_del(&wdev->handler);
+-	}
++	bool legacy = !wdev->mtk.enabled;
++	bool in_teardown = wdev->state == IFS_TEARDOWN;
++
++	wireless_handler_stop(wdev);
+ 	netifd_kill_process(&wdev->script_task);
+ 	wdev->script_task.cb(&wdev->script_task, -1);
+-	wireless_device_mark_down(wdev);
++	/* A teardown callback can release the last reference. */
++	if (legacy && !in_teardown)
++		wireless_device_mark_down(wdev);
++}
++
++static bool
++mtk_retry_cleanup(struct wireless_device *wdev)
++{
++	if (!wdev->mtk.failed)
++		return false;
++	if (!wdev->handler_pending && !wdev->script_task.uloop.pending)
++		wireless_device_run_handler(wdev, false);
++	return true;
+ }
+ 
+ void
+@@ -625,6 +784,10 @@ wireless_device_set_up(struct wireless_device *wdev)
+ {
+ 	wdev->retry = WIRELESS_SETUP_RETRY;
+ 	wdev->autostart = true;
++	if (mtk_retry_cleanup(wdev))
++		return;
++	if (wdev->mtk.enabled && !wdev->mtk.wait && !wdev->mtk.blocked)
++		wdev->retry_setup_failed = false;
+ 	__wireless_device_set_up(wdev, 0);
+ }
+ 
+@@ -633,13 +796,17 @@ wireless_device_reconf(struct wireless_device *wdev)
+ {
+ 	wdev->retry = WIRELESS_SETUP_RETRY;
+ 	wdev->autostart = true;
+-	__wireless_device_set_up(wdev, wdev->reconf && (wdev->state == IFS_UP));
++	if (mtk_retry_cleanup(wdev))
++		return;
++	if (wdev->mtk.enabled && !wdev->mtk.wait && !wdev->mtk.blocked)
++		wdev->retry_setup_failed = false;
++	__wireless_device_set_up(wdev, (wdev->reconf || wdev->mtk.ready) && wdev->state == IFS_UP);
+ }
+ 
+ static void
+ __wireless_device_set_down(struct wireless_device *wdev)
+ {
+-	if (wdev->state == IFS_TEARDOWN || wdev->state == IFS_DOWN)
++	if (mtk_retry_cleanup(wdev) || wdev->state == IFS_TEARDOWN || wdev->state == IFS_DOWN)
+ 		return;
+ 
+ 	if (wdev->script_task.uloop.pending) {
+@@ -659,6 +826,8 @@ wireless_device_mark_up(struct wireless_device *wdev)
+ 	struct wireless_vlan *vlan;
+ 
+ 	if (wdev->cancel) {
++		if (wdev->mtk.enabled)
++			return;
+ 		wdev->cancel = false;
+ 		__wireless_device_set_down(wdev);
+ 		return;
+@@ -684,31 +853,98 @@ wireless_device_retry_setup(struct wireless_device *wdev)
+ 	netifd_log_message(wdev->retry ? L_WARNING : L_CRIT,
+ 			   "Wireless device '%s' setup failed, retry=%d\n",
+ 			   wdev->name, wdev->retry);
+-	if (--wdev->retry < 0)
++	if (--wdev->retry < 0) {
+ 		wdev->retry_setup_failed = true;
++		mtk_finish_primary(wdev, false);
++	}
+ 
+ 	__wireless_device_set_down(wdev);
+ }
+ 
++static bool
++mtk_complete(struct wireless_device *wdev, int ret)
++{
++	struct wireless_device *owner;
++	int code = ret >= 0 && WIFEXITED(ret) ? WEXITSTATUS(ret) : -1;
++
++	uloop_timeout_cancel(&wdev->timeout);
++	/* An interrupted wrapper may still have a child holding the radio
++	 * lock. Only the checked unwind operation may follow it. */
++	if (code < 0 || code == MTWIFI_UNWIND_FAILED ||
++	    (code && (!wdev->mtk.setup || wdev->state == IFS_UP))) {
++		wdev->mtk.unwind |= wdev->mtk.setup || code < 0;
++		wdev->mtk.failed = wdev->retry_setup_failed = true;
++		wdev->state = IFS_TEARDOWN;
++		wdev->cancel = false;
++		mtk_finish_primary(wdev, false);
++		netifd_log_message(L_WARNING, "Wireless device '%s' needs ordered cleanup\n", wdev->name);
++		return true;
++	}
++	if (!wdev->mtk.setup) {
++		if (wdev->mtk.failed)
++			wdev->retry_setup_failed = false;
++		wdev->mtk.failed = wdev->mtk.unwind = false;
++		return false;
++	}
++	wdev->mtk.hotplug = code == MTWIFI_WAIT_NETDEV;
++	if (wdev->cancel || !wdev->autostart || wdev->disabled ||
++	    wdev->config_state != IFC_NORMAL) {
++		if (code == MTWIFI_UNTOUCHED || code == MTWIFI_NEEDS_PRIMARY)
++			wdev->mtk.unwind = true;
++		wdev->cancel = false;
++		__wireless_device_set_down(wdev);
++		return true;
++	}
++	if (code == MTWIFI_UNTOUCHED || code == MTWIFI_NEEDS_PRIMARY) {
++		wdev->state = wdev->mtk.was_up ? IFS_UP : IFS_DOWN;
++		wireless_close_script_proc_fd(wdev);
++		if (!list_empty(&wdev->script_proc))
++			uloop_timeout_set(&wdev->script_check, 1000);
++		owner = mtk_primary(wdev);
++		if (code == MTWIFI_NEEDS_PRIMARY && !wdev->mtk.retried && owner &&
++		    owner->autostart && !owner->disabled && !owner->mtk.failed &&
++		    owner->config_state == IFC_NORMAL) {
++			wdev->mtk.wait = true;
++			if (owner->mtk.hotplug && owner->retry_setup_failed)
++				mtk_finish_primary(owner, false);
++			else if (!owner->handler_pending && !owner->script_task.uloop.pending &&
++				 owner->state != IFS_TEARDOWN) {
++				owner->retry = WIRELESS_SETUP_RETRY;
++				owner->retry_setup_failed = false;
++				__wireless_device_set_up(owner, owner->state == IFS_UP);
++			}
++			return true;
++		}
++		wdev->retry_setup_failed = true;
++		mtk_finish_primary(wdev, false);
++		return true;
++	}
++	if (wdev->state == IFS_UP && !code)
++		mtk_finish_primary(wdev, true);
++	return false;
++}
++
+ static void
+ wireless_device_script_task_cb(struct netifd_process *proc, int ret)
+ {
+ 	struct wireless_device *wdev = container_of(proc, struct wireless_device, script_task);
+-
+-	switch (wdev->state) {
+-	case IFS_SETUP:
+-		wireless_device_retry_setup(wdev);
+-		break;
+-	case IFS_TEARDOWN:
+-		wireless_device_mark_down(wdev);
+-		break;
+-	default:
+-		break;
++	bool serialized = wdev->serialize;
++
++	if (!wdev->mtk.enabled || !mtk_complete(wdev, ret)) {
++		switch (wdev->state) {
++		case IFS_SETUP:
++			wireless_device_retry_setup(wdev);
++			break;
++		case IFS_TEARDOWN:
++			wireless_device_mark_down(wdev);
++			break;
++		default:
++			break;
++		}
+ 	}
+-
+-	if (wdev->serialize) {
++	if (serialized) {
+ 		handler_pending = false;
+-		wireless_handler_next();
++		wireless_handler_next(NULL);
+ 	}
+ }
+ 
+@@ -717,17 +953,24 @@ wireless_device_set_down(struct wireless_device *wdev)
+ {
+ 	wdev->retry_setup_failed = false;
+ 	wdev->autostart = false;
++	mtk_finish_primary(wdev, false);
++	wdev->mtk.wait = wdev->mtk.blocked = wdev->mtk.ready = false;
+ 	__wireless_device_set_down(wdev);
+ }
+ 
+ static void
+ wdev_set_config_state(struct wireless_device *wdev, enum interface_config_state s)
+ {
+-	if (wdev->config_state != IFC_NORMAL)
++	if (wdev->config_state != IFC_NORMAL && !(wdev->mtk.enabled && s == IFC_REMOVE))
+ 		return;
+ 
+ 	wdev->config_update = false;
+-	if (!wdev->disabled && s == IFC_RELOAD && wdev->reconf && wdev->state == IFS_UP) {
++	if (s == IFC_REMOVE || wdev->disabled) {
++		mtk_finish_primary(wdev, false);
++		wdev->mtk.wait = wdev->mtk.blocked = wdev->mtk.ready = false;
++	}
++	if (!wdev->disabled && s == IFC_RELOAD && wdev->reconf && wdev->state == IFS_UP &&
++	    !(wdev->mtk.enabled && wdev->script_task.uloop.pending)) {
+ 		wireless_device_reconf(wdev);
+ 		return;
+ 	}
+@@ -843,6 +1086,22 @@ wireless_add_handler(const char *script, const char *name, json_object *obj)
+ 	drv->vlan.buf = netifd_handler_parse_config(drv->vlan.config, vlan_config_obj);
+ 	drv->station.buf = netifd_handler_parse_config(drv->station.config, station_config_obj);
+ 
++	/* Read L1 once at driver registration. The legacy third-band alias
++	 * must be mapped by physical profile, never by a UCI name suffix. */
++	if (!strcmp(name, "mtwifi")) {
++		FILE *fp = popen("/sbin/l1util order", "r");
++		if (fp) {
++			json_object *order = json_object_from_fd(fileno(fp));
++
++			if (!pclose(fp) && order && json_object_is_type(order, json_type_object)) {
++				json_object_put(mtk_order);
++				mtk_order = order;
++			} else {
++				json_object_put(order);
++			}
++		}
++	}
++
+ 	drv->node.key = drv->name;
+ 	avl_insert(&wireless_drivers, &drv->node);
+ 	D(WIRELESS, "Add handler for script %s: %s", script, name);
+@@ -850,6 +1109,7 @@ wireless_add_handler(const char *script, const char *name, json_object *obj)
+ 
+ void wireless_init(void)
+ {
++	handler_timer.cb = wireless_handler_next;
+ 	vlist_init(&wireless_devices, avl_strcmp, wdev_update);
+ 	wireless_devices.keep_old = true;
+ 	wireless_devices.no_delete = true;
+@@ -1085,6 +1345,14 @@ wireless_device_check_script_tasks(struct uloop_timeout *timeout)
+ 	struct wireless_process *proc, *tmp;
+ 	bool restart = false;
+ 
++	if (wdev->mtk.enabled) {
++		if (wdev->mtk.wait || wdev->mtk.blocked || wdev->mtk.failed)
++			return;
++		if (handler_pending) {
++			uloop_timeout_set(&wdev->script_check, 1000);
++			return;
++		}
++	}
+ 	list_for_each_entry_safe(proc, tmp, &wdev->script_proc, list) {
+ 		if (wireless_process_check(proc))
+ 			continue;
+@@ -1126,7 +1394,18 @@ wireless_device_create(struct wireless_driver *drv, const char *name, struct blo
+ 	wdev->handler_pending = false;
+ 
+ 	cur = tb[WDEV_ATTR_SERIALIZE];
+-	wdev->serialize = cur && blobmsg_get_bool(cur);
++	wdev->mtk.enabled = !strcmp(drv->name, "mtwifi");
++	wdev->serialize = wdev->mtk.enabled || (cur && blobmsg_get_bool(cur));
++	if (wdev->mtk.enabled && mtk_order) {
++		json_object *order = json_get_field(mtk_order, name, json_type_object);
++		int card = order ? json_object_get_int(json_get_field(order, "card", json_type_int)) : 0;
++		int slot = order ? json_object_get_int(json_get_field(order, "slot", json_type_int)) : 0;
++
++		if (card > 0 && slot > 0) {
++			wdev->mtk.card = card;
++			wdev->mtk.slot = slot;
++		}
++	}
+ 
+ 	cur = tb[WDEV_ATTR_RECONF];
+ 	wdev->reconf = !cur || blobmsg_get_bool(cur);
+@@ -1286,7 +1565,8 @@ wireless_interface_status(struct wireless_interface *iface, struct blob_buf *b)
+ 	i = blobmsg_open_table(b, NULL);
+ 	if (iface->section)
+ 		blobmsg_add_string(b, "section", iface->section);
+-	if (iface->ifname)
++	if (iface->ifname && !iface->wdev->mtk.wait && !iface->wdev->mtk.blocked &&
++	    !iface->wdev->mtk.failed)
+ 		blobmsg_add_string(b, "ifname", iface->ifname);
+ 	put_container(b, iface->config, "config");
+ 	j = blobmsg_open_array(b, "vlans");
+@@ -1308,11 +1588,14 @@ wireless_device_status(struct wireless_device *wdev, struct blob_buf *b)
+ 	void *c, *i;
+ 
+ 	c = blobmsg_open_table(b, wdev->name);
+-	blobmsg_add_u8(b, "up", wdev->state == IFS_UP);
+-	blobmsg_add_u8(b, "pending", wdev->state == IFS_SETUP || wdev->state == IFS_TEARDOWN);
++	blobmsg_add_u8(b, "up", wdev->state == IFS_UP && !wdev->mtk.wait && !wdev->mtk.blocked);
++	blobmsg_add_u8(b, "pending", wdev->mtk.wait || wdev->state == IFS_SETUP ||
++			  (wdev->state == IFS_TEARDOWN && !wdev->mtk.failed));
++	if (wdev->mtk.enabled)
++		blobmsg_add_u8(b, "teardown_failed", wdev->mtk.failed);
+ 	blobmsg_add_u8(b, "autostart", wdev->autostart);
+ 	blobmsg_add_u8(b, "disabled", wdev->disabled);
+-	blobmsg_add_u8(b, "retry_setup_failed", wdev->retry_setup_failed);
++	blobmsg_add_u8(b, "retry_setup_failed", wdev->retry_setup_failed || wdev->mtk.blocked);
+ 	put_container(b, wdev->config, "config");
+ 
+ 	i = blobmsg_open_array(b, "interfaces");
+@@ -1558,7 +1841,8 @@ wireless_device_notify(struct wireless_device *wdev, struct blob_attr *data,
+ 		if (vif || vlan)
+ 			return UBUS_STATUS_INVALID_ARGUMENT;
+ 
+-		if (wdev->state != IFS_SETUP)
++		if (wdev->state != IFS_SETUP || (wdev->mtk.enabled &&
++		    (wdev->cancel || !wdev->script_task.uloop.pending)))
+ 			return UBUS_STATUS_PERMISSION_DENIED;
+ 
+ 		wireless_device_mark_up(wdev);
+diff --git a/wireless.h b/wireless.h
+index 7a981e7..2a60042 100644
+--- a/wireless.h
++++ b/wireless.h
+@@ -42,6 +42,13 @@ struct wireless_device {
+ 	bool serialize;
+ 	bool config_update;
+ 
++	/* Physical MTK slots are supplied by the L1 profile, not radio names. */
++	struct {
++		unsigned int card, slot;
++		bool enabled, setup, was_up, wait, blocked, ready, retried;
++		bool hotplug, failed, unwind;
++	} mtk;
++
+ 	struct wireless_driver *drv;
+ 	struct vlist_tree interfaces;
+ 	char *name;

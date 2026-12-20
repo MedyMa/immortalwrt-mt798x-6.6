@@ -56,6 +56,38 @@ function l1dat_parser.token_get(str, n, v)
     return tmp[tonumber(n)] or v
 end
 
+-- One L1 row describes a physical card. A third band can have a second
+-- compatibility row for the two-band parser. Join it only on an exact
+-- interface/profile pair, never by chipset, UCI name or channel frequency.
+function l1dat_parser.radio_order(devs)
+    local slots, names = {}, {}
+    for card, row in ipairs(devs) do
+        for slot, ifname in ipairs(l1dat_parser.__cfg2list(row.main_ifname)) do
+            local dev = devs.ifname_ridx[ifname]
+            if dev and dev.INDEX == row.INDEX and dev.main_ifname == ifname then
+                local own = dev.mainidx == row.mainidx
+                local alias = slot > l1dat_parser.MAX_NUM_DBDC_BAND and
+                    row.init_path and row.init_path ~= "" and
+                    dev.profile_path == l1dat_parser.token_get(row.profile_path, slot)
+                if alias or (own and not slots[dev]) then
+                    slots[dev] = { card = card, slot = slot }
+                end
+            end
+        end
+    end
+    for name, dev in pairs(devs.devname_ridx) do
+        if not slots[dev] then return nil end
+        names[#names + 1] = name
+    end
+    table.sort(names, function(a, b)
+        local x, y = slots[devs.devname_ridx[a]], slots[devs.devname_ridx[b]]
+        if x.card ~= y.card then return x.card < y.card end
+        if x.slot ~= y.slot then return x.slot < y.slot end
+        return a < b
+    end)
+    return names, slots
+end
+
 function l1dat_parser.whnat_groups(devs)
     local groups, seen = {}, {}
     for _, entry in ipairs(devs) do

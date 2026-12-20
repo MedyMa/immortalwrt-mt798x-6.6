@@ -22,7 +22,7 @@ if not l1dat then
 end
 
 function show_usage()
-    print("Usage: l1util list | whnat | radio <dev> | get <dev> <prop> | idx2if <idx> | if2zone <ifname> | if2dat <ifname> | zone2if <zone> | if2dbdcidx <ifname>")
+    print("Usage: l1util list | order | whnat | radio <dev> | get <dev> <prop> | idx2if <idx> | if2zone <ifname> | if2dat <ifname> | zone2if <zone> | if2dbdcidx <ifname>")
 end
 
 function show_devs()
@@ -81,6 +81,14 @@ local action = {
             region = region,
             country = settings.CountryCode
         }))
+    end,
+
+    ["order"] = function()
+        local names, slots = l1parser.radio_order(l1dat)
+        if not names then os.exit(1) end
+        local order = {}
+        for _, name in ipairs(names) do order[name] = slots[l1dat.devname_ridx[name]] end
+        print(require("cjson").encode(order))
     end,
 
     ["whnat"] = function()
