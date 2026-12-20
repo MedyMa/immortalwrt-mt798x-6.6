@@ -16,16 +16,19 @@ Hooks/Compile/Pre += MTK/TrojanUnsupported
 else
 MTK_TROJAN_ENABLED := y
 
-PKG_FILE_DEPENDS += $(INCLUDE_DIR)/mtk-trojan.mk $(INCLUDE_DIR)/mtk-trojan.patch
+# Capture both paths now, before the feed includes other makefiles.
+MTK_TROJAN_MK := $(lastword $(MAKEFILE_LIST))
+MTK_TROJAN_DIFF := $(MTK_TROJAN_MK:.mk=.patch)
+PKG_FILE_DEPENDS += $(MTK_TROJAN_MK) $(MTK_TROJAN_DIFF)
 
 # Preflight the complete patch after the feed has applied its own changes.
 MTK_TROJAN_PATCH = LC_ALL=C patch -d "$(PKG_BUILD_DIR)" -p1 -F0 -f
 define MTK/TrojanPrepare
-	if ! $(MTK_TROJAN_PATCH) --dry-run < "$(INCLUDE_DIR)/mtk-trojan.patch" > "$(PKG_BUILD_DIR)/.mtk-trojan-check" || \
+	if ! $(MTK_TROJAN_PATCH) --dry-run < "$(MTK_TROJAN_DIFF)" > "$(PKG_BUILD_DIR)/.mtk-trojan-check" || \
 	   grep -Fq '(offset ' "$(PKG_BUILD_DIR)/.mtk-trojan-check"; then \
 		cat "$(PKG_BUILD_DIR)/.mtk-trojan-check" >&2; exit 1; \
 	fi
-	$(MTK_TROJAN_PATCH) < "$(INCLUDE_DIR)/mtk-trojan.patch"
+	$(MTK_TROJAN_PATCH) < "$(MTK_TROJAN_DIFF)"
 endef
 Hooks/Prepare/Post += MTK/TrojanPrepare
 

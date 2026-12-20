@@ -36,7 +36,9 @@ EXCLUDE_DIRS:= \
 
 SDK_DIRS = \
 		$(STAGING_SUBDIR_HOST) \
-		$(STAGING_SUBDIR_TOOLCHAIN)
+		$(STAGING_SUBDIR_TOOLCHAIN) \
+		package/mtk/applications/luci-app-eip197/sing-box/mtk-trojan.mk \
+		package/mtk/applications/luci-app-eip197/sing-box/mtk-trojan.patch
 
 GIT_URL:=$(shell git config --get remote.origin.url 2>/dev/null)
 GIT_URL:=$(if $(CONFIG_BUILDBOT),$(filter git://% http://% https://%,$(GIT_URL)),$(GIT_URL))

@@ -10,7 +10,7 @@ include $(INCLUDE_DIR)/download.mk
 
 ifeq ($(PKG_NAME):$(firstword $(filter y,$(CONFIG_TARGET_mediatek_filogic) $(CONFIG_TARGET_mediatek_filogic_a73))),sing-box:y)
   ifneq ($(BUILD_VARIANT),tiny)
-    include $(INCLUDE_DIR)/mtk-trojan.mk
+    include $(TOPDIR)/package/mtk/applications/luci-app-eip197/sing-box/mtk-trojan.mk
   endif
 endif
 
