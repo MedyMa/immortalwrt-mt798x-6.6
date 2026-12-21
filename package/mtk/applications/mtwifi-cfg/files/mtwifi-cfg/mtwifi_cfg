@@ -1086,7 +1086,7 @@ local function validate_vifs(cfg, dev)
                 config[field] = nil
             end
         end
-        local maclist = ""
+        local maclist, bawinsize = "", nil
         if mode == "ap" and not disabled then
             for field in pairs(defs.iwpriv_ap_cfgs) do
                 local value = config[field]
@@ -1100,11 +1100,22 @@ local function validate_vifs(cfg, dev)
                     config[field] = nil
                 end
             end
+            local raw_bawin = config.bawinsize
+            if raw_bawin ~= nil and raw_bawin ~= "" then
+                if type(raw_bawin) ~= "number" and
+                    (type(raw_bawin) ~= "string" or not raw_bawin:match("^%d+$")) then
+                    return nil, "INVALID_BA_WIN_SIZE"
+                end
+                bawinsize = tonumber(raw_bawin)
+                if not bawinsize or bawinsize % 1 ~= 0 or bawinsize < 1 or bawinsize > 1024 then
+                    return nil, "INVALID_BA_WIN_SIZE"
+                end
+            end
             maclist = acl(config)
             if not maclist then return nil, "INVALID_ACL" end
         end
         if err and not disabled then return nil, err end
-        settings[v] = { security = err and defs.security({}) or security, ssid = ssid, maclist = maclist }
+        settings[v] = { security = err and defs.security({}) or security, ssid = ssid, maclist = maclist, bawinsize = bawinsize }
     end
     return settings
 end
@@ -1142,7 +1153,8 @@ function mtwifi_cfg_setup(argv)
     local vifs, vif_error = validate_vifs(cfg, dev)
     if not vifs then
         nixio.syslog("err", "mtwifi-cfg: " .. vif_error)
-        return false
+        -- Validation precedes profile writes and all radio operations.
+        return false, 75
     end
 
     local whnat = whnat_group(dev)
@@ -1466,6 +1478,7 @@ function mtwifi_cfg_setup(argv)
             set_dat(dats, apidx, "WirelessMode", WirelessMode)
             set_dat(dats, apidx, "WNMEnable", v.config.bss_transition)
 
+            local max_bawin = is_be_mode(cfg) and 1024 or (is_ax_mode(cfg) and 256 or 64)
             if is_be_mode(cfg) or is_ax_mode(cfg) then
                 local eht = is_be_mode(cfg)
                 local pp = eht and not be14
@@ -1475,10 +1488,9 @@ function mtwifi_cfg_setup(argv)
                 set_dat(dats, apidx, mimo .. "UlEnable", v.config.mumimo_ul or 0)
                 set_dat(dats, apidx, ofdma .. "DlEnable", v.config.ofdma_dl)
                 set_dat(dats, apidx, ofdma .. "UlEnable", v.config.ofdma_ul)
-                set_dat(dats, apidx, "HT_BAWinSize", eht and 1024 or 256)
-            else
-                set_dat(dats, apidx, "HT_BAWinSize", 64)
             end
+            set_dat(dats, apidx, "HT_BAWinSize",
+                settings.bawinsize and math.min(settings.bawinsize, max_bawin) or max_bawin)
 
             local policy = ({ allow = 1, deny = 2 })[v.config.macfilter] or 0
             dats["AccessPolicy" .. (apidx - 1)] = policy

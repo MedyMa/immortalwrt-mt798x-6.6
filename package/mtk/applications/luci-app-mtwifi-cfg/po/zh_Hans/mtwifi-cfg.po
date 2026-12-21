@@ -573,3 +573,9 @@ msgstr "请在允许的 320 MHz 信道块内选择固定的 6 GHz 主信道。"
 
 msgid "Static puncturing is unavailable on this radio or in this region."
 msgstr "此射频或当前地区不支持静态打孔。"
+
+msgid "Block ACK Window Size"
+msgstr "块确认窗口大小"
+
+msgid "Maximum Block ACK window size (1-1024, capped by the radio mode). Leave empty to use the mode default."
+msgstr "最大块确认（BA）窗口大小（1-1024，受当前无线模式上限限制）。留空则使用当前模式的默认值。"

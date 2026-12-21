@@ -3003,6 +3003,15 @@ return view.extend({
 					o.depends('mode', 'ap');
 					o.default = o.enabled;
 
+					o = ss.taboption('advanced', form.Value, 'bawinsize', _('Block ACK Window Size'),
+						_('Maximum Block ACK window size (1-1024, capped by the radio mode). Leave empty to use the mode default.'));
+					o.depends('mode', 'ap');
+					o.datatype = 'and(uinteger,range(1,1024))';
+					o.placeholder = _('Auto');
+					o.optional = true;
+					o.rmempty = true;
+					o.retain = true;
+
 					o = ss.taboption('advanced', form.Flag, 'uapsd', _('U-APSD'));
 					o.depends('mode', 'ap');
 					o.default = o.enabled;
