@@ -16,7 +16,7 @@ case "$op" in
 		[ "$#" = 2 ] && [ "${#2}" = 64 ] || die "缺少上传摘要"
 		case "$2" in *[!0-9a-f]*) die "上传摘要无效" ;; esac
 		input=/tmp/backup.tar.gz ;;
-	restore|verify|upgrade) input=$2 ;;
+	restore|verify|upgrade|preserve) input=$2 ;;
 	*) exit 1 ;;
 esac
 work=$(mktemp -d /tmp/mtk-backup.XXXXXX) || die "临时目录不可用"
@@ -58,10 +58,14 @@ case "$op" in
 esac
 
 cd "$work" || exit 1
-/usr/libexec/mtk-archive < input > archive || die "原始数据缺失、损坏或不受支持，未执行恢复"
+# Local system links are compared with the running root. Do not
+# extend this exception to manual imports, exports or sysupgrade -f.
+mode=
+[ "$op" != preserve ] || mode=--local
+/usr/libexec/mtk-archive $mode < input > archive || die "原始数据缺失、损坏或不受支持，未执行恢复"
 mkdir data uci && tar -C data -xpf archive && tar --quoting-style=literal -tf archive > list ||
 	die "无法完整展开归档，未执行恢复"
-rm -f archive input
+rm -f input
 for item in network system; do
 	file=data/etc/config/$item
 	[ -s "$file" ] && [ ! -L "$file" ] || die "缺少原始配置 /etc/config/$item，未执行恢复"
@@ -71,6 +75,19 @@ for item in network system; do
 		grep -q "^$item\.[^.=]*=$type$" config ||
 		die "配置 /etc/config/$item 不完整或无法解析，未执行恢复"
 done
+
+if [ "$op" = preserve ] || [ "$op" = verify ]; then
+	LC_ALL=C
+	export LC_ALL
+	sort list > actual && sort "$3" > expected && cmp -s actual expected ||
+		die "升级配置清单与归档不一致"
+	generated_list=$4
+	set -- --anchored --exclude=etc/uci-defaults/10_disable_services
+	[ "$generated_list" != 1 ] || set -- "$@" --exclude=etc/backup/installed_packages.txt
+	tar -C / "$@" -df "$work/archive" || die "升级归档与当前配置内容不一致"
+	[ "$op" != preserve ] || exit 0
+fi
+rm -f archive
 
 # Reject files outside the configuration tree and boot manager inputs.
 : > files
@@ -93,11 +110,7 @@ while IFS= read -r name; do
 	printf '%s\n' "$name" >> files || exit 1
 done < list
 
-if [ "$op" = verify ]; then
-	sort -u list > actual && sort -u "$3" > expected &&
-		cmp -s actual expected || die "归档清单与应备份文件不一致，已取消下载"
-	exit 0
-fi
+[ "$op" != verify ] || exit 0
 if [ "$op" = upgrade ]; then
 	# Keep the current boot configuration through a manual sysupgrade -f.
 	for name in etc/inittab etc/config/fstab; do

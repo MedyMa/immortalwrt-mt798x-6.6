@@ -132,8 +132,11 @@ static void check_names(void)
 	}
 }
 
-int main(void)
+int main(int argc, char **argv)
 {
+	int local = argc == 2 && !strcmp(argv[1], "--local");
+	if (argc != 1 && !local)
+		return 1;
 	static const unsigned char zero[BLOCK];
 	char name[PATH_MAX] = "", link[101];
 	int pad = 0, zeros = 0, longname = 0;
@@ -186,7 +189,7 @@ int main(void)
 			fail("路径异常或条目过多");
 		if (type == '2') {
 			snprintf(link, sizeof(link), "%.100s", block+157);
-			if (size || (!safe(link) && !known_link(name, link))) {
+			if (size || (!local && !safe(link) && !known_link(name, link))) {
 				fprintf(stderr, "配置备份校验失败。不支持的符号链接 /%s\n", name);
 				return 1;
 			}

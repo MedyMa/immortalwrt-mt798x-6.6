@@ -77,11 +77,10 @@
  #define BUFLEN 128
  
  int
-@@ -108,6 +109,64 @@
- 
+@@ -109,6 +110,118 @@
  	close(fd);
  
-+	return ret;
+ 	return ret;
 +}
 +
 +/* The backup occupies the first gzip member. The rest of the raw
@@ -123,6 +122,8 @@
 +		len = sizeof(out) - z.avail_out;
 +		if (fwrite(out, 1, len, dst) != len)
 +			break;
++		if (z.total_out > (128U << 20))
++			break;
 +		if (status == Z_STREAM_END && z.total_out)
 +			ret = 0;
 +	} while (status == Z_OK);
@@ -139,10 +140,63 @@
 +	inflateEnd(&z);
 +close_src:
 +	fclose(src);
- 	return ret;
++	return ret;
++}
++
++/* A zero prefix can be an old filesystem with a damaged superblock.
++ * A discard upgrade carries an exact marker at the first non-padding
++ * sector. Otherwise require uniform bytes across the entire device. */
++static bool fit_can_format(struct volume *v, unsigned int skip)
++{
++	unsigned char reset[4096] = "R4RESET1\n";
++	unsigned char buf[16384], fill = 0;
++	uint64_t pos = 0;
++	int fd = open(v->blk, O_RDONLY);
++	bool ok = false;
++
++	if (fd < 0)
++		return false;
++	if (v->size < sizeof(reset))
++		goto out;
++	memcpy(reset + 4089, "R4END1\n", 7);
++	if (pread(fd, buf, sizeof(reset), 0) != sizeof(reset))
++		goto out;
++	if (!memcmp(reset, buf, sizeof(reset))) {
++		ok = true;
++		goto out;
++	}
++	if (skip && skip <= 512 &&
++	    pread(fd, buf, sizeof(reset), (off_t)skip * 512) == sizeof(reset) &&
++	    !memcmp(reset, buf, sizeof(reset))) {
++		for (unsigned int i = 0; i < skip; i++) {
++			if (pread(fd, buf, 512, i * 512) != 512)
++				goto out;
++			if (!memcmp(buf, "\xde\xad\xc0\xde", 4))
++				continue;
++			if ((buf[0] && buf[0] != 0xff) || memcmp(buf, buf + 1, 511))
++				goto out;
++		}
++		ok = true;
++		goto out;
++	}
++	while (pos < v->size) {
++		size_t n = v->size - pos > sizeof(buf) ? sizeof(buf) : v->size - pos;
++		if (pread(fd, buf, n, pos) != (ssize_t)n)
++			goto out;
++		if (!pos)
++			fill = buf[0];
++		if ((fill && fill != 0xff) || buf[0] != fill || memcmp(buf, buf + 1, n - 1))
++			goto out;
++		pos += n;
++	}
++	ok = true;
++out:
++	close(fd);
++	return ok;
  }
  
-@@ -119,8 +178,12 @@
+ int block_volume_format(struct volume *v, uint64_t offset, const char *bdev)
+@@ -119,8 +232,16 @@
  	int fd;
  	__u32 deadc0de;
  	size_t sz;
@@ -151,20 +205,27 @@
 +	bool managed = fit_managed_overlay(v);
 +	int type = volume_identify(v);
 +
-+	if (managed && type < 0)
-+		return EIO;
++	if (managed) {
++		if (type < 0 || system("/bin/sh /lib/upgrade/mtk_restore.sh resume"))
++			return EIO;
++		if (!access("/tmp/mtk-pending", F_OK) || !access("/tmp/mtk-cleanup", F_OK))
++			return volume_identify(v) == FS_EXT4 ? 0 : EIO;
++	}
 +	switch (type) {
  	case FS_DEADCODE:
  	case FS_NONE:
  		/* skip padding */
-@@ -147,11 +210,19 @@
+@@ -147,11 +268,23 @@
  			break;
  
  		/* only try extracting in case gzip header is present */
 -		if (deadc0de != cpu_to_le32(0x88b1f))
 +		if (deadc0de != cpu_to_le32(0x88b1f) &&
-+		    !(managed && (le32_to_cpu(deadc0de) & 0xffffff) == 0x88b1f))
++		    !(managed && (le32_to_cpu(deadc0de) & 0xffffff) == 0x88b1f)) {
++			if (managed && !fit_can_format(v, skip_blocks))
++				return EIO;
  			goto do_format;
++		}
  
  		/* fall-through */
  	case FS_TARGZ:
@@ -173,7 +234,8 @@
 +				ULOG_ERR("FIT backup incomplete, keeping %s intact\n", v->blk);
 +				return EIO;
 +			}
-+			goto do_format;
++			/* Sync and verify an independent copy before bounded mkfs. */
++			return system("/bin/sh /lib/upgrade/mtk_restore.sh prepare") ? EIO : 0;
 +		}
  		snprintf(str, sizeof(str),
  			 "dd if=%s bs=512 skip=%u 2>/dev/null | gzip -cd > /tmp/sysupgrade.tar 2>/dev/null",
@@ -207,19 +269,45 @@
  			case FS_EXT4: {
 --- a/mount_root.c
 +++ b/mount_root.c
-@@ -60,7 +60,10 @@
+@@ -54,13 +54,24 @@
+ 	}
+ 
+ 	/* Check for extroot config in rootfs before even trying rootfs_data */
+-	if (!mount_extroot("")) {
++	/* The managed volume must check its journal before extroot. */
++	if (!fit_managed_overlay(data) && !mount_extroot("")) {
+ 		ULOG_NOTE("switched to extroot\n");
+ 		return 0;
  	}
  
  	/* There isn't extroot, so just try to mount "rootfs_data" */
 -	volume_init(data);
 +	if (volume_init(data) && fit_managed_overlay(data)) {
 +		ULOG_ERR("FIT overlay unavailable, using tmpfs overlay\n");
-+		return ramoverlay();
++		ramoverlay();
++		return -1;
++	}
++	if (fit_managed_overlay(data)) {
++		int type = volume_identify(data);
++
++		if (type != FS_EXT4 && type != FS_F2FS)
++			return -1;
 +	}
  	switch (volume_identify(data)) {
  	case FS_NONE:
  		ULOG_WARN("no usable overlay filesystem found, using tmpfs overlay\n");
-@@ -110,6 +113,14 @@
+@@ -80,6 +91,10 @@
+ 	case FS_JFFS2:
+ 	case FS_UBIFS:
+ 		mount_overlay(data);
++		/* mount_overlay() also returns -1 after a successful pivot. */
++		if (fit_managed_overlay(data) &&
++		    system("/bin/sh /lib/upgrade/mtk_restore.sh root"))
++			return -1;
+ 		break;
+ 
+ 	case FS_SNAPSHOT:
+@@ -110,6 +125,22 @@
  	if (!v)
  		return -1;
  
@@ -227,13 +315,30 @@
 +	if (fit_managed_overlay(v)) {
 +		int type = volume_identify(v);
 +
-+		if (type == FS_NONE || type == FS_DEADCODE || type == FS_TARGZ)
++		if (!access("/tmp/mtk-restore-failed", F_OK) ||
++		    (!access("/tmp/mtk-pending", F_OK) && access("/tmp/mtk-restored", F_OK)))
++			return -1;
++		if (system("/bin/sh /lib/upgrade/mtk_restore.sh root"))
++			return -1;
++		if (!access("/tmp/nvme-trial", F_OK))
++			return 0;
++
++		if (type != FS_EXT4 && type != FS_F2FS)
 +			return -1;
 +	}
 +
  	switch (volume_identify(v)) {
  	case FS_NONE:
  	case FS_DEADCODE:
+@@ -119,6 +150,8 @@
+ 	case FS_F2FS:
+ 	case FS_JFFS2:
+ 	case FS_UBIFS:
++		if (fit_managed_overlay(v))
++			return fs_state_set("/overlay", FS_STATE_READY);
+ 		fs_state_set("/overlay", FS_STATE_READY);
+ 		break;
+ 	}
 --- a/libfstools/extroot.c
 +++ b/libfstools/extroot.c
 @@ -11,6 +11,7 @@
@@ -262,3 +367,27 @@
  		if (!WEXITSTATUS(status)) {
  			if (find_mount("/tmp/extroot/mnt")) {
  				mount("/dev/root", "/", NULL, MS_NOATIME | MS_REMOUNT | MS_RDONLY, 0);
+--- a/libfstools/overlay.c
++++ b/libfstools/overlay.c
+@@ -436,7 +436,9 @@
+ 	 * Check for extroot config in overlay (rootfs_data) and if present then
+ 	 * prefer it over rootfs_data.
+ 	 */
+-	if (!mount_extroot(overlay_mp)) {
++	if ((!fit_managed_overlay(v) || (access("/tmp/mtk-pending", F_OK) &&
++	     access("/tmp/mtk-cleanup", F_OK))) &&
++	    !mount_extroot(overlay_mp)) {
+ 		ULOG_INFO("switched to extroot\n");
+ 		return 0;
+ 	}
+--- a/libfstools/mount.c
++++ b/libfstools/mount.c
+@@ -74,6 +74,8 @@
+ 	ret = pivot_root(new, pivotdir);
+ 
+ 	if (ret < 0) {
++		/* A failed external pivot must leave proc available to fallback. */
++		mount_move(new, "", "/proc");
+ 		ULOG_ERR("pivot_root failed %s %s: %m\n", new, pivotdir);
+ 		return -1;
+ 	}

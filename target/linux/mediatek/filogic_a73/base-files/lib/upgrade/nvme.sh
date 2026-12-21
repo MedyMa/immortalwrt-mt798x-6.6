@@ -45,7 +45,7 @@ nvme_id() {
 		tar --sort=name --format=gnu --numeric-owner --mtime=@0 -cf - \
 			"$@" etc/openwrt_release etc/openwrt_version etc/inittab lib/modules \
 			lib/*.so* lib/functions.sh lib/functions lib/preinit \
-			lib/upgrade/mtk_fit.sh lib/upgrade/nvme.sh | sha256sum
+			lib/upgrade/mtk_fit.sh lib/upgrade/mtk_restore.sh lib/upgrade/nvme.sh | sha256sum
 	)
 }
 
@@ -114,6 +114,7 @@ nvme_select() (
 	# S95done marks rootfs_data ready after the internal boot succeeds.
 	grep -q '^/dev/fitrw /tmp/overlay ' /proc/mounts &&
 		[ "$(readlink /tmp/overlay/.fs_state)" = 2 ] &&
+		[ ! -e /tmp/mtk-pending ] && [ ! -e /tmp/mtk-cleanup ] && [ ! -e /tmp/mtk-restore-failed ] &&
 		[ ! -e /tmp/sysupgrade.tar ] && [ ! -e /tmp/overlay/sysupgrade.tgz ] &&
 		[ ! -e /tmp/overlay/upper/sysupgrade.tgz ] || return 1
 
@@ -157,12 +158,14 @@ nvme_select() (
 		nvme_log "previous boot not acknowledged, staying internal"
 		return 1
 	}
-	echo "$uuid-$digest $slot" > /tmp/nvme-trial &&
-		cp /tmp/nvme-trial "$trial" && sync || return 1
+	echo "$uuid-$digest $slot" > "$trial" && sync || return 1
 	mount --bind "$disk/$slot" "$target" || return 1
 	if [ -f "$state.pending" ]; then
 		mv "$state.pending" "$state" && sync || return 1
 	fi
+	# Publish only a candidate. mount_root promotes it after the actual pivot.
+	cat "/sys/class/block/${dev##*/}/dev" > /tmp/nvme-device &&
+		cp "$trial" /tmp/nvme-candidate || return 1
 	nvme_log "verified $dev/$slot for kernel $(uname -r)"
 )
 

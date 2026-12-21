@@ -166,8 +166,45 @@ list_static_conffiles() {
 		\( -type f -o -type l \) $filter 2>/dev/null
 }
 
+# Do not depend on package metadata to enumerate live R4 UCI files.
+# Even incremental backups retain the two mandatory boot configurations.
+r4_complete_list() (
+	set -o pipefail
+	{
+		cat "$1" || exit 1
+		if [ "$SAVE_OVERLAY$SKIP_UNCHANGED" = 00 ]; then
+			find /etc/config \( -type f -o -type l \) || exit 1
+		fi
+		printf '%s\n' /etc/config/network /etc/config/system
+	} | sed 's,^/*,/,' | LC_ALL=C sort -u > "$1.full" &&
+		mv "$1.full" "$1"
+)
+
 build_list_of_backup_config_files() {
 	local file="$1"
+
+	if [ -n "$mtk_backup" ]; then
+		# Optional paths may be absent. Once selected, a failed traversal
+		# must not be turned into a successful, shorter list by sort.
+		(
+			set -o pipefail
+			{
+				sed -ne '/^[[:space:]]*$/d; /^#/d; p' \
+					/etc/sysupgrade.conf /lib/upgrade/keep.d/* |
+				while IFS= read -r pattern; do
+					case "$pattern" in /*) ;; *) exit 1;; esac
+					# Expand path globs without splitting spaces in names.
+					IFS=
+					for path in $pattern; do
+						[ -e "$path" ] || [ -L "$path" ] || continue
+						( unset IFS; find "$path" \( -type f -o -type l \) $find_filter ) || exit 1
+					done
+				done || exit 1
+				list_changed_conffiles
+			} | LC_ALL=C sort -u > "$file"
+		)
+		return $?
+	fi
 
 	( list_static_conffiles "$find_filter"; list_changed_conffiles ) |
 		sort -u > "$file"
@@ -270,6 +307,9 @@ create_backup_archive() {
 		return 0
 	}
 	run_hooks "$CONFFILES" $sysupgrade_init_conffiles || exit 1
+	if [ -n "$mtk_backup" ]; then
+		r4_complete_list "$CONFFILES" || exit 1
+	fi
 	ask_bool 0 "Edit config file list" && vi "$CONFFILES"
 
 	[ "$conf_tar" != "-" ] || conf_tar=""
@@ -314,7 +354,7 @@ create_backup_archive() {
 
 		# Rest of archive with config files and ending padding
 		if [ $ret -eq 0 ]; then
-			tar c${TAR_V} -C / ${mtk_backup:+--verbatim-files-from} -T "$CONFFILES" || ret=1
+			tar c${TAR_V} -C / ${mtk_backup:+--verbatim-files-from --hard-dereference} -T "$CONFFILES" || ret=1
 		fi
 
 		[ $ret -eq 0 ]
@@ -327,12 +367,18 @@ create_backup_archive() {
 		[ -f "$conf_tar" ] && rm -f "$conf_tar"
 	fi
 
-	if [ -n "$scratch" ] && [ "$err" = 0 ]; then
+	if [ -n "$mtk_backup" ] && [ "$err" = 0 ] &&
+	   { [ -n "$scratch" ] || [ -z "$CONF_BACKUP" ]; }; then
 		echo etc/uci-defaults/10_disable_services >> "$CONFFILES" || return 1
 		if [ "$SAVE_INSTALLED_PKGS" = 1 ]; then
 			echo "${INSTALLED_PACKAGES#/}" >> "$CONFFILES" || return 1
 		fi
-		mv "$CONFFILES" "$scratch/list" || return 1
+		if [ -n "$scratch" ]; then
+			mv "$CONFFILES" "$scratch/list" || return 1
+		else
+			"$mtk_backup" preserve "$conf_tar" "$CONFFILES" "$SAVE_INSTALLED_PKGS" || return 1
+			rm -f "$CONFFILES"
+		fi
 	else
 		rm -f "$CONFFILES"
 	fi
@@ -342,6 +388,9 @@ create_backup_archive() {
 
 if [ $CONF_BACKUP_LIST -eq 1 ]; then
 	run_hooks "$CONFFILES" $sysupgrade_init_conffiles || exit 1
+	if [ -n "$mtk_backup" ]; then
+		r4_complete_list "$CONFFILES" || exit 1
+	fi
 	[ "$SAVE_INSTALLED_PKGS" -eq 1 ] && echo ${INSTALLED_PACKAGES} >> "$CONFFILES"
 	cat "$CONFFILES"
 	rm -f "$CONFFILES"
@@ -354,7 +403,7 @@ if [ -n "$CONF_BACKUP" ]; then
 		scratch=$(mktemp -d /tmp/mtk-export.XXXXXX) || exit 1
 		trap 'rm -rf "$scratch"; rm -f "$CONFFILES"' EXIT
 		create_backup_archive "$scratch/backup" >&2 || exit 1
-		"$mtk_backup" verify "$scratch/backup" "$scratch/list" || exit 1
+		"$mtk_backup" verify "$scratch/backup" "$scratch/list" "$SAVE_INSTALLED_PKGS" || exit 1
 		if [ "$CONF_BACKUP" = - ]; then
 			cat "$scratch/backup"
 		else
@@ -449,9 +498,11 @@ if [ -n "$CONF_IMAGE" ]; then
 elif ask_bool $SAVE_CONFIG "Keep config files over reflash"; then
 	if [ "$TEST" -eq 0 ]; then
 		if [ -n "$mtk_backup" ]; then
+			umask 077
+			CONFFILES=$(mktemp /tmp/mtk-list.XXXXXX) || exit 1
 			# Never reuse a leftover archive if no new backup was produced.
 			mtk_staged_config=$(mktemp /tmp/sysupgrade-config.XXXXXX) || exit 1
-			trap 'rm -f "$mtk_staged_config"' EXIT
+			trap 'rm -f "$mtk_staged_config" "$CONFFILES"' EXIT
 		fi
 		create_backup_archive "${mtk_staged_config:-$CONF_TAR}" || exit 1
 	fi
@@ -474,6 +525,19 @@ fi
 if [ -n "$mtk_staged_config" ]; then
 	mv -f "$mtk_staged_config" "$CONF_TAR" || exit 1
 	trap - EXIT
+fi
+
+# /tmp survives the ramfs pivot. Bind the keep decision to the actual
+# bytes so a dropped UPGRADE_BACKUP cannot be mistaken for an explicit -n.
+if [ -n "$mtk_backup" ]; then
+	r4_upgrade_idle || exit 1
+	intent=discard
+	if [ "$SAVE_CONFIG" = 1 ]; then
+		intent=$(r4_digest "$CONF_TAR") || exit 1
+	fi
+	intent_file=$(mktemp /tmp/mtk-intent.XXXXXX) &&
+		echo "$intent" > "$intent_file" &&
+		mv -f "$intent_file" /tmp/mtk-upgrade-intent || exit 1
 fi
 
 install_bin /sbin/upgraded

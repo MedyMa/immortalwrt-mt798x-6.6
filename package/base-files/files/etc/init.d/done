@@ -3,8 +3,17 @@
 
 START=95
 boot() {
-	mount_root done
-	rm -f /sysupgrade.tgz && sync
+	if [ -f /lib/upgrade/nvme.sh ] && [ "$(cat /tmp/sysinfo/board_name)" = bananapi,bpi-r4 ]; then
+		[ -r /lib/upgrade/mtk_restore.sh ] || return 1
+		. /lib/upgrade/mtk_restore.sh
+		r4_done || {
+			echo "BPI-R4: restore not committed, retaining recovery state" >&2
+			return 1
+		}
+	else
+		mount_root done
+		rm -f /sysupgrade.tgz && sync
+	fi
 
 	# process user commands
 	[ -f /etc/rc.local ] && {

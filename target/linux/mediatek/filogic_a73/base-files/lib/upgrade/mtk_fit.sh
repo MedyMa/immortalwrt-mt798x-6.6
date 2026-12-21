@@ -37,7 +37,10 @@ r4_check_archive() (
 	# GNU tar can return success for a short input with no entries.
 	set -o pipefail
 	[ -s "$1" ] && [ -f "$1" ] &&
-		gzip -t "$1" && tar -tzf "$1" | grep . > /dev/null || {
+		gzip -t "$1" && tar -tzf "$1" | awk '
+			$0 == "etc/config/network" { n++ }
+			$0 == "etc/config/system" { s++ }
+			END { exit !(n == 1 && s == 1) }' || {
 		echo "BPI-R4: unreadable configuration archive" >&2
 		return 1
 	}
@@ -48,7 +51,7 @@ r4_mmc_fit() (
 	# discovering a bad CRC, and wc would otherwise hide its failure.
 	set -o pipefail
 	local image="$1" action="$2" dev="$3" sectors bytes start node
-	local backup="${4:-/dev/zero}" size=4096 meta normalized
+	local backup="$4" size=4096 meta normalized
 
 	sectors=$(r4_fit_sectors "$dev") || {
 		echo "BPI-R4: invalid or read-only production partition ($dev)" >&2
@@ -99,6 +102,16 @@ r4_mmc_fit() (
 			backup="$normalized"
 		fi
 		size=$(wc -c < "$backup") && [ "$size" -gt 0 ] || return 1
+		# Leave room for both the source gzip and the independent
+		# uncompressed journal, plus a usable, bounded ext4.
+		local expanded
+		expanded=$(gzip -dc < "$backup" | wc -c) &&
+			[ "$expanded" -gt 0 ] && [ "$expanded" -le 134217728 ] &&
+			[ $((start + size + expanded + 73728 + 134217728)) -le $((sectors * 512)) ] &&
+			[ $((start + 3 * expanded + 73728)) -le $((sectors * 512)) ] || {
+			echo "BPI-R4: insufficient restore space or invalid expanded size" >&2
+			return 1
+		}
 	fi
 	# fitblk needs more than 16 free sectors after the FIT to map fitrw.
 	[ $((start / 512 + 16)) -le "$sectors" ] &&
@@ -108,6 +121,14 @@ r4_mmc_fit() (
 	}
 	[ "$action" = install ] || return 0
 
+	# Only an explicit discard intent may replace a nonempty old volume.
+	if [ -z "$backup" ]; then
+		backup=$(mktemp /tmp/mtk-reset.XXXXXX) || return 1
+		trap 'rm -f "$backup"' EXIT
+		printf 'R4RESET1\n' | dd bs=4096 conv=sync > "$backup" 2>/dev/null &&
+		printf 'R4END1\n' | dd of="$backup" bs=1 seek=4089 conv=notrunc 2>/dev/null &&
+			[ "$(wc -c < "$backup")" = 4096 ] || return 1
+	fi
 	for node in /dev/fit0 /dev/fitrw; do
 		[ -e "$node" ] || continue
 		fitblk "$node" || return 1
@@ -160,6 +181,17 @@ r4_flash_fit() (
 r4_fit_upgrade() {
 	local CI_METHOD= EMMC_KERN_DEV=
 
+	if [ "$2" = install ]; then
+		local intent=discard
+		if [ -n "$3" ]; then
+			intent=$(r4_digest "$3") || return 1
+		fi
+		[ -s /tmp/mtk-upgrade-intent ] &&
+			[ "$intent" = "$(cat /tmp/mtk-upgrade-intent)" ] || {
+			echo "BPI-R4: configuration changed or was lost during ramfs pivot" >&2
+			return 1
+		}
+	fi
 	export_fitblk_bootdev
 	case "$CI_METHOD" in
 	emmc)

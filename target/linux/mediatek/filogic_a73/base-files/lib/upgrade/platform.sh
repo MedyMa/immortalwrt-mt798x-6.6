@@ -1,5 +1,5 @@
 REQUIRE_IMAGE_METADATA=1
-RAMFS_COPY_BIN='fitblk blkid dmsetup cmp jsonfilter mktemp'
+RAMFS_COPY_BIN='fitblk blkid dmsetup cmp jsonfilter mktemp sha256sum'
 
 platform_do_upgrade() {
 	local board=$(board_name)
@@ -86,7 +86,7 @@ platform_check_image() {
 		}
 
 		if [ "$board" = bananapi,bpi-r4 ]; then
-			nvme_check_running && r4_fit_upgrade "$1" check || {
+			r4_upgrade_idle && nvme_check_running && r4_fit_upgrade "$1" check || {
 				notify_firmware_broken
 				return 74
 			}
