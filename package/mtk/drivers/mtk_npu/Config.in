@@ -80,7 +80,10 @@ config MTK_NPU_MIRROR_BUNDLE
 	  With DPDK built in, BPI-R4 requests the combined CX0 and RX
 	  image at cold boot. Only an open observation window arms RX.
 	  Missing or invalid images fall back to CX0 only, then stock ReBB.
-	  No live NPU unload is needed.
+	  The first boot only policy consumes the request before the first
+	  firmware load of this module instance. A subsequent full recovery
+	  selects stock firmware. Never retry the extension automatically.
+	  A warm state change alone does not select another firmware image.
 
 config MTK_NPU_MEM_TEST
 	bool "NPU Memory Test"

@@ -1,0 +1,488 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-2.0-only
+"""Offline ACC6 record verifier. Capture only on an isolated recoverable standard R4."""
+import argparse
+from contextlib import ExitStack, contextmanager
+import stat
+import fcntl
+import glob
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import struct
+import subprocess
+import sys
+import time
+
+COMMAND = 0xc8445274
+MAGIC = 0x52344d31
+CORES = ('Core0', 'Core1', 'Core2', 'Core3', 'CoreM')
+BASE = '/proc/npu/'
+USAGE = '/usr/bin/mtk-npu-usage'
+FILES = {
+    '/lib/modules/6.6.165/npu.ko': '813ad9b38273d0ba821a8b874556ff57e3e4f665700ad5eb61b88e1ae35dd6aa',
+    USAGE: 'af01926902807230b502580d1a8989889cf0f0029db0b1e2ec4f9e5c80f23ec2',
+    '/lib/firmware/mediatek/tops-mgmt.img': '06e851c7f7c8fb42b797cfbaeca7a60ebbe94b23df6010c6d0efa2b5bf43fee0',
+    '/lib/firmware/mediatek/tops-offload-rx.img': '7a9bb87a0878505451ad8e23b441b217677a0524d095b6610ebe89320a7664c8',
+    '/lib/firmware/mediatek/tops-offload-mirror.img': '645ce39c15b84f74d78d39dba43618631e0bb461f9d0b6c5de4e7ea94b6e78a5',
+    '/lib/firmware/mediatek/tops-offload.img': '029354b8e39d655e4d272efc965d423912d6e5f8c6a4dce13b6eaba6cd60f955',
+}
+
+
+def check(value, msg):
+    if not value:
+        raise ValueError(msg)
+
+
+def unique(pairs):
+    check(len(dict(pairs)) == len(pairs), 'duplicate key')
+    return dict(pairs)
+
+
+def parse(data):
+    return json.loads(data, object_pairs_hook=unique)
+
+
+def integer(v, maximum=2**64-1):
+    check(type(v) is int and 0 <= v <= maximum, 'bad integer')
+    return v
+
+
+def decimal(v):
+    check(type(v) is str and re.fullmatch(r'0|[1-9][0-9]{0,19}', v), 'bad decimal')
+    return integer(int(v))
+
+
+def vector(challenge):
+    # Documentation addresses only. The marker reaches all 128 challenge
+    # bits through the four 48-bit counters. Never submit live packet data.
+    check(type(challenge) is str and re.fullmatch('[0-9a-f]{32}',challenge) and
+          int(challenge,16), 'need a fresh nonzero 128-bit challenge')
+    numbers = struct.unpack('<4I',bytes.fromhex(challenge))
+    buf = bytearray(2116)
+    struct.pack_into('<I',buf,0,4)
+    for i,(family,proto,port) in enumerate(((4,6,443),(6,17,53),(4,0,443))):
+        struct.pack_into('!BBBBHH16x',buf,4+24*i,family,0,proto,0,port,port)
+    totals, ids = [0]*43, bytearray(32)
+    for i,(family,proto,port,rule) in enumerate(((4,6,443,1),(6,17,53,2),
+                                                (4,17,443,3),(6,6,80,0))):
+        size = (1<<32) + numbers[i]
+        src, dst = (('c0000201','c6336402') if family==4 else
+                    ('20010db8000000000000000000000001','20010db8000000000000000000000002'))
+        struct.pack_into('!BBHH16s16sBB',buf,196+48*i,family,proto,4000+i,port,
+                         bytes.fromhex(src),bytes.fromhex(dst),i,i%2)
+        struct.pack_into('<Q',buf,236+48*i,size)
+        totals[i] = size
+        totals[32+(proto==17)] += size
+        totals[34+rule] += size
+        ids[i] = rule
+    best = max(range(32),key=totals.__getitem__)
+    return buf, struct.pack('<43QI32s4x',*totals,best,ids)
+
+
+def state(row):
+    check(integer(row['schema'])==1 and row['firmware_ready'] is True and row['mcu_alive'] is True
+          and row['host_counter_unit']=='events' and row['packet_offload_verified'] is False
+          and row['traffic_byte_source']=='PPE_MIB_to_conntrack', 'MCU state')
+    return integer(row['registered_tunnel_types'],2**32-1)
+
+
+def load(row):
+    check(integer(row['schema'])==1 and row['available'] is True and row['coverage']=='complete'
+          and row['unit']=='mean_core_busy_percent' and integer(row['core_count'])==5 and
+          set(row['cores'])==set(CORES), 'missing TRM measurements')
+    values=[integer(row['cores'][n],100000) for n in CORES]
+    check(integer(row['percent_milli'])==(max(1,sum(values)//5) if sum(values) else 0),
+          'inconsistent TRM')
+    # A one-shot capture requires recovery headroom on all five cores.
+    check(max(values)<90000, 'insufficient headroom')
+    return max(values)
+
+
+def cycles(line):
+    check(type(line) is str and len(line)<=256, 'bad load line')
+    fields=line.split()
+    parts=unique([item.split('=') for item in fields])
+    check(set(parts)=={'clock_hz','cycles','busy_ns','window_ns','core0_milli'}, 'load layout')
+    hz,total,busy,window,peak=[decimal(parts[k]) for k in
+                               ('clock_hz','cycles','busy_ns','window_ns','core0_milli')]
+    check(1000<=hz<2**32 and 0<window<=6_000_000_000 and busy==total*10**9//hz and
+          peak==(min(100000,max(1,busy*100000//window)) if total else 0), 'cycle consistency')
+    return hz,total
+
+
+def mailbox(row, *, diagnostic=False):
+    check(integer(row['schema'])==1 and row['source']=='host_mailbox_transport' and
+          row['heartbeat_available'] is False and type(row['cores']) is list and
+          len(row['cores'])==5,'mailbox schema')
+    stamp=decimal(row['sampled_ms'])
+    for i,c in enumerate(row['cores']):
+        check(integer(c['core'])==i and type(c['last_error']) is int and
+              (c['last_error']==0 or (diagnostic and -4095<=c['last_error']<0)),
+              'core or transport error')
+        a,s,k,e,t,sent,ack,expired=[decimal(c[n]) for n in
+            ('attempts','submitted','acknowledged','errors','timeouts','last_send_ms',
+             'last_ack_ms','last_timeout_ms')]
+        check(a==s+e and k<=s and t<=e and max(sent,ack,expired)<=stamp, 'counter inconsistency')
+        integer(c['last_command'],31)
+    return stamp
+
+
+def phase(left,right,account):
+    begin,end=mailbox(left),mailbox(right)
+    check(0<=end-begin<=500, 'phase duration')
+    counts=[]
+    for i,(a,b) in enumerate(zip(left['cores'],right['cores'])):
+        if account and i!=0:
+            check(a==b, 'concurrent mailbox activity')
+            continue
+        changes=[decimal(b[k])-decimal(a[k]) for k in ('attempts','submitted','acknowledged')]
+        check(changes[0] in ((1,2) if account else (1,)) and len(set(changes))==1 and
+              all(a[k]==b[k] for k in ('errors','timeouts','last_timeout_ms')), 'transport delta')
+        check(begin<=decimal(b['last_send_ms'])<=decimal(b['last_ack_ms'])<=end and
+              integer(b['last_command'])==(1 if account else 3) and
+              integer(b['last_argument'])==(MAGIC if account else 1), 'command or time')
+        counts.append(changes[0])
+    return counts
+
+
+def check_prefix(e):
+    state(e['before'])
+    peak=load(e['load_before'])
+    phase(e['start'],e['ready'],False)
+    hz,base=cycles(e['idle'])
+    check(not base, 'prior rolling cycles')
+    return peak,hz
+
+
+def verify(e, challenge):
+    buf,expected=vector(challenge)
+    check(integer(e['schema'])==1 and e['kind'] in ('isolated-r4','host-model') and
+          e['challenge']==challenge and e['files']==FILES and integer(e['ioctl'])==COMMAND and
+          integer(e['rc'])==0 and 'failure' not in e,'record identity')
+    profile=validate_boot(e) if e['kind']=='isolated-r4' else None
+    peak,hz=check_prefix(e)
+    check(e['request_sha256']==hashlib.sha256(buf[:1732]).hexdigest() and
+          e['result_hex']==expected.hex(),'inconsistent ACC6 output')
+    acks=phase(e['ready'],e['returned'],True)[0]
+    phase(e['returned'],e['end'],False)
+    check(state(e['before'])==state(e['after']),'tunnel registry changed')
+    peak=max(peak,load(e['load_after']))
+    new_hz,n=cycles(e['measured'])
+    check(hz==new_hz and 0<n<=3*(hz//1000), 'missing or inconsistent measured cycles')
+    first,issued,done,last=[integer(e[k]) for k in ('begin_ns','issue_ns','return_ns','finish_ns')]
+    check(first<=issued<done<=last and last-first<500_000_000 and
+          first//10**6<=mailbox(e['start'])<=mailbox(e['ready'])<=issued//10**6 and
+          done//10**6<=mailbox(e['returned'])<=mailbox(e['end'])<=last//10**6,
+          'late or incoherent trace')
+    return dict(scope=e['kind'],file_profile=profile,challenge=challenge,semantic_match=True,
+                submitted_rows=4,transport_acks=acks,trm_acks=10,peak_milli=peak,
+                observed_cycles=n,ioctl_ns=done-issued,receipt_origin_authenticated=False,
+                active_image_verified=False,per_call_cycles_verified=False,
+                hardware_fork_verified=False,production_traffic_measured=False)
+
+
+def read_node(name,limit=4096):
+    with open(name,'rb') as stream:
+        data=stream.read(limit+1)
+    check(0<len(data)<=limit, 'missing or oversized node')
+    return data
+
+
+# 24.10.6 reference images 32687f5 and c617bf0, not a claim about the image currently executing.
+RELEASES = {
+    'ef04ecca5547407d96251717b8d0a561899654061d4ed6fddf7d75f048a2939d': 'r33893-32687f5',
+    '59e458bbf8b8d9ffdcfe3cab5e564185e52ba24de41355341d89ed8891c09bac': 'r33896-c617bf0',
+}
+AUTOLOAD = 'fb68fb33b08927f54fff4b1ca7943970d6f00cdfda57d675421476384792f54f'
+VETO = ('/etc/config/.traffic-cx0.fault', '/etc/traffic/cx0.fault', '/tmp/traffic-cx0/cx0.fault', '/tmp/traffic/cx0.fault',
+        '/tmp/traffic-cx0/cx0.cooling', '/tmp/traffic/cx0.cooling')
+
+
+GUARDS = ('/tmp/traffic-cx0/cx0.lock', '/tmp/traffic/cx0.lock')
+
+
+@contextmanager
+def collector_locks():
+    # Same nonblocking order as Traffic. Never create state on a stock
+    # system. A missing lock must remain missing throughout the sample.
+    with ExitStack() as stack:
+        pins = {}
+        for path in GUARDS:
+            try:
+                fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+            except FileNotFoundError:
+                pins[path] = None
+                continue
+            stack.callback(os.close, fd)
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            info = os.fstat(fd)
+            check(stat.S_ISREG(info.st_mode) and info.st_nlink == 1 and
+                  info.st_uid == os.geteuid() and not info.st_mode & 0o022,
+                  'unsafe collector lock')
+            pins[path] = info
+
+        def stable():
+            for path, old in pins.items():
+                try:
+                    now = os.lstat(path)
+                except FileNotFoundError:
+                    check(old is None, 'collector lock disappeared')
+                else:
+                    check(old is not None and os.path.samestat(old, now) and
+                          stat.S_ISDIR(os.lstat(os.path.dirname(path)).st_mode),
+                          'collector lock changed')
+            check_veto()
+
+        stable()
+        yield stable
+
+
+def check_veto():
+    for name in VETO:
+        try:
+            os.lstat(name)
+        except FileNotFoundError:
+            continue
+        raise ValueError('collector fault, cooling or pending exchange')
+
+
+def image_profile(reference):
+    # Optional *external* release file from the independently checked FIT.
+    # Only the build revision may differ from the pinned 24.10.6 image.
+    # Module, firmware, board, running kernel and autoload pins stay fixed.
+    raw = read_node(reference, 512)
+    rev = re.findall(rb"^DISTRIB_REVISION='(r[1-9][0-9]{4,6}-[0-9a-f]{7,40})'$", raw, re.M)
+    check(len(rev) == 1 and raw.count(rev[0]) == 2, 'bad reference revision')
+    known = raw.replace(rev[0], b'r33896-c617bf0')
+    check(hashlib.sha256(known).hexdigest() ==
+          '59e458bbf8b8d9ffdcfe3cab5e564185e52ba24de41355341d89ed8891c09bac',
+          'wrong reference image')
+    return hashlib.sha256(raw).hexdigest(), rev[0].decode('ascii')
+
+
+def boot_profile(challenge):
+    check_veto()
+    release=hashlib.sha256(read_node('/etc/openwrt_release')).hexdigest()
+    auto=hashlib.sha256(read_node('/etc/modules.d/70-npu-autoload')).hexdigest()
+    check(release in RELEASES and auto==AUTOLOAD,'release or autoload mismatch')
+    boot=read_node('/proc/sys/kernel/random/boot_id',64).strip()
+    check(re.fullmatch(rb'[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}',boot)
+          and int(boot.replace(b'-',b''),16), 'missing boot ID')
+    # No raw boot ID. A challenge-scoped correlation tag is not attestation.
+    return dict(release_sha256=release,autoload_sha256=auto,
+                boot_tag=hashlib.sha256(bytes.fromhex(challenge)+boot).hexdigest())
+
+
+def validate_boot(e):
+    a=e['boot_before']
+    check(type(a) is dict and a==e['boot_after'] and
+          set(a)=={'release_sha256','autoload_sha256','boot_tag'} and
+          a['release_sha256'] in RELEASES and a['autoload_sha256']==AUTOLOAD and
+          type(a['boot_tag']) is str and re.fullmatch('[a-f0-9]{64}',a['boot_tag']) and
+          int(a['boot_tag'],16), 'wrong or mixed boot profile')
+    return RELEASES[a['release_sha256']]
+
+
+def board():
+    check(os.geteuid()==0 and os.uname().machine=='aarch64' and os.uname().release=='6.6.165'
+          and read_node('/proc/device-tree/compatible').split(b'\0')[0]==b'bananapi,bpi-r4'
+          and read_node('/tmp/sysinfo/board_name').strip()==b'bananapi,bpi-r4','wrong board')
+    actual={k:hashlib.sha256(Path(k).read_bytes()).hexdigest() for k in FILES}
+    check(actual==FILES, 'installed file mismatch')
+    check(read_node(BASE+'telemetry-capabilities').strip()==b'schema=1 mailbox_bounded=1 utilization_cores=5',
+          'telemetry unavailable')
+    check(os.path.isfile(BASE+'cpu-utilization-milli'), 'need precise TRM')
+    paths=glob.glob('/sys/bus/platform/drivers/mediatek,npu/*/npu/mcu/state')
+    check(len(paths)==1, 'no unique MCU')
+    return paths[0],actual
+
+
+def health(*, diagnostic=False):
+    row=parse(read_node(BASE+'communication'))
+    mailbox(row,diagnostic=diagnostic)
+    # Do not retain unrelated first arguments.
+    for c in row['cores']:
+        if (c['last_command'],c['last_argument']) not in ((1,MAGIC),(3,1)):
+            c['last_argument']=None
+    return row
+
+
+def measure():
+    result=subprocess.run([USAGE],capture_output=True,timeout=1,check=True,
+                          env={'PATH':'/usr/sbin:/usr/bin:/sbin:/bin','LC_ALL':'C'})
+    return parse(result.stdout)
+
+
+TRAFFIC = Path('/usr/share/traffic')
+LAB = Path(__file__).resolve().parent
+POLICY_SHA = '8d925411cdbd3b0b5c175f4cd65830583cfb6cd2d2fc73d8e6b5a4fb30376a4a'
+R54_SHA = '21fa2eb4e6c7d6f31093b72ea3d785deaa8c897dd95b93fd81bfddbd424bc751'
+R53_SHA = '8f6564b04b521828b7406384f48879654046a56571b0e091f232f823a199073a'
+
+
+def quiet_legacy():
+    # The r53/r59 collector has no participating lock. A process snapshot can veto this
+    # run but cannot serialize starts. Require a quiescent recovery lab.
+    for pid in os.listdir('/proc'):
+        if not pid.isdecimal():
+            continue
+        try:
+            with open('/proc/'+pid+'/cmdline', 'rb') as stream:
+                args = stream.read(4097)
+        except (FileNotFoundError, ProcessLookupError):
+            continue
+        check(len(args) <= 4096 and not any(
+            arg.rsplit(b'/', 1)[-1] in (b'collector.sh', b'identity.py')
+            for arg in args.split(b'\0')), 'legacy collector not quiescent')
+
+
+def boot_gate():
+    # Only the exact r53/r59 collector without an installed policy can
+    # use the identical policy delivered with this stand-alone tool.
+    # Never mask a damaged installed policy, even when a good copy exists.
+    def pin(path, directory=False):
+        info = os.lstat(path)
+        kind = stat.S_ISDIR if directory else stat.S_ISREG
+        check(kind(info.st_mode) and info.st_uid == 0 and not info.st_mode & 0o022,
+              'unsafe boot policy')
+        return info.st_dev, info.st_ino, info.st_ctime_ns, info.st_size
+
+    installed = TRAFFIC/'cx0_boot.py'
+    collector = TRAFFIC/'identity.py'
+    parent = pin(TRAFFIC, True)
+    ident = pin(collector)
+    check(0 < ident[3] <= 131072, 'wrong collector size')
+    version = hashlib.sha256(collector.read_bytes()).hexdigest()
+    try:
+        os.lstat(installed)
+    except FileNotFoundError:
+        check(version == R53_SHA,
+              'policy missing on unknown Traffic version')
+        path = LAB/'cx0_boot.py'
+    else:
+        check(version == R54_SHA, 'mixed collector and installed policy')
+        path = installed
+    folder = pin(path.parent, True)
+    policy = pin(path)
+    check(0 < policy[3] <= 16384, 'wrong policy size')
+    source = path.read_bytes()
+    check(hashlib.sha256(source).hexdigest() == POLICY_SHA, 'boot policy mismatch')
+    # Execute only the pinned source already read. No import search, second
+    # file read, bytecode cache or persistent writes on a lab target.
+    scope = {'__name__': 'cx0_boot', '__file__': str(path)}
+    exec(compile(source, str(path), 'exec'), scope)
+
+    def admission():
+        check(pin(TRAFFIC, True) == parent and pin(collector) == ident and
+              pin(path.parent, True) == folder and pin(path) == policy,
+              'policy or package changed')
+        if path != installed:
+            try:
+                os.lstat(installed)
+            except FileNotFoundError:
+                quiet_legacy()
+            else:
+                raise ValueError('collector changed')
+        return scope['admission']()
+    return admission
+
+
+def capture(e):
+    buf,expected=vector(e['challenge'])
+    e['boot_before']=boot_profile(e['challenge'])
+    admission = boot_gate()
+    grant, reason = admission()
+    check(grant is not None and reason is None, 'missing independent boot approval')
+
+    def confirmed():
+        stable()
+        check(admission() == (grant, None), 'root or approval changed')
+
+    path,e['files']=board()
+    e.update(schema=1,kind='isolated-r4',ioctl=COMMAND,
+             request_sha256=hashlib.sha256(buf[:1732]).hexdigest())
+    with collector_locks() as stable, open(BASE+'communication','rb') as guard:
+        # Cooperating captures only. Other consumers are not paused or killed.
+        fcntl.flock(guard,fcntl.LOCK_EX|fcntl.LOCK_NB)
+        e['before']=parse(read_node(path))
+        state(e['before'])
+        e['begin_ns']=time.monotonic_ns()
+        e['start']=health()
+        confirmed()
+        e['load_before']=measure()
+        e['ready']=health()
+        e['idle']=read_node(BASE+'mirror-load',256).decode()
+        check_prefix(e)
+        confirmed()
+        with open(BASE+'mirror','rb',buffering=0) as fd:
+            confirmed()
+            e['issue_ns']=time.monotonic_ns()
+            check(e['begin_ns']//10**6<=mailbox(e['start'])<=mailbox(e['ready'])<=e['issue_ns']//10**6
+                  and 0<=e['issue_ns']-e['begin_ns']<500_000_000, 'expired before dispatch')
+            try:
+                e['rc']=fcntl.ioctl(fd,COMMAND,buf,True)
+            except OSError as error:
+                e['return_ns']=time.monotonic_ns()
+                e['rc']=-error.errno
+                # No second submission and no more TRM work after failure.
+                # A passive transport snapshot may still be available.
+                try:
+                    e['returned']=health(diagnostic=True)
+                except (ValueError, KeyError, TypeError, OSError):
+                    pass
+                raise
+            e['return_ns']=time.monotonic_ns()
+        confirmed()
+        e['returned']=health()
+        e['result_hex']=buf[1732:].hex()
+        check(buf[1732:]==expected and e['rc']==0,'wrong result')
+        check(e['return_ns']-e['begin_ns']<500_000_000,'late response')
+        phase(e['ready'],e['returned'],True)
+        e['measured']=read_node(BASE+'mirror-load',256).decode()
+        confirmed()
+        e['load_after']=measure()
+        e['end']=health()
+        e['after']=parse(read_node(path))
+        e['finish_ns']=time.monotonic_ns()
+        e['boot_after']=boot_profile(e['challenge'])
+        check(board()==(path,e['files']),'board changed during capture')
+        confirmed()
+        verify(e,e['challenge'])
+
+
+if __name__=='__main__':
+    cli=argparse.ArgumentParser(description=__doc__)
+    sub=cli.add_subparsers(dest='mode',required=True)
+    v=sub.add_parser('verify')
+    v.add_argument('record')
+    v.add_argument('challenge')
+    c=sub.add_parser('capture')
+    c.add_argument('--isolated-recovery-board',action='store_true',required=True)
+    c.add_argument('challenge')
+    for cmd in (v, c):
+        cmd.add_argument('--reference-release', type=Path,
+                         help='independent /etc/openwrt_release copy extracted from the verified FIT')
+    args=cli.parse_args()
+    data={'challenge':args.challenge}
+    try:
+        if args.reference_release:
+            ref = args.reference_release
+            check(ref.resolve() != Path('/etc/openwrt_release') and
+                  (not Path('/etc/openwrt_release').exists() or
+                   not os.path.samefile(ref, '/etc/openwrt_release')), 'use an independent image reference')
+            key, revision = image_profile(ref)
+            RELEASES[key] = revision
+        if args.mode=='verify':
+            data=parse(read_node(args.record,32768))
+            print(json.dumps(verify(data,args.challenge)))
+        else:
+            capture(data)
+            print(json.dumps(data))
+    except (ValueError,TypeError,KeyError,AttributeError,OSError,subprocess.SubprocessError,RecursionError) as error:
+        if args.mode=='capture':
+            data['failure']=dict(error=type(error).__name__,errno=getattr(error,'errno',None))
+            print(json.dumps(data))
+        sys.exit('incomplete or rejected record: '+type(error).__name__)
