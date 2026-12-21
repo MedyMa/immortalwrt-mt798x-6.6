@@ -1257,6 +1257,14 @@ config KERNEL_MPTCP_IPV6
 	default KERNEL_MPTCP
 endif
 
+config KERNEL_NF_HNAT_CT_SOURCES
+	bool "BPI-R4 per-connection CT byte sources (experimental)"
+	depends on TARGET_mediatek_filogic_a73_DEVICE_bananapi_bpi-r4 && PACKAGE_kmod-mediatek_hnat
+	default n
+	help
+	  Track software and verified PPE credits inside CT lifetime bytes.
+	  Adds per-flow state and writer serialization. For isolated tests only.
+
 config KERNEL_NF_CONNTRACK_TIMEOUT
 	bool "Per-connection connection tracking timeout"
 	default y if !SMALL_FLASH

@@ -24,6 +24,9 @@ struct ct_closed_entry {
 	u64 id, sequence, monotonic_ms;
 	u32 status;
 	u16 zone;
+#ifdef CONFIG_NF_HNAT_CT_SOURCES
+	struct nf_ct_sources src;
+#endif
 };
 
 struct ct_closed_snapshot {
@@ -55,8 +58,13 @@ void nf_ct_acct_record_destroy(const struct nf_conn *ct)
 		return;
 	for (dir = 0; dir < IP_CT_DIR_MAX; dir++) {
 		record.tuple[dir] = ct->tuplehash[dir].tuple;
+#ifndef CONFIG_NF_HNAT_CT_SOURCES
 		nf_ct_acct_read_totals(acct, dir, &record.packets[dir], &record.bytes[dir]);
+#endif
 	}
+#ifdef CONFIG_NF_HNAT_CT_SOURCES
+	nf_ct_source_snapshot(acct, record.packets, record.bytes, &record.src);
+#endif
 	record.id = acct->total->id;
 	record.zone = nf_ct_zone_id(nf_ct_zone(ct), IP_CT_DIR_ORIGINAL);
 	record.status = ct->status;
@@ -99,6 +107,9 @@ static int ct_closed_show(struct seq_file *s, void *unused)
 			   r->tuple[0].src.l3num, name, proto);
 		ct_closed_tuple_show(s, &r->tuple[0]);
 		ct_closed_tuple_show(s, &r->tuple[1]);
+#ifdef CONFIG_NF_HNAT_CT_SOURCES
+		nf_ct_source_print(s, &r->src);
+#endif
 		seq_printf(s, "traffic_id=%llu packets_total=%llu bytes_total=%llu "
 			   "packets_total=%llu bytes_total=%llu zone=%u "
 			   "closed_seq=%llu closed_mono_ms=%llu\n",
