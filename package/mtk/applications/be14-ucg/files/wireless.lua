@@ -174,7 +174,7 @@ local function station_table(stations, hosts, ap)
         -- the first row can attach a stale PHY sample to the current peer.
         if mac:match("^%x%x:%x%x:%x%x:%x%x:%x%x:%x%x$") and mac ~= "00:00:00:00:00:00"
             and tonumber(mac:sub(1, 2), 16) % 2 == 0
-            and (req.op == "snapshot" or not seen[mac]) then
+            and (req.op == "snapshot" or req.op == "overview" or not seen[mac]) then
             seen[mac] = true
             local host = hosts[mac] or {}
             local override = label(cursor:get("be14_ucg", "client_" .. mac:gsub(":", ""), "model"))
