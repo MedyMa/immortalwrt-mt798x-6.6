@@ -15,6 +15,7 @@ import re
 import runpy
 import secrets
 import socket
+import stat
 import struct
 import sys
 import time
@@ -282,12 +283,77 @@ def compare(tx, rx, before, after, direction):
                 hardware_fork_verified=False)
 
 
-def read_report(path):
+def parse_report(text):
     def checked(pairs):
         values = dict(pairs)
         require(len(values) == len(pairs), 'duplicate JSON key')
         return values
-    return json.loads(path.read_text(encoding='utf-8'), object_pairs_hook=checked)
+    return json.loads(text, object_pairs_hook=checked)
+
+
+def read_report(path):
+    return parse_report(path.read_text(encoding='utf-8'))
+
+
+def series(root):
+    """Reconcile three independent shadow sessions. Never arm a device or open a socket."""
+    phases = ('normal', 'paused', 'recovery')
+    seen = set()
+
+    def load(path, limit):
+        info = path.lstat()
+        require(stat.S_ISREG(info.st_mode) and 0 < info.st_size <= limit, 'invalid input file')
+        identity = info.st_dev, info.st_ino
+        require(identity not in seen, 'reused file')
+        seen.add(identity)
+        with path.open('rb') as stream:
+            raw = stream.read(limit + 1)
+        require(len(raw) == info.st_size, 'changed or oversized evidence')
+        return raw
+
+    plan = parse_report(load(root / 'plan.json', 4096).decode('utf-8'))
+    require(type(plan) is dict and set(plan) == {'direction', 'ipv6', 'tokens', 'max_echo_ns'}
+            and plan['direction'] in ('up', 'down', 'peer') and type(plan['ipv6']) is bool
+            and type(plan['max_echo_ns']) is int and 0 < plan['max_echo_ns'] <= 2_000_000_000,
+            'invalid shadow series plan')
+    tokens = plan['tokens']
+    require(type(tokens) is dict and tokens.keys() == set(phases)
+            and all(type(t) is int and 0 < t <= full for t in tokens.values())
+            and len(set(tokens.values())) == len(phases), 'expected three distinct tokens')
+    canaries, exchanges, results = set(), set(), {}
+    baseline = None
+    for label in phases:
+        folder = root / label
+        require(stat.S_ISDIR(folder.lstat().st_mode), 'missing or redirected phase')
+        files = {name: load(folder / name, 4096 if name.endswith('.txt') else 32768)
+                 for name in ('tx.json', 'rx.json', 'before.txt', 'after.txt')}
+        tx, rx = (parse_report(files[name].decode('utf-8')) for name in ('tx.json', 'rx.json'))
+        before, after = (files[name].decode('ascii') for name in ('before.txt', 'after.txt'))
+        result = compare(tx, rx, before, after, plan['direction'])
+        require(tx['token'] == tokens[label] and tx['ipv6'] == plan['ipv6']
+                and tx['stall'] == (label == 'paused'), 'phase mismatch')
+        require(tx['canary_id'] not in canaries and tx['exchange_id'] not in exchanges,
+                'reused observer or echo session')
+        canaries.add(tx['canary_id'])
+        exchanges.add(tx['exchange_id'])
+        a, b = snapshot(before), snapshot(after)
+        marked = sorted(i for i, q in b['queues'].items() if q['up'] or q['down'])
+        signature = b['mask'], marked
+        if baseline is None:
+            baseline = signature
+        require(signature == baseline, 'changed queue coverage')
+        echoes = [row['end'] - row['begin'] for row in tx['rows']]
+        require(max(echoes) <= plan['max_echo_ns'], 'echo exceeded plan')
+        result.update(max_echo_ns=max(echoes), queue_mask=b['mask'], marked_queues=marked,
+                      queue_deltas={i: {k: q[k] - a['queues'][i][k]
+                                       for k in ('produced', 'offered', 'host', 'pao', 'rx', 'bytes')}
+                                    for i, q in b['queues'].items()},
+                      raw_sha256={k: hashlib.sha256(v).hexdigest() for k, v in files.items()})
+        results[label] = result
+    return dict(phases=results, observed_echoes=96, hardware_fork_verified=False,
+                independent_dma_verified=False, original_unaffected_verified=False,
+                provenance_authenticated=False, capture_freshness_authenticated=False,
+                physical_stall_verified=False, phase_order_verified=False)
 
 
 def main():
@@ -301,6 +367,7 @@ def main():
         q.add_argument('token', type=int)
         q.add_argument('--canary-id', type=int, required=True, help='canary_id in the live before report')
         q.add_argument('--stall', action='store_true')
+    sub.add_parser('series', help='offline normal/paused/recovery evidence').add_argument('folder', type=Path)
     c = sub.add_parser('compare')
     c.add_argument('direction', choices=['up', 'down', 'peer'])
     for k in ('tx', 'rx', 'before', 'after'):
@@ -309,7 +376,9 @@ def main():
     if args.command == 'token':
         print(secrets.randbelow(full)+1)
         return
-    if args.command == 'compare':
+    if args.command == 'series':
+        result = series(args.folder)
+    elif args.command == 'compare':
         result = compare(read_report(args.tx), read_report(args.rx),
                          args.before.read_text(), args.after.read_text(), args.direction)
     else:
@@ -320,5 +389,5 @@ def main():
 if __name__ == '__main__':
     try:
         main()
-    except (OSError, ValueError, KeyError, TypeError, AttributeError) as exc:
+    except (OSError, ValueError, KeyError, TypeError, AttributeError, RecursionError) as exc:
         sys.exit('No evidence: '+str(exc))

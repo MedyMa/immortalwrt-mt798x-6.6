@@ -148,6 +148,18 @@ def phase(left,right,account):
     return counts
 
 
+def exchange_window(e):
+    # mbox_health_record uses CLOCK_MONOTONIC, rounded down to ms.
+    # A matching NET counter in the wider sampling interval is insufficient.
+    issued,done=integer(e['issue_ns']),integer(e['return_ns'])
+    count=phase(e['ready'],e['returned'],True)[0]
+    core=e['returned']['cores'][0]
+    check(issued<done and done-integer(e['begin_ns'])<500_000_000 and
+          issued//10**6<=decimal(core['last_send_ms'])<=decimal(core['last_ack_ms'])<=done//10**6,
+          'NET exchange outside ioctl window')
+    return count
+
+
 def check_prefix(e):
     state(e['before'])
     peak=load(e['load_before'])
@@ -166,7 +178,7 @@ def verify(e, challenge):
     peak,hz=check_prefix(e)
     check(e['request_sha256']==hashlib.sha256(buf[:1732]).hexdigest() and
           e['result_hex']==expected.hex(),'inconsistent ACC6 output')
-    acks=phase(e['ready'],e['returned'],True)[0]
+    acks=exchange_window(e)
     phase(e['returned'],e['end'],False)
     check(state(e['before'])==state(e['after']),'tunnel registry changed')
     peak=max(peak,load(e['load_after']))
@@ -319,6 +331,7 @@ def measure():
 TRAFFIC = Path('/usr/share/traffic')
 LAB = Path(__file__).resolve().parent
 POLICY_SHA = '8d925411cdbd3b0b5c175f4cd65830583cfb6cd2d2fc73d8e6b5a4fb30376a4a'
+R61_SHA = 'a52a850d8891bce8007b3af7cf9de9b4b70e158fc7134cb8786f97815d1fe503'
 R54_SHA = '21fa2eb4e6c7d6f31093b72ea3d785deaa8c897dd95b93fd81bfddbd424bc751'
 R53_SHA = '8f6564b04b521828b7406384f48879654046a56571b0e091f232f823a199073a'
 
@@ -363,7 +376,7 @@ def boot_gate():
               'policy missing on unknown Traffic version')
         path = LAB/'cx0_boot.py'
     else:
-        check(version == R54_SHA, 'mixed collector and installed policy')
+        check(version in (R54_SHA, R61_SHA), 'mixed collector and installed policy')
         path = installed
     folder = pin(path.parent, True)
     policy = pin(path)
@@ -440,9 +453,11 @@ def capture(e):
         e['result_hex']=buf[1732:].hex()
         check(buf[1732:]==expected and e['rc']==0,'wrong result')
         check(e['return_ns']-e['begin_ns']<500_000_000,'late response')
-        phase(e['ready'],e['returned'],True)
+        exchange_window(e)
         e['measured']=read_node(BASE+'mirror-load',256).decode()
         confirmed()
+        # Do not issue a second set of five TRM reads on expired evidence.
+        check(0<=time.monotonic_ns()-e['begin_ns']<500_000_000, 'expired before postflight')
         e['load_after']=measure()
         e['end']=health()
         e['after']=parse(read_node(path))
