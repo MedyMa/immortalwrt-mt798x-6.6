@@ -1,0 +1,260 @@
+net: ethernet: mediatek: wait for RSS configuration readiness
+
+Port MediaTek fb6356231e2f2422253585cc15a106a3210a39e5 onto the
+local RX stats and DIM serialization. RTNL serializes the shared
+RSS settings with first open and last close. Keep desired values
+across DMA restarts and do not replace an active bank on timeout.
+
+--- a/drivers/net/ethernet/mediatek/mtk_eth_soc.c
++++ b/drivers/net/ethernet/mediatek/mtk_eth_soc.c
+@@ -13,6 +13,7 @@
+ #include <linux/mfd/syscon.h>
+ #include <linux/platform_device.h>
+ #include <linux/regmap.h>
++#include <linux/iopoll.h>
+ #include <linux/clk.h>
+ #include <linux/pm_runtime.h>
+ #include <linux/if_vlan.h>
+@@ -4227,29 +4228,68 @@
+ 	int i;
+ 
+ 	for (i = 16 * index; i < 16 * index + 16; i++)
+-		val |= (rss_params->indirection_table[i] << (2 * (i % 16)));
++		val |= (u32)rss_params->indirection_table[i] << (2 * (i % 16));
+ 
+ 	return val;
+ }
+ 
+-static int mtk_rss_init(struct mtk_eth *eth)
+-{
+-	const struct mtk_soc_data *soc = eth->soc;
+-	const struct mtk_reg_map *reg_map = eth->soc->reg_map;
++static void mtk_rss_resume(struct mtk_eth *eth)
++{
++	mtk_m32(eth, MTK_RSS_CFG_REQ, 0, eth->soc->reg_map->pdma.rss_glo_cfg);
++}
++
++static int mtk_rss_pause(struct mtk_eth *eth)
++{
++	u32 reg = eth->soc->reg_map->pdma.rss_glo_cfg;
++	u32 val;
++	int err;
++
++	mtk_m32(eth, MTK_RSS_CFG_REQ, MTK_RSS_CFG_REQ, reg);
++	err = read_poll_timeout(mtk_r32, val, val & MTK_RSS_CFG_RDY,
++				10, MTK_RSS_CFG_TIMEOUT_US, false, eth, reg);
++	if (err) {
++		mtk_rss_resume(eth);
++		dev_warn_ratelimited(eth->dev, "RSS pause timed out, keeping hardware settings\n");
++	}
++
++	return err;
++}
++
++/* The MACs share one set of RSS preferences for the lifetime of the FE. */
++static void mtk_rss_defaults(struct mtk_eth *eth)
++{
+ 	struct mtk_rss_params *rss_params = &eth->rss_params;
+-	static u8 hash_key[MTK_RSS_HASH_KEYSIZE] = {
++	static const u8 hash_key[MTK_RSS_HASH_KEYSIZE] = {
+ 		0xfa, 0x01, 0xac, 0xbe, 0x3b, 0xb7, 0x42, 0x6a,
+ 		0x0c, 0xf2, 0x30, 0x80, 0xa3, 0x2d, 0xcb, 0x77,
+ 		0xb4, 0x30, 0x7b, 0xae, 0xcb, 0x2b, 0xca, 0xd0,
+ 		0xb0, 0x8f, 0xa3, 0x43, 0x3d, 0x25, 0x67, 0x41,
+ 		0xc2, 0x0e, 0x5b, 0x25, 0xda, 0x56, 0x5a, 0x6d};
+-	u32 val;
+ 	int i;
+ 
+ 	memcpy(rss_params->hash_key, hash_key, MTK_RSS_HASH_KEYSIZE);
+ 
+ 	for (i = 0; i < MTK_RSS_MAX_INDIRECTION_TABLE; i++)
+ 		rss_params->indirection_table[i] = i % eth->soc->rss_num;
++}
++
++static int mtk_rss_init(struct mtk_eth *eth)
++{
++	const struct mtk_soc_data *soc = eth->soc;
++	const struct mtk_reg_map *reg_map = eth->soc->reg_map;
++	struct mtk_rss_params *rss_params = &eth->rss_params;
++	u32 val;
++	int err, i;
++
++	err = mtk_rss_pause(eth);
++	if (err) {
++		/* With RSS off, PDMA can still receive on ring zero. Never
++		 * start DMA against an unconfirmed, already enabled table.
++		 */
++		if (mtk_r32(eth, reg_map->pdma.rss_glo_cfg) & MTK_RSS_EN)
++			return err;
++		return 0;
++	}
+ 
+ 	if (soc->rx.desc_size == sizeof(struct mtk_rx_dma)) {
+ 		/* Set RSS rings to PSE modes */
+@@ -4284,17 +4324,8 @@
+ 		mtk_w32(eth, mtk_rss_indr_table(rss_params, i),
+ 			MTK_RSS_INDR_TABLE_DW(i));
+ 
+-	/* Pause */
+-	val |= MTK_RSS_CFG_REQ;
+-	mtk_w32(eth, val, reg_map->pdma.rss_glo_cfg);
+-
+-	/* Enable RSS */
+-	val |= MTK_RSS_EN;
+-	mtk_w32(eth, val, reg_map->pdma.rss_glo_cfg);
+-
+-	/* Release pause */
+-	val &= ~(MTK_RSS_CFG_REQ);
+-	mtk_w32(eth, val, reg_map->pdma.rss_glo_cfg);
++	mtk_m32(eth, MTK_RSS_EN, MTK_RSS_EN, reg_map->pdma.rss_glo_cfg);
++	mtk_rss_resume(eth);
+ 
+ 	/* Set perRSS GRP INT */
+ 	mtk_m32(eth, MTK_RX_DONE_INT(MTK_RSS_RING(1)),
+@@ -4310,20 +4341,14 @@
+ static void mtk_rss_uninit(struct mtk_eth *eth)
+ {
+ 	const struct mtk_reg_map *reg_map = eth->soc->reg_map;
+-	u32 val;
+-
+-	/* Pause */
+-	val = mtk_r32(eth, reg_map->pdma.rss_glo_cfg);
+-	val |= MTK_RSS_CFG_REQ;
+-	mtk_w32(eth, val, reg_map->pdma.rss_glo_cfg);
+-
+-	/* Disable RSS */
+-	val &= ~(MTK_RSS_EN);
+-	mtk_w32(eth, val, reg_map->pdma.rss_glo_cfg);
+-
+-	/* Release pause */
+-	val &= ~(MTK_RSS_CFG_REQ);
+-	mtk_w32(eth, val, reg_map->pdma.rss_glo_cfg);
++
++	if (!(mtk_r32(eth, reg_map->pdma.rss_glo_cfg) & MTK_RSS_EN))
++		return;
++	if (mtk_rss_pause(eth))
++		return;
++
++	mtk_m32(eth, MTK_RSS_EN, 0, reg_map->pdma.rss_glo_cfg);
++	mtk_rss_resume(eth);
+ }
+ 
+ static netdev_features_t mtk_fix_features(struct net_device *dev,
+@@ -4475,7 +4500,6 @@
+ 	}
+ 
+ 	if (MTK_HAS_CAPS(eth->soc->caps, MTK_RSS)) {
+-		mtk_rss_uninit(eth);
+ 		for (i = 1; i < MTK_RX_RSS_NUM; i++)
+ 			mtk_rx_clean(eth, &eth->rx_ring[MTK_RSS_RING(i)],
+ 				     eth->rx_ring[MTK_RSS_RING(i)].in_sram);
+@@ -4916,6 +4940,12 @@
+ 
+ 	cancel_work_sync(&eth->rx_dim.work);
+ 	cancel_work_sync(&eth->tx_dim.work);
++
++	/* Last close only. Let PDMA acknowledge before stopping it. A
++	 * failed DMA allocation must not touch the active RSS bank.
++	 */
++	if (MTK_HAS_CAPS(eth->soc->caps, MTK_RSS))
++		mtk_rss_uninit(eth);
+ 
+ 	if (MTK_HAS_CAPS(eth->soc->caps, MTK_QDMA))
+ 		mtk_stop_dma(eth, eth->soc->reg_map->qdma.glo_cfg);
+@@ -6535,6 +6565,12 @@
+ 	struct mtk_rss_params *rss_params = &eth->rss_params;
+ 	int i;
+ 
++	if (!MTK_HAS_CAPS(eth->soc->caps, MTK_RSS))
++		return -EOPNOTSUPP;
++	if (refcount_read(&eth->dma_refcnt) &&
++	    !(mtk_r32(eth, eth->soc->reg_map->pdma.rss_glo_cfg) & MTK_RSS_EN))
++		return -EAGAIN;
++
+ 	if (hfunc)
+ 		*hfunc = ETH_RSS_HASH_TOP;	/* Toeplitz */
+ 
+@@ -6558,27 +6594,50 @@
+ 	struct mtk_eth *eth = mac->hw;
+ 	struct mtk_rss_params *rss_params = &eth->rss_params;
+ 	const struct mtk_reg_map *reg_map = eth->soc->reg_map;
+-	int i;
+-
++	bool running;
++	int err, i;
++
++	if (!MTK_HAS_CAPS(eth->soc->caps, MTK_RSS))
++		return -EOPNOTSUPP;
+ 	if (hfunc != ETH_RSS_HASH_NO_CHANGE &&
+ 	    hfunc != ETH_RSS_HASH_TOP)
+ 		return -EOPNOTSUPP;
+-
+-	if (key) {
+-		memcpy(rss_params->hash_key, key,
+-		       sizeof(rss_params->hash_key));
++	if (!key && !indir)
++		return 0;
++	if (indir) {
++		for (i = 0; i < MTK_RSS_MAX_INDIRECTION_TABLE; i++)
++			if (indir[i] >= MTK_RX_RSS_NUM)
++				return -EINVAL;
++	}
++
++	/* While down, stage the next configuration without touching MMIO. */
++	running = refcount_read(&eth->dma_refcnt);
++	if (running) {
++		if (!(mtk_r32(eth, reg_map->pdma.rss_glo_cfg) & MTK_RSS_EN))
++			return -EAGAIN;
++		err = mtk_rss_pause(eth);
++		if (err)
++			return err;
++	}
++
++	if (key)
++		memcpy(rss_params->hash_key, key, sizeof(rss_params->hash_key));
++	if (indir)
++		for (i = 0; i < MTK_RSS_MAX_INDIRECTION_TABLE; i++)
++			rss_params->indirection_table[i] = indir[i];
++
++	if (!running)
++		return 0;
++
++	if (key)
+ 		for (i = 0; i < MTK_RSS_HASH_KEYSIZE / sizeof(u32); i++)
+ 			mtk_w32(eth, rss_params->hash_key[i],
+ 				MTK_RSS_HASH_KEY_DW(i));
+-	}
+-
+-	if (indir) {
+-		for (i = 0; i < MTK_RSS_MAX_INDIRECTION_TABLE; i++)
+-			rss_params->indirection_table[i] = indir[i];
++	if (indir)
+ 		for (i = 0; i < MTK_RSS_MAX_INDIRECTION_TABLE / 16; i++)
+ 			mtk_w32(eth, mtk_rss_indr_table(rss_params, i),
+ 				MTK_RSS_INDR_TABLE_DW(i));
+-	}
++	mtk_rss_resume(eth);
+ 
+ 	return 0;
+ }
+@@ -7324,6 +7383,9 @@
+ 	spin_lock_init(&eth->rx_irq_lock);
+ 	spin_lock_init(&eth->dim_lock);
+ 	spin_lock_init(&eth->qdma_shaper.lock);
++
++	if (MTK_HAS_CAPS(eth->soc->caps, MTK_RSS))
++		mtk_rss_defaults(eth);
+ 
+ 	eth->rx_dim.mode = DIM_CQ_PERIOD_MODE_START_FROM_EQE;
+ 	INIT_WORK(&eth->rx_dim.work, mtk_dim_rx);
+--- a/drivers/net/ethernet/mediatek/mtk_eth_soc.h
++++ b/drivers/net/ethernet/mediatek/mtk_eth_soc.h
+@@ -273,6 +273,8 @@
+ #define MTK_RSS_RING(x)			(x)
+ #define MTK_RSS_EN			BIT(0)
+ #define MTK_RSS_CFG_REQ			BIT(2)
++#define MTK_RSS_CFG_RDY			BIT(3)
++#define MTK_RSS_CFG_TIMEOUT_US		1000
+ #define MTK_RSS_IPV6_STATIC_HASH	(0x7 << 8)
+ #define MTK_RSS_IPV4_STATIC_HASH	(0x7 << 12)
+ #define MTK_RSS_HASH_KEY_DW(x)		(reg_map->pdma.rss_glo_cfg + 0x20 +	\
