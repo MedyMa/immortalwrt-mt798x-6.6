@@ -46,18 +46,8 @@ r4_check_archive() (
 	}
 )
 
-r4_mmc_fit() (
-	# Keep pipefail local. In particular fwtool may emit bytes before
-	# discovering a bad CRC, and wc would otherwise hide its failure.
-	set -o pipefail
-	local image="$1" action="$2" dev="$3" sectors bytes start node
-	local backup="$4" size=4096 meta normalized
-
-	sectors=$(r4_fit_sectors "$dev") || {
-		echo "BPI-R4: invalid or read-only production partition ($dev)" >&2
-		return 1
-	}
-
+r4_fit_compatible() {
+	local image="$1" meta
 	# -F may override a compatibility version, never the target board.
 	# Match fwtool_check_image's choice of legacy or current device list.
 	[ -f "$image" ] && meta=$(fwtool -i - "$image") || {
@@ -73,6 +63,21 @@ r4_mmc_fit() (
 		echo "BPI-R4: image does not support this board" >&2
 		return 1
 	}
+}
+
+r4_mmc_fit() (
+	# Keep pipefail local. In particular fwtool may emit bytes before
+	# discovering a bad CRC, and wc would otherwise hide its failure.
+	set -o pipefail
+	local image="$1" action="$2" dev="$3" sectors bytes start node
+	local backup="$4" size=4096 normalized
+
+	sectors=$(r4_fit_sectors "$dev") || {
+		echo "BPI-R4: invalid or read-only production partition ($dev)" >&2
+		return 1
+	}
+
+	r4_fit_compatible "$image" || return 1
 
 	# The uncompressed sysupgrade.itb is a FIT followed by pad-rootfs
 	# and fwtool metadata. Only the prefix through the EOF marker is flashed.
@@ -145,6 +150,55 @@ r4_mmc_fit() (
 	}
 )
 
+# The standard R4 uses one attached UBI device. nand_upgrade_prepare_ubi
+# removes the existing volumes *before* ubimkvol can report ENOSPC. Count
+# only the space it will reclaim, never the recovery or environment volumes.
+r4_ubi_space() (
+	set -o pipefail
+	local ubi sys leb free dir name count bytes cap fit data archive=0 expanded=0
+
+	case "$CI_KERNPART" in fit|firmware) ;; *) return 1 ;; esac
+	[ "${CI_KERN_UBIPART:-$CI_UBIPART}" = "$CI_UBIPART" ] &&
+		[ "${CI_ROOT_UBIPART:-$CI_UBIPART}" = "$CI_UBIPART" ] &&
+		[ "${CI_DATA_UBIPART:-$CI_UBIPART}" = "$CI_UBIPART" ] || return 1
+	ubi=$(nand_find_ubi "$CI_UBIPART") && [ -n "$ubi" ] || return 1
+	sys=/sys/class/ubi/$ubi
+	read -r leb < "$sys/eraseblock_size" && read -r free < "$sys/avail_eraseblocks" || return 1
+	[ "$leb" -gt 0 ] && [ "$free" -ge 0 ] || return 1
+	for dir in "$sys"_*; do
+		[ -d "$dir" ] || continue
+		read -r name < "$dir/name" || return 1
+		case "$name" in
+		"$CI_KERNPART"|"$CI_ROOTPART"|rootfs_data)
+			read -r count < "$dir/reserved_ebs" && [ "$count" -gt 0 ] || return 1
+			free=$((free + count))
+			;;
+		esac
+	done
+	if [ "${UPGRADE_OPT_ADD_PROVISIONING:-0}" -gt 0 ] &&
+		[ -z "$(nand_find_volume "$ubi" provisioning)" ]; then
+		free=$((free - (131072 + leb - 1) / leb))
+	fi
+
+	# nand_upgrade_fit writes the complete input, including fwtool metadata.
+	bytes=$(wc -c < "$1") && [ "$bytes" -gt 0 ] || return 1
+	fit=$(((bytes + leb - 1) / leb))
+	data=$((free - fit))
+	cap=$(fw_printenv -n rootfs_data_max 2>/dev/null) || cap=
+	if [ -n "$cap" ]; then
+		case "$cap" in *[!0-9a-fA-FxX]*) return 1 ;; esac
+		cap=$(((cap + leb - 1) / leb))
+		[ "$cap" -le 0 ] || [ "$cap" -ge "$data" ] || data=$cap
+	fi
+	if [ -n "$2" ]; then
+		archive=$(wc -c < "$2") && expanded=$(gzip -dc < "$2" | wc -c) &&
+			[ "$expanded" -gt 0 ] || return 1
+	fi
+	# UBIFS_MIN_LEB_CNT is 17. During preinit both the archive and
+	# restored files must fit. Do not rely on a compression ratio.
+	[ "$data" -ge 17 ] && [ $(((data - 17) * leb)) -ge $((archive + expanded)) ]
+)
+
 # nand_do_upgrade reboots even after errors and default_do_upgrade may
 # exit the stage2 shell. Only the caller should decide when to reboot.
 r4_flash_fit() (
@@ -154,6 +208,13 @@ r4_flash_fit() (
 	[ -f "$image" ] && [ "$(hexdump -v -n 4 -e '1/1 "%02x"' "$image")" = d00dfeed ] ||
 		return 1
 	[ -z "$backup" ] || r4_check_archive "$backup" || return 1
+	if [ "$CI_METHOD" = ubi ]; then
+		r4_fit_compatible "$image" || return 1
+		r4_ubi_space "$image" "$backup" || {
+			echo "BPI-R4: cannot confirm UBI layout or space for FIT and configuration" >&2
+			return 1
+		}
+	fi
 	[ "$action" = install ] || return 0
 	sync || return 1
 	for node in /dev/fit0 /dev/fitrw; do
