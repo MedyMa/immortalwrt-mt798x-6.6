@@ -2236,10 +2236,15 @@ static int mtk_npu_mcast_resolve_client(struct net_device *dev,
 		goto out;
 	if (dsa_slave_dev_check(dev)) {
 		dp = dsa_port_from_netdev(dev);
-		if (IS_ERR(dp) || dp->index >= NPU_MCAST_DSA_LAN_PORT_MAX)
+		if (IS_ERR_OR_NULL(dp) || !dp->cpu_dp ||
+		    dp->index >= NPU_MCAST_DSA_LAN_PORT_MAX)
 			goto out;
-		master = dp->cpu_dp->master;
-		if (master != eth->netdev[0] || !master->dsa_ptr ||
+		/* Resolve the actual CPU endpoint, including a possible LAG.
+		 * Only a direct MTK-tagged connection to GDM1 is supported.
+		 */
+		master = dsa_port_to_master(dp);
+		if (!master || master != eth->netdev[0] || !master->dsa_ptr ||
+		    !master->dsa_ptr->tag_ops ||
 		    master->dsa_ptr->tag_ops->proto != DSA_TAG_PROTO_MTK)
 			goto out;
 		info->dest = NPU_MCAST_DEST_SWITCH;
