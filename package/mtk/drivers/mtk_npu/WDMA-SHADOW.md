@@ -1,14 +1,81 @@
-# BPI-R4 独立 DMA 副本实验
+# BPI-R4 原厂 NPU 协同与独立 DMA 复制
+
+## 标准 24.10 固件可验证的路径
+
+标准 Wi-Fi 7 配置保留一份原厂管理核。常规启动采用 `kmod-npu` 和 ReBB 扩展，CX1 至 CX3 保留原厂入口。r64 把组播接收窗口与 CX0 的一次 ACC6 交换接通。接口编入正常的 `npu.ko`，没有自动测试、自动分流或第二套管理固件。DPDK 监视进程仍是 RX 观察窗口的唯一持有者，Traffic 总账不接收这批测试字节。
+
+| 资源 | 标准固件内的使用 | 独占驱动的冲突 |
+| --- | --- | --- |
+| 管理核、时钟、复位 | 由原厂启动和恢复流程管理 | `src/unicast.c` 自行装载管理核与处理核，停机路径会停 TDMA |
+| 四条 TDMA 接收环 | 原厂消费者管理 CRX 和缓冲归还。RX 扩展在消费者内检查已完成的帧 | 独占固件要重配环和消费者 |
+| 处理核共享区 | 扩展代码从偏移 0xc000 和 0xe000 开始，ACC6 页 0xd000，RX 控制区 0xf400。AP 只在封窗后使用主机副本 | 换装整个处理镜像会丢失原厂入口，即使部分地址不同也无法共用 |
+| 组播出口 | 原有 HNAT 后端可为限定组播临时保留 GDM 和 TDMA 两个出口 | 不能把组播目的映射套到任意单播 |
+| HPDMA | 此版本未获得原厂物理通道授权。标准路径不写 HPDMA | 独占固件每核使用一条物理通道，另有自己管理的完成、错误和停机流程 |
+
+对照 MediaTek `mtk-openwrt-feeds` 的 `73cec6695fab17032a668a0b12fe536d83dfcaa2`，两份原厂镜像相同。`feed/kernel/mtk_npu/src/hpdma.c` 包含 TOP 和 CLUST DMAEngine 实现，但原厂与本树都没有将它注册进当前驱动。CLUST 实现按处理核指定物理通道，启动还要取共享启动锁。对应锁槽、完成通知和撤销需要匹配的固件契约。R4 的当前设备树没有给这个实现配置 TOP 或 SUB 提供者。即使另一个版本注册了 DMAEngine，仍须先核实物理通道租用、源缓冲寿命、可达范围、并发复位、超时后停机与归还。不能用瞬时空闲或未命名锁槽代替授权。
+
+r65 在独占模式下拒绝与已启用的 HPDMA TOP 或 SUB 节点共存。主机在停机和复位时复核会话，扩展核在准备、启动、确认时核对通道归属和错误状态。观察到冲突就停止操作。软件多次读取仍无法原子地取得通道，原厂管理核运行时继续禁止直接使用这些独占通道。
+
+### r66 独占固件的通道与回执
+
+独占镜像按核保留固定通道，四核共用一次启动至完成的临界区。管理核在放行前将控制区偏移 `0x700` 起的四个票号清零并读回，每核只修改自己的一个字，间隔 64 字节。申请有时间上限，等待时核对会话和停机状态。启动前读回复制长度，完成后复查通道和会话再确认中断。超时或归属丢失时不跳过卡住的票号，需在主机确定停机和复位完成后重新启动。此互斥只覆盖同一套独占镜像内的四个核，不能给原厂固件分配或收回通道。
+
+WED 观察模式将帧、队列、长度、代次及序号纳入槽位一致性检查。CX3 发送前复核发布记录，独立接收后逐字节比对，清理副本后再次核对槽位才推进回收游标。检查字用于识别意外变化，不提供身份认证。发送和接收之间出现超时、错位或会话变化时，不能把该次传输当成有效回执。
+
+验收需要有独立救援的隔离板。先做不分流的回环，再分别核对上下行和同网段单播。保存源端序号、原接收端原始序列、独立副本的逐包记录和同一代次的队列统计。分别报告原包丢失、乱序、额外副本、漏采、延迟和吞吐变化。复用、队满、暂停和复位期间的缺口单列。当前标准配置不包含这个独占模块，离线回放不能证明芯片自主复制或实际原包零损失。
+
+### 接收与回执
+
+单接收端先验证原厂 WDMA 入站、PPE 绑定、TDMA 与有线接收。双接收端另需独立授权，临时使用已有限定组播路径，一路直接发往 SFP，另一路走原厂 TDMA 和 LAN。RX 扩展在拥有缓冲的任务中逐字校验标记数据。CX0 只收到已结束窗口的有界统计。独立 HPDMA 搬运、自主单播分叉以及两端在满载下无损仍须分别验证。
+
+* r64 的 `DPDK_ASM_TRACE` 只接受代次、令牌、来源和 16 字节挑战。内核从已封存的四行数据取值，核对所有环、方向、长度和不重复的 32 个序号。仅打包非空环，最多四行。无原包指针、用户指定的计数或新 DMA 操作。窗口结束不足 5 秒、未被重新打开且本次固件代次一致才可提交。取得原有邮箱限速许可后先消耗本次窗口。超时、错配、用户回拷失败均不重发。
+* r63 使用 `userspace-relay`，由工具转交同一观察记录。r64 使用 `kernel-sealed`，工具独立重建并逐字节核对内核请求。工具根据独立镜像选择接口，失败不降级。两个方式使用不同的挑战域，挑战绑定本轮接收端、监视窗口和逐环数据。每次核对 ACC6 四个回执字、384 字节结果、时序和五核负载。滚动周期必须恰好增加本次回执周期，轮转或并行请求可能使一次记录无效。
+* 这些校验只检查记录一致性。需要保留独立启动、原厂路径、物理出口和收包证据。没有终端记录、只见 ACK、某环未采到、代次变化或撤销读回失败均不能通过完整验收。
+
+### 隔离板使用
+
+仅限标准 BPI-R4、6.6.165、有独立串口和可用恢复介质的授权隔离板。工具不随运行包安装。把本目录 tools 下的 `verify_cooperation.py`、`verify_account.py`、`cx0_boot.py` 与 `luci-app-dpdk/tools/s07/` 的 `multicast.py`、`sequence.py` 同放在 root 独占目录。下例用 `/tmp/r4kit`。将独立核验的同版 FIT 解包到工作站，按原相对路径准备参考目录，并复制到隔离板 `/tmp/r4ref`。只需要以下文件。
+
+* `etc/openwrt_release`、`etc/modules.d/70-npu-autoload`、`usr/bin/mtk-npu-usage`
+* `lib/modules/6.6.165/npu.ko`
+* `lib/firmware/mediatek/` 下的 `tops-mgmt.img`、`tops-offload.img`、`tops-offload-mirror.img`、`tops-offload-rx.img`
+
+工作站运行第一条，隔离板运行第二条。只读检查不启动监视器，不发起新 CX0 请求，不改转发。需要强制内核直接取数时，在子命令前加 `--require-native`。
+
+    python3 -B verify_cooperation.py --reference-root ./r4ref profile
+    python3 -B /tmp/r4kit/verify_cooperation.py --reference-root /tmp/r4ref inspect --isolated-recovery-board
+
+`sealed_ioctl` 来自参考模块的功能标记。`rx_live` 为空时先核实是否已回退原厂处理镜像。`asm_idle` 必须为真，`admission` 必须为 `confirmed` 才能进入采集。`boot_approval_required` 需要独立确认当前启动和救援条件，按下文 Traffic 规则取得本次启动许可。工具不自动签发或删除故障记录。不要在恢复未完成、过热、通道被占、承载生产流量或无救援时尝试。
+
+监视端需匹配 DPDK r61，LAN 或 WAN 监视器存在新鲜的 1:1 RX 窗口，五核峰值低于 90%，同网桥无 VLAN，已启用组播侦听和 HNAT 记账。先测一台有线接收端。以下地址和 `lab-r4` 仅为隔离网示例，Wi-Fi 发送端使用 192.168.4.3。各端进入工具目录，新建独立工作目录存放每轮日志。接收端启动后把标准错误的完整监听标识交给发送端作为 WIRED。发送开始后通过独立管理面将 stock.jsonl 第一行完整、原子地发布到本轮接收端的 arm-stock.json。监听结束后汇集日志与隔离板上的回执，在工作站复核。
+
+    python3 multicast.py receive wired 192.168.4.5 192.168.4.3 --arm-file arm-stock.json > wired.jsonl
+    ssh -T lab-r4 python3 -B /tmp/r4kit/verify_cooperation.py --reference-root /tmp/r4ref router --isolated-recovery-board 192.168.4.3 /tmp/stock-acc.json --listeners "$WIRED" | python3 multicast.py send --stock 192.168.4.3 stock.jsonl > stock-tx.jsonl
+    python3 verify_cooperation.py --reference-root ./r4ref compare-stock stock-acc.json stock-tx.jsonl wired.jsonl stock.jsonl
+
+单端达标、无其他出口使用者且获准临时分流后，按同样流程换成两台独立终端。发送端依次取得两个全新标识 SFP 和 LAN，独立管理面向两端发布 split.jsonl 第一行。先前的监听者须已退出。
+
+    python3 multicast.py receive sfp 192.168.4.4 192.168.4.3 --arm-file arm-sfp.json > sfp.jsonl
+    python3 multicast.py receive lan 192.168.4.5 192.168.4.3 --arm-file arm-lan.json > lan.jsonl
+    ssh -T lab-r4 python3 -B /tmp/r4kit/verify_cooperation.py --reference-root /tmp/r4ref router --isolated-recovery-board --split 192.168.4.3 /tmp/split-acc.json --listeners "$SFP" "$LAN" | python3 multicast.py send 192.168.4.3 split.jsonl > split-tx.jsonl
+    python3 verify_cooperation.py --reference-root ./r4ref compare split-acc.json split-tx.jsonl sfp.jsonl lan.jsonl split.jsonl
+
+双端工具在退出路径写入 off 并复查本轮释放。异常断线时，内核有 30 秒会话期限。必须读回 `/sys/module/mtkhnat/parameters/wdma_tdma_mcast`，确认 armed、owned、bound、split、restore、error、fault 全为零。异常时停止新测试，保留原始记录。独立核对两端 32 帧序号、内容、顺序、重复、背景流量和原包时延。实板还需另做长时间负载、过载退避、队列阻塞和复位恢复，不能用单次短序列外推。
 
 ## 标准 R4 的原厂回退策略
 
 24.10 的原厂管理核只运行一份。可选 ReBB 合并处理镜像沿用原厂入口，扩展命令只由 CX0 处理，CX1 至 CX3 保留原路径。主机通过 AP2CX NET 向 CX0 提交有界请求。常规管理、启动与恢复由原厂路径负责。不能据此推断管理核转发了每批请求。下文独占资源的 DMA 实验另行隔离。
 
-独立板工具 `tools/verify_account.py` 仅供手动取证，不随运行包安装。在有独立恢复的标准 R4 上把 `tools/verify_account.py` 和 `tools/cx0_boot.py` 放在同一个私有目录。两个文件和目录均须归 root 所有，不可由组或其他用户写入。本线要求 24.10.6、6.6.165 及相互匹配的模块和固件文件。采集前核对文件、实际启动镜像与恢复条件，确保实验板没有活动采集器、并发诊断或待决交换。
+独立板工具 `tools/verify_account.py` 仅供手动取证，不随运行包安装。在有独立恢复的标准 R4 上把 `tools/verify_account.py` 和 `tools/cx0_boot.py` 放在同一个私有目录。两个文件和目录均须归 root 所有，不可由组或其他用户写入。只使用固定的 24.10 版本。采集前核对文件、实际启动镜像与恢复条件，确保实验板没有活动采集器、并发诊断或待决交换。
 
 * Traffic r53、r59 的 identity.py 必须与 26ec704 所含文件逐字节匹配且没有安装策略，此时读取工具自带的同版只读策略。旧版不遵守双锁，进程检查只能发现观察时正在运行的任务，不能阻止其它任务在两次检查之间启动。工具不会停止或重启任何服务。
-* Traffic r61 的 identity.py 与配套启动策略须同时匹配工具内的固定摘要。兼容先前 96f97c9 的配套文件。缺失、损坏、混装、替换文件或目录时拒绝，不能改用旁边的文件继续。
-* capture 要求真实持久根和本次启动独立核准的恢复凭据。缺失、恢复未完成、隔离记录仍在、锁变化或回执前后凭据改变时拒绝。必须先核对固件摘要、构建日志内层 SHA 和版本。r62 的 capture 和 verify 两端都要用 `--reference-root` 指定从同一份已独立核验的 FIT 提取的根目录。工具检查版本模板、6.6.165 的 npu.ko 及其中的四份镜像摘要、用量程序和启动参数。旧 r61 仅版本号变化时，仍可用 `--reference-release` 指定独立提取的 etc/openwrt_release 副本，不能用它切换固件代次。不得把待测机的版本文件作为独立依据。离线 verify 只检查记录一致性，不能证明硬件来源。禁止由启动服务自动签发凭据。未经独立恢复确认不得继续取样。
+* Traffic r61、r64、2.0.1-r1、r2 的 identity.py 与配套启动策略须同时匹配工具内的固定摘要。兼容先前 96f97c9 的配套文件。缺失、损坏、混装、替换文件或目录时拒绝，不能改用旁边的文件继续。
+* capture 要求真实持久根和本次启动独立核准的恢复凭据。缺失、恢复未完成、隔离记录仍在、锁变化或回执前后凭据改变时拒绝。对 ReBB f195e6c 的同线镜像，在 capture 和 verify 两端用 `--reference-root` 指定从已独立核验的 FIT 提取的独立根目录。`--reference-release` 仅适用于旧模块及旧镜像摘要不变的历史组合。必须先核对固件摘要、构建日志内层 SHA 和版本。工具只允许固定模板中的版本号变化，并保留内核模块、四份镜像、用量程序、启动配置和板型校验。不得把待测机的版本文件作为独立依据。离线 verify 只检查记录一致性，不能证明硬件来源。禁止由启动服务自动签发凭据。未经独立恢复确认不得继续取样。
+
+r63 的单批回执核对使用 `--reference-root DIR --require-receipt`。两端使用同一独立根目录和同一个新挑战值。工具按参考模块的 `mtk_acc6_receipt=1` 标记选择扩展接口，只提交一次，失败不降级重发。旧接口与 Traffic 的 CT 计量口径保持不变。
+
+* 扩展接口复用 ACC6 的命令和 SRAM 布局，成功后在 2116 字节原返回区末尾追加 56 字节。记录本次打开时的驱动代次、成功 NET 交换数、时钟、序号、条数、四个原始 ACK 字和主机单调起止时间。第一个 NET 可能是能力协商，起止时间只包围数据交换。
+* 离线重算请求、384 字节结果和周期的回执，核对末次 NET 时间，并在空闲基线下要求滚动周期与本次 ACK 周期相等。代次在同一模块重新上线时变化，不能跨重启单独标识设备。回执可用于一致性检查，不能认证设备、证明当前运行镜像或代表应用流量。
 
 核验时须同时满足两层单调时间约束。完整取证严格小于 500 ms，CX0 的末次 NET 发送和确认还须位于同次 ioctl 起止时间向下取整的毫秒区间内。采集过程中若已超时或交换不匹配，不发第二组 TRM。时间一致仅是必要条件，同毫秒并发无法由时戳单独区分，仍需独占采集、挑战与完整结果核对。
 
@@ -74,12 +141,16 @@ done
 
 要求有串口、可恢复镜像、独立收发端和隔离网络。仅用于自己的测试流量。专用构建需要非安全启动 BPI-R4、4 KiB 页、WARP V3、MT7990、WED 与 HNAT，关闭 EN_HWIFI_NPU_SUPPORT、原厂 kmod-npu 及其依赖包、原厂安全固件和 mirror bundle。选中 kmod-npu-unicast 和 KERNEL_MTK_WDMA_SHADOW，重新生成整套内核和模块。确认内核 .config 中 MTK_HNAT_WDMA_COPY、MTK_WDMA_SHADOW 都为 y。不要混装不同配置的模块。
 
+r63 的专用镜像与驱动须成对使用。CX3 在私有 TDMA 回环完成并逐字节比对后，按方向记录第一次验证通过的 S07 编号。共享报告沿用同一个发布序号，追加 ORD1、启动编号和两组 32 字节的顺序表。线上编号 0 至 31 对应表内 1 至 32，零表示未填。重复、缺号、错序、会话更换、前后报告混版均不通过。此顺序是 CX3 核验顺序，不代表物理端口的收发时刻。
+
+新验收一律加 `--require-order`。旧位图可在不加该选项时回放，`cx3_order_verified` 为 false。该字段只核对所提供记录的顺序。现场还须核对两台接收设备、路径来源、独立恢复、原包完整性、负载、拥塞和停用后的基线。专用镜像独占 TOPS，禁止与原厂管理固件同时运行。普通固件不会加载这条专用路径。
+
 请两端同时更新到第 2 版端点格式。第 1 版缺少逐轮回显标识，无法参与验收。每轮重新生成十进制 TOKEN，只在同一轮的两台终端和路由器之间共用。把 tools/verify_shadow.py 和固件树 package/mtk/applications/luci-app-dpdk/tools/s07/sequence.py 放在两端同一目录。使用 Python 3.9 或更新版本。地址使用私网单播 IPv4 或 fd00::/8，每轮两端同一地址族，使用 UDP 47988 和 47989 端口。
 
 1. 在终端用 `python3 verify_shadow.py token` 取得 TOKEN。在专用测试板等 WARP 和无线就绪后，加载 `insmod mtk-wdma-copy.ko arm=0x57445302 token="$TOKEN" shadow_stall=0`。模块路径按镜像实际位置填写。不要传 existing_flows 或 rules。
 2. 在测试板执行 `cat /sys/bus/platform/drivers/mt7988-unicast/*/stats >before.txt`。检查 active=1、canary=1、s07_token 对应本轮、pending=0，且每个队列的 offered 等于 rx。把同一行的十进制 canary_id 记为 CANARY，分别传给两端。遇到 EAGAIN 时在空闲时重读。任何启动失败、设备重置、DMA 超时或计数异常都要停止验收。
 3. 先在独立有线端执行 `python3 verify_shadow.py receive "$WIRED" "$WIRELESS" "$TOKEN" --canary-id "$CANARY" >rx.json`，再在无线端执行 `python3 verify_shadow.py send "$WIRELESS" "$WIRED" "$TOKEN" --canary-id "$CANARY" >tx.json`。原始 32 个请求保持不变。接收端为每轮生成 16 字节随机标识，在每个回显中携带它和本轮 canary_id。发送端收到匹配的完整回显后再发送下一包。两端都留出 500 毫秒观察尾部重复包。
-4. 两端完成后，等队列清空，以相同方式保存 after.txt。将四个文件放在一起，执行 `python3 verify_shadow.py compare up tx.json rx.json before.txt after.txt`。原包、TDMA 环与生产队列分别对账。下行调换收发端和地址，使用 down。两台独立无线终端经同一 R4 转发时使用 peer，并确认双向位图。不能使用同机回环代替设备。
+4. 两端完成后，等队列清空，以相同方式保存 after.txt。将四个文件放在一起，执行 `python3 verify_shadow.py compare up tx.json rx.json before.txt after.txt --require-order`。原包、TDMA 环与生产队列分别对账。下行调换收发端和地址，使用 down。两台独立无线终端经同一 R4 转发时使用 peer，并确认双向位图。不能使用同机回环代替设备。
 5. 每种方向先做基线，再用全新会话、全新 TOKEN 和 shadow_stall=1 重做，两端 send 和 receive 都加 `--stall`。只在序号 0 通过 TDMA 比较后暂停副本消费者一次，持续 500 ms。序号 1 至 6 要在暂停期进入私有队列，随后 25 包要在恢复后完成。保留双方、测试板和测试拓扑的独立记录。会话结束后在专用板正常卸载模块。若硬件无法确认停机，驱动会保留内存引用，停止实验并断电恢复，禁止强制卸载。
 
 ## 结果边界
@@ -101,7 +172,7 @@ for t in tests/unicast_*.py tests/wdma_*.py; do python3 -B "$t" || exit 1; done
 
 ## 专用 DMA 的离线三轮复核
 
-`python3 tools/verify_shadow.py series DIR` 仅读取已封存的数据，不打开网络或设备。仅适用于上文专用固件的版本 2 回显。正常组也是专用观察器在运行，原厂转发基线需另测。此组与 DPDK 工具目录中的四阶段独立接收端记录不可混用。
+`python3 tools/verify_shadow.py series DIR --require-order` 仅读取已封存的数据，不打开网络或设备。仅适用于上文专用固件的版本 2 回显。正常组也是专用观察器在运行，原厂转发基线需另测。此组与 DPDK 工具目录中的四阶段独立接收端记录不可混用。
 
 在收集前独立保管 DIR/plan.json。字段为 direction（up、down 或 peer）、ipv6（布尔）、tokens（normal、paused、recovery 三个各不相同的非零 32 位无符号整数）、max_echo_ns（发送端本机测得的单次请求至回显上限，正整数，单位为纳秒，最多 2 秒）。门限应依据独立基线确定。三轮在同名子目录各保存 tx.json、rx.json、before.txt、after.txt。前后两轮不暂停，中间一轮要求 500 ms 暂停和本轮恢复位图。三轮必须有各自的新 canary 和回显标识，保持地址族、方向、队列掩码及承载标记的队列集合一致。更换拓扑后应重新分组。
 

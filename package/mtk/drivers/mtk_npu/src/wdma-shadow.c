@@ -17,6 +17,7 @@
 #define SH_PAUSED 16
 #define SH_READY 0x20
 #define SH_RESULT 0x400
+#define SH_ORDER_V1 0x3144524fU
 #define SH_STATS(i) (0x900 + 128 * (i))
 #define SH_FAULT(i) (CLUST_L2SRAM_COM + 0x16400 + 64 * (i))
 #define SH_STALL_MS 500
@@ -24,7 +25,9 @@
 struct wdma_shadow {
 	struct mtk_shadow_session *session;
 	void __iomem *base, *ctl;
-	u32 active, denied, misses;
+	u32 active, denied, misses, nonce, pause;
+	/* Only accessed while the sysfs reader mutex is held. */
+	u32 report_id, report_token;
 };
 
 int wdma_shadow_start(struct wdma_shadow **out, struct device *dev,
@@ -44,8 +47,9 @@ int wdma_shadow_start(struct wdma_shadow **out, struct device *dev,
 		return ret;
 	}
 	s->active = readl(s->ctl + SH_ACTIVE);
-	writel(stall ? SH_STALL_MS : 0, s->ctl + SH_PAUSE);
-	if (!s->active || readl(s->ctl + SH_PAUSE) != (stall ? SH_STALL_MS : 0)) {
+	s->pause = stall ? SH_STALL_MS : 0;
+	writel(s->pause, s->ctl + SH_PAUSE);
+	if (!s->active || readl(s->ctl + SH_PAUSE) != s->pause) {
 		/* Firmware has not received GO yet. */
 		mtk_shadow_drop(s->session, true);
 		kfree(s);
@@ -60,12 +64,19 @@ static bool live(struct wdma_shadow *s)
 	u32 nonce = readl(s->ctl + SH_READY);
 	unsigned int i;
 
-	if (!nonce || nonce != readl(s->ctl + SH_TEST) ||
+	if (!(nonce & 1) || (s->nonce && nonce != s->nonce) ||
+	    nonce != readl(s->ctl + SH_TEST) ||
+	    readl(s->ctl + SH_PAUSE) != s->pause ||
 	    readl(s->ctl + SH_ACTIVE) != s->active)
 		return false;
 	for (i = 0; i < 4; ++i)
 		if (readl(s->base + SH_FAULT(i)))
 			return false;
+	/* The first monitor runs before publication. Never adopt a second
+	 * canary even when both management and CX3 have changed together.
+	 */
+	if (!s->nonce)
+		s->nonce = nonce;
 	return true;
 }
 
@@ -78,6 +89,8 @@ int wdma_shadow_monitor(struct wdma_shadow *s)
 		return -ESTALE;
 	ret = mtk_shadow_reap(s->session, &denied);
 	WRITE_ONCE(s->denied, denied);
+	if (!live(s))
+		return -ESTALE;
 	if (ret == -EAGAIN)
 		return ++s->misses < 5 ? 0 : -ETIMEDOUT;
 	s->misses = 0;
@@ -103,7 +116,7 @@ void wdma_shadow_release(struct wdma_shadow *s, bool idle)
 }
 
 struct sh_sample {
-	u32 rx[18];
+	u32 rx[36];
 	struct {
 		u32 a[13], b[7];
 	} q[MTK_SHADOW_MAX];
@@ -131,7 +144,8 @@ static bool sample(struct wdma_shadow *s, struct sh_sample *v)
 	v->phase = readl(s->ctl + SH_PAUSED);
 	v->denied = READ_ONCE(s->denied);
 	result = snapshot(s->ctl + SH_RESULT, v->rx, ARRAY_SIZE(v->rx));
-	if (!result || v->phase > 2)
+	if (!result || v->phase > 2 || v->rx[18] != SH_ORDER_V1 ||
+	    !(v->rx[19] & 1) || v->rx[19] >= BIT(31))
 		return false;
 	for (i = 0; i < MTK_SHADOW_MAX; ++i) {
 		void __iomem *p = s->ctl + SH_STATS(i);
@@ -156,13 +170,17 @@ static bool sample(struct wdma_shadow *s, struct sh_sample *v)
 }
 
 /* AP and TDMA owners publish asynchronously. Compare settled deltas. */
-ssize_t wdma_shadow_stats(struct wdma_shadow *s, char *buf, bool active)
+static ssize_t wdma_shadow_stats(struct wdma_shadow *s, char *buf, bool active)
 {
 	struct sh_sample v;
-	u32 *rx = v.rx, i;
+	u32 *rx = v.rx, i, dir;
 	ssize_t n;
 
-	if (!s || !active || !live(s))
+	if (!s || !active)
+		return sysfs_emit(buf, "mode=shadow active=0 failed=1\n");
+	s->report_id = 0;
+	s->report_token = 0;
+	if (!live(s))
 		return sysfs_emit(buf, "mode=shadow active=0 failed=1\n");
 	for (i = 0; i < 4 && !sample(s, &v); ++i)
 		cond_resched();
@@ -170,14 +188,23 @@ ssize_t wdma_shadow_stats(struct wdma_shadow *s, char *buf, bool active)
 		return -EAGAIN;
 	n = sysfs_emit(buf, "mode=shadow active=1 mask=%x canary=1 denied=%u "
 		       "stall_ms=%u stall_state=%u tdma_rx=%u,%u,%u,%u\n",
-		       s->active, v.denied, readl(s->ctl + SH_PAUSE),
+		       s->active, v.denied, s->pause,
 		       v.phase, rx[0], rx[1], rx[2], rx[3]);
 	n += sysfs_emit_at(buf, n,
 		"s07_token=%u canary_id=%u ring_up=%08x,%08x,%08x,%08x "
 		"ring_down=%08x,%08x,%08x,%08x stall_up=%08x stall_down=%08x "
-		"dup_up=%u dup_down=%u bad=%u\n",
-		rx[17], readl(s->ctl + SH_READY), rx[4], rx[5], rx[6], rx[7],
-		rx[8], rx[9], rx[10], rx[11], rx[12], rx[13], rx[14], rx[15], rx[16]);
+		"dup_up=%u dup_down=%u bad=%u start_id=%u",
+		rx[17], s->nonce, rx[4], rx[5], rx[6], rx[7],
+		rx[8], rx[9], rx[10], rx[11], rx[12], rx[13], rx[14], rx[15], rx[16], rx[19]);
+	for (dir = 0; dir < 2; ++dir) {
+		n += sysfs_emit_at(buf, n, " order_%s=", dir ? "down" : "up");
+		for (i = 0; i < 32; ++i) {
+			u32 word = rx[20 + dir * 8 + i / 4];
+
+			n += sysfs_emit_at(buf, n, "%02x", (word >> (8 * (i % 4))) & 0xff);
+		}
+	}
+	n += sysfs_emit_at(buf, n, "\n");
 	for (i = 0; i < MTK_SHADOW_MAX; ++i) {
 		u32 *a = v.q[i].a, *b = v.q[i].b;
 
@@ -193,5 +220,23 @@ ssize_t wdma_shadow_stats(struct wdma_shadow *s, char *buf, bool active)
 	}
 	if (n >= PAGE_SIZE - 1)
 		return -EOVERFLOW;
-	return live(s) ? n : -EIO;
+	if (!live(s))
+		return -EIO;
+	s->report_id = rx[19];
+	s->report_token = rx[17];
+	return n;
+}
+
+/* The caller checks both DMA ownership and ring addresses around this
+ * read. Never return a coherent report from a different firmware run.
+ */
+ssize_t wdma_shadow_report(struct wdma_shadow *s, char *buf, bool active,
+			   u32 start_id, u32 token)
+{
+	ssize_t n = wdma_shadow_stats(s, buf, active);
+
+	if (active && n > 0 && (!s || !start_id || s->report_id != start_id ||
+			       s->report_token != token))
+		return -ESTALE;
+	return n;
 }

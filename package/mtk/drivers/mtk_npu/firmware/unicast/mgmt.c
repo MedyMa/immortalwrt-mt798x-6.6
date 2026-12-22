@@ -328,6 +328,10 @@ static u32 setup(struct state *m, u32 nonce)
 		wr(CHUNK(i), m->chunks[i]);
 	for (u32 r = 0; r < NRX; ++r) {
 		wr(RECEIPT(r), 0);
+		wr(HP_TICKET(r), 0);
+		memw();
+		if (rd(HP_TICKET(r)))
+			return START_ERROR;
 		wr(READY(r), 0);
 		wr(PULSE(r), 0);
 		wr(FAULT(r), 0);

@@ -60,4 +60,29 @@ struct dpdk_delta_batch {
 	struct dpdk_totals totals;
 };
 #define DPDK_ACCOUNT _IOWR('R', 0x74, struct dpdk_delta_batch)
+
+/* Optional host receipt for one validated ACC6 exchange. No new SRAM
+ * layout or firmware opcode. Times are monotonic ns, low word first.
+ */
+struct dpdk_account_receipt {
+	__u32 version, generation, net_acks, clock_hz;
+	__u32 sequence, count, ack[4];
+	__u32 send[2], done[2];
+};
+struct dpdk_account_trace {
+	struct dpdk_delta_batch batch;
+	struct dpdk_account_receipt receipt;
+};
+#define DPDK_ACCOUNT_TRACE _IOWR('R', 0x80, struct dpdk_account_trace)
+
+/* Only the selector and fresh challenge are inputs. The driver builds
+ * the ACC6 records from its own sealed, one-shot WDMA ASM observation.
+ * No packet data, pointers, forwarding configuration or DMA addresses.
+ */
+struct dpdk_asm_trace {
+	__u32 generation, token, source;
+	__u8 challenge[16];
+	struct dpdk_account_trace trace;
+};
+#define DPDK_ASM_TRACE _IOWR('R', 0x81, struct dpdk_asm_trace)
 #endif

@@ -13,24 +13,108 @@ struct counters {
 };
 _Static_assert(__builtin_offsetof(struct counters, flow) == 60, "stats ABI");
 
-/* START can clear before BUSY. Wait for both, then check AXI responses
- * before acknowledging. Do not clear or retry an in-flight job on timeout. */
-static u32 transfer(u32 ch, u32 src, u32 dst, u32 beats, u32 id, u32 owner)
+/* The exclusive image owns one fixed channel per core. These checks
+ * can veto a stale job but cannot acquire a shared firmware channel. */
+static inline u32 channel_status(u32 ch, u32 id, u32 owner)
 {
-	u32 start;
-
 	if (!session_matches(id, owner))
 		return STALE;
 	if (!hp_idle(ch))
 		return HP_STUCK;
 	if (hp_error(ch) || rd(ch + HP_CTRL) != HP_CTRL_VAL)
 		return HP_ERROR;
+	if (!hp_idle(ch))
+		return HP_STUCK;
+	return session_matches(id, owner) ? 0 : STALE;
+}
+
+/* The vendor HPDMA driver serializes START through completion even
+ * for different physical channels. In this exclusive image use a
+ * bounded four-party bakery gate in uncached control SRAM. Zero is
+ * idle, ~0 is choosing. Each worker holds at most one ticket. Compare
+ * the small outstanding set in serial order across unsigned wrap. */
+static inline int hp_before(u32 a, u32 b)
+{
+	return (a - b) >> 31;
+}
+
+static u32 hp_enter(u32 r, u32 id, u32 owner, u32 *mine)
+{
+	u32 last = 0, start = ccount(), ticket;
+
+	if (rd(STOP) || !session_matches(id, owner))
+		return STALE;
+	if (rd(HP_TICKET(r)))
+		return HP_ERROR;
+	wr(HP_TICKET(r), ~0u);
+	memw();
+	if (rd(HP_TICKET(r)) != ~0u)
+		return HP_ERROR;
+	for (u32 i = 0; i < NRX; ++i) {
+		u32 n = rd(HP_TICKET(i));
+
+		if (n && n != ~0u && (!last || hp_before(last, n)))
+			last = n;
+	}
+	ticket = last == ~1u ? 1 : last + 1;
+	if (!session_matches(id, owner))
+		return STALE;
+	wr(HP_TICKET(r), ticket);
+	memw();
+	for (u32 i = 0; i < NRX; ++i) {
+		if (i == r)
+			continue;
+		for (;;) {
+			u32 n = rd(HP_TICKET(i));
+
+			if (!n || (n != ~0u && (hp_before(ticket, n) ||
+			    (ticket == n && r < i))))
+				break;
+			if (rd(STOP) || !session_matches(id, owner))
+				return STALE;
+			if (ccount() - start > NRX * HP_WAIT)
+				return HP_STUCK;
+		}
+	}
+	memw();
+	*mine = ticket;
+	return 0;
+}
+
+/* START can clear before BUSY. Wait for both, then check AXI responses
+ * before acknowledging. Do not clear or retry an in-flight job on timeout. */
+static u32 transfer(u32 ch, u32 src, u32 dst, u32 beats, u32 id, u32 owner)
+{
+	u32 r = (ch - HP_CH(0)) >> 8;
+	u32 start, ret, ticket;
+
+	if (r >= NRX || ch != HP_CH(r) || !beats || beats > 0xffffu ||
+	    ((src | dst) & 15u))
+		return HP_ERROR;
+	ret = channel_status(ch, id, owner);
+	if (ret)
+		return ret;
+	ret = hp_enter(r, id, owner, &ticket);
+	if (ret)
+		return ret;
+	/* Any fault keeps the gate closed until the fenced restart. */
+	if (rd(HP_TICKET(r)) != ticket || rd(STOP))
+		return STALE;
+	ret = channel_status(ch, id, owner);
+	if (ret)
+		return ret;
 	wr(ch + HP_SRC, src);
 	wr(ch + HP_DST, dst);
 	wr(ch + HP_NUM, beats);
 	memw();
-	if (!session_matches(id, owner))
+	/* NUM is the 16-bit field read and modified by the vendor driver. */
+	if ((rd(ch + HP_NUM) & 0xffffu) != beats)
+		return HP_ERROR;
+	if (rd(HP_TICKET(r)) != ticket || rd(STOP))
 		return STALE;
+	ret = channel_status(ch, id, owner);
+	if (ret)
+		return ret;
 	wr(ch + HP_START, HP_GO);
 	memw();
 	start = ccount();
@@ -38,11 +122,19 @@ static u32 transfer(u32 ch, u32 src, u32 dst, u32 beats, u32 id, u32 owner)
 		if (ccount() - start > HP_WAIT)
 			return HP_STUCK;
 	memw();
-	if (!session_matches(id, owner))
+	ret = channel_status(ch, id, owner);
+	if (ret)
+		return ret;
+	if (rd(HP_TICKET(r)) != ticket || !session_matches(id, owner))
 		return STALE;
-	if (hp_error(ch))
-		return HP_ERROR;
 	wr(ch + HP_CLRIRQ, 1);
+	memw();
+	ret = channel_status(ch, id, owner);
+	if (ret)
+		return ret;
+	if (rd(HP_TICKET(r)) != ticket || !session_matches(id, owner))
+		return STALE;
+	wr(HP_TICKET(r), 0);
 	memw();
 	return 0;
 }
@@ -203,11 +295,7 @@ static u32 loop_receive(u32 r, u32 nonce, u32 id)
 void tops_main(void)
 {
 	u32 r = prid() & 3, wl = ccount(), head = 0, ch = HP_CH(r);
-	struct counters s;
-	u32 pulse = wl, id, mode;
-
-	for (u32 i = 0; i < sizeof(s) / 4; ++i)
-		((volatile u32 *)&s)[i] = 0;
+	u32 pulse, id, mode, fault;
 
 	wr(WDT_RESTART(r), WDT_KEY);
 	if (!to_host(r, 1, prid()))
@@ -221,28 +309,35 @@ void tops_main(void)
 	mode = rd(GO);
 	if ((mode != ABI && mode != SHADOW_ABI) || !session_matches(id, 0) ||
 	    !valid_chunks(rd(CHUNK(0)), rd(CHUNK(1))) ||
-	    !hp_idle(ch) || hp_error(ch))
-		s.fault = START_ERROR;
+	    !hp_idle(ch) || hp_error(ch) || !session_matches(id, 0))
+		fault = START_ERROR;
 	else {
 		wr(ch + HP_CTRL, HP_CTRL_VAL);
 		memw();
 		if (rd(ch + HP_CTRL) != HP_CTRL_VAL)
-			s.fault = HP_ERROR;
+			fault = HP_ERROR;
 		else
-			s.fault = check_path(r, id);
+			fault = check_path(r, id);
 	}
 	if (mode == SHADOW_ABI) {
 		u32 mask = rd(SH_ACTIVE);
 
-		if (!s.fault)
-			s.fault = r == 3 ? sh_output_loop(mask, id) : sh_read_loop(r, mask, id);
-		if (s.fault) {
+		if (!fault)
+			fault = r == 3 ? sh_output_loop(mask, id) : sh_read_loop(r, mask, id);
+		if (fault) {
 			memw();
-			wr(FAULT(r), s.fault);
+			wr(FAULT(r), fault);
 		}
 		for (;;)
 			wdt_kick(r, &wl);
 	}
+	/* The dedicated flow classifier and the shadow reader are
+	 * mutually exclusive. Reuse their stack space on each core. */
+	struct counters s;
+
+	for (u32 i = 0; i < sizeof(s) / 4; ++i)
+		((volatile u32 *)&s)[i] = 0;
+	s.fault = fault;
 	for (u32 i = 0; i < 48; ++i)
 		s.local.bank[i] = be32(RULES + i * 4);
 	s.flow.token = rd(COOKIE);

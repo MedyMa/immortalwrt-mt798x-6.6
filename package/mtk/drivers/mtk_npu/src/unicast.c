@@ -308,7 +308,9 @@ static bool copy_quiet(struct copy_dev *c)
 static bool copy_confirmed(struct copy_dev *c)
 {
 	return c->armed && c->start_id && readl(c->base + DMA_OWNER) == c->start_id &&
-	       readl(c->base + START_ID) == c->start_id && copy_rings(c);
+	       readl(c->base + START_ID) == c->start_id && copy_rings(c) &&
+	       readl(c->base + DMA_OWNER) == c->start_id &&
+	       readl(c->base + START_ID) == c->start_id;
 }
 
 /* A previous poll may have slept across a NETSYS reset. */
@@ -327,24 +329,43 @@ static bool stop_channel(struct copy_dev *c, u32 offset, u32 enable, u32 busy)
 	return !readl_poll_timeout(reg, v, !(v & (busy | enable)), 50, 100000);
 }
 
+/* A quiet engine is insufficient after a reset. A partial probe can
+ * still have its own start ID with no grant, but an active session must
+ * never fall back to the pre-grant state. Do not adopt a new owner's ID. */
+static bool fence_session(struct copy_dev *c, u32 grant)
+{
+	return c->start_id && c->start_id != U32_MAX &&
+	       (grant == c->start_id || (!grant && !READ_ONCE(c->live))) &&
+	       readl(c->base + START_ID) == c->start_id &&
+	       readl(c->base + DMA_OWNER) == grant &&
+	       readl(c->base + START_ID) == c->start_id;
+}
+
 /* Stop admitting traffic before fencing the five cores. Keep backing
  * pages reserved on a failed DMA fence, including an incomplete probe. */
 static bool fence(struct copy_dev *c)
 {
 	void __iomem *b = c->base, *t = c->tdma;
-	u32 i, v;
+	u32 i, v, grant;
 	bool idle = true;
 
 	if (!c->owned)
 		return false;
+	grant = readl(b + DMA_OWNER);
 	for (i = 0; i < CORE_NPU_NUM; i++) {
 		/* Probe can abort partway through the boot sequence. */
 		if (!test_bit(i, &c->booting))
 			continue;
+		if (!fence_session(c, grant))
+			goto failed;
 		writel(1, b + (i == CORE_MGMT ? TOP_CORE_NPU_CTRL : CLUST_CORE_NPU_CTRL(i)));
+		if (!fence_session(c, grant))
+			goto failed;
 		writel(1, b + (i == CORE_MGMT ? TOP_CORE_NPU_SW_RST : CLUST_CORE_NPU_SW_RST(i)));
 	}
 	readl(b + TOP_CORE_NPU_SW_RST);
+	if (!fence_session(c, grant))
+		goto failed;
 	/* Cluster ownership alone does not authorise a write to shared
 	 * NETSYS registers. A stopped engine needs no writes at all. */
 	if (!copy_state(c, false)) {
@@ -369,7 +390,7 @@ static bool fence(struct copy_dev *c)
 		if (v & LB_MODE)
 			writel(v & ~LB_MODE, t + TDMA_GLO_CFG0);
 	}
-	if (copy_quiet(c))
+	if (copy_quiet(c) && fence_session(c, grant))
 		return true;
 failed:
 	dev_crit(c->dev, "unicast DMA fence unverified, reserving buffers until power cycle\n");
@@ -735,8 +756,13 @@ static ssize_t stats_show(struct device *dev, struct device_attribute *attr, cha
 	if (!mutex_trylock(&c->reader))
 		return -EBUSY;
 	if (shadow) {
-		n = wdma_shadow_stats(c->observer, buf,
-				      READ_ONCE(c->running) && !READ_ONCE(c->failed));
+		bool active = READ_ONCE(c->running) && !READ_ONCE(c->failed) &&
+			      copy_confirmed(c);
+
+		n = wdma_shadow_report(c->observer, buf, active, c->start_id, token);
+		if (active && (READ_ONCE(c->failed) || !READ_ONCE(c->running) ||
+			       !copy_confirmed(c)))
+			n = -EIO;
 		goto out;
 	}
 	if (READ_ONCE(c->failed) || !READ_ONCE(c->running)) {
@@ -824,6 +850,24 @@ static int link_supplier(struct platform_device *pdev, const char *name)
 	return ret;
 }
 
+/* A declared DMAEngine provider can bind after an idle check. This
+ * exclusive driver has no contract to borrow its channels or reset its
+ * domain. Veto either provider before linking or powering the cluster. */
+static bool hpdma_reserved(void)
+{
+	struct device_node *np;
+
+	for_each_of_allnodes(np) {
+		if (of_device_is_available(np) &&
+		    (of_device_is_compatible(np, "mediatek,hpdma-sub") ||
+		     of_device_is_compatible(np, "mediatek,hpdma-top"))) {
+			of_node_put(np);
+			return true;
+		}
+	}
+	return false;
+}
+
 static int copy_probe(struct platform_device *pdev)
 {
 	struct device *dev = &pdev->dev;
@@ -837,6 +881,8 @@ static int copy_probe(struct platform_device *pdev)
 	    check_fuse() || of_count_phandle_with_args(dev->of_node, "power-domains",
 						       "#power-domain-cells") != 2)
 		return -ENODEV;
+	if (hpdma_reserved())
+		return -EBUSY;
 	if (of_address_to_resource(dev->of_node, 0, &res) || res.start != 0x09100000 ||
 	    resource_size(&res) < 0x900000 || dma_set_mask_and_coherent(dev, DMA_BIT_MASK(32)))
 		return -ENODEV;

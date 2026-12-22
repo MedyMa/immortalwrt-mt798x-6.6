@@ -23,6 +23,9 @@
 #define RETIRED(r)      (CTL + 0x300 + 64 * (r))
 #define FAULT(r)        (CTL + 0x400 + 64 * (r))
 #define PULSE(r)        (CTL + 0x500 + 64 * (r))
+/* One writer per 64-byte line. Only the management core clears these
+ * words during setup, before GO. Never touch a vendor HW spinlock. */
+#define HP_TICKET(r)    (CTL + 0x700 + 64 * (r))
 #define RULES           (CTL + 0x800)
 #define COOKIE          (RULES + 192)
 /* One immutable RX descriptor per outstanding original. Each core
@@ -51,6 +54,8 @@
 #define HP_CH(r)        (HP_CLUST + 0x100 * (r))
 #define TIMEOUT         (100000u * MHZ)
 
+_Static_assert(RECEIPT(NRX) <= HP_TICKET(0) && HP_TICKET(NRX) <= RULES,
+               "exclusive HPDMA gate");
 _Static_assert(COOKIE + 4 <= STATS(0) && STATS(NRX) <= RECEIVED(0,0), "report area");
 _Static_assert((16 + REPORT_WORDS) * 4 <= STATS(1) - STATS(0), "reports");
 _Static_assert(RXRING(NRX) <= TXRING && TXRING + TXN * 32 <= CTL, "rings");

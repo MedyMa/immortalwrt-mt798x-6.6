@@ -161,7 +161,9 @@ def snapshot(text):
     rows = text.splitlines()
     require(3 <= len(rows) <= 11, 'no live shadow report')
     hdr = parse_line(rows[0], 'mode active mask canary denied stall_ms stall_state tdma_rx')
-    train = parse_line(rows[1], 's07_token canary_id ring_up ring_down stall_up stall_down dup_up dup_down bad')
+    names = 's07_token canary_id ring_up ring_down stall_up stall_down dup_up dup_down bad'
+    ordered = any(field.startswith('start_id=') for field in rows[1].split())
+    train = parse_line(rows[1], names + (' start_id order_up order_down' if ordered else ''))
     require(hdr['mode'] == 'shadow' and hdr['active'] == hdr['canary'] == '1', 'inactive observer')
     require(re.fullmatch('[1-9a-f][0-9a-f]{0,2}', hdr['mask']), 'bad queue mask')
     mask = int(hdr['mask'], 16)
@@ -169,6 +171,9 @@ def snapshot(text):
     result = dict(mask=mask, queues={}, denied=uint(hdr['denied']), token=uint(train['s07_token']),
                   nonce=uint(train['canary_id']), stall=uint(hdr['stall_ms']), phase=uint(hdr['stall_state']),
                   bad=uint(train['bad']), rings=[uint(i) for i in hdr['tdma_rx'].split(',')])
+    result['start_id'] = uint(train['start_id'], 31) if ordered else None
+    if ordered:
+        require((result['start_id'] & 1) and (result['nonce'] & 1), 'invalid DMA start or canary ID')
     require(result['token'] and result['nonce'] and len(result['rings']) == 4, 'no S07 session')
     require(result['stall'] in (0, 500) and result['phase'] in (0, 1, 2), 'bad pause')
     require(result['stall'] or not result['phase'], 'unexpected pause')
@@ -200,7 +205,17 @@ def snapshot(text):
         paused = uint(train['stall_'+key], base=16)
         require(bits == queue_bits and not paused & ~bits, 'queue/TDMA mismatch')
         require(result['stall'] or not paused, 'unrequested stall markers')
-        result[key] = dict(bits=bits, paused=paused, ring=ring, duplicates=uint(train['dup_'+key]))
+        order = None
+        if ordered:
+            text = train['order_'+key]
+            require(re.fullmatch('[0-9a-f]{64}', text), 'bad CX3 order encoding')
+            raw = bytes.fromhex(text)
+            order = raw[:pop(bits)]
+            require(not any(raw[len(order):]) and
+                    sorted(order) == [i+1 for i in range(32) if bits & (1 << i)],
+                    'CX3 order disagrees with marker set')
+        result[key] = dict(bits=bits, paused=paused, ring=ring, order=order,
+                           duplicates=uint(train['dup_'+key]))
     return result
 
 
@@ -230,10 +245,12 @@ def check_endpoint(e, side, token, stall, canary_id):
                 'wrong payload or echo digest, duplicate or reordered endpoint')
 
 
-def compare(tx, rx, before, after, direction):
+def compare(tx, rx, before, after, direction, *, require_order=False):
     a, b = snapshot(before), snapshot(after)
     require(direction in ('up', 'down', 'peer'), 'invalid direction')
-    require(all(a[k] == b[k] for k in ('mask', 'token', 'nonce', 'stall')), 'session changed')
+    require(all(a[k] == b[k] for k in ('mask', 'token', 'nonce', 'stall', 'start_id')), 'session changed')
+    ordered = b['start_id'] is not None
+    require(ordered or not require_order, 'legacy bitmap has no CX3 order')
     stall = b['stall'] == 500
     require(a['phase'] == 0 and b['phase'] == (2 if stall else 0), 'pause not observed to completion')
     for side, endpoint_data in (('tx', tx), ('rx', rx)):
@@ -264,6 +281,8 @@ def compare(tx, rx, before, after, direction):
         require(not (a[k]['bits'] or a[k]['duplicates'] or b[k]['duplicates']), 'replayed train')
         need = k == direction or direction == 'peer'
         require(b[k]['bits'] == (full if need else 0), 'missing or unexpected direction')
+        if ordered and need:
+            require(b[k]['order'] == bytes(range(1, 33)), 'reordered CX3 copies')
         if stall and need:
             # IDs 1..6 must have entered the private queue while stopped.
             # Each next ID was sent only after the previous echo completed.
@@ -280,7 +299,8 @@ def compare(tx, rx, before, after, direction):
     return dict(original_echoes=32, exchange_matched=True, direction=direction, tdma_up=pop(b['up']['bits']),
                 tdma_down=pop(b['down']['bits']), ring_deltas=deltas,
                 during_pause_echo_chain=stall, after_resume=25 if stall else None,
-                hardware_fork_verified=False)
+                cx3_order_verified=ordered, start_id=b['start_id'], hardware_fork_verified=False,
+                independent_dma_verified=False, original_unaffected_verified=False)
 
 
 def parse_report(text):
@@ -295,7 +315,7 @@ def read_report(path):
     return parse_report(path.read_text(encoding='utf-8'))
 
 
-def series(root):
+def series(root, *, require_order=False):
     """Reconcile three independent shadow sessions. Never arm a device or open a socket."""
     phases = ('normal', 'paused', 'recovery')
     seen = set()
@@ -320,7 +340,7 @@ def series(root):
     require(type(tokens) is dict and tokens.keys() == set(phases)
             and all(type(t) is int and 0 < t <= full for t in tokens.values())
             and len(set(tokens.values())) == len(phases), 'expected three distinct tokens')
-    canaries, exchanges, results = set(), set(), {}
+    canaries, exchanges, starts, results = set(), set(), set(), {}
     baseline = None
     for label in phases:
         folder = root / label
@@ -329,7 +349,10 @@ def series(root):
                  for name in ('tx.json', 'rx.json', 'before.txt', 'after.txt')}
         tx, rx = (parse_report(files[name].decode('utf-8')) for name in ('tx.json', 'rx.json'))
         before, after = (files[name].decode('ascii') for name in ('before.txt', 'after.txt'))
-        result = compare(tx, rx, before, after, plan['direction'])
+        result = compare(tx, rx, before, after, plan['direction'], require_order=require_order)
+        if result['cx3_order_verified']:
+            require(result['start_id'] not in starts, 'reused DMA start ID')
+            starts.add(result['start_id'])
         require(tx['token'] == tokens[label] and tx['ipv6'] == plan['ipv6']
                 and tx['stall'] == (label == 'paused'), 'phase mismatch')
         require(tx['canary_id'] not in canaries and tx['exchange_id'] not in exchanges,
@@ -338,7 +361,7 @@ def series(root):
         exchanges.add(tx['exchange_id'])
         a, b = snapshot(before), snapshot(after)
         marked = sorted(i for i, q in b['queues'].items() if q['up'] or q['down'])
-        signature = b['mask'], marked
+        signature = b['mask'], marked, result['cx3_order_verified']
         if baseline is None:
             baseline = signature
         require(signature == baseline, 'changed queue coverage')
@@ -350,7 +373,8 @@ def series(root):
                                     for i, q in b['queues'].items()},
                       raw_sha256={k: hashlib.sha256(v).hexdigest() for k, v in files.items()})
         results[label] = result
-    return dict(phases=results, observed_echoes=96, hardware_fork_verified=False,
+    return dict(phases=results, observed_echoes=96, cx3_order_verified=len(starts)==len(phases),
+                hardware_fork_verified=False,
                 independent_dma_verified=False, original_unaffected_verified=False,
                 provenance_authenticated=False, capture_freshness_authenticated=False,
                 physical_stall_verified=False, phase_order_verified=False)
@@ -367,20 +391,25 @@ def main():
         q.add_argument('token', type=int)
         q.add_argument('--canary-id', type=int, required=True, help='canary_id in the live before report')
         q.add_argument('--stall', action='store_true')
-    sub.add_parser('series', help='offline normal/paused/recovery evidence').add_argument('folder', type=Path)
+    s = sub.add_parser('series', help='offline normal/paused/recovery evidence')
+    s.add_argument('folder', type=Path)
     c = sub.add_parser('compare')
     c.add_argument('direction', choices=['up', 'down', 'peer'])
     for k in ('tx', 'rx', 'before', 'after'):
         c.add_argument(k, type=Path)
+    for cmd in (s, c):
+        cmd.add_argument('--require-order', action='store_true',
+                         help='require same-session CX3 copy order, reject legacy bitmaps')
     args = p.parse_args()
     if args.command == 'token':
         print(secrets.randbelow(full)+1)
         return
     if args.command == 'series':
-        result = series(args.folder)
+        result = series(args.folder, require_order=args.require_order)
     elif args.command == 'compare':
         result = compare(read_report(args.tx), read_report(args.rx),
-                         args.before.read_text(), args.after.read_text(), args.direction)
+                         args.before.read_text(), args.after.read_text(), args.direction,
+                         require_order=args.require_order)
     else:
         result = endpoint(args)
     print(json.dumps(result, separators=(',', ':')))
