@@ -1,6 +1,6 @@
 #!/bin/sh
 # SPDX-License-Identifier: GPL-2.0-only
-# Only preview/apply are exposed via rpcd. Never extract the input into /.
+# Only preview/apply/status are exposed via rpcd. Never extract the input into /.
 set -o pipefail
 umask 077
 die() {
@@ -11,14 +11,261 @@ die() {
 [ "$(cat /tmp/sysinfo/board_name)" = bananapi,bpi-r4 ] || die "不支持此设备"
 . /lib/upgrade/nvme.sh
 op=$1
+# A full root copy can outlive rpcd's execution timeout. Only a finished
+# job with the original digest is a receipt. A status read never retries.
+if [ "$op" = status ]; then
+	[ "$#" = 2 ] && [ "${#2}" = 12 ] || exit 1
+	case "$2" in *[!a-zA-Z0-9]*) exit 1 ;; esac
+	job=/tmp/mtk-import.$2
+	[ -d "$job" ] && [ ! -L "$job" ] || die "没有这次恢复记录。"
+	if [ ! -f "$job/done" ] && read -r pid < "$job/pid" && kill -0 "$pid" 2>/dev/null; then
+		echo "pending $2"
+		exit 0
+	fi
+	if [ -f "$job/done" ]; then
+		[ "$(cat "$job/done")" = 0 ] && cat "$job/output" && exit 0
+		tail -c 2048 "$job/error" >&2
+		exit 1
+	fi
+	die "恢复进程已退出，未收到完整回执，请先核对启动状态。"
+fi
 case "$op" in
 	preview|apply)
-		[ "$#" = 2 ] && [ "${#2}" = 64 ] || die "缺少上传摘要"
+		{ [ "$#" = 2 ] || { [ "$op" = apply ] && [ "$#" = 3 ] && [ "$3" = async ]; }; } &&
+			[ "${#2}" = 64 ] || die "缺少上传摘要"
 		case "$2" in *[!0-9a-f]*) die "上传摘要无效" ;; esac
 		input=/tmp/backup.tar.gz ;;
 	restore|verify|upgrade|preserve) input=$2 ;;
 	*) exit 1 ;;
 esac
+
+case "$op" in
+apply|restore)
+	if [ -s /tmp/nvme-device ]; then
+		if [ "$op" = apply ] && [ "$3" = async ]; then
+			job=$(mktemp -d /tmp/mtk-import.XXXXXXXXXXXX) || die "无法创建恢复任务。"
+			(
+				# Only signal after ash has detached both rpcd pipes.
+				: > "$job/started" || exit 1
+				# No writer if the launcher exits before accepting this job.
+				left=50
+				while [ ! -s "$job/pid" ]; do
+					[ "$left" -gt 0 ] || exit 1
+					sleep 0.05
+					left=$((left - 1))
+				done
+				rc=0
+				/sbin/mtk-backup apply "$2" || rc=$?
+				echo "$rc" > "$job/result" && mv "$job/result" "$job/done"
+			) </dev/null > "$job/output" 2> "$job/error" &
+			pid=$!
+			# rpcd waits for EOF on both pipes. Do not race the child's
+			# redirections, and never wait here for the root copy itself.
+			left=30
+			while [ ! -f "$job/started" ]; do
+				[ "$left" -gt 0 ] && kill -0 "$pid" 2>/dev/null || die "恢复任务未能启动。"
+				sleep 0.05
+				left=$((left - 1))
+			done
+			echo "$pid" > "$job/pid" || exit 1
+			echo "pending ${job##*.}"
+			exit 0
+		fi
+	fi
+	if [ -z "$MTK_PRIVATE" ]; then
+		nvme_lock || die "另一项备份、恢复或升级正在进行，或上次恢复待重启。"
+		if [ -s /tmp/nvme-device ]; then
+			# Namespace teardown also releases mounts after a killed worker.
+			export MTK_PRIVATE=1
+			exec unshare -m --propagation private /sbin/mtk-backup "$op" "$2"
+		fi
+	fi ;;
+esac
+
+# Preview only reads the uploaded archive. Check the actual destination
+# under the import lock, and again before acknowledging the write.
+restore_ready() (
+	. /lib/upgrade/mtk_restore.sh
+	# A writable root does not imply that every import target is on it.
+	# Check only the listed files and their ancestors, not unrelated mounts.
+	# Archive names allow spaces but no control characters or backslashes.
+	awk '
+	FILENAME == "/proc/self/mountinfo" {
+		mountpoint = $5
+		gsub(/\\040/, " ", mountpoint)
+		mounted[mountpoint] = 1
+		next
+	}
+	{
+		n = split($0, parts, "/")
+		path = ""
+		for (i = 1; i <= n; i++) {
+			path = path "/" parts[i]
+			if (path in mounted) { shadow = 1; exit }
+		}
+	}
+	END { exit (shadow || !("/" in mounted)) }
+	' /proc/self/mountinfo files ||
+		die "备份中的文件或目录有独立挂载，无法确认持久写入。"
+	if [ -n "$external" ]; then
+		[ -s /tmp/nvme-device ] && [ -s /tmp/nvme-backing ] &&
+			! r4_persistent && r4_config_ready export ||
+			die "NVMe 根尚未确认，请完成启动或重启后再恢复。"
+		exit 0
+	fi
+	[ ! -e /tmp/nvme-device ] && [ ! -e /tmp/nvme-trial ] || die "当前根正在切换。"
+	if [ ! -b /dev/fitrw ]; then
+		r4_config_ready restore || die "内置配置卷未完成启动，不能写入。"
+		exit 0
+	fi
+	# A settled internal FIT volume is sufficient for a manual import.
+	# Never acknowledge a trial, change boot state or consume a journal here.
+	[ -f /tmp/mtk-preinit-ok ] && [ ! -e /tmp/mtk-restore-failed ] ||
+		die "本次启动未完成配置初始化，不能写入。"
+	r4_persistent || die "当前根目录未使用可写的内置配置分区。"
+	[ "$(readlink /overlay/.fs_state)" = 2 ] ||
+		die "内置配置分区尚未完成首次初始化。"
+	[ ! -e /tmp/mtk-restored ] && r4_upgrade_idle ||
+		die "上次升级的恢复状态未确认，已保留原始数据。"
+)
+
+# The live NVMe root is a bind of a managed slot. Neither /overlay nor a
+# user-configured /mnt path identifies its fallback or partition root.
+nvme_cleanup() {
+	# Never recursively remove a mount point, a former upper or a slot
+	# which might already have become authoritative.
+	if [ -n "$stage" ] && [ -z "$publishing" ]; then
+		if [ -z "$view" ] || umount "$work/view"; then
+			rm -rf "$stage"
+		fi
+		[ -z "$dest" ] || rm -rf "$dest"
+	fi
+	for point in view source disk fit; do
+		umount "$work/$point" 2>/dev/null || :
+	done
+	awk -v path="$work/" 'index($5,path)==1 {busy=1} END {exit (!NR || busy)}' /proc/self/mountinfo
+}
+
+check_targets() {
+	local root="$1" name dir
+	while IFS= read -r name; do
+		dir=${name%/*}
+		while [ -n "$dir" ]; do
+			[ ! -L "$root/$dir" ] && { [ ! -e "$root/$dir" ] || [ -d "$root/$dir" ]; } ||
+				die "目标目录冲突 /$dir"
+			case "$dir" in */*) dir=${dir%/*} ;; *) break ;; esac
+		done
+		if [ -L "$root/$name" ] || [ -f "$root/$name" ]; then
+			[ -z "$root" ] || continue
+			printf '%s\n' "$name" >> old || exit 1
+		elif [ ! -e "$root/$name" ]; then
+			[ -z "$root" ] || continue
+			printf '%s\n' "$name" >> new || exit 1
+		else
+			die "目标文件冲突 /$name"
+		fi
+	done < files
+}
+
+# Avoid filling the running filesystem with a second root. Allow space
+# for both the copy and the supplied data. Still check actual write errors.
+nvme_space() {
+	local used free
+	used=$(du -sk "$1" data | awk 'NF {n++; s+=$1} END {if(n!=2) exit 1; printf "%.0f",s}') &&
+		free=$(df -k "$2" | awk 'END {print $(NF-2)}') &&
+		[ "$free" -gt "$((used + 8192))" ]
+}
+
+restore_nvme() {
+	local dev id uuid identity active slot state backing internal config rc
+	. /lib/upgrade/mtk_restore.sh
+	[ ! -e /tmp/nvme-candidate ] &&
+		[ ! -e /tmp/mtk-restored ] && backing=$(nvme_backing) &&
+		[ "$backing" = "$(cat /tmp/nvme-backing)" ] ||
+		die "内置配置卷与启动时不一致。"
+	internal=${backing% *}
+	# nvme_volume checks duplicate UBIFS superblocks after mounting, so
+	# named aliases are covered without blocking unrelated UBI volumes.
+	[ "$internal" != /dev/fitrw ] || r4_unmounted ||
+		die "NVMe 根未确认或内置配置卷正在使用，未执行恢复。"
+	dev=$(awk '$5=="/" {print $(NF-1)}' /proc/self/mountinfo)
+	read -r id < /tmp/nvme-device &&
+		[ "$(cat "/sys/class/block/${dev##*/}/dev")" = "$id" ] || die "无法确认当前根设备。"
+	uuid=$(block info "$dev" | sed -n 's|^/dev/nvme[0-9]*n[0-9]*p[0-9]*: UUID="\([0-9a-fA-F-]*\)".*|\1|p')
+	[ "${#uuid}" = 36 ] && identity=$(nvme_id /rom) || die "无法识别 NVMe 根。"
+
+	mkdir fit disk source view && {
+		if [ "$internal" = /dev/fitrw ]; then
+			mount -o rw,noatime "$internal" fit
+		else
+			mount -t ubifs -o rw,noatime "$internal" fit
+		fi
+	} &&
+		mount -t ext4 -o rw,noatime "$dev" disk && mount --bind / source ||
+		die "无法挂载恢复所需的配置卷。"
+	nvme_volume "$internal" "${backing##* }" "$work/fit" ||
+		die "内置配置卷未独占挂载或不可写。"
+	awk -v b="$work/disk" -v d="$id" '
+		$5==b && $3==d && $4=="/" && $6~/^rw,/ && $(NF-2)=="ext4" {disk++}
+		END {exit !(disk==1)}' /proc/self/mountinfo &&
+		[ "$(readlink fit/.fs_state)" = 2 ] && [ -d fit/upper ] && [ ! -L fit/upper ] &&
+		[ ! -e fit/sysupgrade.tgz ] && [ ! -e fit/upper/sysupgrade.tgz ] &&
+		state=$(nvme_state_path fit) && nvme_read_state "$state" fit &&
+		[ "$active" = "$uuid-${identity%% *}" ] && [ ! -L "disk/$slot" ] &&
+		[ "disk/$slot" -ef / ] && [ source -ef / ] ||
+		die "内置配置卷与当前 NVMe 根不匹配。"
+
+	# Clone the offline upper, including overlay whiteouts and opaque dirs.
+	# An ordinary bind of / omits child mounts, even a second view of this
+	# same NVMe partition. Keep non-archived NVMe files in the new slot.
+	nvme_space fit/upper fit || die "内置配置卷没有足够空间保留恢复副本。"
+	nvme_space source disk || die "NVMe 没有足够空间保留原根和新根。"
+	stage=$(mktemp -d "$work/fit/.nvme-restore.XXXXXX") || die "内置空间不足。"
+	mkdir "$stage/upper" "$stage/work" &&
+		nvme_clone "$work/fit/upper" "$stage/upper" upper &&
+		mount -t overlay -o "lowerdir=/rom,upperdir=$stage/upper,workdir=$stage/work" overlay view ||
+		die "无法准备内置配置副本，请检查内置空间。"
+	view=1
+	dest=$(mktemp -d "$work/disk/.nvme-root.XXXXXX") &&
+		nvme_clone "$work/source" "$dest" ||
+		die "无法完整复制 NVMe 根，请检查可用空间和正在写入的文件。"
+	tar -C data -cf ready --verbatim-files-from -T files || die "无法暂存恢复数据。"
+	for root in "$work/view" "$dest"; do
+		check_targets "$root"
+		tar -C "$root" -xpf ready --unlink-first && tar -C "$root" -df ready ||
+			die "配置写入或回读失败，未切换系统。"
+	done
+	[ "$(nvme_id "$dest")" = "$identity" ] || die "备份与当前 NVMe 启动文件不兼容。"
+	umount view || die "内置配置卷仍在使用。"
+	view=
+	restore_ready && [ "$backing" = "$(nvme_backing)" ] && [ "$state" = "$(nvme_state_path fit)" ] &&
+		nvme_read_state "$state" fit && [ "$active" = "$uuid-${identity%% *}" ] &&
+		[ "disk/$slot" -ef / ] && [ ! -e "disk/$slot/.nvme-trial" ] ||
+		die "恢复期间根目录状态已变化，未切换系统。"
+
+	# Even if killed immediately after the exchange, this boot must not
+	# export or upgrade from the now superseded live slot.
+	config=$(nvme_config_digest "$dest") || die "无法确认新根的启动配置，原系统保留。"
+	touch /tmp/mtk-nvme-reboot || die "无法记录待重启状态。"
+	publishing=1
+	rc=0
+	(cd "$stage" && /usr/libexec/mtk-nvme-commit "../${state##*/}" "$active" "$slot" "${dest##*/}" "$dest" "$config") || rc=$?
+	case "$rc" in
+		0) ;;
+		1) publishing=; rm -f /tmp/mtk-nvme-reboot; die "无法提交内置配置，原系统保留。" ;;
+		*) die "未确认配置提交，请重启后核对，勿重复恢复。" ;;
+	esac
+	# The exchange put the obsolete internal upper in the private stage.
+	# Only a confirmed boot of the replacement may retire the old NVMe slot.
+	rm -rf "$stage" || echo "内置临时目录未清理。" >&2
+	echo "内置和 NVMe 配置均已写入，重启后按备份中的挂载设置生效。" >&2
+}
+
+external=
+stage=
+dest=
+publishing=
+view=
 work=$(mktemp -d /tmp/mtk-backup.XXXXXX) || die "临时目录不可用"
 lock=/tmp/.mtk-restore
 locked=0
@@ -26,6 +273,9 @@ writing=0
 
 cleanup() {
 	trap '' HUP INT TERM
+	if [ -n "$external" ]; then
+		nvme_cleanup || return
+	fi
 	if [ "$writing" = 1 ]; then
 		echo "恢复未完成，正在撤销写入。" >&2
 		ok=1
@@ -101,36 +351,40 @@ while IFS= read -r name; do
 	[ -f "data/$name" ] || [ -L "data/$name" ] || die "归档清单与文件不符"
 	case "$name" in
 		etc/inittab|etc/config/fstab)
-			[ ! -L "data/$name" ] || die "启动配置不能是链接"
-			if ! cmp -s "data/$name" "/$name"; then
-				echo "保留当前 /$name，避免改变启动或挂载设置。" >&2
-			fi
-			continue ;;
+			[ ! -L "data/$name" ] || die "启动配置不能是链接" ;;
 	esac
 	printf '%s\n' "$name" >> files || exit 1
 done < list
 
 [ "$op" != verify ] || exit 0
 if [ "$op" = upgrade ]; then
-	# Keep the current boot configuration through a manual sysupgrade -f.
-	for name in etc/inittab etc/config/fstab; do
-		[ -f "/$name" ] || continue
-		cp -a "/$name" "data/$name" && echo "$name" >> files || exit 1
-	done
 	tar -C data -cf - --verbatim-files-from -T files | gzip -c || die "无法重新生成升级配置"
 	exit 0
 fi
 
-if [ "$op" != preview ]; then
-	mkdir "$lock" || die "另一次恢复未结束"
-	locked=1
+if [ "$op" = preview ]; then
+	[ ! -s /tmp/nvme-device ] ||
+		echo "将在内置存储和 NVMe 上分别准备配置副本，需要额外空间。重启后按备份中的挂载设置生效，仅在新 NVMe 根启动成功后清理本次替换的旧根。" >&2
+	cat files
+	exit $?
 fi
+
+mkdir "$lock" || die "另一次恢复未结束"
+locked=1
+if [ -s /tmp/nvme-device ]; then
+	external=1
+	restore_ready || exit 1
+	restore_nvme
+	[ "$op" != apply ] || echo "restored $2"
+	exit 0
+fi
+restore_ready || exit 1
 nvme_check_running || die "当前外置根校验失败，请从内置系统启动"
 refresh=0
 state=$(nvme_state_path /overlay) || die "NVMe 根状态未确认，已停止恢复"
 previous=/overlay/.nvme-root.previous
 if [ -f "$state" ]; then
-	grep -q '^/dev/fitrw /overlay ' /proc/mounts || die "无法确认内置配置分区"
+	backing=$(nvme_backing) && nvme_volume "${backing% *}" "${backing##* }" /overlay || die "无法确认内置配置分区"
 	[ ! -L "$previous" ] && { [ ! -e "$previous" ] || [ -f "$previous" ]; } ||
 		die "NVMe 根状态未确认，已停止恢复"
 	refresh=1
@@ -138,31 +392,14 @@ if [ -f "$state" ]; then
 fi
 : > old
 : > new
-while IFS= read -r name; do
-	dir=${name%/*}
-	while [ -n "$dir" ]; do
-		[ ! -L "/$dir" ] && { [ ! -e "/$dir" ] || [ -d "/$dir" ]; } ||
-			die "目标目录冲突 /$dir"
-		case "$dir" in */*) dir=${dir%/*} ;; *) break ;; esac
-	done
-	if [ -L "/$name" ] || [ -f "/$name" ]; then
-		printf '%s\n' "$name" >> old || exit 1
-	elif [ ! -e "/$name" ]; then
-		printf '%s\n' "$name" >> new || exit 1
-	else
-		die "目标文件冲突 /$name"
-	fi
-done < files
-if [ "$op" = preview ]; then
-	cat files
-	exit $?
-fi
+check_targets ""
 
 tar -C / -cf undo --verbatim-files-from -T old &&
 	tar -C data -cf ready --verbatim-files-from -T files ||
 	die "无法暂存原始配置或恢复数据"
+restore_ready || exit 1
 writing=1
-tar -C / -xpf ready --unlink-first && tar -C / -df ready && nvme_check_running && sync ||
+tar -C / -xpf ready --unlink-first && tar -C / -df ready && nvme_check_running && sync && restore_ready ||
 	die "写入或回读校验失败"
 if [ "$refresh" = 1 ]; then
 	# Invalidate the old selection only after verification. The existing

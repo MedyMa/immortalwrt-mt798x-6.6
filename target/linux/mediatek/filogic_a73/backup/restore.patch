@@ -38,7 +38,7 @@
 +							'click': ui.createHandlerFn(this, 'handleRestoreConfirm', btn, res.digest)
  						}, [ _('Continue') ])
  					])
-@@ -140,8 +152,11 @@
+@@ -140,8 +152,48 @@
  	},
  
 -	handleRestoreConfirm: function(btn, ev) {
@@ -47,10 +47,47 @@
 -				if (res.code != 0) {
 +	handleRestoreConfirm: function(btn, digest, ev) {
 +		var task = digest
-+			? fs.exec('/sbin/mtk-backup', [ 'apply', digest ])
++			? fs.exec('/sbin/mtk-backup', [ 'apply', digest, 'async' ])
 +			: fs.exec('/sbin/sysupgrade', [ '--restore-backup', '/tmp/backup.tar.gz' ]);
-+		return task.then(L.bind(function(btn, res) {
-+				if (res.code !== 0 || (digest && (res.stdout || '').trim() !== 'restored ' + digest)) {
++		function waitRestore(res) {
++			const match = digest && res.code === 0 && /^pending ([a-zA-Z0-9]{12})$/.exec((res.stdout || '').trim());
++			if (!match)
++				return res;
++
++			ui.showModal(_('Applying backup…'), [
++				E('p', { 'class': 'spinning' }, _('正在准备 NVMe 根和内置回退配置。请勿断电或重复恢复。'))
++			]);
++
++			const token = match[1];
++			function check(retries) {
++				return new Promise(resolve => window.setTimeout(resolve, 2000))
++					.then(() => fs.exec('/sbin/mtk-backup', [ 'status', token ]))
++					.then(function(result) {
++						return result.code === 0 && (result.stdout || '').trim() === 'pending ' + token
++							? check(2) : result;
++					}, function(e) {
++						// A transport error may only retry this read, never apply.
++						if (retries > 0)
++							return check(retries - 1);
++						throw e;
++					});
++			}
++			return check(2).catch(function(e) {
++				ui.hideModal();
++				throw new Error(_('无法获取恢复结果，请勿重复提交。') + ' ' + e.message);
++			});
++		}
++		return task.then(waitRestore, function(e) {
++			if (!digest)
++				throw e;
++			ui.hideModal();
++			throw new Error(_('未收到恢复任务回执，请先核对状态，勿重复提交。') + ' ' + e.message);
++		}).then(L.bind(function(btn, res) {
++				if (res.code === 0 && digest && (res.stdout || '').trim() !== 'restored ' + digest) {
++					ui.hideModal();
++					throw new Error(_('未收到与上传备份匹配的恢复回执，已停止自动重启。'));
++				}
++				if (res.code !== 0) {
 +					ui.hideModal();
  					ui.addNotification(null, [
  						E('p', _('The restore command failed with code %d').format(res.code)),
@@ -62,10 +99,11 @@
 +				"/tmp/sysinfo/board_name": [ "read" ],
  				"/proc/mounts": [ "read" ],
  				"/proc/*/mounts": [ "read" ],
-@@ -167,4 +168,6 @@
+@@ -167,4 +168,7 @@
  			"file": {
  				"/bin/tar -tzf /tmp/backup.tar.gz": [ "exec" ],
 +				"/sbin/mtk-backup preview *": [ "exec" ],
 +				"/sbin/mtk-backup apply *": [ "exec" ],
++				"/sbin/mtk-backup status *": [ "exec" ],
  				"/etc/sysupgrade.conf": [ "write" ],
  				"/sbin/firstboot -r -y": [ "exec" ],

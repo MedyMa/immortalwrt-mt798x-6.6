@@ -245,13 +245,20 @@ r4_bounds() {
 # Match the mount ID's device number, the actual upper and its work directory.
 r4_persistent() {
 	local id
-	read -r id < /sys/class/block/fitrw/dev && [ -n "$id" ] || return 1
+	if [ "$1" = ubifs ]; then
+		[ ! -b /dev/fitrw ] || return 1
+	else
+		[ -b /dev/fitrw ] && read -r id < /sys/class/block/fitrw/dev && [ -n "$id" ] || return 1
+	fi
 	awk -v id="$id" -v fs="$1" '
 	$5 == "/overlay" {
 		vol++
-		ok = $3 == id && $4 == "/" && $6 ~ /^rw(,|$)/ &&
-			$(NF-1) == "/dev/fitrw" && $(NF-2) ~ /^(ext4|f2fs)$/ &&
-			(!fs || $(NF-2) == fs)
+		ok = $4 == "/" && $6 ~ /^rw(,|$)/ && $NF ~ /^rw(,|$)/
+		if (fs == "ubifs")
+			ok = ok && $(NF-2) == "ubifs" && $(NF-1) ~ /^(\/dev\/)?ubi[0-9]+_[0-9]+$|^ubi[0-9]*:rootfs_data$/
+		else
+			ok = ok && $3 == id && $(NF-1) == "/dev/fitrw" &&
+				$(NF-2) ~ /^(ext4|f2fs)$/ && (!fs || $(NF-2) == fs)
 	}
 	$5 == "/" {
 		root++
@@ -267,12 +274,14 @@ r4_persistent() {
 
 r4_root() {
 	local active slot id
-	if r4_persistent; then
+	if r4_persistent || r4_persistent ubifs; then
 		# A failed external pivot must not acknowledge the disk trial.
-		rm -f /tmp/nvme-candidate /tmp/nvme-trial /tmp/nvme-device
+		rm -f /tmp/nvme-candidate /tmp/nvme-trial /tmp/nvme-device /tmp/nvme-backing /tmp/nvme-restore
 		return $?
 	fi
 	[ ! -e /tmp/mtk-pending ] && [ -s /tmp/nvme-device ] &&
+		[ -s /tmp/nvme-backing ] &&
+		( . /lib/upgrade/nvme.sh && nvme_backing ) | cmp -s - /tmp/nvme-backing &&
 		read -r id < /tmp/nvme-device && [ -n "$id" ] &&
 		read -r active slot < /.nvme-trial || return 1
 	echo "$slot" | grep -Eq '^\.(nvme|r4)-root\.[A-Za-z0-9]{6}$' || return 1
@@ -298,6 +307,28 @@ r4_upgrade_idle() {
 	[ ! -b /dev/fitrw ] || r4_journal idle
 }
 
+# Export/keep may read an acknowledged external root. An in-place import
+# must update the internal upper from which a replacement slot is copied.
+r4_config_ready() {
+	local dev
+	[ ! -e /tmp/mtk-nvme-reboot ] || return 1
+	[ -f /tmp/mtk-boot-ready ] && [ -f /tmp/mtk-preinit-ok ] &&
+		r4_upgrade_idle || return 1
+	if ! r4_persistent && ! r4_persistent ubifs; then
+		[ "$1" = export ] && [ ! -e /tmp/nvme-trial ] && [ ! -e /.nvme-trial ] &&
+			read -r dev < /tmp/nvme-device && [ -n "$dev" ] || return 1
+		awk -v dev="$dev" '$5 == "/" {
+			roots++
+			ok = $3 == dev && $4 ~ /^\/[.](nvme|r4)-root\.[a-zA-Z0-9]+$/ &&
+				$6 ~ /^rw(,|$)/ && $(NF-2) == "ext4" &&
+				$(NF-1) ~ /^\/dev\/nvme[0-9]+n[0-9]+p[0-9]+$/
+		} END { exit !(roots == 1 && ok) }' /proc/self/mountinfo &&
+			nvme_check_running
+		return $?
+	fi
+	[ "$(readlink /overlay/.fs_state)" = 2 ]
+}
+
 r4_restore() (
 	local tar=/tmp/sysupgrade.tar name digest
 	umask 077
@@ -307,7 +338,7 @@ r4_restore() (
 	elif [ -f /sysupgrade.tgz ]; then
 		# UBIFS stores the compressed original on the persistent upper.
 		[ ! -e "$tar" ] && [ ! -b /dev/fitrw ] &&
-			grep -q ' /overlay ubifs rw,' /proc/mounts &&
+			r4_persistent ubifs &&
 			gzip -dc /sysupgrade.tgz > "$tar" &&
 			digest=$(r4_digest "$tar") && r4_check_config "$tar" || exit 1
 	else
@@ -324,37 +355,76 @@ r4_restore() (
 	sync && echo "$digest" > /tmp/mtk-restored
 )
 
-r4_done() {
-	[ -f /tmp/mtk-preinit-ok ] && [ ! -e /tmp/mtk-restore-failed ] || return 1
-	if [ -b /dev/fitrw ] || [ -e /tmp/nvme-trial ] || [ -e /tmp/mtk-pending ]; then
-		r4_root || return 1
+r4_mount_done() {
+	# On NAND, generic mount_root done writes .fs_state into the external
+	# tree. Only skip it for a verified pivot from an already ready UBI.
+	if [ ! -b /dev/fitrw ] && [ -f /tmp/nvme-trial ]; then
+		r4_root
 	else
-		grep -q ' /overlay ubifs rw,' /proc/mounts || return 1
+		mount_root done
+	fi
+}
+
+r4_done() {
+	# Only for the S95done error message. Never use a stage as a receipt.
+	R4_DONE_STAGE=preinit-failure
+	[ ! -e /tmp/mtk-restore-failed ] || return 1
+	R4_DONE_STAGE=preinit-receipt
+	[ -f /tmp/mtk-preinit-ok ] || return 1
+	R4_DONE_STAGE=persistent-root
+	if [ -b /dev/fitrw ] || [ -e /tmp/nvme-trial ] || [ -e /tmp/nvme-device ] ||
+	   [ -e /tmp/nvme-candidate ] || [ -e /tmp/mtk-pending ]; then
+		# Retry only the initial internal mount observation. Never replay
+		# a trial, the filesystem commit or journal retirement.
+		r4_root || {
+			[ ! -e /tmp/nvme-device ] && [ ! -e /tmp/nvme-candidate ] &&
+				[ ! -e /tmp/nvme-trial ] && sleep 1 && r4_root || return 1
+		}
+	else
+		r4_persistent ubifs || return 1
 	fi
 	if [ -e /tmp/mtk-pending ] || [ -e /tmp/sysupgrade.tar ] || [ -e /sysupgrade.tgz ]; then
+		R4_DONE_STAGE=restore-verification
 		r4_check_config "" && [ -s /tmp/mtk-restored ] &&
 			[ "$(r4_digest /tmp/sysupgrade.tar)" = "$(cat /tmp/mtk-restored)" ] || return 1
 		if [ -e /tmp/mtk-pending ]; then
 			[ "$(cat /tmp/mtk-pending)" = "$(cat /tmp/mtk-restored)" ] &&
 				r4_journal verify || return 1
 		else
-			[ -f /sysupgrade.tgz ] && grep -q ' /overlay ubifs rw,' /proc/mounts || return 1
+			[ -f /sysupgrade.tgz ] && r4_persistent ubifs || return 1
 		fi
 	elif [ -e /tmp/mtk-cleanup ]; then
+		R4_DONE_STAGE=cleanup-verification
 		r4_persistent ext4 && [ "$(readlink /overlay/.fs_state)" = 2 ] &&
 			r4_check_config "" || return 1
 	elif [ -b /dev/fitrw ]; then
+		R4_DONE_STAGE=idle-journal
 		r4_journal idle || return 1
 	fi
-	sync && mount_root done && sync || return 1
-	if [ -b /dev/fitrw ]; then
+	if [ -f /tmp/nvme-trial ] && [ -f /tmp/nvme-restore ]; then
+		R4_DONE_STAGE=nvme-restore-verification
+		r4_check_config "" || return 1
+	fi
+	R4_DONE_STAGE=mount-root-done
+	sync && r4_mount_done && sync || {
+		# An old .fs_state=2 cannot override a failed commit this boot.
+		touch /tmp/mtk-restore-failed || rm -f /tmp/mtk-preinit-ok
+		return 1
+	}
+	R4_DONE_STAGE=committed-root
+	if [ -b /dev/fitrw ] || [ -e /tmp/nvme-trial ]; then
 		r4_root && { [ -f /tmp/nvme-trial ] || [ "$(readlink /overlay/.fs_state)" = 2 ]; } || return 1
+	else
+		r4_persistent ubifs && [ "$(readlink /overlay/.fs_state)" = 2 ] || return 1
 	fi
 	if [ -e /tmp/mtk-pending ]; then
+		R4_DONE_STAGE=journal-finish
 		r4_journal finish || return 1
 	elif [ -e /tmp/mtk-cleanup ]; then
+		R4_DONE_STAGE=journal-cleanup
 		r4_journal cleanup && rm -f /tmp/mtk-cleanup || return 1
 	fi
+	R4_DONE_STAGE=boot-receipt
 	rm -f /sysupgrade.tgz /tmp/sysupgrade.tar /tmp/mtk-restored /tmp/mtk-pending &&
 		sync && touch /tmp/mtk-boot-ready
 }

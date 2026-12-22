@@ -287,10 +287,27 @@ fi
 
 include /lib/upgrade
 
+# A ramoverlay also reports "overlay". Never export its defaults over
+# an existing backup or use them as the source for a keep upgrade.
+r4_require_source() {
+	r4_config_ready export || {
+		echo "BPI-R4: persistent root not ready, cannot save configuration." >&2
+		exit 1
+	}
+}
+
 mtk_backup=
 scratch=
 if [ -f /lib/upgrade/nvme.sh ] && [ "$(board_name)" = bananapi,bpi-r4 ]; then
 	mtk_backup=/sbin/mtk-backup
+	# -r delegates to mtk-backup which acquires the same lock itself.
+	if [ -z "$CONF_RESTORE" ]; then
+		nvme_lock || {
+			echo "BPI-R4: configuration operation pending. Check its result before continuing." >&2
+			exit 1
+		}
+	fi
+	[ -z "$CONF_BACKUP" ] || r4_require_source
 	if [ -n "$CONF_BACKUP" ] || [ "$CONF_BACKUP_LIST" = 1 ]; then
 		CONFFILES=$(mktemp /tmp/mtk-list.XXXXXX) || exit 1
 	fi
@@ -486,6 +503,7 @@ if [ -n "$CONF_IMAGE" ]; then
 		;;
 	esac
 	if [ -n "$mtk_backup" ]; then
+		r4_require_source
 		# Keep the supplied archive and any previous backup intact on
 		# dry runs and failed preflights, including -f /tmp/sysupgrade.tgz.
 		mtk_staged_config=$(mktemp /tmp/sysupgrade-config.XXXXXX) || exit 1
@@ -498,6 +516,7 @@ if [ -n "$CONF_IMAGE" ]; then
 elif ask_bool $SAVE_CONFIG "Keep config files over reflash"; then
 	if [ "$TEST" -eq 0 ]; then
 		if [ -n "$mtk_backup" ]; then
+			r4_require_source
 			umask 077
 			CONFFILES=$(mktemp /tmp/mtk-list.XXXXXX) || exit 1
 			# Never reuse a leftover archive if no new backup was produced.
@@ -560,5 +579,11 @@ else
 	[ $USE_CURR_PART -eq 1 ] && json_add_boolean use_curr_part 1
 	json_close_object
 
-	ubus call system sysupgrade "$(json_dump)"
+	# procd validates the full FIT again before exec. A client timeout
+	# cannot cancel that request and must never prompt an automatic retry.
+	if [ -n "$mtk_backup" ]; then
+		ubus -t 180 call system sysupgrade "$(json_dump)"
+	else
+		ubus call system sysupgrade "$(json_dump)"
+	fi
 fi

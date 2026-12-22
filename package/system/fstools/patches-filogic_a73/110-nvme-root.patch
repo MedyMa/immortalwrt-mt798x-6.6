@@ -3,7 +3,7 @@
 @@ -1555,4 +1555,70 @@
  }
  
-+/* The FIT overlay holds the activation record. Never pivot to a raw
++/* The internal overlay holds the activation record. Never pivot to a raw
 + * NVMe tree, including on the earlier rootfs_data discovery pass. */
 +static bool nvme_root(const struct probe_info *pr, const struct mount *m)
 +{
@@ -12,7 +12,7 @@
 +	bool match;
 +
 +	if (m->overlay || strncmp(pr->dev, "/dev/nvme", 9) ||
-+	    access("/dev/fitrw", F_OK))
++	    (access("/dev/fitrw", F_OK) && access("/sys/class/ubi", F_OK)))
 +		return false;
 +
 +	fp = fopen("/tmp/sysinfo/board_name", "r");

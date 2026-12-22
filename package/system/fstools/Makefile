@@ -8,7 +8,7 @@
 include $(TOPDIR)/rules.mk
 
 PKG_NAME:=fstools
-PKG_RELEASE:=$(if $(CONFIG_TARGET_mediatek_filogic_a73),6,1)
+PKG_RELEASE:=$(if $(CONFIG_TARGET_mediatek_filogic_a73),7,1)
 
 PKG_SOURCE_PROTO:=git
 PKG_SOURCE_URL=$(PROJECT_GIT)/project/fstools.git

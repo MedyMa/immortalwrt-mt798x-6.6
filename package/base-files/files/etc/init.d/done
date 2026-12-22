@@ -3,24 +3,39 @@
 
 START=95
 boot() {
+	local r4_rc=
 	if [ -f /lib/upgrade/nvme.sh ] && [ "$(cat /tmp/sysinfo/board_name)" = bananapi,bpi-r4 ]; then
-		[ -r /lib/upgrade/mtk_restore.sh ] || return 1
-		. /lib/upgrade/mtk_restore.sh
-		r4_done || {
-			echo "BPI-R4: restore not committed, retaining recovery state" >&2
-			return 1
-		}
+		# Keep a failing helper (including a shell exit) out of the
+		# shell that finishes the boot LED transition.
+		r4_rc=0
+		(
+			[ -r /lib/upgrade/mtk_restore.sh ] || {
+				echo "BPI-R4: missing boot confirmation helper" >&2
+				exit 1
+			}
+			. /lib/upgrade/mtk_restore.sh
+			r4_done || {
+				echo "BPI-R4: boot not confirmed at ${R4_DONE_STAGE:-unknown}, retaining recovery state" >&2
+				exit 1
+			}
+		) || r4_rc=1
+		# Sourcing a helper can exit the subshell before r4_done runs.
+		if [ "$r4_rc" = 0 ] && [ ! -f /tmp/mtk-boot-ready ]; then
+			echo "BPI-R4: missing boot confirmation receipt" >&2
+			r4_rc=1
+		fi
 	else
 		mount_root done
 		rm -f /sysupgrade.tgz && sync
 	fi
 
-	# process user commands
-	[ -f /etc/rc.local ] && {
+	# Never run restored user commands after an uncommitted restore.
+	if [ "$r4_rc" != 1 ] && [ -f /etc/rc.local ]; then
 		sh /etc/rc.local
-	}
+	fi
 
-	# set leds to normal state
+	# The LED ends the startup indication even on a degraded boot.
 	. /etc/diag.sh
 	set_state done
+	return "${r4_rc:-$?}"
 }
