@@ -1,0 +1,603 @@
+Subject: [PATCH] mt_wifi7: validate MT7990 RRO recipient ownership and retain full session IDs
+
+Check the actual TID, live station or shared MLD mapping and slot state
+under the recipient lock before consuming a status or delete notification.
+Match the full WM session ID for teardown. Place it in existing padding
+and reserve the old byte for an explicit add failure indication.
+
+Recheck ownership across command submission. Serialize draining and
+retirement with the slot lock. Keep firmware-only releases working
+without clearing a live replacement. A full table after the optimistic
+capacity check must fail allocation instead of returning the last peer.
+
+--- a/mt_wifi/include/tr_ba.h
++++ b/mt_wifi/include/tr_ba.h
+@@ -158,7 +158,7 @@
+ #define WITHIN 3
+ #define SURPASS 4
+ 	UCHAR TID;
+-	UCHAR Session_id;
++	UINT8 rro_add_failed;
+ #define ADDBA_POSTPONE 1
+ #define DELBA_POSTPONE 2
+ 	UCHAR Postpone_Action;
+@@ -170,6 +170,8 @@
+ 	UINT32 ba_rec_dbg_idx;
+ 	BOOLEAN CCMP_ICV_ERROR;
+ 	BOOLEAN HAS_ICV_ERROR;
++	/* MT7990 has 1024 RRO sessions. Keep the complete WM session ID. */
++	UINT16 Session_id;
+ 	ULONG RRO_RESET_CNT;
+ 	ULONG icv_err_cnt;
+ 	ULONG flag_err_cnt;
+--- a/mt_wifi/include/rtmp.h
++++ b/mt_wifi/include/rtmp.h
+@@ -8816,6 +8816,9 @@
+ 	IN USHORT Datasize,
+ 	IN UINT   CurRxIndex);
+ 
++bool ba_rec_session_matches(struct BA_REC_ENTRY *ba, MAC_TABLE_ENTRY *peer,
++			    UINT16 idx, UINT8 tid);
++
+ BOOLEAN bar_process(
+ 	RTMP_ADAPTER *pAd,
+ 	UINT16 Wcid,
+@@ -10726,7 +10729,7 @@
+ 	UINT16 wcid,
+ 	UCHAR tid);
+ 
+-VOID ba_free_rec_entry(
++VOID ba_free_rec_entry_locked(
+ 	RTMP_ADAPTER *pAd,
+ 	ULONG Idx);
+ 
+@@ -10751,7 +10754,7 @@
+ VOID ba_reodering_resource_dump(RTMP_ADAPTER *pAd, UINT16 wcid);
+ VOID ba_rec_session_tear_down(RTMP_ADAPTER *pAd, UINT16 Wcid,
+ 				UCHAR TID, BOOLEAN bPassive);
+-VOID reclaim_ba_rec_session_by_seid(RTMP_ADAPTER *pAd, UINT_16 Seid, UINT_8 Tid);
++bool reclaim_ba_rec_session_by_seid(RTMP_ADAPTER *pAd, UINT_16 Seid, UINT_8 Tid);
+ VOID ba_resource_raw_dump(RTMP_ADAPTER *pAd);
+ #endif /* DOT11_N_SUPPORT */
+ 
+--- a/mt_wifi/common/ba_action.c
++++ b/mt_wifi/common/ba_action.c
+@@ -196,48 +196,72 @@
+ }
+ #endif
+ 
+-VOID reclaim_ba_rec_session_by_seid(RTMP_ADAPTER *pAd, UINT_16 Seid, UINT_8 Tid)
++bool ba_rec_session_matches(struct BA_REC_ENTRY *ba, MAC_TABLE_ENTRY *peer,
++			    UINT16 idx, UINT8 tid)
++{
++	MAC_TABLE_ENTRY *owner = READ_ONCE(ba->pEntry);
++
++	if (!IS_VALID_ENTRY(peer) || !IS_VALID_ENTRY(owner) ||
++	    tid >= NUM_OF_TID || READ_ONCE(ba->TID) != tid ||
++	    READ_ONCE(ba->REC_BA_Status) < Recipient_Initialization)
++		return false;
++
++#ifdef DOT11_EHT_BE
++	if (IS_ENTRY_MLO(peer)) {
++		struct mld_entry_t *mld;
++		bool match;
++
++		/* A different affiliated link can report this same agreement. */
++		mt_rcu_read_lock();
++		mld = rcu_dereference(peer->mld_entry);
++		match = mld && IS_ENTRY_MLO(owner) && rcu_dereference(owner->mld_entry) == mld &&
++			READ_ONCE(mld->ba_info.RecWcidArray[tid]) == idx;
++		mt_rcu_read_unlock();
++		return match;
++	}
++#endif
++	return owner == peer && READ_ONCE(peer->ba_info.RecWcidArray[tid]) == idx;
++}
++
++/* A late WM delete may arrive after the WCID was removed or reused.
++ * Return true if WM may release the hardware ID. A live agreement
++ * using the same ID must keep both its slot and its address elements.
++ */
++bool reclaim_ba_rec_session_by_seid(RTMP_ADAPTER *pAd, UINT_16 Seid, UINT_8 Tid)
+ {
+ 	struct ba_control *ba_ctl = PD_GET_BA_CTRL_PTR(pAd->physical_dev);
+-	struct BA_REC_ENTRY *pBAEntry = NULL;
+-	MAC_TABLE_ENTRY *pEntry;
+-	struct BA_INFO *ba_info;
+-	int index = 1;
+-
+-	if (Seid == 0)
+-		return;
++	struct BA_REC_ENTRY *ba;
++	int index;
++
++	if (Tid >= NUM_OF_TID)
++		return false;
+ 
+ 	for (index = 1; index < MAX_LEN_OF_BA_REC_TABLE; index++) {
+-		pBAEntry = &ba_ctl->BARecEntry[index];
+-		NdisAcquireSpinLock(&pBAEntry->RxReRingLock);
+-		if (pBAEntry->Session_id != Seid ||
+-			pBAEntry->Postpone_Action != DELBA_POSTPONE ||
+-			pBAEntry->pEntry == NULL) {
+-			NdisReleaseSpinLock(&pBAEntry->RxReRingLock);
++		ba = &ba_ctl->BARecEntry[index];
++		if (READ_ONCE(ba->REC_BA_Status) != Recipient_Offload ||
++		    READ_ONCE(ba->Session_id) != Seid)
+ 			continue;
+-		}
+-
+-		pEntry = pBAEntry->pEntry;
+-		ba_info = &pEntry->ba_info;
+-
+-		if (!IS_VALID_ENTRY(pEntry) || pEntry->ba_info.RecWcidArray[Tid] == 0) {
+-			MTWF_DBG(NULL, DBG_CAT_PROTO, CATPROTO_BA, DBG_LVL_INFO,
+-				"Reclaim BA[%d] Seid[%d] Tid[%d] Status[%d] Valid[%d]\n",
+-				index, Seid, pBAEntry->TID, pBAEntry->REC_BA_Status, IS_VALID_ENTRY(pEntry));
+-
+-			ba_info->RecWcidArray[pBAEntry->TID] = 0;
+-			ba_info->RxBitmap &= (~(1 << (pBAEntry->TID)));
+-			pBAEntry->REC_BA_Status = Recipient_NONE;
+-			pBAEntry->WaitWM = FALSE;
+-			pBAEntry->Session_id = 0;
+-			pBAEntry->RetryCnt = 0;
+-			NdisAcquireSpinLock(&ba_ctl->BATabLock);
+-			if (ba_ctl->numAsRecipient > 0)
+-				ba_ctl->numAsRecipient -= 1;
+-			NdisReleaseSpinLock(&ba_ctl->BATabLock);
+-		}
+-		NdisReleaseSpinLock(&pBAEntry->RxReRingLock);
+-	}
++
++		NdisAcquireSpinLock(&ba->RxReRingLock);
++		if (ba->REC_BA_Status != Recipient_Offload || ba->Session_id != Seid) {
++			NdisReleaseSpinLock(&ba->RxReRingLock);
++			continue;
++		}
++		if (ba->TID != Tid || !IS_BA_WAITING(ba) ||
++		    (ba->Postpone_Action != DELBA_POSTPONE &&
++		     ba->Postpone_Action != ADDBA_POSTPONE) ||
++		    ba_rec_session_matches(ba, ba->pEntry, index, Tid)) {
++			NdisReleaseSpinLock(&ba->RxReRingLock);
++			return false;
++		}
++
++		ba_free_rec_entry_locked(pAd, index);
++		NdisReleaseSpinLock(&ba->RxReRingLock);
++		return true;
++	}
++
++	/* WM still needs its table release when the host slot is gone. */
++	return true;
+ }
+ 
+ static VOID ba_free_ori_entry(RTMP_ADAPTER *pAd, struct BA_ORI_ENTRY *pBAEntry)
+@@ -2327,6 +2351,7 @@
+ 			ba_ctl->numAsRecipient++;
+ 			NdisReleaseSpinLock(&ba_ctl->BATabLock);
+ 			pBAEntry->REC_BA_Status = Recipient_USED;
++			pBAEntry->rro_add_failed = FALSE;
+ 			*Idx = i;
+ #ifdef CONFIG_BA_REORDER_ARRAY_SUPPORT
+ 			pBAEntry->reorder_buf_id = ba_buf->id;
+@@ -2338,15 +2363,19 @@
+ 		NdisReleaseSpinLock(&pBAEntry->RxReRingLock);
+ 	}
+ 
++	/* Another RX allocation can take the last slot after the count
++	 * check. The final occupied entry was never reserved by us.
++	 */
++	if (i == MAX_LEN_OF_BA_REC_TABLE) {
++		pBAEntry = NULL;
+ #ifdef CONFIG_BA_REORDER_ARRAY_SUPPORT
+-	if (*Idx == MAX_LEN_OF_BA_REC_TABLE) {
+ 		NdisAcquireSpinLock(&ba_ctl->BATabLock);
+ 		release_ba_buf(ba_ctl, &ba_ctl->free_ba_buf[ba_buf->id]);
+ 		NdisReleaseSpinLock(&ba_ctl->BATabLock);
+ 		MTWF_DBG(pAd, DBG_CAT_PROTO, CATPROTO_BA, DBG_LVL_ERROR,
+ 			"%s: get Idx failed, release ba buf\n", __func__);
+-	}
+-#endif
++#endif
++	}
+ 
+ done:
+ 	return pBAEntry;
+@@ -2580,75 +2609,51 @@
+ 	return Status;
+ }
+ 
+-VOID ba_free_rec_entry(RTMP_ADAPTER *pAd, ULONG Idx)
++/* Caller holds RxReRingLock from validation through retirement. */
++VOID ba_free_rec_entry_locked(RTMP_ADAPTER *pAd, ULONG Idx)
+ {
+ 	struct ba_control *ba_ctl = PD_GET_BA_CTRL_PTR(pAd->physical_dev);
+-	struct BA_REC_ENTRY    *pBAEntry = NULL;
+-	MAC_TABLE_ENTRY *pEntry;
+-	struct BA_INFO *ba_info;
+-
+-	if ((Idx == 0) || (Idx >= MAX_LEN_OF_BA_REC_TABLE))
++	struct BA_REC_ENTRY *ba = &ba_ctl->BARecEntry[Idx];
++	MAC_TABLE_ENTRY *peer = ba->pEntry;
++	struct BA_INFO *info = peer ? &peer->ba_info : NULL;
++
++	if (ba->REC_BA_Status == Recipient_NONE)
+ 		return;
+ 
+-	pBAEntry = &ba_ctl->BARecEntry[Idx];
+-	NdisAcquireSpinLock(&pBAEntry->RxReRingLock);
+-
+-	if (pBAEntry->REC_BA_Status != Recipient_NONE) {
+-		pEntry = pBAEntry->pEntry;
+-		if (!IS_VALID_ENTRY(pEntry)) {
+-			MTWF_DBG(pAd, DBG_CAT_PROTO, CATPROTO_BA, DBG_LVL_ERROR,
+-				"pEntry is INVALID\n");
+-			NdisReleaseSpinLock(&pBAEntry->RxReRingLock);
+-			return;
+-		}
+-
+-		ba_info = &pEntry->ba_info;
+-
+-#ifdef DOT11_EHT_BE
+-		mt_rcu_read_lock();
+-
+-		if (IS_ENTRY_MLO(pEntry)) {
+-			struct mld_entry_t *mld_entry;
+-
+-			mld_entry = rcu_dereference(pEntry->mld_entry);
+-			if (!mld_entry)
+-				goto end;
+-
+-			ba_info = &mld_entry->ba_info;
+-		}
+-#endif /* DOT11_EHT_BE */
+-
+-		ba_info->RecWcidArray[pBAEntry->TID] = 0;
+-		ba_info->RxBitmap &= (~(1 << (pBAEntry->TID)));
+-		pBAEntry->REC_BA_Status = Recipient_NONE;
+-		pBAEntry->WaitWM = FALSE;
+-		pBAEntry->Session_id = 0;
+-		pBAEntry->RetryCnt = 0;
+-		NdisAcquireSpinLock(&ba_ctl->BATabLock);
++#ifdef DOT11_EHT_BE
++	mt_rcu_read_lock();
++	if (IS_ENTRY_MLO(peer)) {
++		struct mld_entry_t *mld = rcu_dereference(peer->mld_entry);
++
++		info = mld ? &mld->ba_info : NULL;
++	}
++#endif
++	/* A detached slot must not clear the replacement's TID mapping. */
++	if (info && ba->TID < NUM_OF_TID && info->RecWcidArray[ba->TID] == Idx) {
++		info->RecWcidArray[ba->TID] = 0;
++		info->RxBitmap &= ~(1 << ba->TID);
++	}
++#ifdef DOT11_EHT_BE
++	mt_rcu_read_unlock();
++#endif
++	ba->WaitWM = FALSE;
++	ba->Postpone_Action = 0;
++	ba->Session_id = 0;
++	ba->rro_add_failed = FALSE;
++	ba->RetryCnt = 0;
++	if ((ba_ctl->dbg_flag & SN_HISTORY) && ba->ba_rec_dbg) {
++		os_free_mem(ba->ba_rec_dbg);
++		ba->ba_rec_dbg = NULL;
++	}
++	/* Publish the free slot only after finishing all per-entry work. */
++	NdisAcquireSpinLock(&ba_ctl->BATabLock);
+ #ifdef CONFIG_BA_REORDER_ARRAY_SUPPORT
+-		release_ba_buf(ba_ctl, &ba_ctl->free_ba_buf[pBAEntry->reorder_buf_id]);
+-#endif
+-		if (ba_ctl->numAsRecipient > 0)
+-			ba_ctl->numAsRecipient -= 1;
+-		else {
+-			MTWF_DBG(pAd, DBG_CAT_PROTO, CATPROTO_BA, DBG_LVL_WARN,
+-				"Idx = %lu, REC_BA_Status = %d, Wcid(pEntry) = %d, Tid = %d\n",
+-				Idx, pBAEntry->REC_BA_Status, pEntry->wcid, pBAEntry->TID);
+-		}
+-		NdisReleaseSpinLock(&ba_ctl->BATabLock);
+-
+-		if (ba_ctl->dbg_flag & SN_HISTORY) {
+-			if (pBAEntry->ba_rec_dbg) {
+-				os_free_mem(pBAEntry->ba_rec_dbg);
+-				pBAEntry->ba_rec_dbg = NULL;
+-			}
+-		 }
+-	}
+-end:
+-#ifdef DOT11_EHT_BE
+-	mt_rcu_read_unlock();
+-#endif
+-	NdisReleaseSpinLock(&pBAEntry->RxReRingLock);
++	release_ba_buf(ba_ctl, &ba_ctl->free_ba_buf[ba->reorder_buf_id]);
++#endif
++	if (ba_ctl->numAsRecipient > 0)
++		ba_ctl->numAsRecipient--;
++	ba->REC_BA_Status = Recipient_NONE;
++	NdisReleaseSpinLock(&ba_ctl->BATabLock);
+ }
+ 
+ BOOLEAN ba_resrc_rec_del(
+@@ -2656,7 +2661,7 @@
+ 	UINT16 wcid, UCHAR tid)
+ {
+ 	struct ba_control *ba_ctl = PD_GET_BA_CTRL_PTR(pAd->physical_dev);
+-	struct _MAC_TABLE_ENTRY *pEntry = entry_get(pAd, wcid);
++	struct _MAC_TABLE_ENTRY *pEntry;
+ 	struct BA_REC_ENTRY *pBAEntry;
+ 	UINT Idx;
+ #ifdef DOT11_EHT_BE
+@@ -2664,9 +2669,12 @@
+ 	uint16_t mld_sta_idx;
+ #endif
+ 
+-	if (tid >= NUM_OF_TID)
++	if (tid >= NUM_OF_TID || !VALID_UCAST_ENTRY_WCID(pAd, wcid))
+ 		return FALSE;
+ 
++	pEntry = entry_get(pAd, wcid);
++	if (!pEntry)
++		return FALSE;
+ 	Idx = pEntry->ba_info.RecWcidArray[tid];
+ 
+ #ifdef DOT11_EHT_BE
+@@ -2683,12 +2691,16 @@
+ 	}
+ #endif /* DOT11_EHT_BE */
+ 
+-	if ((Idx == 0) || (Idx >= MAX_LEN_OF_BA_ORI_TABLE))
++	if ((Idx == 0) || (Idx >= MAX_LEN_OF_BA_REC_TABLE))
+ 		return FALSE;
+ 
+ 	pBAEntry = &ba_ctl->BARecEntry[Idx];
+ 
+ 	NdisAcquireSpinLock(&pBAEntry->RxReRingLock);
++	if (!ba_rec_session_matches(pBAEntry, pEntry, Idx, tid)) {
++		NdisReleaseSpinLock(&pBAEntry->RxReRingLock);
++		return FALSE;
++	}
+ 	if (IS_BA_WAITING(pBAEntry)) {
+ 		MTWF_DBG(pAd, DBG_CAT_PROTO, CATPROTO_BA, DBG_LVL_INFO,
+ 			"[WAITING] Receive DELBA = %d/%d/%d ACTN[%d->%d]\n",
+@@ -2727,24 +2739,21 @@
+ #endif
+ 
+ 	NdisAcquireSpinLock(&pBAEntry->RxReRingLock);
+-	if (pBAEntry && pBAEntry->REC_BA_Status == Recipient_Offload) {
++	if (!ba_rec_session_matches(pBAEntry, pEntry, Idx, tid)) {
++		/* WM may have completed the deletion while the lock was dropped. */
++		NdisReleaseSpinLock(&pBAEntry->RxReRingLock);
++		return TRUE;
++	}
++	if (pBAEntry->REC_BA_Status == Recipient_Offload) {
+ 		if (!IS_CIPHER_NONE_OR_WEP_Entry(pEntry))
+ 			hc_set_wed_pn_check(pAd, wcid, pBAEntry->Session_id, FALSE);
+ 	}
+ 
+-	if (IS_BA_WAITING(pBAEntry)) {
+-		NdisReleaseSpinLock(&pBAEntry->RxReRingLock);
+-		ba_refresh_reordering_mpdus(pAd, ba_ctl, pBAEntry);
+-		return TRUE;
+-	}
++	/* Drain under the same lock, before the slot can be reused. */
++	__ba_refresh_reordering_mpdus(pAd, ba_ctl, pBAEntry);
++	if (!IS_BA_WAITING(pBAEntry))
++		ba_free_rec_entry_locked(pAd, Idx);
+ 	NdisReleaseSpinLock(&pBAEntry->RxReRingLock);
+-
+-	ba_free_rec_entry(pAd, Idx);
+-	/*
+-	 * report all mpdu in reordering buffer after ba_free_rec_entry
+-	 * to make sure the reordering buffer will be empty.
+-	 */
+-	ba_refresh_reordering_mpdus(pAd, ba_ctl, pBAEntry);
+ 
+ 	return TRUE;
+ }
+@@ -4083,6 +4092,7 @@
+ 		OS_NdisAllocateSpinLock(&(ba_ctl->BARecEntry[i].RxReRingLock));
+ 		NdisAcquireSpinLock(&(ba_ctl->BARecEntry[i].RxReRingLock));
+ 		ba_ctl->BARecEntry[i].REC_BA_Status = Recipient_NONE;
++		ba_ctl->BARecEntry[i].rro_add_failed = FALSE;
+ 		ba_ctl->BARecEntry[i].WaitWM = FALSE;
+ 		ba_ctl->BARecEntry[i].Postpone_Action = 0;
+ 		NdisReleaseSpinLock(&(ba_ctl->BARecEntry[i].RxReRingLock));
+--- a/mt_wifi/chip/mcu/cmm_fw_uni_event.c
++++ b/mt_wifi/chip/mcu/cmm_fw_uni_event.c
+@@ -2551,6 +2551,11 @@
+ 	}
+ }
+ 
++/* MT7990 WFDMA profile: 1024 regular BA sessions. The additional
++ * particular session belongs to the RRO engine, never to a peer.
++ */
++#define MT7990_RRO_BA_SESSIONS 1024
++
+ void uni_event_rro_status(
+ 	struct _RTMP_ADAPTER *ad,
+ 	UINT8 *data,
+@@ -2569,19 +2574,27 @@
+ 	bool multi_link = false;
+ #endif
+ 
++	if (status > RRO_STATUS_SKIP_ADD)
++		return;
++#ifdef MT7990
++	if (IS_MT7990(ad) && status == RRO_STATUS_SUCCESS && se_id >= MT7990_RRO_BA_SESSIONS)
++		return;
++#endif
+ 	if (status != RRO_STATUS_SUCCESS)
+ 		MTWF_DBG(NULL, DBG_CAT_PROTO, CATPROTO_BA, DBG_LVL_NOTICE,
+ 			"Event RRO status Seid[%d] Wcid[%d] tid[%d] status[%d]\n",
+ 			se_id, wcid, tid, status);
+ 
+ 	/* Error case handling */
+-	if (!VALID_UCAST_ENTRY_WCID(ad, prUniEventRROStatus->u2WlanIdx)) {
++	if (tid >= NUM_OF_TID || !VALID_UCAST_ENTRY_WCID(ad, wcid)) {
+ 		MTWF_DBG(NULL, DBG_CAT_PROTO, CATPROTO_BA, DBG_LVL_INFO,
+ 			"invalid wcid(=%d)\n", wcid);
+ 		return;
+ 	}
+ 
+ 	pEntry = entry_get(ad, wcid);
++	if (!IS_VALID_ENTRY(pEntry))
++		return;
+ 	idx = pEntry->ba_info.RecWcidArray[tid];
+ 
+ #ifdef DOT11_EHT_BE
+@@ -2602,7 +2615,7 @@
+ 	}
+ #endif /* DOT11_EHT_BE */
+ 
+-	if (idx == 0) {
++	if (!idx || idx >= MAX_LEN_OF_BA_REC_TABLE) {
+ 		/* recipient BA session had been torn down */
+ 		MTWF_DBG(NULL, DBG_CAT_PROTO, CATPROTO_BA, DBG_LVL_ERROR,
+ 			"wcid(%d) tid(%d) recipient BA session had been torn down\n",
+@@ -2613,6 +2626,11 @@
+ 	ba_entry = &ba_ctl->BARecEntry[idx];
+ 
+ 	NdisAcquireSpinLock(&ba_entry->RxReRingLock);
++	if (!ba_rec_session_matches(ba_entry, pEntry, idx, tid) ||
++	    (ba_entry->REC_BA_Status == Recipient_Offload && IS_BA_WAITING(ba_entry))) {
++		NdisReleaseSpinLock(&ba_entry->RxReRingLock);
++		return;
++	}
+ 	MTWF_DBG(NULL, DBG_CAT_PROTO, CATPROTO_BA, DBG_LVL_INFO,
+ 		"S1-Event BA_Status[%d] Seid[%u][%u] Wcid[%d] Tid[%d] ACTN[%d] Status[%d]\n",
+ 		ba_entry->REC_BA_Status, ba_entry->Session_id, se_id,
+@@ -2659,6 +2677,9 @@
+ 	MAC_TABLE_ENTRY *pEntry = NULL;
+ 	struct BA_REC_ENTRY *pBAEntry = NULL;
+ 	UINT16 BAidx;
++	UINT16 seid = prUniEventRRODelChk->u2Seid;
++	UINT16 wcid = prUniEventRRODelChk->u2MldId;
++	UINT8 tid = prUniEventRRODelChk->ucTid;
+ #ifdef DOT11_EHT_BE
+ 	uint16_t mld_sta_idx = 0;
+ #endif
+@@ -2667,17 +2688,19 @@
+ 		"Event RRO del check down u2Seid[%d] MldId[%d] Tid[%d]\n",
+ 		prUniEventRRODelChk->u2Seid, prUniEventRRODelChk->u2MldId, prUniEventRRODelChk->ucTid);
+ 
+-	if (hc_init_rro_addr_elem_by_seid(ad, prUniEventRRODelChk->u2Seid))
+-		RTMP_FREE_RRO_SETBL(ad, prUniEventRRODelChk->u2Seid);
+-
+-	pEntry = entry_get(ad, prUniEventRRODelChk->u2MldId);
+-
+-	if (!IS_VALID_ENTRY(pEntry)) {
+-		reclaim_ba_rec_session_by_seid(ad, prUniEventRRODelChk->u2Seid, prUniEventRRODelChk->ucTid);
+-		return;
+-	}
+-
+-	BAidx = pEntry->ba_info.RecWcidArray[prUniEventRRODelChk->ucTid];
++	if (tid >= NUM_OF_TID)
++		return;
++#ifdef MT7990
++	if (IS_MT7990(ad) && seid >= MT7990_RRO_BA_SESSIONS)
++		return;
++#endif
++	if (!VALID_UCAST_ENTRY_WCID(ad, wcid))
++		goto detached;
++	pEntry = entry_get(ad, wcid);
++	if (!IS_VALID_ENTRY(pEntry))
++		goto detached;
++
++	BAidx = pEntry->ba_info.RecWcidArray[tid];
+ #ifdef DOT11_EHT_BE
+ 	if (IS_ENTRY_MLO(pEntry)) {
+ 		struct mld_entry_t *mld_entry;
+@@ -2686,22 +2709,37 @@
+ 		mld_entry = rcu_dereference(pEntry->mld_entry);
+ 		if (!mld_entry) {
+ 			mt_rcu_read_unlock();
+-			return;
+-		}
+-		BAidx = mld_entry->ba_info.RecWcidArray[prUniEventRRODelChk->ucTid];
++			goto detached;
++		}
++		BAidx = mld_entry->ba_info.RecWcidArray[tid];
+ 		mld_sta_idx = mld_entry->mld_sta_idx;
+ 		mt_rcu_read_unlock();
+ 	}
+ #endif /* DOT11_EHT_BE */
+ 
+-	if (BAidx == 0) {
+-		reclaim_ba_rec_session_by_seid(ad, prUniEventRRODelChk->u2Seid, prUniEventRRODelChk->ucTid);
+-		return;
+-	}
++	if (!BAidx || BAidx >= MAX_LEN_OF_BA_REC_TABLE)
++		goto detached;
+ 	pBAEntry = &ba_ctl->BARecEntry[BAidx];
+ 
+ 	NdisAcquireSpinLock(&pBAEntry->RxReRingLock);
+-	MTWF_DBG(NULL, DBG_CAT_PROTO, CATPROTO_BA, DBG_LVL_ERROR,
++	if (!ba_rec_session_matches(pBAEntry, pEntry, BAidx, tid) ||
++	    pBAEntry->Session_id != seid || pBAEntry->REC_BA_Status != Recipient_Offload) {
++		NdisReleaseSpinLock(&pBAEntry->RxReRingLock);
++		goto detached;
++	}
++	if (!IS_BA_WAITING(pBAEntry) ||
++	    (pBAEntry->Postpone_Action != DELBA_POSTPONE &&
++	     pBAEntry->Postpone_Action != ADDBA_POSTPONE)) {
++		NdisReleaseSpinLock(&pBAEntry->RxReRingLock);
++		return;
++	}
++
++	/* Release before a deferred ADD, only for the verified delete.
++	 * The hardware control command is queued without waiting for WM.
++	 */
++	if (hc_init_rro_addr_elem_by_seid(ad, seid))
++		RTMP_FREE_RRO_SETBL(ad, seid);
++	MTWF_DBG(NULL, DBG_CAT_PROTO, CATPROTO_BA, DBG_LVL_INFO,
+ 		"S4-Event BA REC_BA_Status[%d] Seid[%d] Wcid[%d] Tid[%d] ACTN[%d] SN[%d]\n",
+ 		pBAEntry->REC_BA_Status,  pBAEntry->Session_id,
+ 		pBAEntry->pEntry->wcid, pBAEntry->TID,
+@@ -2709,6 +2747,12 @@
+ 
+ 	switch (pBAEntry->Postpone_Action) {
+ 	case ADDBA_POSTPONE:
++		if (!pEntry->wdev) {
++			ba_free_rec_entry_locked(ad, BAidx);
++			break;
++		}
++		pBAEntry->Session_id = 0;
++		pBAEntry->Postpone_Action = 0;
+ 		pBAEntry->REC_BA_Status = Recipient_Initialization;
+ #ifdef DOT11_EHT_BE
+ 		if (IS_ENTRY_MLO(pEntry)) {
+@@ -2730,24 +2774,19 @@
+ 			RTMP_ADD_BA_SESSION_TO_ASIC(ad, pBAEntry->pEntry->wcid, pBAEntry->TID,
+ 				pBAEntry->LastIndSeq, pBAEntry->BAWinSize, BA_SESSION_RECP, 0);
+ 		}
+-		NdisReleaseSpinLock(&pBAEntry->RxReRingLock);
+ 		break;
+ 
+ 	case DELBA_POSTPONE:
+-		NdisReleaseSpinLock(&pBAEntry->RxReRingLock);
+-		ba_free_rec_entry(ad, BAidx);
+-		break;
+-
+-	default:
+-		pBAEntry->WaitWM = FALSE;
+-		MTWF_DBG(NULL, DBG_CAT_PROTO, CATPROTO_BA, DBG_LVL_ERROR,
+-			"Unexpected event Seid[%d] Wcid[%d] Tid[%d]\n",
+-			pBAEntry->Session_id, pBAEntry->pEntry->wcid, pBAEntry->TID);
+-		NdisReleaseSpinLock(&pBAEntry->RxReRingLock);
+-		break;
+-	}
+-
++		ba_free_rec_entry_locked(ad, BAidx);
++		break;
++	}
++	NdisReleaseSpinLock(&pBAEntry->RxReRingLock);
+ 	return;
++
++detached:
++	if (reclaim_ba_rec_session_by_seid(ad, seid, tid) &&
++	    hc_init_rro_addr_elem_by_seid(ad, seid))
++		RTMP_FREE_RRO_SETBL(ad, seid);
+ }
+ 
+ VOID UniEventRROHandler(

@@ -1,0 +1,167 @@
+Subject: [PATCH] mt_wifi7: honor MT7990 AP RX BA requests deferred during WM add
+
+A DELBA or replacement ADDBA can arrive before WM answers the first
+add. Clearing WaitWM unconditionally lost that request. Keep the latest
+request, process it once under the verified slot lock and wait for a
+matching delete completion only when hardware actually installed a
+session. Preserve link mapping, retry limits and the STA path.
+
+--- a/mt_wifi/include/rtmp.h
++++ b/mt_wifi/include/rtmp.h
+@@ -10729,6 +10729,11 @@
+ 	UINT16 wcid,
+ 	UCHAR tid);
+ 
++#if defined(MT7990) && defined(DOT11_EHT_BE) && defined(CONFIG_AP_SUPPORT)
++void ba_rec_run_pending_locked(RTMP_ADAPTER *ad, MAC_TABLE_ENTRY *peer,
++			       UINT16 idx, bool installed, UINT16 seid);
++#endif
++
+ VOID ba_free_rec_entry_locked(
+ 	RTMP_ADAPTER *pAd,
+ 	ULONG Idx);
+--- a/mt_wifi/common/ba_action.c
++++ b/mt_wifi/common/ba_action.c
+@@ -2448,8 +2448,14 @@
+ 			Status = FALSE;
+ 			goto end;
+ 		}
++		/* Do not coalesce an updated window or an ADD after a queued
++		 * DEL, even if the latest starting sequence is unchanged.
++		 */
+ 		if (pBAEntry->LastIndSeq == ((ba_start_seq - 1) & MAXSEQ) &&
+-		    pBAEntry->REC_BA_Status == Recipient_Initialization) {
++		    pBAEntry->REC_BA_Status == Recipient_Initialization &&
++		    (!retry_rx_ba || !IS_BA_WAITING(pBAEntry) ||
++		     (pBAEntry->BAWinSize == ba_buffer_size &&
++		      pBAEntry->Postpone_Action != DELBA_POSTPONE))) {
+ 			/* A clear WaitWM also occurs in software, on BY_PASS,
+ 			 * and after queuing a SKIP_ADD retry. Only a reported
+ 			 * failure authorizes a repeated add for this SSN. */
+@@ -2672,6 +2678,69 @@
+ 	ba->REC_BA_Status = Recipient_NONE;
+ 	NdisReleaseSpinLock(&ba_ctl->BATabLock);
+ }
++
++#if defined(MT7990) && defined(DOT11_EHT_BE) && defined(CONFIG_AP_SUPPORT)
++/* Called under RxReRingLock after validating the WM add reply. The
++ * latest peer request arrived while that ADD was in flight. A successful
++ * install must be removed by its full SEID before its replacement starts.
++ */
++void ba_rec_run_pending_locked(RTMP_ADAPTER *ad, MAC_TABLE_ENTRY *peer,
++			       UINT16 idx, bool installed, UINT16 seid)
++{
++	struct ba_control *ctl = PD_GET_BA_CTRL_PTR(ad->physical_dev);
++	struct BA_REC_ENTRY *ba = &ctl->BARecEntry[idx];
++	struct mld_entry_t *mld = NULL;
++	struct wifi_dev *wdev = peer->wdev;
++	UINT16 seq = ba->LastIndSeq;
++	UINT8 tid = ba->TID;
++
++	mt_rcu_read_lock();
++	if (IS_ENTRY_MLO(peer)) {
++		mld = rcu_dereference(peer->mld_entry);
++		if (!wdev || !mld || mld->ba_info.RecWcidArray[tid] != idx)
++			goto out;
++	}
++
++	ba->rro_add_failed = FALSE;
++	__ba_refresh_reordering_mpdus(ad, ctl, ba);
++	if (installed) {
++		ba->REC_BA_Status = Recipient_Offload;
++		ba->Session_id = seid;
++		ba->RetryCnt = 0;
++		if (!IS_CIPHER_NONE_OR_WEP_Entry(peer))
++			hc_set_wed_pn_check(ad, peer->wcid, seid, FALSE);
++	}
++
++	/* Use the normal non-blocking BA command queue and TID-to-link map. */
++	if (mld) {
++		bss_mngr_mld_ba_del_from_asic(wdev, mld->mld_sta_idx, tid, BA_SESSION_RECP, 0);
++	} else {
++		RTMP_DEL_BA_SESSION_FROM_ASIC(ad, peer->wcid, tid, BA_SESSION_RECP, 0);
++	}
++	if (ba->Postpone_Action == ADDBA_POSTPONE)
++		update_last_in_sn(ba, seq);
++	if (installed)
++		goto out; /* Keep WaitWM and the action for DEL_CHECK_DONE. */
++
++	/* No hardware session was installed. There is no SEID to wait for. */
++	if (ba->Postpone_Action == DELBA_POSTPONE) {
++		ba_free_rec_entry_locked(ad, idx);
++		goto out;
++	}
++
++	ba->Postpone_Action = 0;
++	ba->REC_BA_Status = Recipient_Initialization;
++	if (mld) {
++		bss_mngr_mld_ba_add_to_asic(wdev, mld->mld_sta_idx, tid, seq,
++					     ba->BAWinSize, BA_SESSION_RECP, 0);
++	} else {
++		RTMP_ADD_BA_SESSION_TO_ASIC(ad, peer->wcid, tid, seq,
++					     ba->BAWinSize, BA_SESSION_RECP, 0);
++	}
++out:
++	mt_rcu_read_unlock();
++}
++#endif
+ 
+ BOOLEAN ba_resrc_rec_del(
+ 	RTMP_ADAPTER *pAd,
+--- a/mt_wifi/chip/mcu/cmm_fw_uni_event.c
++++ b/mt_wifi/chip/mcu/cmm_fw_uni_event.c
+@@ -2571,7 +2571,7 @@
+ 	UINT32 status = prUniEventRROStatus->u4Status;
+ 	UINT16 idx = 0;
+ #if defined(MT7990) && defined(DOT11_EHT_BE) && defined(CONFIG_AP_SUPPORT)
+-	bool ap_client = false;
++	bool ap_client = false, multi_link = false;
+ #endif
+ 
+ 	if (status > RRO_STATUS_SKIP_ADD)
+@@ -2608,6 +2608,9 @@
+ 			return;
+ 		}
+ 		idx = mld_entry->ba_info.RecWcidArray[tid];
++#if defined(MT7990) && defined(CONFIG_AP_SUPPORT)
++		multi_link = mld_entry->link_num > 1;
++#endif
+ 		mt_rcu_read_unlock();
+ 	}
+ #endif /* DOT11_EHT_BE */
+@@ -2637,6 +2640,21 @@
+ #if defined(MT7990) && defined(DOT11_EHT_BE) && defined(CONFIG_AP_SUPPORT)
+ 	ap_client = IS_MT7990(ad) && IS_ENTRY_CLIENT(pEntry) &&
+ 		pEntry->wdev && pEntry->wdev->wdev_type == WDEV_TYPE_AP;
++	if (ap_client && IS_BA_WAITING(ba_entry) &&
++	    (ba_entry->Postpone_Action == DELBA_POSTPONE ||
++	     ba_entry->Postpone_Action == ADDBA_POSTPONE)) {
++		ba_rec_run_pending_locked(ad, pEntry, idx, status == RRO_STATUS_SUCCESS, se_id);
++		NdisReleaseSpinLock(&ba_entry->RxReRingLock);
++		return;
++	}
++	/* A completed single-link install has no retry outstanding. Other
++	 * affiliated links may still have a SKIP_ADD of their own.
++	 */
++	if (ap_client && !multi_link && !IS_BA_WAITING(ba_entry) &&
++	    status == RRO_STATUS_SKIP_ADD) {
++		NdisReleaseSpinLock(&ba_entry->RxReRingLock);
++		return;
++	}
+ 	ba_entry->rro_add_failed = ap_client && status == RRO_STATUS_FAILURE;
+ 	if (ap_client && status == RRO_STATUS_SUCCESS &&
+ 	    (ba_entry->REC_BA_Status == Recipient_Initialization ||
+@@ -2659,6 +2677,13 @@
+ 		ba_entry->RetryCnt++;
+ 		RTMP_ADD_BA_SESSION_TO_ASIC(ad, wcid, ba_entry->TID,
+ 				ba_entry->LastIndSeq, ba_entry->BAWinSize, BA_SESSION_RECP, 0);
++#if defined(MT7990) && defined(DOT11_EHT_BE) && defined(CONFIG_AP_SUPPORT)
++		/* Keep the in-flight marker until the queued retry replies. */
++		if (ap_client && IS_BA_WAITING(ba_entry)) {
++			NdisReleaseSpinLock(&ba_entry->RxReRingLock);
++			return;
++		}
++#endif
+ 	}
+ 	ba_entry->WaitWM = FALSE;
+ 

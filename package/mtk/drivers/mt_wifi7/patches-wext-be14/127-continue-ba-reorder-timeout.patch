@@ -1,0 +1,52 @@
+Subject: [PATCH] mt_wifi7: continue RX BA reorder timeout scan across invalid entries
+
+When a station disconnects while an RRO recipient BA session is awaiting
+firmware delete confirmation (REC_BA_Status == Recipient_Offload with
+DELBA_POSTPONE / WaitWM), MacTableDeleteEntry clears EntryType to
+ENTRY_NONE before uni_event_rro_del_chk reclaims the BARecEntry slot.
+
+ba_reorder_timeout_Exec() currently returns from the entire function on
+the first BARecEntry whose pEntry fails IS_VALID_ENTRY(), leaving
+SetFlushTimer cleared and starving ba_flush_reordering_timeout_mpdus()
+for all higher-indexed active BA sessions across the shared physical_dev.
+
+Continue scanning remaining BARecEntry slots when an entry's station is
+invalid or its adapter is halting, and avoid ERROR-level log spam during
+expected async RRO teardown windows.
+
+--- a/mt_wifi/common/ba_action.c
++++ b/mt_wifi/common/ba_action.c
+@@ -1660,18 +1660,29 @@
+ 	RTMP_ADAPTER *pAd;
+ 	INT i;
+ 
++	if (!ba_ctl)
++		return;
++
+ 	atomic_set(&ba_ctl->SetFlushTimer, 0);
+ 	for (i = 0; i < MAX_LEN_OF_BA_REC_TABLE; i++) {
+ 		if (ba_ctl->BARecEntry[i].REC_BA_Status >= Recipient_Established) {
+ 			pBAEntry = &ba_ctl->BARecEntry[i];
+-			pEntry = pBAEntry->pEntry;
++			pEntry = READ_ONCE(pBAEntry->pEntry);
+ 			if (!IS_VALID_ENTRY(pEntry)) {
+-				MTWF_DBG(NULL, DBG_CAT_PROTO, CATPROTO_BA, DBG_LVL_ERROR,
++				MTWF_DBG(NULL, DBG_CAT_PROTO, CATPROTO_BA,
++					(IS_BA_WAITING(pBAEntry) ||
++					 pBAEntry->Postpone_Action == DELBA_POSTPONE)
++					? DBG_LVL_INFO : DBG_LVL_WARN,
+ 					"pEntry is INVALID\n");
+-				return;
++				continue;
+ 			}
+ 
+-			pAd = pEntry->pAd;
++			pAd = READ_ONCE(pEntry->pAd);
++			if (!pAd || RTMP_TEST_FLAG(pAd,
++					fRTMP_ADAPTER_HALT_IN_PROGRESS |
++					fRTMP_ADAPTER_NIC_NOT_EXIST))
++				continue;
++
+ 			ba_flush_reordering_timeout_mpdus(pAd, pBAEntry);
+ 		}
+ 	}
