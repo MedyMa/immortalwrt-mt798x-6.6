@@ -571,17 +571,27 @@ local function snapshot()
                 for _, option in pairs(options) do slots[#slots+1] = option end
             end
             cursor:foreach("wireless", "wifi-iface", function(c)
-                if c.device ~= name or c.mode ~= "ap" then return end
-                local section = c[".name"]
+                if c.mode ~= "ap" then return end
+                local section, device = c[".name"], c.device
+                -- netifd also accepts list device. Only observe an unbound local
+                -- singleton. Never broaden slot selection or provisioning.
+                local listed = type(device) == "table"
+                if listed then
+                    if not measuring or req.direct or device[1] ~= name or next(device) ~= 1
+                        or next(device, 1) ~= nil or owned[section] or previous_networks[section]
+                        or c.be14_ucg_managed or c.be14_ucg_mlo or c.be14_ucg_scheduled then return end
+                    local current = live[section]
+                    if current and (not current.config or current.config.mode ~= "ap") then return end
+                elseif device ~= name then return end
                 local legacy_group = (c.mldgroup == nil or c.mldgroup == "") and defs.disabled(c.mlo)
-                if automatic and (c.mldgroup == "1" or legacy_group) then
+                if not listed and automatic and (c.mldgroup == "1" or legacy_group) then
                     if not (controller_mlo(c) and managed[section]) then
                         mlo_busy = true
                     elseif not owned[section] then
                         stale_mlo[section] = c.be14_ucg_mlo
                     end
                 end
-                if req.op == "overview" and live[section] and live[section].ifname ~= dev.main_ifname
+                if not listed and req.op == "overview" and live[section] and live[section].ifname ~= dev.main_ifname
                     and section:match("^be14_ucg_[%w_]+$") and c.mldgroup == "0"
                     and not defs.disabled(c.mlo) and not defs.disabled(c.disabled) then
                     candidates[#candidates+1] = {section=section, band=code}
@@ -597,7 +607,7 @@ local function snapshot()
                 row.frequency = row.frequency or info.frequency
                 row.country = row.country or info.country
                 row.live_htmode = row.live_htmode or info.htmode
-                if c.ssid and not defs.disabled(c.disabled) and not (automatic and owned[section]) then
+                if not listed and c.ssid and not defs.disabled(c.disabled) and not (automatic and owned[section]) then
                     other_ssids[c.ssid] = true
                     if observed then other_ssids[observed] = true end
                 end
@@ -662,8 +672,12 @@ local function snapshot()
                             and not iface_disabled(vif.config.disabled) then
                             local applied = vif.config.mldgroup
                             if applied == nil and defs.disabled(vif.config.mlo) then applied = 1 end
+                            -- An old textual flag needs independent confirmation
+                            -- by netifd as well as the applied driver profile.
+                            local local_flag = not bound and (c.mldgroup == nil or c.mldgroup == "")
+                                and c.mlo == "true" and vif.config.mlo == true
                             local grouped = group == "1" and ap.identity_network and eht
-                                and (c.mldgroup == "1" or legacy_group) and tostring(applied) == "1"
+                                and (c.mldgroup == "1" or legacy_group or local_flag) and tostring(applied) == "1"
                             if bound and (not automatic or (c.be14_ucg_managed == "1" and n == provision_net)) then
                                 if grouped and controller_mlo(c) and c.be14_ucg_mlo == config.wlan_id then
                                     ap.inform_binding, ap.inform_mlo = config.wlan_id, c.encryption

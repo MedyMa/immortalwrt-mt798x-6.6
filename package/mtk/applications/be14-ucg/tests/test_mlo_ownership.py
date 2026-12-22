@@ -195,6 +195,77 @@ class Ownership(unittest.TestCase):
                 self.assertEqual(identity.network_scope({"rai1"}),
                                  {"rai1": ("br-lan", 20)} if rows == [row] else {})
 
+    def test_local_inform_and_partial_inventory(self):
+        import agent
+        inst = identity.InformIdentity(controller=True, sample=self.sample)
+        inst.remember(self.aps)
+        state = dict(key="offline", url="offline", adopted_mac=self.owner, cfgversion="x",
+                     gcm=True, report_wlans=self.learned)
+        snap = dict(aps=self.aps, radios=self.radios, mac=self.owner, ip="192.0.2.3",
+                    sshd_port=22, _be14_before=inst.before())
+        with patch.object(agent, "INFORM_IDENTITY", inst), patch.object(agent, "RADIO_SURVEYS", None), \
+                patch.object(agent.SYSTEM_STATS, "report", return_value={}), \
+                patch.object(agent, "uplink_report", return_value={}), \
+                patch.object(agent, "management_addresses", return_value={}):
+            payload = agent.report(snap, state)
+            self.assertEqual(payload["num_sta"], 1)
+            for vap in payload["vap_table"]:
+                self.assertNotIn("id", vap)
+                self.assertGreater(vap["sta_table"][0]["rx_rate"], 0)
+            self.assertNotIn("by_binding", payload)
+            partial = agent.report(dict(snap, vap_inventory_incomplete=True), state)
+            self.assertIn("radio_table_stats", partial)
+            self.assertFalse({"vap_table", "num_sta", "fingerprints"} & partial.keys())
+
+    def test_binding_breakdown(self):
+        import agent
+        snapshot = dict(aps=self.aps)
+        data = self.report()
+        before = deepcopy(data)
+        groups = agent.wireless_breakdown(data, snapshot)
+        self.assertEqual(groups["local"], dict(vaps=2, station_tables=2, links=2, measured_links=2,
+                                              rx_rate_links=2, tx_rate_links=2))
+        self.assertEqual(groups["managed"]["vaps"], 0)
+        self.assertIsNone(groups["managed"]["links"])
+        self.assertEqual(before, data)
+        self.assertIsNone(agent.wireless_breakdown({}, snapshot))
+        v = data["vap_table"][0]
+        v["id"] = "42"
+        self.assertEqual(agent.wireless_breakdown(data, snapshot)["unconfirmed"]["vaps"], 1)
+        self.aps[0]["inform_binding"] = "42"
+        v["sta_table"] = []
+        groups = agent.wireless_breakdown(data, snapshot)
+        self.assertEqual(groups["managed"]["links"], 0)
+        self.assertEqual(groups["local"]["rx_rate_links"], 1)
+        for key in ("name", "bssid", "radio", "essid", "id"):
+            with patch.dict(v, {key: "changed"}):
+                self.assertEqual(agent.wireless_breakdown(data, snapshot)["unconfirmed"]["vaps"], 1)
+        for rows in (self.aps, data["vap_table"]):
+            for key in ("name", "bssid"):
+                with patch.dict(rows[1], {key: rows[0][key]}):
+                    self.assertEqual(agent.wireless_breakdown(data, snapshot)["unconfirmed"]["vaps"], 2)
+
+    def test_binding_receipt_scope(self):
+        import agent
+        from tempfile import TemporaryDirectory
+        with TemporaryDirectory() as d, patch.object(agent, "REPORT_INFO", Path(d) / "report"):
+            state = dict(key="offline", url="offline", adopted_mac=self.owner)
+            payload = dict(default=False, mac=self.owner)
+            msg = {"_type": "setparam"}
+            agent.observe_report(msg, dict(payload, **self.report()), state, {}, dict(aps=self.aps))
+            info = agent.report_info(state)
+            self.assertEqual(info["by_binding"]["local"]["measured_links"], 2)
+            for value in (self.owner, "lab", "rai1", self.aps[0]["bssid"]):
+                self.assertNotIn(value, json.dumps(info))
+            self.assertEqual(agent.report_info(dict(state, url="other")), {})
+            with patch.object(agent.time, "time", return_value=info["at"] + 120):
+                self.assertEqual(agent.report_info(state), {})
+            agent.observe_report(msg, payload, state, {}, dict(vap_inventory_incomplete=True))
+            info = agent.report_info(state)
+            self.assertTrue(info["inventory_incomplete"])
+            self.assertIsNone(info["by_binding"])
+            self.assertIsNone(info["vaps"])
+
     def test_partial_phy_readings_in_local_receipt(self):
         import agent
         from tempfile import TemporaryDirectory

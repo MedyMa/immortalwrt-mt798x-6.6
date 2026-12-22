@@ -1,4 +1,5 @@
 """Device-side UniFi adoption, inform and BE14 WLAN provisioning."""
+from collections import Counter
 import contextlib
 import fcntl
 import http.client
@@ -668,7 +669,53 @@ def report_info(state):
     return {}
 
 
-def observe_report(msg, payload, state, domains):
+def counted(row):
+    return all(type(row.get(field)) is int and row[field] >= 0 for field in ("rx_bytes", "tx_bytes"))
+
+
+def wireless_counts(vaps):
+    """Count only links present in this inform. Unknown counters stay unknown."""
+    tables = [v["sta_table"] for v in vaps if isinstance(v.get("sta_table"), list)]
+    counts = dict(vaps=len(vaps), station_tables=len(tables))
+    rows = [s for table in tables for s in table]
+    counts["links"] = len(rows) if tables else None
+    counts["measured_links"] = sum(counted(s) for s in rows) if tables else None
+    for field in ("rx_rate", "tx_rate"):
+        counts[field + "_links"] = (sum(type(s.get(field)) is int and s[field] > 0 for s in rows)
+                                    if tables else None)
+    return counts
+
+
+def wireless_breakdown(payload, snapshot):
+    # Attribute only exact, unique BSSes from the original measurement.
+    # A same-name catalogue entry or an absent ID cannot establish ownership.
+    if "vap_table" not in payload:
+        return None
+
+    def port(ap):
+        return tuple(ap.get(k) for k in ("name", "bssid", "essid", "radio"))
+
+    def unique(rows):
+        names = Counter(r.get("name") for r in rows)
+        bssids = Counter(r.get("bssid") for r in rows)
+        return {port(r) for r in rows if all(port(r)) and names[r["name"]] == bssids[r["bssid"]] == 1}
+
+    aps, vaps = snapshot.get("aps", ()), payload["vap_table"]
+    matched = unique(aps) & unique(vaps)
+    bindings = {port(ap): ap.get("inform_binding") for ap in aps if port(ap) in matched}
+    groups = {"local": [], "managed": [], "unconfirmed": []}
+    for v in vaps:
+        owner = bindings.get(port(v))
+        group = "unconfirmed"
+        if owner == "local" and "id" not in v:
+            group = "local"
+        elif valid_wlan_id(owner) and v.get("id") == owner:
+            group = "managed"
+        groups[group].append(v)
+    return {k: wireless_counts(v) for k, v in groups.items()}
+
+
+def observe_report(msg, payload, state, domains, snapshot=None):
     if (state["key"] == FACTORY_KEY or payload.get("default") is not False or
             state.get("adopted_mac") != payload.get("mac")):
         return
@@ -676,21 +723,13 @@ def observe_report(msg, payload, state, domains):
     if typ not in ("setparam", "setstate", "noop"):
         return
     vaps = payload.get("vap_table", [])
-    tables = [v["sta_table"] for v in vaps if isinstance(v.get("sta_table"), list)]
-
-    def counted(row):
-        return all(type(row.get(field)) is int and row[field] >= 0 for field in ("rx_bytes", "tx_bytes"))
-
-    data = dict(at=int(time.time()), vaps=len(vaps) if "vap_table" in payload else None,
-                station_tables=len(tables),
-                measured_links=sum(counted(r) for t in tables for r in t) if tables else None,
+    data = wireless_counts(vaps)
+    data.update(at=int(time.time()), vaps=len(vaps) if "vap_table" in payload else None,
                 uplink_counters=any(counted(r) for r in payload.get("if_table", [])),
                 lldp_neighbors=len(payload["lldp_table"]) if "lldp_table" in payload else None)
-    # Count the actual directional PHY samples independently of octet
-    # counters. A protected reply does not certify ingestion of any field.
-    for field in ("rx_rate", "tx_rate"):
-        data[field + "_links"] = (sum(type(s.get(field)) is int and s[field] > 0
-                                      for t in tables for s in t) if tables else None)
+    if snapshot is not None:
+        data["inventory_incomplete"] = bool(snapshot.get("vap_inventory_incomplete"))
+        data["by_binding"] = wireless_breakdown(payload, snapshot)
     # Only BML2-verified MLD links from the normalized payload. Traffic
     # requires matching bridge, current STA evidence and two stable samples.
     links = []
@@ -965,6 +1004,8 @@ def tick():
                     return 1
                 state["adopted_mac"] = receipt["mac"]
                 save(state)
+    # Configuration replies may replace snap with a station-free snapshot.
+    measured = snap
     payload = report(snap, state)
     domains = {(a.get("name"), a.get("bssid")): a.get("address_device")
                for a in snap.get("aps", ()) if a.get("address_network")}
@@ -1037,7 +1078,7 @@ def tick():
         if protected and replacement is None and msg.get("_type") in ("noop", "setparam", "setstate"):
             # Never delay WLAN provisioning or invalidate a good reply on I/O errors.
             with contextlib.suppress(OSError, ValueError, KeyError, TypeError, AttributeError):
-                observe_report(msg, payload, state, domains)
+                observe_report(msg, payload, state, domains, measured)
         return min(interval, 5) if state.get("schedule") else interval
 
 

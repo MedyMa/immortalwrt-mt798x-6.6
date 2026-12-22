@@ -82,4 +82,10 @@ UCG 可按 SSID 下发 BSS 转换（802.11v）、UAPSD、DTIM、组密钥更新�
 
 ## 统计字段核对
 
+本地 AP 无需绑定控制器 WLAN。支持旧配置中只有一项的 `list device`，仅用于读取本地 AP，需要与 netifd 的运行接口匹配。多设备列表、受管配置和存在旧绑定的列表不作本地推断。旧版 `option mlo 'true'` 还需要 netifd 确认和驱动分组吻合。不会重写无线配置。
+
+从旧版恢复后，先运行 `be14-ucg-status`。如果出现 `Incomplete AP inventory`，核对提示频段的已启用 AP、实际运行接口和广播状态。任一频段的接口清单不完整时，本次上报会省略整张 VAP 表，避免误报其他 AP 已下线。不要为了上报把本地 SSID 加入下发绑定，也不要借用同名 WLAN 编号。
+
+`be14-ucg-status --report` 的 `by_binding` 将同一份已获回执的报告按 `local`（已核实本地）、`managed`（编号匹配的受管接口）和 `unconfirmed`（归属未核实）分别统计。各组 `vaps` 和 `station_tables` 是接口数和实际带终端表的接口数。`links` 是这些表中的链路行数，MLO 多链路可以对应同一终端。没有终端表时链路数为 null，空表为 0。整张 VAP 表被省略时 `by_binding` 为 null，结合 `inventory_incomplete` 排查。这些统计只在本机生成，不会改变发往控制器的字段。
+
 已配对后用 `be14-ucg-status --report` 查看最近 120 秒内经保护的回执所对应的 AP 报告概况。`measured_links` 统计双向字节计数齐全的链路，`rx_rate_links` 和 `tx_rate_links` 分别统计带接收和发送 PHY 速率的链路。未上报任何终端表时这三项为空。计数不能证明控制器已经保存字段。最近一份带无线配置的回执特征最多保留 24 小时，缺测会省略。`dpi`、`flow`、`site` 仅说明配置键名含对应标记，不能证明功能已开启或控制器能接收统计。仅在本机受限的运行时文件中暂存桥、链路和 MLD 地址关系，供 Traffic 验证。上报格式与 WLAN 配置保持原样。

@@ -26,12 +26,19 @@ def main():
     else:
         print("UCG identity: BML2 unavailable; client keys/counts omitted from strict informs, not zero")
     print("Local associations below are raw per-link observations, not the normalized UCG client list.")
+    if snapshot.get("vap_inventory_incomplete"):
+        bands = [band for band, radio in snapshot["radios"].items() if radio.get("incomplete_associations")]
+        print("Incomplete AP inventory on " + ", ".join(sorted(bands)) +
+              " | an inform with this snapshot omits the entire VAP table")
+    if snapshot.get("missing_selection"):
+        print("A configured controller AP binding is missing. Check be14_ucg.main.section against wireless.")
     bindings = {a["name"]: a.get("inform_binding") for a in snapshot["aps"]}
     for radio in report["radio_table_stats"]:
         band = radio["radio"]
         row = snapshot["radios"][band]
         profiles = learned.get(band, {})
-        print(f"{row['ifname']} | {'up' if row['up'] else 'down'} | channel {radio.get('channel', '?')} | "
+        status = {True: "up", False: "down"}.get(row.get("up"), "unknown")
+        print(f"{row['ifname']} | {status} | channel {radio.get('channel', '?')} | "
               f"netifd {row.get('applied_htmode') or '?'} | operating MHz {radio.get('bw', '?')} | "
               f"eligible UCG SSIDs {len(profiles)}")
         for ap in report["vap_table"]:
