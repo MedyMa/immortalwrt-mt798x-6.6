@@ -1,0 +1,325 @@
+--- /dev/null
++++ b/common/ktls/mtk_vision.go
+@@ -0,0 +1,254 @@
++//go:build linux && go1.25 && badlinkname && mtk_vision
++
++package ktls
++
++import (
++	"context"
++	"crypto/tls"
++	"io"
++	"net"
++	"os"
++	"sync"
++	"sync/atomic"
++	"syscall"
++	"unsafe"
++
++	"github.com/sagernet/sing-box/common/badtls"
++	"github.com/sagernet/sing/common/logger"
++	N "github.com/sagernet/sing/common/network"
++	aTLS "github.com/sagernet/sing/common/tls"
++	"golang.org/x/sys/unix"
++)
++
++// Process-shared, monotonic counters on /var/run (tmpfs). The kernel
++// path can itself fall back to software: these are NOT hardware counts.
++const (
++	vGoRX = iota
++	vGoTX
++	vKernelRX
++	vKernelTX
++	vDirectRX
++	vDirectTX
++	vFailRX
++	vFailTX
++	vCount
++)
++const visionPolicy = "/var/run/mtk-vision-mode"
++const visionStats = "/var/run/mtk-vision-stats"
++
++var visionOnce sync.Once
++var visionBytes *[vCount]uint64
++
++func owned(f *os.File) bool {
++	s, err := f.Stat()
++	return err == nil && s.Mode().IsRegular() && s.Mode().Perm()&022 == 0 && s.Sys().(*syscall.Stat_t).Uid == 0 && s.Sys().(*syscall.Stat_t).Nlink == 1
++}
++
++func mapVision() {
++	f, e := os.OpenFile(visionStats, os.O_CREATE|os.O_RDWR|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0600)
++	if e != nil {
++		return
++	}
++	defer f.Close()
++	if !owned(f) || unix.Flock(int(f.Fd()), unix.LOCK_EX) != nil {
++		return
++	}
++	const size = vCount * 8
++	st, e := f.Stat()
++	if e != nil || (st.Size() != size && (st.Size() != 0 || f.Truncate(size) != nil)) {
++		return
++	}
++	page, e := unix.Mmap(int(f.Fd()), 0, size, unix.PROT_READ|unix.PROT_WRITE, unix.MAP_SHARED)
++	if e == nil {
++		visionBytes = (*[vCount]uint64)(unsafe.Pointer(&page[0]))
++	}
++}
++
++func visionAdd(i, n int) {
++	if visionBytes != nil && n > 0 {
++		atomic.AddUint64(&visionBytes[i], uint64(n))
++	}
++}
++
++func visionMode() string {
++	f, e := os.OpenFile(visionPolicy, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
++	if e != nil {
++		return ""
++	}
++	defer f.Close()
++	if !owned(f) {
++		return ""
++	}
++	b, e := io.ReadAll(io.LimitReader(f, 16))
++	if e != nil {
++		return ""
++	}
++	return string(b)
++}
++
++type Vision struct {
++	tls                           aTLS.Conn
++	ctx                           context.Context
++	log                           logger.ContextLogger
++	rx                            atomic.Pointer[Conn]
++	mu                            sync.Mutex // serializes setup with Close, never held across network I/O
++	closed                        bool
++	wantRX, wantTX, attemptTX, tx bool
++	goRead                        int
++	pending                       *Conn // reader-only until RX is published
++}
++
++func NewVision(ctx context.Context, log logger.ContextLogger, c aTLS.Conn) *Vision {
++	visionOnce.Do(mapVision)
++	mode := visionMode()
++	return &Vision{ctx: ctx, log: log, tls: c, wantRX: mode == "rx\n" || mode == "both\n", wantTX: mode == "both\n"}
++}
++
++func (v *Vision) Direct(upload bool, n int) {
++	if upload {
++		visionAdd(vDirectTX, n)
++	} else {
++		visionAdd(vDirectRX, n)
++	}
++}
++
++// Only called by the client after receiving and draining PaddingEnd.
++// Leave partial records and post-handshake messages entirely to Go.
++func (v *Vision) prepareRX() *Conn {
++	st := v.tls.ConnectionState()
++	if !st.HandshakeComplete || st.Version != tls.VersionTLS13 ||
++		(st.CipherSuite != tls.TLS_AES_128_GCM_SHA256 && st.CipherSuite != tls.TLS_AES_256_GCM_SHA384) {
++		return nil
++	}
++	transport := v.tls.NetConn()
++	tcp, ok := N.CastReader[*net.TCPConn](transport)
++	w, wok := N.CastWriter[*net.TCPConn](transport)
++	if !ok || !wok || tcp == nil || w != tcp {
++		return nil
++	}
++	raw, err := tcp.SyscallConn()
++	if err != nil {
++		return nil
++	}
++	hc, err := badtls.NewRawConn(v.tls)
++	if err != nil {
++		return nil
++	}
++	return &Conn{Conn: v.tls, ctx: v.ctx, conn: transport, rawConn: hc, syscallConn: tcp, rawSyscallConn: raw}
++}
++
++func (v *Vision) startRX() {
++	if v.pending == nil {
++		v.pending = v.prepareRX()
++		if v.pending == nil {
++			v.wantRX = false
++			return
++		}
++	}
++	k := v.pending
++	hc := k.rawConn
++	st := v.tls.ConnectionState()
++	hc.In.Lock()
++	defer hc.In.Unlock()
++	if hc.Input.Len() != 0 || hc.RawInput.Len() != 0 || hc.Hand.Len() != 0 {
++		return
++	}
++	v.wantRX = false
++	if !*hc.IsClient || !hc.IsHandshakeComplete.Load() || *hc.In.Err != nil || *hc.Vers != st.Version || *hc.CipherSuite != st.CipherSuite {
++		return
++	}
++	v.mu.Lock()
++	defer v.mu.Unlock()
++	if v.closed {
++		return
++	}
++
++	var setup error
++	err := k.rawSyscallConn.Control(func(fd uintptr) { setup = syscall.SetsockoptString(int(fd), unix.SOL_TCP, unix.TCP_ULP, "tls") })
++	if err != nil || setup != nil || !k.startMTKRead() {
++		visionAdd(vFailRX, 1)
++		v.log.DebugContext(v.ctx, "MTK-Vision/1 RX fallback")
++		return
++	}
++	k.mtkRX = true
++	v.rx.Store(k)
++	v.log.DebugContext(v.ctx, "MTK-Vision/1 RX installed")
++}
++
++func (v *Vision) Read(p []byte) (int, error) {
++	if v.wantRX && v.goRead >= 16384 && len(p) > 0 {
++		v.startRX()
++	}
++	if k := v.rx.Load(); k != nil {
++		n, err := k.readMTK(p)
++		visionAdd(vKernelRX, n)
++		return n, err
++	}
++	n, err := v.tls.Read(p)
++	if v.goRead < 16384 {
++		v.goRead += n
++	}
++	visionAdd(vGoRX, n)
++	return n, err
++}
++
++// No TX handoff before RX has taken ownership of post-handshake messages.
++// A successful install is irreversible. Never replay failed writes.
++func (v *Vision) startTX(k *Conn) bool {
++	h := k.rawConn
++	h.Out.Lock()
++	defer h.Out.Unlock()
++	if *h.Out.Err != nil || len(*h.Out.TrafficSecret) == 0 || *h.CloseNotifySent {
++		return false
++	}
++	tx := kernelCipher(&Support{TLS: true, TLS_Version13: true, TLS_AES_256_GCM: true}, h.Out, *h.CipherSuite, false)
++	if tx == nil {
++		return false
++	}
++	v.mu.Lock()
++	defer v.mu.Unlock()
++	if v.closed {
++		return false
++	}
++	installed := false
++	_ = k.rawSyscallConn.Control(func(fd uintptr) {
++		if syscall.SetsockoptInt(int(fd), unix.SOL_TLS, 0x4d54, 1) != nil {
++			return
++		}
++		installed = syscall.SetsockoptString(int(fd), unix.SOL_TLS, TLS_TX, tx.String()) == nil
++	})
++	if installed {
++		k.kernelTx = true
++		v.log.DebugContext(v.ctx, "MTK-Vision/1 TX installed")
++	} else {
++		visionAdd(vFailTX, 1)
++	}
++	return installed
++}
++
++func (v *Vision) Write(p []byte) (int, error) {
++	k := v.rx.Load()
++	if k != nil && v.wantTX && !v.attemptTX && len(p) > 0 {
++		v.attemptTX = true
++		v.tx = v.startTX(k)
++	}
++	if v.tx {
++		n, err := k.Write(p)
++		visionAdd(vKernelTX, n)
++		return n, err
++	}
++	n, err := v.tls.Write(p)
++	visionAdd(vGoTX, n)
++	return n, err
++}
++
++func (v *Vision) Close() error {
++	v.mu.Lock()
++	v.closed = true
++	active := v.rx.Load() != nil
++	v.mu.Unlock()
++	if active {
++		return v.tls.NetConn().Close()
++	}
++	return v.tls.Close()
++}
+--- /dev/null
++++ b/protocol/vless/mtk_vision.go
+@@ -0,0 +1,29 @@
++//go:build linux && go1.25 && badlinkname && mtk_vision
++
++package vless
++
++import (
++	"context"
++	"github.com/sagernet/sing-box/adapter"
++	"github.com/sagernet/sing-box/common/dialer"
++	"github.com/sagernet/sing-box/common/ktls"
++	"github.com/sagernet/sing-box/common/tls"
++	C "github.com/sagernet/sing-box/constant"
++	"github.com/sagernet/sing-vmess/vless"
++	"github.com/sagernet/sing/common"
++)
++
++func (h *vlessDialer) attachVision(ctx context.Context, stream *vless.VisionConn, conn tls.Conn) {
++	if h.mtkDetour {
++		d, ok := common.Cast[*dialer.DetourDialer](h.dialer)
++		if !ok || d == nil {
++			return
++		}
++		next, err := d.Dialer()
++		out, ok := next.(adapter.Outbound)
++		if err != nil || !ok || out.Type() != C.TypeDirect {
++			return
++		}
++	}
++	stream.MTK = ktls.NewVision(ctx, h.logger, conn)
++}
+--- /dev/null
++++ b/protocol/vless/mtk_vision_stub.go
+@@ -0,0 +1,11 @@
++//go:build !linux || !go1.25 || !badlinkname || !mtk_vision
++
++package vless
++
++import (
++	"context"
++	"github.com/sagernet/sing-box/common/tls"
++	"github.com/sagernet/sing-vmess/vless"
++)
++
++func (h *vlessDialer) attachVision(context.Context, *vless.VisionConn, tls.Conn) {}
+--- a/protocol/vless/outbound.go
++++ b/protocol/vless/outbound.go
+@@ -47,0 +48,2 @@
++	mtkVision       bool
++	mtkDetour       bool
+@@ -61,0 +64,5 @@
++		t := options.TLS
++		outbound.mtkVision = options.Flow == vless.FlowVision && options.Transport == nil &&
++			!common.PtrValueOrDefault(options.Multiplex).Enabled && t.Enabled && !t.KernelTx && !t.KernelRx &&
++			!t.Insecure && !t.Fragment && !t.RecordFragment && t.Spoof == "" && !common.PtrValueOrDefault(t.ECH).Enabled
++		outbound.mtkDetour = options.Detour != ""
+@@ -210 +217,9 @@
+-		return h.client.DialEarlyConn(conn, destination)
++		stream, err := h.client.DialEarlyConn(conn, destination)
++		if err == nil && h.mtkVision {
++			vision, ok := stream.(*vless.VisionConn)
++			tlsConn, isTLS := conn.(tls.Conn)
++			if ok && isTLS {
++				h.attachVision(ctx, vision, tlsConn)
++			}
++		}
++		return stream, err

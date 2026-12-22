@@ -711,7 +711,7 @@
 +}
 --- a/protocol/trojan/outbound.go
 +++ b/protocol/trojan/outbound.go
-@@ -41,6 +41,9 @@
+@@ -41,7 +41,11 @@
  	multiplexDialer *mux.Client
  	tlsConfig       tls.Config
  	tlsDialer       tls.Dialer
@@ -719,9 +719,11 @@
 +	mtkDetour       bool
 +	mtkRecordSplit  bool
  	transport       adapter.V2RayClientTransport
++	mtkTCP          adapter.V2RayClientTransport
  }
  
-@@ -57,6 +60,12 @@
+ func NewOutbound(ctx context.Context, router adapter.Router, logger log.ContextLogger, tag string, options option.TrojanOutboundOptions) (adapter.Outbound, error) {
+@@ -57,6 +61,12 @@
  		key:        trojan.Key(options.Password),
  	}
  	if options.TLS != nil {
@@ -734,16 +736,76 @@
  		outbound.tlsConfig, err = tls.NewClientWithOptions(tls.ClientOptions{
  			Context:        ctx,
  			Logger:         logger,
-@@ -74,7 +83,7 @@
- 		}
- 	}
- 	if options.Transport != nil {
--		outbound.transport, err = v2ray.NewClientTransport(ctx, outbound.dialer, outbound.serverAddr, common.PtrValueOrDefault(options.Transport), outbound.tlsConfig)
-+		outbound.transport, err = v2ray.NewClientTransport(ctx, outbound.dialer, outbound.serverAddr, common.PtrValueOrDefault(options.Transport), outbound.mtkTransportTLS(options))
+@@ -78,6 +88,15 @@
  		if err != nil {
  			return nil, E.Cause(err, "create client transport: ", options.Transport.Type)
  		}
-@@ -187,6 +196,11 @@
++		// PassWall omits network. Never share the optional HTTP/2 pool
++		// with UDP sessions, even when both use the same outbound.
++		if cfg := outbound.mtkTCPConfig(options); cfg != nil {
++			outbound.mtkTCP, err = v2ray.NewClientTransport(ctx, outbound.dialer, outbound.serverAddr, *options.Transport, cfg)
++			if err != nil {
++				outbound.transport.Close()
++				return nil, E.Cause(err, "create MTK TCP transport: ", options.Transport.Type)
++			}
++		}
+ 	}
+ 	outbound.multiplexDialer, err = mux.NewClientWithOptions((*trojanDialer)(outbound), logger, common.PtrValueOrDefault(options.Multiplex))
+ 	if err != nil {
+@@ -125,6 +144,9 @@
+ }
+ 
+ func (h *Outbound) InterfaceUpdated(ctx context.Context) {
++	if h.mtkTCP != nil {
++		h.mtkTCP.Close()
++	}
+ 	if h.transport != nil {
+ 		h.transport.Close()
+ 	}
+@@ -134,6 +156,9 @@
+ }
+ 
+ func (h *Outbound) SetKeepIdleConnections(keep bool) {
++	if k, ok := h.mtkTCP.(adapter.IdleConnectionKeeper); ok {
++		k.SetKeepIdleConnections(keep)
++	}
+ 	transportKeeper, isTransportKeeper := h.transport.(adapter.IdleConnectionKeeper)
+ 	if isTransportKeeper {
+ 		transportKeeper.SetKeepIdleConnections(keep)
+@@ -144,6 +169,9 @@
+ }
+ 
+ func (h *Outbound) CloseIdleConnections() {
++	if k, ok := h.mtkTCP.(adapter.IdleConnectionKeeper); ok {
++		k.CloseIdleConnections()
++	}
+ 	transportKeeper, isTransportKeeper := h.transport.(adapter.IdleConnectionKeeper)
+ 	if isTransportKeeper {
+ 		transportKeeper.CloseIdleConnections()
+@@ -156,6 +184,9 @@
+ func (h *Outbound) Start(stage adapter.StartStage, scope *adapter.Scope) error {
+ 	if stage != adapter.StartStateInitialize {
+ 		return nil
++	}
++	if h.mtkTCP != nil {
++		scope.Add(h.mtkTCP.Close)
+ 	}
+ 	if h.transport != nil {
+ 		scope.Add(h.transport.Close)
+@@ -175,7 +206,11 @@
+ 	var conn net.Conn
+ 	var err error
+ 	if h.transport != nil {
+-		conn, err = h.transport.DialContext(ctx)
++		transport := h.transport
++		if h.mtkTCP != nil && N.NetworkName(network) == N.NetworkTCP && mtkTransportEnabled() {
++			transport = h.mtkTCP
++		}
++		conn, err = transport.DialContext(ctx)
+ 	} else if h.tlsDialer != nil {
+ 		conn, err = h.tlsDialer.DialTLSContext(ctx, h.serverAddr)
+ 	} else {
+@@ -187,6 +222,11 @@
  	}
  	switch N.NetworkName(network) {
  	case N.NetworkTCP:
@@ -903,7 +965,7 @@
 +}
 --- /dev/null
 +++ b/protocol/trojan/mtk_transport.go
-@@ -0,0 +1,82 @@
+@@ -0,0 +1,101 @@
 +//go:build linux && go1.25 && badlinkname && (mtk_trojan_ws_rx || (mtk_trojan_grpc_rx && !with_grpc))
 +
 +package trojan
@@ -911,6 +973,7 @@
 +import (
 +	"context"
 +	"net"
++	"slices"
 +
 +	"github.com/sagernet/sing-box/common/ktls"
 +	"github.com/sagernet/sing-box/common/tls"
@@ -928,7 +991,7 @@
 +func (h *Outbound) mtkTransportTLS(o option.TrojanOutboundOptions) tls.Config {
 +	cfg, t, v := h.tlsConfig, o.TLS, o.Transport
 +	if _, ok := cfg.(*tls.STDClientConfig); !ok || t == nil || v == nil || !t.Enabled ||
-+		o.Network != N.NetworkTCP || o.Detour != "" || common.PtrValueOrDefault(o.Multiplex).Enabled ||
++		o.Network != N.NetworkTCP || (o.Detour != "" && (!h.mtkDetour || h.dialer == nil)) || common.PtrValueOrDefault(o.Multiplex).Enabled ||
 +		t.Insecure || t.DisableSNI || t.KernelTx || t.KernelRx || t.Fragment || t.RecordFragment || t.Spoof != "" ||
 +		common.PtrValueOrDefault(t.Reality).Enabled || common.PtrValueOrDefault(t.UTLS).Enabled ||
 +		common.PtrValueOrDefault(t.ECH).Enabled {
@@ -936,7 +999,10 @@
 +	}
 +	switch v.Type {
 +	case C.V2RayTransportTypeWebsocket:
-+		if mtkWebsocketRX == "" || v.WebsocketOptions.MaxEarlyData != 0 || v.WebsocketOptions.EarlyDataHeaderName != "" {
++		// PassWall always writes this header name, even with Early Data off.
++		ws := v.WebsocketOptions
++		if mtkWebsocketRX == "" || ws.MaxEarlyData != 0 ||
++			(ws.EarlyDataHeaderName != "" && ws.EarlyDataHeaderName != "Sec-WebSocket-Protocol") {
 +			return cfg
 +		}
 +	case C.V2RayTransportTypeGRPC:
@@ -946,19 +1012,34 @@
 +	default:
 +		return cfg
 +	}
-+	return &mtkTransportConfig{cfg, h.logger, v.Type}
++	return &mtkTransportConfig{cfg, h.logger, v.Type, (*trojanDialer)(h).mtkDirect}
++}
++
++func mtkTransportEnabled() bool { return txMode() == "eip\n" }
++
++func (h *Outbound) mtkTCPConfig(o option.TrojanOutboundOptions) tls.Config {
++	// Only the TCP-specific transport gets this projected view. The
++	// original NetworkList and underlying dialer are never modified.
++	if slices.Contains(o.Network.Build(), N.NetworkTCP) {
++		o.Network = N.NetworkTCP
++	}
++	if cfg, ok := h.mtkTransportTLS(o).(*mtkTransportConfig); ok {
++		return cfg.Clone()
++	}
++	return nil
 +}
 +
 +type mtkTransportConfig struct {
 +	tls.Config
 +	log      logger.ContextLogger
 +	protocol string
++	direct   func() bool
 +}
 +
 +var _ tls.ConfigCompat = (*mtkTransportConfig)(nil)
 +
 +func (cfg *mtkTransportConfig) Clone() tls.Config {
-+	return &mtkTransportConfig{cfg.Config.Clone(), cfg.log, cfg.protocol}
++	return &mtkTransportConfig{cfg.Config.Clone(), cfg.log, cfg.protocol, cfg.direct}
 +}
 +
 +func (cfg *mtkTransportConfig) ClientHandshake(ctx context.Context, conn net.Conn) (tls.Conn, error) {
@@ -973,7 +1054,7 @@
 +	alpn := c.ConnectionState().NegotiatedProtocol
 +	if (cfg.protocol == C.V2RayTransportTypeGRPC && alpn != "h2") ||
 +		(cfg.protocol == C.V2RayTransportTypeWebsocket && alpn != "" && alpn != "http/1.1") ||
-+		txMode() != "eip\n" {
++		!mtkTransportEnabled() || !cfg.direct() {
 +		return c, nil
 +	}
 +	switched, active := ktls.TryTransportRX(ctx, cfg.log, c)
@@ -988,13 +1069,17 @@
 +}
 --- /dev/null
 +++ b/protocol/trojan/mtk_transport_gate_test.go
-@@ -0,0 +1,76 @@
+@@ -0,0 +1,138 @@
 +//go:build linux && go1.25 && badlinkname && (mtk_trojan_ws_rx || (mtk_trojan_grpc_rx && !with_grpc))
 +
 +package trojan
 +
 +import (
++	"context"
 +	"testing"
++
++	"github.com/sagernet/sing-box/adapter"
++	"github.com/sagernet/sing-box/common/dialer"
 +
 +	boxTLS "github.com/sagernet/sing-box/common/tls"
 +	"github.com/sagernet/sing-box/option"
@@ -1053,8 +1138,17 @@
 +				}
 +				o = base()
 +				o.Transport.WebsocketOptions.EarlyDataHeaderName = "Sec-WebSocket-Protocol"
++				if (h.mtkTransportTLS(o) != h.tlsConfig) != allowed {
++					t.Error("PassWall default header with Early Data disabled")
++				}
++				o.Transport.WebsocketOptions.MaxEarlyData = 32
 +				if h.mtkTransportTLS(o) != h.tlsConfig {
-+					t.Error("early data header")
++					t.Error("PassWall header with active Early Data")
++				}
++				o.Transport.WebsocketOptions.MaxEarlyData = 0
++				o.Transport.WebsocketOptions.EarlyDataHeaderName = "X-Early"
++				if h.mtkTransportTLS(o) != h.tlsConfig {
++					t.Error("custom early data header")
 +				}
 +			}
 +			h.tlsConfig = nil
@@ -1063,6 +1157,55 @@
 +			}
 +			t.Logf("%s active=%t rejected=%d common configurations", kind, allowed, len(tests))
 +		})
++	}
++}
++
++type mtkManager struct {
++	adapter.OutboundManager
++	next adapter.Outbound
++}
++
++func (m mtkManager) Outbound(string) (adapter.Outbound, bool) { return m.next, m.next != nil }
++
++type mtkHop struct {
++	adapter.Outbound
++	kind string
++}
++
++func (o mtkHop) Type() string { return o.kind }
++
++func TestMTKPassWallDirect(t *testing.T) {
++	for _, kind := range []string{"ws", "grpc"} {
++		if (kind == "ws" && mtkWebsocketRX == "") || (kind == "grpc" && mtkGRPCLiteRX == "") {
++			continue
++		}
++		for _, hop := range []string{"direct", "selector", "trojan", "missing"} {
++			var m mtkManager
++			if hop != "missing" {
++				m.next = mtkHop{kind: hop}
++			}
++			// A tag named direct must not confer trust.
++			base, err := boxTLS.NewSTDClient(context.Background(), nil, "test.invalid", option.OutboundTLSOptions{Enabled: true})
++			if err != nil {
++				t.Fatal(err)
++			}
++			h := &Outbound{tlsConfig: base, mtkDetour: true, dialer: dialer.NewDetour(m, "direct", true)}
++			o := option.TrojanOutboundOptions{}
++			o.Detour = "direct"
++			o.Transport = &option.V2RayTransportOptions{Type: kind}
++			o.TLS = &option.OutboundTLSOptions{Enabled: true}
++			cfg, ok := h.mtkTCPConfig(o).(*mtkTransportConfig)
++			if o.Network != "" || cfg == nil || cfg.Config == base {
++				t.Fatal("TCP pool must have an independent TLS config")
++			}
++			if !ok || cfg.direct() != (hop == "direct") {
++				t.Fatalf("%s %s direct check", kind, hop)
++			}
++			o.Network = "udp"
++			if h.mtkTCPConfig(o) != nil {
++				t.Fatal("UDP selected")
++			}
++		}
 +	}
 +}
 --- /dev/null
@@ -1075,7 +1218,7 @@
 +func init() { mtkGRPCLiteRX = "MTK-GRPCLite-RX/1" }
 --- /dev/null
 +++ b/protocol/trojan/mtk_transport_stub.go
-@@ -0,0 +1,12 @@
+@@ -0,0 +1,14 @@
 +//go:build !linux || !go1.25 || !badlinkname || (!mtk_trojan_ws_rx && (!mtk_trojan_grpc_rx || with_grpc))
 +
 +package trojan
@@ -1085,9 +1228,11 @@
 +	"github.com/sagernet/sing-box/option"
 +)
 +
-+func (h *Outbound) mtkTransportTLS(_ option.TrojanOutboundOptions) tls.Config {
-+	return h.tlsConfig
++func (h *Outbound) mtkTCPConfig(_ option.TrojanOutboundOptions) tls.Config {
++	return nil
 +}
++
++func mtkTransportEnabled() bool { return false }
 --- /dev/null
 +++ b/protocol/trojan/mtk_transport_ws.go
 @@ -0,0 +1,5 @@
@@ -1095,4 +1240,4 @@
 +
 +package trojan
 +
-+func init() { mtkWebsocketRX = "MTK-WS-RX/1" }
++func init() { mtkWebsocketRX = "MTK-WS-RX/2" }

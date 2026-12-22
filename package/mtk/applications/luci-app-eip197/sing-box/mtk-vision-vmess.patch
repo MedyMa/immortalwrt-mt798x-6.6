@@ -1,0 +1,90 @@
+--- a/vless/vision.go
++++ b/vless/vision.go
+@@ -37,0 +38,7 @@
++// MTKOuter is installed on selected client streams before the first I/O.
++// Only a completed PaddingEnd allows use of the corresponding outer path.
++type MTKOuter interface {
++	io.ReadWriteCloser
++	Direct(upload bool, n int)
++}
++
+@@ -38,0 +46,2 @@
++	MTK       MTKOuter
++	outerRead bool
+@@ -40,7 +49,8 @@
+-	reader      *bufio.ChunkReader
+-	writer      N.VectorisedWriter
+-	writeAccess sync.Mutex
+-	input       *bytes.Reader
+-	rawInput    *bytes.Buffer
+-	netConn     net.Conn
+-	logger      logger.Logger
++	reader       *bufio.ChunkReader
++	writer       N.VectorisedWriter
++	writeAccess  sync.Mutex
++	filterAccess sync.Mutex // TLS detection is shared between reader and writer.
++	input        *bytes.Reader
++	rawInput     *bytes.Buffer
++	netConn      net.Conn
++	logger       logger.Logger
+@@ -124 +134,8 @@
+-			return c.netConn.Read(p)
++			n, err = c.netConn.Read(p)
++			if c.MTK != nil {
++				c.MTK.Direct(false, n)
++			}
++			return
++		}
++		if c.outerRead && c.MTK != nil {
++			return c.MTK.Read(p)
+@@ -141 +158,4 @@
+-		if c.withinPaddingBuffers || c.numberOfPacketToFilter > 0 {
++		c.filterAccess.Lock()
++		filtering := c.numberOfPacketToFilter > 0
++		c.filterAccess.Unlock()
++		if c.withinPaddingBuffers || filtering {
+@@ -147,0 +168 @@
++					c.outerRead = true
+@@ -166,0 +188,3 @@
++					if c.MTK != nil {
++						c.MTK.Direct(false, len(rawInputBuffer))
++					}
+@@ -179,2 +203,6 @@
+-			if c.numberOfPacketToFilter > 0 {
+-				c.filterTLS(buf.ToSliceMulti(buffers))
++			if filtering {
++				c.filterAccess.Lock()
++				if c.numberOfPacketToFilter > 0 {
++					c.filterTLS(buf.ToSliceMulti(buffers))
++				}
++				c.filterAccess.Unlock()
+@@ -185,3 +213 @@
+-			if c.numberOfPacketToFilter > 0 {
+-				c.filterTLS([][]byte{bufferBytes})
+-			}
++
+@@ -200,0 +227 @@
++	c.filterAccess.Lock()
+@@ -225,0 +253 @@
++		c.filterAccess.Unlock()
+@@ -239,0 +268 @@
++			directSize := buf.LenMulti(buffers)
+@@ -240,0 +270,3 @@
++			if err == nil && c.directWrite.Load() && c.MTK != nil {
++				c.MTK.Direct(true, directSize)
++			}
+@@ -246,0 +279 @@
++	c.filterAccess.Unlock()
+@@ -248 +281,7 @@
+-		return c.netConn.Write(p)
++		n, err = c.netConn.Write(p)
++		if c.MTK != nil {
++			c.MTK.Direct(true, n)
++		}
++		return
++	} else if c.MTK != nil {
++		return c.MTK.Write(p)
+@@ -399,0 +439,3 @@
++	if c.MTK != nil {
++		return c.MTK.Close()
++	}

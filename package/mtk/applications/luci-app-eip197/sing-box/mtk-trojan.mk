@@ -1,9 +1,13 @@
 # SPDX-License-Identifier: GPL-2.0-only
+# 24.10 uses the feed-selected version. Extra transports and Vision
+# require an explicit selection by the integrating recipe.
+MTK_VISION ?= n
+
 # Only enable audited cores. The patch uses internal Go TLS layouts, so a
 # clean patch alone is not proof of compatibility. Builders may opt in an
 # additional tested release by exact version, never by range or wildcard.
 MTK_TROJAN_RELEASE := $(or $(filter 1.14.9 1.14.10,$(PKG_VERSION)),$(strip $(MTK_TROJAN_VERIFIED_VERSION)))
-PKG_PREPARED_DEPENDS += MTK_TROJAN_ENABLED MTK_TROJAN_WS_RX MTK_TROJAN_GRPC_RX
+PKG_PREPARED_DEPENDS += MTK_VISION MTK_TROJAN_ENABLED MTK_TROJAN_WS_RX MTK_TROJAN_GRPC_RX
 MTK_TROJAN_ENABLED :=
 # Defer the error to the actual build, so metadata, clean and feed
 # enumeration still work. Check at compile as well for reused source trees.
@@ -29,24 +33,45 @@ define MTK/TrojanPrepare
 		cat "$(PKG_BUILD_DIR)/.mtk-trojan-check" >&2; exit 1; \
 	fi
 	$(MTK_TROJAN_PATCH) < "$(MTK_TROJAN_DIFF)"
+	$(call MTK/VisionPrepare)
 endef
 Hooks/Prepare/Post += MTK/TrojanPrepare
 
-# Explicit build experiments only. The default binary has neither reader.
+ifeq ($(MTK_VISION),y)
+MTK_VISION_DIR := $(dir $(MTK_TROJAN_MK))
+PKG_FILE_DEPENDS += $(addprefix $(MTK_VISION_DIR),mtk-vision.patch mtk-vision-vmess.patch prepare-vision.sh)
+define MTK/VisionPrepare
+	test "$(PKG_VERSION)" = 1.14.10
+	echo "b7f1ceca66e48365b1ef201def8fe5fd0fcf7eada69294f0ccc41d3713b68306  $(PKG_BUILD_DIR)/protocol/vless/outbound.go" | sha256sum -c -
+	$(MTK_TROJAN_PATCH) < "$(MTK_VISION_DIR)mtk-vision.patch"
+endef
+
+define MTK/VisionModule
+	cd "$(PKG_BUILD_DIR)" && $(GO_BIN_PATH) $(GO_PKG_BUILD_VARS) sh "$(MTK_VISION_DIR)prepare-vision.sh" "$(MTK_VISION_DIR)mtk-vision-vmess.patch"
+endef
+endif
+
+# Both readers are opt-in outside the BPI-R4 PassWall profile.
 MTK_TROJAN_RX_TAGS = $(if $(filter y,$(MTK_TROJAN_WS_RX)),mtk_trojan_ws_rx) $(if $(filter y,$(MTK_TROJAN_GRPC_RX)),mtk_trojan_grpc_rx)
 MTK_TROJAN_TAG_LIST = $(subst $(comma), ,$(GO_PKG_TAGS))
 
 # The feed sets its feature list after package.mk. Preserve those features.
 define MTK/TrojanFlags
-	$(eval GO_PKG_TAGS:=$(subst $(space),$(comma),$(sort $(MTK_TROJAN_TAG_LIST) $(MTK_TROJAN_RX_TAGS) with_utls badlinkname tfogo_checklinkname0)))
+	$(if $(or $(filter-out y n,$(MTK_VISION)),$(word 2,$(MTK_VISION))),$(error MTK Vision: expected y or n))
+	$(eval GO_PKG_TAGS:=$(subst $(space),$(comma),$(sort $(MTK_TROJAN_TAG_LIST) $(MTK_TROJAN_RX_TAGS) $(if $(filter y,$(MTK_VISION)),mtk_vision) with_utls badlinkname tfogo_checklinkname0)))
 	$(if $(or $(filter-out y n,$(MTK_TROJAN_WS_RX) $(MTK_TROJAN_GRPC_RX)),$(word 2,$(MTK_TROJAN_WS_RX)),$(word 2,$(MTK_TROJAN_GRPC_RX))),$(error MTK Trojan: transport options require y or n))
 	$(if $(filter-out $(MTK_TROJAN_TAG_LIST),$(MTK_TROJAN_RX_TAGS)),$(error MTK Trojan: forced GO_PKG_TAGS hid a transport opt-in))
 	$(if $(filter-out $(MTK_TROJAN_RX_TAGS),$(filter mtk_trojan_ws_rx mtk_trojan_grpc_rx,$(MTK_TROJAN_TAG_LIST))),$(error MTK Trojan: transport tags need explicit package opt-in))
 	$(if $(filter mtk_trojan_ws_rx mtk_trojan_grpc_rx,$(MTK_TROJAN_TAG_LIST)),$(if $(filter-out 1.14.10,$(PKG_VERSION)),$(error MTK Trojan: transport RX requires sing-box 1.14.10)))
 	$(if $(and $(filter mtk_trojan_grpc_rx,$(MTK_TROJAN_TAG_LIST)),$(filter with_grpc,$(MTK_TROJAN_TAG_LIST))),$(error MTK Trojan: transport RX requires gRPC Lite))
+	$(if $(filter y,$(MTK_VISION)),$(if $(filter mtk_vision,$(MTK_TROJAN_TAG_LIST)),,$(error MTK Vision: missing tag)),$(if $(filter mtk_vision,$(MTK_TROJAN_TAG_LIST)),$(error MTK Vision: unexpected tag)))
 	$(eval GO_PKG_LDFLAGS+=-checklinkname=0)
 endef
-Hooks/Compile/Pre += MTK/TrojanFlags
+define MTK/PrepareCore
+	$(call MTK/TrojanFlags)
+	$(call MTK/VisionModule)
+endef
+Hooks/Compile/Pre += MTK/PrepareCore
 
 # A stale binary with an unrequested reader must also fail the build.
 define MTK/TrojanCheckRX
@@ -63,8 +88,9 @@ define MTK/TrojanVerify
 	LC_ALL=C grep -aFq 'Trojan kTLS TX active' "$(GO_PKG_BUILD_BIN_DIR)/sing-box" && \
 	LC_ALL=C grep -aFq 'Trojan kTLS RX active' "$(GO_PKG_BUILD_BIN_DIR)/sing-box" || \
 	{ echo "MTK Trojan: sing-box $(PKG_VERSION) missing acceleration markers" >&2; exit 1; }
-	$(call MTK/TrojanCheckRX,mtk_trojan_ws_rx,MTK-WS-RX/1)
+	$(call MTK/TrojanCheckRX,mtk_trojan_ws_rx,MTK-WS-RX/2)
 	$(call MTK/TrojanCheckRX,mtk_trojan_grpc_rx,MTK-GRPCLite-RX/1)
+	$(call MTK/TrojanCheckRX,mtk_vision,MTK-Vision/1)
 	@echo "MTK Trojan: verified sing-box $(PKG_VERSION) ($(BUILD_VARIANT))"
 endef
 Hooks/Compile/Post += MTK/TrojanVerify
