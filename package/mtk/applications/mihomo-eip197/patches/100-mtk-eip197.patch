@@ -1,0 +1,565 @@
+--- a/adapter/outbound/trojan.go
++++ b/adapter/outbound/trojan.go
+@@ -6,0 +7 @@
++	"github.com/metacubex/mihomo/common/mtkeip"
+@@ -34,0 +36 @@
++	gunTCP    *gun.Client
+@@ -77,0 +80,6 @@
++func (t *Trojan) mtkEligible() bool {
++	o := t.option
++	return !o.SkipCertVerify && o.SNI != "" && o.DialerProxy == "" && !o.SSOpts.Enabled &&
++		t.echConfig == nil && t.shadowTLSConfig == nil && t.restlsConfig == nil && t.jlsConfig == nil && t.realityConfig == nil
++}
++
+@@ -129,0 +138 @@
++			wsOpts.MTK = metadata.NetWork == C.TCP && t.mtkEligible() && wsOpts.MaxEarlyData == 0 && !wsOpts.V2rayHttpUpgrade && !wsOpts.V2rayHttpUpgradeFastOpen
+@@ -176,0 +186,3 @@
++	if metadata.NetWork == C.TCP && (t.option.Network == "" || t.option.Network == "tcp") && t.mtkEligible() {
++		c = mtkeip.Wrap(c, mtkeip.TCP)
++	}
+@@ -210 +222 @@
+-func (t *Trojan) dialContext(ctx context.Context) (c net.Conn, err error) {
++func (t *Trojan) dialContext(ctx context.Context, tcp bool) (c net.Conn, err error) {
+@@ -212,0 +225,3 @@
++		if tcp && t.gunTCP != nil {
++			return t.gunTCP.Dial()
++		}
+@@ -221 +236 @@
+-	c, err := t.dialContext(ctx)
++	c, err := t.dialContext(ctx, true)
+@@ -243 +258 @@
+-	c, err := t.dialContext(ctx)
++	c, err := t.dialContext(ctx, false)
+@@ -278,0 +294,3 @@
++	}
++	if t.gunTCP != nil {
++		errs = append(errs, t.gunTCP.Close())
+@@ -392,8 +410,16 @@
+-		t.gunClient = gun.NewClient(
+-			func() *gun.Transport {
+-				return gun.NewTransport(dialFn, tlsConfig, gunConfig)
+-			},
+-			option.GrpcOpts.MaxConnections,
+-			option.GrpcOpts.MinStreams,
+-			option.GrpcOpts.MaxStreams,
+-		)
++		makePool := func(gunConfig *gun.Config) *gun.Client {
++			return gun.NewClient(
++				func() *gun.Transport {
++					return gun.NewTransport(dialFn, tlsConfig, gunConfig)
++				},
++				option.GrpcOpts.MaxConnections,
++				option.GrpcOpts.MinStreams,
++				option.GrpcOpts.MaxStreams,
++			)
++		}
++		t.gunClient = makePool(gunConfig)
++		if t.mtkEligible() {
++			tcpConfig := *gunConfig
++			tcpConfig.MTK = true
++			t.gunTCP = makePool(&tcpConfig)
++		}
+--- a/adapter/outbound/vless.go
++++ b/adapter/outbound/vless.go
+@@ -6,0 +7,2 @@
++	"github.com/metacubex/mihomo/common/mtkeip"
++	"github.com/metacubex/mihomo/transport/vless/vision"
+@@ -300,0 +303,6 @@
++		o := v.option
++		if vc, ok := conn.(*vision.Conn); ok && err == nil && metadata.NetWork == C.TCP &&
++			o.Flow == vless.XRV && o.TLS && !o.SkipCertVerify && o.DialerProxy == "" && (o.Network == "" || o.Network == "tcp") &&
++			v.encryption == nil && v.echConfig == nil && v.shadowTLSConfig == nil && v.restlsConfig == nil && v.jlsConfig == nil {
++			vc.MTK = mtkeip.New(c, mtkeip.Vision)
++		}
+--- a/transport/gun/gun.go
++++ b/transport/gun/gun.go
+@@ -10,0 +11 @@
++	"github.com/metacubex/mihomo/common/mtkeip"
+@@ -64,0 +66 @@
++	MTK          bool
+@@ -287,0 +290,3 @@
++		}
++		if gunCfg.MTK {
++			conn = mtkeip.Wrap(conn, mtkeip.GRPC)
+--- a/transport/vmess/websocket.go
++++ b/transport/vmess/websocket.go
+@@ -11,0 +12 @@
++	"github.com/metacubex/mihomo/common/mtkeip"
+@@ -50,0 +52 @@
++	MTK                      bool
+@@ -390,0 +393,6 @@
++		}
++		if c.MTK && earlyData == nil && c.MaxEarlyData == 0 {
++			proto := tlsC.GetTLSConnectionState(conn).NegotiatedProtocol
++			if proto == "" || proto == "http/1.1" {
++				conn = mtkeip.Wrap(conn, mtkeip.WS)
++			}
+--- a/transport/vless/vision/conn.go
++++ b/transport/vless/vision/conn.go
+@@ -7,0 +8 @@
++	"github.com/metacubex/mihomo/common/mtkeip"
+@@ -9,0 +11 @@
++	"sync"
+@@ -23,0 +26,2 @@
++	MTK      *mtkeip.Stream
++	filter   sync.Mutex
+@@ -88,0 +93 @@
++		vc.filter.Lock()
+@@ -89,0 +95 @@
++		vc.filter.Unlock()
+@@ -139,0 +146,3 @@
++			if vc.MTK != nil {
++				vc.ExtendedReader = N.NewExtendedReader(vc.MTK)
++			}
+@@ -160 +169,4 @@
+-				_, err := buffer.ReadOnceFrom(vc.rawInput)
++				n, err := buffer.ReadOnceFrom(vc.rawInput)
++				if vc.MTK != nil {
++					vc.MTK.DirectRead(n)
++				}
+@@ -174 +186,6 @@
+-				vc.ExtendedReader = N.NewExtendedReader(vc.netConn)
++				if vc.MTK != nil {
++					vc.MTK.DirectRead(0)
++					vc.ExtendedReader = N.NewExtendedReader(vc.MTK)
++				} else {
++					vc.ExtendedReader = N.NewExtendedReader(vc.netConn)
++				}
+@@ -202,0 +220 @@
++		vc.filter.Lock()
+@@ -203,0 +222,2 @@
++		isTLS, enableXTLS, isTLS12orAbove, packets := vc.isTLS, vc.enableXTLS, vc.isTLS12orAbove, vc.packetsToFilter
++		vc.filter.Unlock()
+@@ -209 +229 @@
+-				if vc.isTLS && buffer.Len() > 6 && bytes.Equal(tlsApplicationDataStart, buffer.To(3)) {
++				if isTLS && buffer.Len() > 6 && bytes.Equal(tlsApplicationDataStart, buffer.To(3)) {
+@@ -211 +231 @@
+-					if vc.enableXTLS {
++					if enableXTLS {
+@@ -217 +237 @@
+-				} else if !vc.isTLS12orAbove && vc.packetsToFilter <= 1 {
++				} else if !isTLS12orAbove && packets <= 1 {
+@@ -222 +242 @@
+-				ApplyPadding(buffer, command, &vc.writeOnceUserUUID, vc.isTLS)
++				ApplyPadding(buffer, command, &vc.writeOnceUserUUID, isTLS)
+@@ -230 +250,6 @@
+-			if command == commandPaddingDirect {
++			if vc.MTK != nil && (command == commandPaddingEnd || command == commandPaddingDirect) {
++				if command == commandPaddingDirect {
++					vc.MTK.DirectWrite()
++				}
++				vc.ExtendedWriter = N.NewExtendedWriter(vc.MTK)
++			} else if command == commandPaddingDirect {
+@@ -246 +271 @@
+-	if vc.readFilterUUID || vc.writeOnceUserUUID != nil {
++	if vc.MTK != nil || vc.readFilterUUID || vc.writeOnceUserUUID != nil {
+@@ -275,0 +301,3 @@
++	if vc.MTK != nil {
++		return vc.MTK
++	}
+@@ -283,0 +312,3 @@
++	if vc.MTK != nil {
++		return false
++	}
+@@ -287,0 +319,3 @@
++	if vc.MTK != nil {
++		return false
++	}
+@@ -295,0 +330,3 @@
++	if vc.MTK != nil {
++		return false
++	}
+@@ -299,0 +337,3 @@
++	if vc.MTK != nil {
++		return false
++	}
+@@ -306,0 +347,3 @@
++	if vc.MTK != nil {
++		return vc.MTK.Close()
++	}
+--- /dev/null
++++ b/common/mtkeip/stream_linux.go
+@@ -0,0 +1,383 @@
++// SPDX-License-Identifier: GPL-3.0-or-later
++// Package mtkeip manages outbound TLS handoff for the OpenClash Meta core.
++package mtkeip
++
++import (
++	"encoding/binary"
++	"io"
++	"net"
++	"os"
++	"strings"
++	"sync"
++	"sync/atomic"
++	"syscall"
++	"unsafe"
++
++	"golang.org/x/sys/unix"
++)
++
++const (
++	TCP = iota
++	WS
++	GRPC
++	Vision
++	kinds
++)
++const (
++	goRX = iota
++	goTX
++	kernelRX
++	kernelTX
++	directRX
++	directTX
++	failRX
++	failTX
++	fields
++)
++const policy = "/var/run/mtk-mihomo-mode"
++const stats = "/var/run/mtk-mihomo-stats"
++
++type counters [kinds][fields]uint64
++
++var page *counters
++var once sync.Once
++
++func owned(f *os.File) bool {
++	s, err := f.Stat()
++	if err != nil || !s.Mode().IsRegular() || s.Mode().Perm()&022 != 0 {
++		return false
++	}
++	st := s.Sys().(*syscall.Stat_t)
++	return st.Uid == 0 && st.Nlink == 1
++}
++
++func initPage() {
++	f, err := os.OpenFile(stats, os.O_CREATE|os.O_RDWR|syscall.O_NONBLOCK|syscall.O_NOFOLLOW, 0600)
++	if err != nil {
++		return
++	}
++	defer f.Close()
++	if !owned(f) || unix.Flock(int(f.Fd()), unix.LOCK_EX) != nil {
++		return
++	}
++	const size = kinds * fields * 8
++	st, err := f.Stat()
++	if err != nil || (st.Size() != size && (st.Size() != 0 || f.Truncate(size) != nil)) {
++		return
++	}
++	b, err := unix.Mmap(int(f.Fd()), 0, size, unix.PROT_READ|unix.PROT_WRITE, unix.MAP_SHARED)
++	if err == nil {
++		page = (*counters)(unsafe.Pointer(&b[0]))
++	}
++}
++
++func readMode(kind int) string {
++	f, err := os.OpenFile(policy, os.O_RDONLY|syscall.O_NONBLOCK|syscall.O_NOFOLLOW, 0)
++	if err != nil {
++		return "off"
++	}
++	defer f.Close()
++	if !owned(f) {
++		return "off"
++	}
++	b, err := io.ReadAll(io.LimitReader(f, 16))
++	if err != nil || len(b) == 0 || b[len(b)-1] != '\n' {
++		return "off"
++	}
++	modes := strings.Split(string(b[:len(b)-1]), " ")
++	if len(modes) != 2 {
++		return "off"
++	}
++	for _, m := range modes {
++		if m != "off" && m != "rx" && m != "both" {
++			return "off"
++		}
++	}
++	if kind == Vision {
++		return modes[1]
++	}
++	return modes[0]
++}
++
++type session interface {
++	net.Conn
++	NetConn() net.Conn
++	MTKInstall(bool) (bool, bool)
++	MTKTicket([]byte) bool
++}
++
++// Stream is installed only after the original handshake and authentication.
++// Vision retains the original framing reader/writer until each direction's
++// padding has ended. A direct direction never calls the outer TLS methods.
++type Stream struct {
++	net.Conn
++	tls                        session
++	tcp                        *net.TCPConn
++	raw                        syscall.RawConn
++	kind                       int
++	setup, reader, writer      sync.Mutex
++	rx                         atomic.Bool
++	wantRX, wantTX, tx, closed bool
++	directR, directW           atomic.Bool
++	warm                       int
++	control                    []byte
++	pending                    []byte
++	small                      []byte
++	terminal                   error
++}
++
++func New(conn net.Conn, kind int) *Stream {
++	t, ok := conn.(session)
++	if !ok {
++		return nil
++	}
++	tcp, ok := t.NetConn().(*net.TCPConn)
++	if !ok {
++		return nil
++	}
++	raw, err := tcp.SyscallConn()
++	if err != nil {
++		return nil
++	}
++	once.Do(initPage)
++	mode := readMode(kind)
++	s := &Stream{Conn: conn, tls: t, tcp: tcp, raw: raw, kind: kind, wantRX: mode != "off", wantTX: mode == "both" && (kind == TCP || kind == Vision)}
++	if kind != Vision && s.wantRX {
++		s.startRX()
++	}
++	return s
++}
++
++func Wrap(c net.Conn, kind int) net.Conn {
++	if s := New(c, kind); s != nil {
++		return s
++	}
++	return c
++}
++
++func (s *Stream) add(field, n int) {
++	if page != nil && n > 0 {
++		atomic.AddUint64(&page[s.kind][field], uint64(n))
++	}
++}
++
++func (s *Stream) DirectRead(n int) { s.directR.Store(true); s.add(directRX, n) }
++func (s *Stream) DirectWrite()     { s.directW.Store(true) }
++
++func (s *Stream) startRX() {
++	s.setup.Lock()
++	defer s.setup.Unlock()
++	if s.closed {
++		return
++	}
++	installed, wait := s.tls.MTKInstall(true)
++	s.wantRX = wait
++	if installed {
++		s.rx.Store(true)
++	} else if !wait {
++		s.add(failRX, 1)
++	}
++}
++
++func (s *Stream) Read(p []byte) (n int, err error) {
++	s.reader.Lock()
++	defer s.reader.Unlock()
++	if len(p) == 0 {
++		return 0, nil
++	}
++	if s.directR.Load() {
++		n, err = s.tcp.Read(p)
++		s.add(directRX, n)
++		return
++	}
++	if s.wantRX && (s.kind != Vision || s.warm >= 16384) {
++		s.startRX()
++	}
++	if s.rx.Load() {
++		if s.terminal != nil {
++			return 0, s.terminal
++		}
++		n, err = s.readRecord(p)
++		s.add(kernelRX, n)
++		if err != nil {
++			if e, ok := err.(net.Error); !ok || !e.Timeout() {
++				s.terminal = err
++				if err != io.EOF {
++					_ = s.tcp.Close()
++				}
++			}
++		}
++		return
++	}
++	n, err = s.Conn.Read(p)
++	if s.warm < 16384 {
++		s.warm += n
++	}
++	s.add(goRX, n)
++	return
++}
++
++func (s *Stream) Write(p []byte) (n int, err error) {
++	s.writer.Lock()
++	defer s.writer.Unlock()
++	if s.directW.Load() {
++		n, err = s.tcp.Write(p)
++		s.add(directTX, n)
++		return
++	}
++	// TX can only follow RX, so Go never handles KeyUpdate with kernel TX.
++	if s.wantTX && s.rx.Load() && len(p) > 0 {
++		s.wantTX = false
++		s.setup.Lock()
++		if !s.closed {
++			s.tx, _ = s.tls.MTKInstall(false)
++			if !s.tx {
++				s.add(failTX, 1)
++			}
++		}
++		s.setup.Unlock()
++	}
++	if s.tx {
++		n, err = s.tcp.Write(p)
++		s.add(kernelTX, n)
++		return // A partial kernel write is never replayed in Go.
++	}
++	n, err = s.Conn.Write(p)
++	s.add(goTX, n)
++	return
++}
++
++// Relay follows Upstream to find CloseWrite. Do not emit an outer alert
++// into the direct stream or encrypt twice after TX installation.
++func (s *Stream) CloseWrite() error {
++	s.writer.Lock()
++	defer s.writer.Unlock()
++	if s.directW.Load() || s.tx {
++		return s.tcp.CloseWrite()
++	}
++	if cw, ok := s.Conn.(interface{ CloseWrite() error }); ok {
++		return cw.CloseWrite()
++	}
++	return s.tcp.CloseWrite()
++}
++
++func (s *Stream) Close() error {
++	s.setup.Lock()
++	s.closed = true
++	active := s.rx.Load() || s.directW.Load() || s.directR.Load()
++	s.setup.Unlock()
++	if active {
++		return s.tcp.Close()
++	}
++	return s.Conn.Close()
++}
++
++// A stream socket may coalesce records of the same type. Always require
++// TLS_GET_RECORD_TYPE. Never deliver alerts or post-handshake bytes as data.
++func (s *Stream) recv(p []byte) (int, byte, error) {
++	var oob [64]byte
++	var n, m, flags int
++	var err error
++	if e := s.raw.Read(func(fd uintptr) bool {
++		for {
++			n, m, flags, _, err = unix.Recvmsg(int(fd), p, oob[:], 0)
++			if err != unix.EINTR {
++				return err != unix.EAGAIN
++			}
++		}
++	}); e != nil {
++		return 0, 0, e
++	}
++	if err != nil {
++		return 0, 0, err
++	}
++	if n == 0 {
++		return 0, 0, io.EOF
++	}
++	if flags&(unix.MSG_TRUNC|unix.MSG_CTRUNC) == 0 {
++		for msg := oob[:m]; len(msg) > 0; {
++			h, data, rest, e := unix.ParseOneSocketControlMessage(msg)
++			if e != nil {
++				break
++			}
++			if h.Level == unix.SOL_TLS && h.Type == 2 && len(data) == 1 {
++				return n, data[0], nil
++			}
++			msg = rest
++		}
++	}
++	return 0, 0, syscall.EPROTO
++}
++
++func (s *Stream) tickets(b []byte) error {
++	s.control = append(s.control, b...)
++	for len(s.control) >= 4 {
++		msg := s.control
++		if msg[0] == 24 {
++			return syscall.EOPNOTSUPP
++		} // no receive rekey on this target
++		size := int(binary.BigEndian.Uint32(msg[:4])&0xffffff) + 4
++		if msg[0] != 4 || size > 65540 {
++			return syscall.EPROTO
++		}
++		if len(msg) < size {
++			break
++		}
++		if !s.tls.MTKTicket(msg[:size]) {
++			return syscall.EPROTO
++		}
++		s.control = msg[size:]
++	}
++	return nil
++}
++
++func (s *Stream) readRecord(p []byte) (int, error) {
++	if len(s.pending) > 0 {
++		n := copy(p, s.pending)
++		s.pending = s.pending[n:]
++		return n, nil
++	}
++	buf := p
++	if len(p) < 16384 {
++		if s.small == nil {
++			s.small = make([]byte, 16384)
++		}
++		buf = s.small
++	}
++	for i := 0; i < 100; i++ {
++		n, typ, err := s.recv(buf)
++		if err != nil {
++			if err == io.EOF && len(s.control) > 0 {
++				return 0, io.ErrUnexpectedEOF
++			}
++			return 0, err
++		}
++		if typ == 22 {
++			if err := s.tickets(buf[:n]); err != nil {
++				return 0, err
++			}
++			continue
++		}
++		if len(s.control) > 0 {
++			return 0, syscall.EPROTO
++		}
++		if typ == 23 {
++			if len(p) >= 16384 {
++				return n, nil
++			}
++			got := copy(p, buf[:n])
++			s.pending = buf[got:n]
++			return got, nil
++		}
++		if typ == 21 && n == 2 {
++			if buf[1] == 0 {
++				return 0, io.EOF
++			}
++			if buf[1] == 90 {
++				continue
++			}
++		}
++		return 0, syscall.EPROTO
++	}
++	return 0, syscall.EPROTO
++}
