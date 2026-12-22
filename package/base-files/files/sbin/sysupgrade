@@ -273,9 +273,12 @@ create_backup_archive() {
 
 		if [ $ret -eq 0 ]; then
 			for service in /etc/init.d/*; do
-				if ! $service enabled; then
-				disabled="$disabled$service disable\n"
-				fi
+				[ -f "$service" ] && [ -x "$service" ] || continue
+				# Only rc.common status 1 means disabled. Ignore failed probes.
+				"$service" enabled >/dev/null 2>&1 || {
+					[ "$?" -eq 1 ] || continue
+					disabled="$disabled$service disable\n"
+				}
 			done
 			disabled="$disabled\nexit 0"
 			tar_print_member "/etc/uci-defaults/10_disable_services" "$(echo -e $disabled)" || ret=1
