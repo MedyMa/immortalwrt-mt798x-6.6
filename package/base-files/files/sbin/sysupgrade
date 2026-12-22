@@ -262,7 +262,11 @@ create_backup_archive() {
 
 	v "Saving config files..."
 	[ "$VERBOSE" -gt 1 ] && TAR_V="v" || TAR_V=""
-	sed -i -e 's,^/,,' "$CONFFILES"
+	# Do not append stale copies of the members generated below.
+	sed -i -e 's,^/,,' -e '\,^etc/uci-defaults/10_disable_services$,d' "$CONFFILES" || return 1
+	if [ "$SAVE_INSTALLED_PKGS" -eq 1 ]; then
+		sed -i '\,^etc/backup/installed_packages\.txt$,d' "$CONFFILES" || return 1
+	fi
 	set -o pipefail
 	{
 		local ret=0
@@ -312,7 +316,9 @@ create_backup_archive() {
 
 if [ $CONF_BACKUP_LIST -eq 1 ]; then
 	run_hooks "$CONFFILES" $sysupgrade_init_conffiles
-	[ "$SAVE_INSTALLED_PKGS" -eq 1 ] && echo ${INSTALLED_PACKAGES} >> "$CONFFILES"
+	if [ "$SAVE_INSTALLED_PKGS" -eq 1 ] && ! grep -Fxq "$INSTALLED_PACKAGES" "$CONFFILES"; then
+		echo "$INSTALLED_PACKAGES" >> "$CONFFILES"
+	fi
 	cat "$CONFFILES"
 	rm -f "$CONFFILES"
 	exit 0
