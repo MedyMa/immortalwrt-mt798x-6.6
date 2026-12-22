@@ -1,9 +1,9 @@
 /* SPDX-License-Identifier: BSD-3-Clause */
 SECTIONS {
-	rx_retry = 0x4e105b7a;
-	.rxsite 0x4e105b7f : { *(.rxsite) }
+	rx_retry = 0x4e105c9e;
+	.rxsite 0x4e105ca3 : { *(.rxsite) }
 	ASSERT(SIZEOF(.rxsite) == 3, "RX branch size")
-	rx_resume = 0x4e105b82;
+	rx_resume = 0x4e105ca6;
 	.rxtap 0x4e10e000 : {
 		*(.rxdispatch)
 		*(.literal .literal.* .text .text.*)

@@ -1,5 +1,5 @@
 /* SPDX-License-Identifier: BSD-3-Clause */
-/* Pinned ReBB RX task, just after call8 at 5b7c, before the consumer
+/* Pinned ReBB RX task, just after call8 at 5ca0, before the consumer
  * advances CRX. The displaced beqz retries the vendor wait on zero.
  * Only use the call-clobbered window. Never acknowledge a descriptor.
  */

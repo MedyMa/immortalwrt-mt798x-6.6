@@ -57,7 +57,7 @@ invalidate:
 	bnez a4, invalidate
 	memw
 classify:
-	/* No extra stack frame beyond the original call8 at 0x4e1056ef. */
+	/* No extra stack frame beyond the original call8 at 0x4e1056ff. */
 	l32r a10, page
 	l32r a11, set_addr
 	addi a11, a11, 12

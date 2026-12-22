@@ -751,22 +751,22 @@ static bool try_extension(const struct firmware **fw, const char *path,
 static bool select_mirror(const char *path, const struct firmware **fw)
 {
 	if (!strcmp(path, NPU_MGMT_IMG))
-		return image_matches(*fw, "06e851c7f7c8fb42b797cfbaeca7a60ebbe94b23df6010c6d0efa2b5bf43fee0");
+		return image_matches(*fw, "a328f61c31d6a4f6f30bf416b78be29159bceeba7883875d6714d3be9924d5de");
 
 	if (strcmp(path, NPU_OFFLOAD_IMG) ||
-	    !image_matches(*fw, "029354b8e39d655e4d272efc965d423912d6e5f8c6a4dce13b6eaba6cd60f955"))
+	    !image_matches(*fw, "afab55917f3b9c3e55fbe8deb9696442218f182157e76e3789a726f9d11372e2"))
 		return false;
 
 	if (rx_observer) {
 		if (try_extension(fw, NPU_RX_IMG,
-				  "7a9bb87a0878505451ad8e23b441b217677a0524d095b6610ebe89320a7664c8"))
+				  "01ec10d7ac086403eb97c55a60798ee037121797c8c2d095bd96c32b0c3d71a7"))
 			return true;
 		/* Contract and capability checks must follow the selected image. */
 		rx_observer = false;
 		NPU_NOTICE("RX observer unavailable or mismatched, trying CX0 only\n");
 	}
 	return try_extension(fw, NPU_MIRROR_IMG,
-			     "645ce39c15b84f74d78d39dba43618631e0bb461f9d0b6c5de4e7ea94b6e78a5");
+			     "d83e9b5c44860bb11d80658b7835976f2aa514ef2472191a8687904f0a3bee8a");
 }
 
 static int mtk_npu_fw_bring_up_core(const char *fw_path, bool *use_mirror,

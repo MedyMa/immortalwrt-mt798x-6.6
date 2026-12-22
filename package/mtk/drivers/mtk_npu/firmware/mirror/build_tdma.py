@@ -13,9 +13,9 @@ from zlib import crc32
 import build
 
 ROOT = Path(__file__).resolve().parent
-SITE = 0x5b7f
-SOURCES = '7fd2e6a7d7700f9c8a7925a3f2e11aad3bc25354594d197478e45cccca855cfa'
-EXPECTED = '7a9bb87a0878505451ad8e23b441b217677a0524d095b6610ebe89320a7664c8'
+SITE = 0x5ca3
+SOURCES = 'd7b8595cb6934c36f3722a1881184c8a30ab71b127804bda15dff7f1b8efb6ec'
+EXPECTED = '01ec10d7ac086403eb97c55a60798ee037121797c8c2d095bd96c32b0c3d71a7'
 
 
 def assemble(prefix, tmp):
@@ -54,7 +54,7 @@ def image(original, code):
     hdr = bytearray(original[:112])
     off = 112 + sum((struct.unpack_from('<I', hdr, i)[0] + 31) & ~31 for i in (52, 68))
     if (struct.unpack_from('<I', hdr, 84)[0] != 0xe000 or
-            original[off+SITE-5:off+SITE+6].hex() != '0c1a257e03167aff30e603' or
+            original[off+SITE-5:off+SITE+6].hex() != '0c1aa59603167aff30e603' or
             not 3 < len(code) <= 5123):
         raise ValueError('RX task or reserved SRAM layout changed')
     payload = bytearray(original[112:off+0xe000])

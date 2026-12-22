@@ -11,12 +11,12 @@ import tempfile
 from zlib import crc32
 
 HERE = Path(__file__).resolve().parent
-OFFLOAD = '029354b8e39d655e4d272efc965d423912d6e5f8c6a4dce13b6eaba6cd60f955'
-MGMT = '06e851c7f7c8fb42b797cfbaeca7a60ebbe94b23df6010c6d0efa2b5bf43fee0'
+OFFLOAD = 'afab55917f3b9c3e55fbe8deb9696442218f182157e76e3789a726f9d11372e2'
+MGMT = 'a328f61c31d6a4f6f30bf416b78be29159bceeba7883875d6714d3be9924d5de'
 # Pin the complete candidate, including the generated Xtensa machine code.
-EXPECTED = '645ce39c15b84f74d78d39dba43618631e0bb461f9d0b6c5de4e7ea94b6e78a5'
-SITE = 0x56d0
-SOURCES = '901c8f950b0fce31b0388e25a6fb34cf460f4e42580ab06b5b0cb79a7b272d4f'
+EXPECTED = 'd83e9b5c44860bb11d80658b7835976f2aa514ef2472191a8687904f0a3bee8a'
+SITE = 0x56e0
+SOURCES = 'a1743763d5b90b32db7b1a830c8d9c566d24c4ab7eed153caf69962037b335fd'
 
 
 def vendor(role, digest):
@@ -54,8 +54,12 @@ def build(image, site, code, page):
         parts.append(image[offset:offset + size])
         offset += (size + 31) & ~31
     l2 = bytearray(parts[2])
-    if (l2[SITE:SITE+6] != bytes.fromhex('31a1ea41a1ea') or
-            site != bytes.fromhex('064f1af02000') or not 0 < len(code) <= 4096 or
+    # ReBB f195e6c clears its BSS immediately after L2. Check both the
+    # reserved window and the literal addresses of the displaced loads.
+    if (len(l2) != 0xa8e0 or struct.unpack_from('<II', l2, 0x64) != (0x4e10a8e0, 0x4e10b8f0) or
+            struct.unpack_from('<II', l2, 0x154) != (0x09610b00, 0x09610b04) or
+            l2[SITE:SITE+6] != bytes.fromhex('319dea419dea') or
+            site != bytes.fromhex('064b1af02000') or not 0 < len(code) <= 4096 or
             page != bytes(4092) + struct.pack('<I', 0x52345031)):
         raise SystemExit('Unexpected ReBB dispatch site or CX0 section layout')
     l2[SITE:SITE+6] = site

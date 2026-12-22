@@ -252,10 +252,17 @@ static int mcast_client_dest_fetch(const char *buf, int *ofs,
 static int mcast_client_params_init(const char *buf,
 				    struct npu_mcast_client_params *client)
 {
-	u32 m2u_en, pqid;
+	struct {
+		u32 match_id;
+		u32 tx_id;
+		u32 tx_priority;
+		u32 tx_cfi;
+	} vlan;
 	u8 mac[ETH_ALEN];
 	int ofs = 0;
+	u32 m2u_en;
 	int nchar;
+	u32 pqid;
 	int ret;
 
 	ret = mtk_npu_eth_debug_param_fetch_mac(buf, &ofs, mac);
@@ -264,8 +271,8 @@ static int mcast_client_params_init(const char *buf,
 		return ret;
 	}
 
-	if (sscanf(buf + ofs, "%u %n", &m2u_en, &nchar) != 1) {
-		NPU_NOTICE("format: <mac> <m2u_en> lan|switch|wifi [dest-specific ...] <pqid>\n");
+	if (sscanf(buf + ofs, "%u %n", &m2u_en, &nchar) != 1 || m2u_en > 1) {
+		NPU_NOTICE("format: <mac> <m2u_en> lan|switch|wifi [dest-specific ...] <pqid> [<vlan_match_id> <vlan_tx_id> <vlan_tx_priority> <vlan_tx_cfi>]\n");
 		return -EINVAL;
 	}
 
@@ -277,26 +284,52 @@ static int mcast_client_params_init(const char *buf,
 	if (ret)
 		return ret;
 
-	if (sscanf(buf + ofs, "%u %n", &pqid, &nchar) != 1) {
-		NPU_NOTICE("missing pqid as last argument\n");
+	if (sscanf(buf + ofs, "%u %n", &pqid, &nchar) != 1 || pqid > U8_MAX) {
+		NPU_NOTICE("missing or invalid pqid\n");
 		return -EINVAL;
 	}
 	client->pqid = pqid;
 	ofs += nchar;
+
+	/*
+	 * optional: <vlan_match_id> <vlan_tx_id> <vlan_tx_priority> <vlan_tx_cfi>,
+	 * default 0
+	 */
+	if (!*skip_spaces(buf + ofs))
+		return 0;
+	ret = sscanf(buf + ofs, "%u %u %u %u %n",
+		     &vlan.match_id, &vlan.tx_id, &vlan.tx_priority, &vlan.tx_cfi, &nchar);
+	if (ret != 4 || buf[ofs + nchar]) {
+		NPU_NOTICE("vlan format: <vlan_match_id> <vlan_tx_id> <vlan_tx_priority> <vlan_tx_cfi>\n");
+		return -EINVAL;
+	}
+
+	if (vlan.match_id > NPU_MCAST_CLIENT_VLAN_ID_MAX ||
+	    vlan.tx_id > NPU_MCAST_CLIENT_VLAN_ID_MAX ||
+	    vlan.tx_priority > 7 || vlan.tx_cfi > 1) {
+		NPU_NOTICE("invalid vlan params: match_id %u tx_id %u tx_priority %u tx_cfi %u\n",
+			   vlan.match_id, vlan.tx_id, vlan.tx_priority, vlan.tx_cfi);
+		return -EINVAL;
+	}
+
+	client->vlan.match_id = vlan.match_id;
+	client->vlan.tx_id = vlan.tx_id;
+	client->vlan.tx_priority = vlan.tx_priority;
+	client->vlan.tx_cfi = vlan.tx_cfi;
 
 	return 0;
 }
 
 static int mcast_client_update(const char *buf)
 {
-	struct npu_mcast_client_params client;
+	struct npu_mcast_client_params client = {};
 	int nchar;
 	u32 gidx;
 	int cidx;
 	int ret;
 
 	if (sscanf(buf, "%u %d %n", &gidx, &cidx, &nchar) != 2) {
-		NPU_NOTICE("update format: update <group_idx> <client_idx> <mac> <m2u_en> lan|switch|wifi [...] <pqid>\n");
+		NPU_NOTICE("update format: update <group_idx> <client_idx> <mac> <m2u_en> lan|switch|wifi [...] <pqid> [<vlan_match_id> <vlan_tx_id> <vlan_tx_priority> <vlan_tx_cfi>]\n");
 		return -EINVAL;
 	}
 

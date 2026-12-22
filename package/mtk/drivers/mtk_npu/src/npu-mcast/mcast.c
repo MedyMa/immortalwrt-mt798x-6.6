@@ -162,6 +162,11 @@ static inline bool mtk_npu_mcast_ip_params_is_valid(struct npu_mcast_addr *src,
 		return false;
 	}
 
+	if (ipv4_is_multicast(src->ip_addr)) {
+		NPU_NOTICE("source ip should not be multicast\n");
+		return false;
+	}
+
 	if (!mtk_npu_mcast_ip_cmp(src, dst)) {
 		NPU_NOTICE("source and destination ip address should not be the same\n");
 		return false;
@@ -208,6 +213,11 @@ static inline bool mtk_npu_mcast_ipv6_params_is_valid(struct npu_mcast_addr *src
 
 	if (!ipv6_addr_is_multicast(&dst->ipv6_addr)) {
 		NPU_NOTICE("destination multicast ip should be ff00::/8\n");
+		return false;
+	}
+
+	if (ipv6_addr_is_multicast(&src->ipv6_addr)) {
+		NPU_NOTICE("source ip should not be multicast\n");
 		return false;
 	}
 
@@ -266,6 +276,13 @@ static int mtk_npu_mcast_network_params_is_exist(struct npu_mcast_grp *grp)
 
 	/* error type */
 	return -EINVAL;
+}
+
+static inline bool mtk_npu_mcast_pqid_is_valid(u32 pqid)
+{
+	struct mtk_eth *eth = mtk_npu_netsys_get_eth();
+
+	return eth && eth->soc && pqid < MTK_NPU_QDMA_QUEUE_MAX;
 }
 
 static bool mtk_npu_mcast_daddr_map_ip(struct npu_mcast_addr *addr, u8 *mac)
@@ -406,7 +423,9 @@ static void mtk_npu_mcast_client_show(struct seq_file *s,
 			   client->wifi.amsdu_en, client->wifi.bssid,
 			   client->wifi.tid, client->wifi.wcid);
 
-	seq_printf(s, " pqid=%02u\n", client->pqid);
+	seq_printf(s, " pqid=%02u vlan-match-id=%u vlan-tx-id=%u vlan-tx-priority=%u vlan-tx-cfi=%u\n",
+		   client->pqid, client->vlan.match_id, client->vlan.tx_id,
+		   client->vlan.tx_priority, client->vlan.tx_cfi);
 }
 
 void mtk_npu_mcast_grp_show(struct seq_file *s, u8 gidx)
@@ -456,12 +475,11 @@ int mtk_npu_mcast_grp_insert(struct npu_mcast_addr *src,
 			     enum npu_mcast_addr_type type,
 			     u32 pqid)
 {
-	struct mtk_eth *eth = mtk_npu_netsys_get_eth();
 	struct npu_mcast_grp *grp;
 	unsigned long flags;
 	int ret = 0;
 
-	if (!eth || !src || !dst || pqid >= MTK_NPU_QDMA_QUEUE_MAX)
+	if (!src || !dst || !mtk_npu_mcast_pqid_is_valid(pqid))
 		return -EINVAL;
 
 	if (!mtk_npu_mcast_network_params_is_valid(src, dst, type))
@@ -610,15 +628,14 @@ int mtk_npu_mcast_grp_update_by_idx(u32 idx,
 				    enum npu_mcast_addr_type type,
 				    u32 pqid)
 {
-	struct mtk_eth *eth = mtk_npu_netsys_get_eth();
 	struct npu_mcast_grp_params backup;
 	struct npu_mcast_grp *grp;
 	unsigned long flags;
 	int ret = 0;
 
-	if (!eth || !src || !dst ||
+	if (!src || !dst ||
 	    idx >= NPU_MCAST_TBL_IDX_MAX ||
-	    pqid >= MTK_NPU_QDMA_QUEUE_MAX)
+	    !mtk_npu_mcast_pqid_is_valid(pqid))
 		return -EINVAL;
 
 	if (!mtk_npu_mcast_network_params_is_valid(src, dst, type))
@@ -684,7 +701,9 @@ static bool mtk_npu_mcast_client_dest_cmp(const struct npu_mcast_client_params *
 	case NPU_MCAST_DEST_SWITCH:
 		return c1->dsa_port == c2->dsa_port;
 	case NPU_MCAST_DEST_WIFI:
-		return !memcmp(c1->daddr, c2->daddr, ETH_ALEN);
+		return !memcmp(c1->daddr, c2->daddr, ETH_ALEN) &&
+		       c1->vlan.match_id == c2->vlan.match_id &&
+		       c1->vlan.tx_id == c2->vlan.tx_id;
 	default:
 		return false;
 	}
@@ -758,12 +777,167 @@ static struct npu_mcast_client_params *mtk_npu_mcast_client_alloc(struct npu_mca
 	return new_node->params;
 }
 
+static bool
+mtk_npu_mcast_client_daddr_is_valid(struct npu_mcast_addr *dst,
+				    enum npu_mcast_addr_type type,
+				    struct npu_mcast_client_params *c)
+{
+	if (!c->m2u_en && c->dest != NPU_MCAST_DEST_WIFI &&
+	    !mtk_npu_mcast_daddr_is_mapped_from_ip(dst, type, c)) {
+		NPU_NOTICE("daddr %pM not mapped from group ip\n", c->daddr);
+		return false;
+	}
+
+	return true;
+}
+
+static bool
+mtk_npu_mcast_client_params_is_valid(struct npu_mcast_client_params *c)
+{
+	if (!c)
+		return false;
+
+	if (is_zero_ether_addr(c->daddr) ||
+	    (c->m2u_en && is_multicast_ether_addr(c->daddr))) {
+		NPU_NOTICE("invalid daddr: %pM\n", c->daddr);
+		return false;
+	}
+
+	if (c->dest >= __NPU_MCAST_DEST_MAX) {
+		NPU_NOTICE("invalid dest: %u\n", c->dest);
+		return false;
+	}
+
+	if (c->dest == NPU_MCAST_DEST_SWITCH &&
+	    c->dsa_port >= NPU_MCAST_DSA_LAN_PORT_MAX) {
+		NPU_NOTICE("invalid dsa port: %u\n", c->dsa_port);
+		return false;
+	}
+
+	if (!mtk_npu_mcast_pqid_is_valid(c->pqid)) {
+		NPU_NOTICE("invalid pqid: %u\n", c->pqid);
+		return false;
+	}
+
+	if (c->vlan.match_id > NPU_MCAST_CLIENT_VLAN_ID_MAX) {
+		NPU_NOTICE("invalid vlan match id: %u\n", c->vlan.match_id);
+		return false;
+	}
+
+	if (c->vlan.tx_id > NPU_MCAST_CLIENT_VLAN_ID_MAX) {
+		NPU_NOTICE("invalid vlan tx id: %u\n", c->vlan.tx_id);
+		return false;
+	}
+
+	return true;
+}
+
+/*
+ * find a client that has the same tx_id as the input client c
+ * return the lowest index client that has the same tx_id with tx_id_is_dup is not set
+ * return NULL on a client has the same tx_id but its tx_id_is_dup is set or no other
+ * clients has the same tx_id to the input c
+ */
+static struct npu_mcast_client_params *
+mtk_npu_mcast_client_find_first_dup_vlan_tx_id(struct npu_mcast_grp *grp,
+					       struct npu_mcast_client_params *c)
+{
+	struct npu_mcast_client_params *res = NULL;
+	struct npu_mcast_client_params *cur;
+	struct npu_mcast_client *client;
+	u32 i;
+
+	for (i = 0; i < grp->params.client_num && i < NPU_MCAST_CLIENT_MAX; i++) {
+		cur = &grp->params.clients[i];
+		if (cur == c)
+			continue;
+
+		if (cur->vlan.tx_id == c->vlan.tx_id) {
+			/* tx_id already has a non-dup client */
+			if (!cur->vlan.tx_id_is_dup)
+				return NULL;
+			else if (!res)
+				res = cur;
+		}
+	}
+
+	list_for_each_entry(client, &grp->excess_clients, node) {
+		cur = client->params;
+		if (cur == c)
+			continue;
+
+		if (cur->vlan.tx_id == c->vlan.tx_id) {
+			if (!cur->vlan.tx_id_is_dup)
+				return NULL;
+			else if (!res)
+				res = cur;
+		}
+	}
+
+	return res;
+}
+
+/*
+ * check input client c's tx_id is duplicated or not
+ * return true when c's tx_id is not zero and any other client in the same group
+ * has the same tx_id with its tx_id_is_dup == 0
+ * Otherwise, return false
+ */
+static bool
+mtk_npu_mcast_client_vlan_tx_id_is_dup(struct npu_mcast_grp *grp,
+				       struct npu_mcast_client_params *c)
+{
+	struct npu_mcast_client_params *cur;
+	struct npu_mcast_client *client;
+	u32 i;
+
+	if (!c->vlan.tx_id)
+		return false;
+
+	for (i = 0; i < grp->params.client_num && i < NPU_MCAST_CLIENT_MAX; i++) {
+		cur = &grp->params.clients[i];
+		if (cur != c && cur->vlan.tx_id == c->vlan.tx_id &&
+		    !cur->vlan.tx_id_is_dup)
+			return true;
+	}
+
+	list_for_each_entry(client, &grp->excess_clients, node) {
+		cur = client->params;
+		if (cur != c && cur->vlan.tx_id == c->vlan.tx_id &&
+		    !cur->vlan.tx_id_is_dup)
+			return true;
+	}
+
+	return false;
+}
+
+static struct npu_mcast_client_params *
+mtk_npu_mcast_client_get_by_id(struct npu_mcast_grp *grp, int cidx)
+{
+	struct npu_mcast_client *client;
+
+	if (cidx < 0 || cidx >= grp->params.client_num)
+		return NULL;
+
+	if (cidx < NPU_MCAST_CLIENT_MAX)
+		return &grp->params.clients[cidx];
+
+	list_for_each_entry(client, &grp->excess_clients, node) {
+		if (client->params->idx == cidx)
+			return client->params;
+	}
+
+	return NULL;
+}
+
 static int __mtk_npu_mcast_client_insert(struct npu_mcast_grp *grp,
 					 struct npu_mcast_client_params *client_param)
 {
 	struct npu_mcast_client_params *c;
 	int ret;
 
+	if (grp->params.client_num == U16_MAX)
+		return -ENOSPC;
 	c = mtk_npu_mcast_client_alloc(grp);
 	if (!c)
 		return -ENOMEM;
@@ -771,6 +945,8 @@ static int __mtk_npu_mcast_client_insert(struct npu_mcast_grp *grp,
 	memcpy(c, client_param, sizeof(*c));
 	c->idx = grp->params.client_num++;
 	c->grp_idx = grp->id;
+
+	c->vlan.tx_id_is_dup = mtk_npu_mcast_client_vlan_tx_id_is_dup(grp, c);
 
 	/* exceeds offloadable client num */
 	if (grp->params.client_num > NPU_MCAST_CLIENT_MAX) {
@@ -805,8 +981,7 @@ int mtk_npu_mcast_client_insert_by_grp_idx(int gidx, struct npu_mcast_client_par
 	int ret;
 
 	if (gidx < 0 || gidx >= NPU_MCAST_TBL_IDX_MAX ||
-	    !client || is_zero_ether_addr(client->daddr) ||
-	    (client->m2u_en && is_multicast_ether_addr(client->daddr)))
+	    !mtk_npu_mcast_client_params_is_valid(client))
 		return -EINVAL;
 
 	spin_lock_irqsave(&mcast.grp.lock, flags);
@@ -823,6 +998,13 @@ int mtk_npu_mcast_client_insert_by_grp_idx(int gidx, struct npu_mcast_client_par
 	grp = &mcast.grp.tbls[gidx];
 	if (grp->hnat_owner) {
 		ret = -EBUSY;
+		goto unlock;
+	}
+
+	if (!mtk_npu_mcast_client_daddr_is_valid(&grp->params.dst,
+						 grp->params.addr_type,
+						 client)) {
+		ret = -EINVAL;
 		goto unlock;
 	}
 
@@ -848,14 +1030,12 @@ static int mtk_npu_mcast_client_insert_owned(struct npu_mcast_addr *src,
 	unsigned long flags;
 	int ret;
 
-	if (!src || !dst || !client || is_zero_ether_addr(client->daddr) ||
-	    (client->m2u_en && is_multicast_ether_addr(client->daddr)) ||
-	    (!client->m2u_en && client->dest != NPU_MCAST_DEST_WIFI &&
-	     !mtk_npu_mcast_daddr_is_mapped_from_ip(dst, type, client)))
+	if (!mtk_npu_mcast_network_params_is_valid(src, dst, type) ||
+	    !mtk_npu_mcast_client_params_is_valid(client) ||
+	    !mtk_npu_mcast_client_daddr_is_valid(dst, type, client)) {
+		NPU_NOTICE("invalid params for client insert\n");
 		return -EINVAL;
-
-	if (!mtk_npu_mcast_network_params_is_valid(src, dst, type))
-		return -EPERM;
+	}
 
 	spin_lock_irqsave(&mcast.grp.lock, flags);
 	if (!mcast.online) {
@@ -948,6 +1128,8 @@ static void ___mtk_npu_mcast_client_delete(struct npu_mcast_grp *grp, int cidx)
 
 static int __mtk_npu_mcast_client_delete(struct npu_mcast_grp *grp, int cidx)
 {
+	struct npu_mcast_client_params *client = NULL;
+	struct npu_mcast_client_params *next = NULL;
 	struct npu_mcast_client *popped = NULL;
 	struct npu_mcast_grp_params backup;
 	struct npu_mcast_client *tmp;
@@ -955,6 +1137,14 @@ static int __mtk_npu_mcast_client_delete(struct npu_mcast_grp *grp, int cidx)
 	int ret = 0;
 
 	memcpy(&backup, &grp->params, sizeof(backup));
+
+	client = mtk_npu_mcast_client_get_by_id(grp, cidx);
+	if (!client)
+		return -ENOENT;
+
+	next = mtk_npu_mcast_client_find_first_dup_vlan_tx_id(grp, client);
+	if (next)
+		next->vlan.tx_id_is_dup = 0;
 
 	if (cidx < NPU_MCAST_CLIENT_MAX) {
 		___mtk_npu_mcast_client_delete(grp, cidx);
@@ -966,6 +1156,8 @@ static int __mtk_npu_mcast_client_delete(struct npu_mcast_grp *grp, int cidx)
 		if (ret) {
 			NPU_NOTICE("submit to delete fail\n");
 			memcpy(&grp->params, &backup, sizeof(grp->params));
+			if (next)
+				next->vlan.tx_id_is_dup = 1;
 			if (popped)
 				list_add(&popped->node, &grp->excess_clients);
 			return -EPERM;
@@ -977,15 +1169,13 @@ static int __mtk_npu_mcast_client_delete(struct npu_mcast_grp *grp, int cidx)
 		kfree(popped);
 	}
 
-	if (cidx >= NPU_MCAST_CLIENT_MAX) {
-		list_for_each_entry_safe(p, tmp, &grp->excess_clients, node) {
-			if (p->params->idx == cidx) {
-				list_del(&p->node);
-				kfree(p->params);
-				kfree(p);
-			} else if (p->params->idx > cidx) {
-				p->params->idx--;
-			}
+	list_for_each_entry_safe(p, tmp, &grp->excess_clients, node) {
+		if (p->params->idx == cidx) {
+			list_del(&p->node);
+			kfree(p->params);
+			kfree(p);
+		} else if (p->params->idx > cidx) {
+			p->params->idx--;
 		}
 	}
 
@@ -1098,22 +1288,35 @@ EXPORT_SYMBOL(mtk_npu_mcast_client_delete);
 static int __mtk_npu_mcast_client_update(struct npu_mcast_grp *grp, int cidx,
 					 struct npu_mcast_client_params *c)
 {
+	struct npu_mcast_client_params *next = NULL;
+	struct npu_mcast_client_params *client;
 	struct npu_mcast_client_params backup;
-	struct npu_mcast_client *client;
 	int ret;
 
-	if (cidx < NPU_MCAST_CLIENT_MAX) {
-		memcpy(&backup, &grp->params.clients[cidx], sizeof(backup));
-		memcpy(&grp->params.clients[cidx], c, sizeof(*c));
-		grp->params.clients[cidx].idx = cidx;
+	client = mtk_npu_mcast_client_get_by_id(grp, cidx);
+	if (!client)
+		return -ENOENT;
+
+	memcpy(&backup, client, sizeof(backup));
+	memcpy(client, c, sizeof(*client));
+	client->idx = cidx;
+	client->grp_idx = grp->id;
+
+	if (client->vlan.tx_id == backup.vlan.tx_id) {
+		/* tx_id unchanged, so tx_id_is_dup remain the same to the original */
+		client->vlan.tx_id_is_dup = backup.vlan.tx_id_is_dup;
 	} else {
-		list_for_each_entry(client, &grp->excess_clients, node) {
-			if (client->params->idx == cidx) {
-				memcpy(client->params, c, sizeof(*client->params));
-				client->params->idx = cidx;
-				break;
-			}
-		}
+		/*
+		 * find another client "next" with the c's original tx_id
+		 * in case of c's tx_id_is_dup == 0,
+		 * migrate tx_id_is_dup to that client "next"
+		 */
+		next = mtk_npu_mcast_client_find_first_dup_vlan_tx_id(grp, &backup);
+		if (next)
+			next->vlan.tx_id_is_dup = 0;
+
+		/* check the new tx_id is duplicated or not */
+		client->vlan.tx_id_is_dup = mtk_npu_mcast_client_vlan_tx_id_is_dup(grp, client);
 	}
 
 	/* exceeds offloadable client num */
@@ -1123,7 +1326,9 @@ static int __mtk_npu_mcast_client_update(struct npu_mcast_grp *grp, int cidx,
 	ret = mtk_npu_mcast_grp_params_submit(grp);
 	if (unlikely(ret)) {
 		NPU_NOTICE("submit to update client failed\n");
-		memcpy(&grp->params.clients[cidx], &backup, sizeof(backup));
+		memcpy(client, &backup, sizeof(backup));
+		if (next)
+			next->vlan.tx_id_is_dup = 1;
 		return ret;
 	}
 
@@ -1139,8 +1344,7 @@ int mtk_npu_mcast_client_update_by_idx(int gidx, int cidx,
 	int ret;
 
 	if (gidx < 0 || gidx >= NPU_MCAST_TBL_IDX_MAX ||
-	    !client || is_zero_ether_addr(client->daddr) ||
-	    (client->m2u_en && is_multicast_ether_addr(client->daddr)))
+	    !mtk_npu_mcast_client_params_is_valid(client))
 		return -EINVAL;
 
 	spin_lock_irqsave(&mcast.grp.lock, flags);
@@ -1160,7 +1364,10 @@ int mtk_npu_mcast_client_update_by_idx(int gidx, int cidx,
 		goto unlock;
 	}
 
-	if (cidx < 0 || cidx >= grp->params.client_num) {
+	if (cidx < 0 || cidx >= grp->params.client_num ||
+	    !mtk_npu_mcast_client_daddr_is_valid(&grp->params.dst,
+						 grp->params.addr_type,
+						 client)) {
 		ret = -EINVAL;
 		goto unlock;
 	}
@@ -1189,14 +1396,12 @@ int mtk_npu_mcast_client_update(struct npu_mcast_addr *src,
 	unsigned long flags;
 	int ret;
 
-	if (!src || !dst || !client || is_zero_ether_addr(client->daddr) ||
-	    (client->m2u_en && is_multicast_ether_addr(client->daddr)) ||
-	    (!client->m2u_en && client->dest != NPU_MCAST_DEST_WIFI &&
-	     !mtk_npu_mcast_daddr_is_mapped_from_ip(dst, type, client)))
+	if (!mtk_npu_mcast_network_params_is_valid(src, dst, type) ||
+	    !mtk_npu_mcast_client_params_is_valid(client) ||
+	    !mtk_npu_mcast_client_daddr_is_valid(dst, type, client)) {
+		NPU_NOTICE("invalid params for client update\n");
 		return -EINVAL;
-
-	if (!mtk_npu_mcast_network_params_is_valid(src, dst, type))
-		return -EPERM;
+	}
 
 	spin_lock_irqsave(&mcast.grp.lock, flags);
 	if (!mcast.online) {
@@ -1246,48 +1451,12 @@ u32 mtk_npu_mcast_client_get_id_by_mac(u8 gidx, u8 *addr)
 }
 EXPORT_SYMBOL(mtk_npu_mcast_client_get_id_by_mac);
 
-static int mtk_npu_mcast_hnat_params_validate(struct mcast_offload_info *minfo)
+static bool
+mtk_npu_mcast_hnat_params_dest_is_valid(struct mcast_offload_info *minfo)
 {
-	struct mtk_eth *eth = mtk_npu_netsys_get_eth();
-
-	if (!eth)
-		return -EINVAL;
-
-	if (minfo->is_ipv6) {
-		if (ipv6_addr_any(&minfo->dst.ipv6))
-			return -EINVAL;
-
-		if (!ipv6_addr_is_multicast(&minfo->dst.ipv6))
-			return -EINVAL;
-
-		if (!ipv6_addr_any(&minfo->src.ipv6)) {
-			if (ipv6_addr_is_multicast(&minfo->src.ipv6))
-				return -EINVAL;
-		}
-	} else {
-		if (minfo->dst.ip == 0)
-			return -EINVAL;
-
-		if (!ipv4_is_multicast(minfo->dst.ip))
-			return -EINVAL;
-
-		if (minfo->src.ip != 0) {
-			if (ipv4_is_multicast(minfo->src.ip))
-				return -EINVAL;
-		}
-	}
-
-	if (minfo->m2u_en) {
-		if (is_zero_ether_addr(minfo->daddr) ||
-		    is_multicast_ether_addr(minfo->daddr))
-			return -EINVAL;
-	}
-
-	return ((minfo->dest == NPU_MCAST_DEST_SWITCH ||
-		 minfo->dest == NPU_MCAST_DEST_LAN ||
-		 minfo->dest == NPU_MCAST_DEST_WAN) &&
-		minfo->pqid < MTK_NPU_QDMA_QUEUE_MAX &&
-		minfo->dsa_port < NPU_MCAST_DSA_LAN_PORT_MAX) ? 0 : -EINVAL;
+	return minfo && (minfo->dest == NPU_MCAST_DEST_SWITCH ||
+			 minfo->dest == NPU_MCAST_DEST_LAN ||
+			 minfo->dest == NPU_MCAST_DEST_WAN);
 }
 
 static void mtk_npu_mcast_hnat_params_convert(struct npu_mcast_client_params *c,
@@ -1327,7 +1496,8 @@ static void mtk_npu_mcast_hnat_params_convert(struct npu_mcast_client_params *c,
  * 0		on success.
  * -EINVAL	invalid multicast offload info or client parameters (NULL client,
  *		zero destination MAC, multicast destination MAC with m2u_en, or
- *		a destination MAC that is not mapped from dst).
+ *		a destination MAC that is not mapped from dst, or a vlan id
+ *		larger than NPU_MCAST_CLIENT_VLAN_ID_MAX).
  * -EPERM	invalid network parameters (src, dst, type).
  * -ENOSPC	no free group entry, i.e. all NPU_MCAST_TBL_IDX_MAX group
  *		entries are in use. Only possible when the group has to be
@@ -1351,12 +1521,8 @@ static int mtk_npu_mcast_client_insert_hnat(struct mcast_offload_info *hnat_mcas
 	unsigned long flags;
 	int ret;
 
-	if (!hnat_mcast_params)
+	if (!mtk_npu_mcast_hnat_params_dest_is_valid(hnat_mcast_params))
 		return -EINVAL;
-
-	ret = mtk_npu_mcast_hnat_params_validate(hnat_mcast_params);
-	if (ret)
-		return ret;
 
 	mtk_npu_mcast_hnat_params_convert(&c, &src, &dst, &type, hnat_mcast_params);
 
@@ -1380,16 +1546,15 @@ static int mtk_npu_mcast_client_delete_hnat(struct mcast_offload_info *hnat_mcas
 	enum npu_mcast_addr_type type;
 	struct npu_mcast_addr src;
 	struct npu_mcast_addr dst;
-	int ret;
 
-	if (!hnat_mcast_params)
+	if (!mtk_npu_mcast_hnat_params_dest_is_valid(hnat_mcast_params))
 		return -EINVAL;
 
-	ret = mtk_npu_mcast_hnat_params_validate(hnat_mcast_params);
-	if (ret)
-		return ret;
-
 	mtk_npu_mcast_hnat_params_convert(&c, &src, &dst, &type, hnat_mcast_params);
+
+	if (!mtk_npu_mcast_client_params_is_valid(&c) ||
+	    !mtk_npu_mcast_client_daddr_is_valid(&dst, type, &c))
+		return -EINVAL;
 
 	return mtk_npu_mcast_client_delete(&src, &dst, type, &c);
 }
@@ -1400,14 +1565,9 @@ static int mtk_npu_mcast_client_update_hnat(struct mcast_offload_info *hnat_mcas
 	enum npu_mcast_addr_type type;
 	struct npu_mcast_addr src;
 	struct npu_mcast_addr dst;
-	int ret;
 
-	if (!hnat_mcast_params)
+	if (!mtk_npu_mcast_hnat_params_dest_is_valid(hnat_mcast_params))
 		return -EINVAL;
-
-	ret = mtk_npu_mcast_hnat_params_validate(hnat_mcast_params);
-	if (ret)
-		return ret;
 
 	mtk_npu_mcast_hnat_params_convert(&c, &src, &dst, &type, hnat_mcast_params);
 
@@ -2167,6 +2327,22 @@ static bool mtk_npu_mcast_ranges_overlap(u32 a, size_t alen, u32 b, size_t blen)
 	return (u64)a < (u64)b + blen && (u64)b < (u64)a + alen;
 }
 
+/* Both ReBB generations advertise 1.1.0.0. The f195e6c pair uses
+ * 216-byte groups, not the old 176-byte stride. Check the revision
+ * of both loaded images before any table writes, including on reset.
+ */
+bool mtk_npu_mcast_fw_compatible(void)
+{
+	const u64 revision = 0x44d92c22cc99322eULL;
+	bool supported;
+
+	mutex_lock(&npu_fw_info_lock);
+	supported = mtk_npu_fw_get_git_commit_id(NPU_ROLE_TYPE_MGMT) == revision &&
+		    mtk_npu_fw_get_git_commit_id(NPU_ROLE_TYPE_CLUSTER) == revision;
+	mutex_unlock(&npu_fw_info_lock);
+	return supported;
+}
+
 int mtk_npu_mcast_restore(void)
 {
 	struct net_cmd cmd = {
@@ -2180,6 +2356,8 @@ int mtk_npu_mcast_restore(void)
 	int ret;
 	u32 i;
 
+	if (!mtk_npu_mcast_fw_compatible())
+		return -EPROTONOSUPPORT;
 	mtk_npu_mcast_host_clear();
 	ret = mtk_npu_mcast_tbl_ofs_init();
 	if (ret)
@@ -2227,7 +2405,8 @@ int mtk_npu_mcast_restore(void)
 
 int mtk_npu_mcast_init(void)
 {
-	BUILD_BUG_ON(sizeof(struct npu_mcast_grp_params) != 176);
+	BUILD_BUG_ON(sizeof(struct npu_mcast_client_params) != 18);
+	BUILD_BUG_ON(sizeof(struct npu_mcast_grp_params) != 216);
 	BUILD_BUG_ON(sizeof(struct npu_mcast_bss_params) != 8);
 	WRITE_ONCE(mcast.enabled, true);
 	return mtk_npu_mcast_restore();
