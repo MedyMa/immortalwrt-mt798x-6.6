@@ -83,4 +83,9 @@ assert(#overview.aps==1 and not next(overview.candidates) and not overview.aps[1
 for _,conflict in ipairs({{network="guest"},{dynamic_vlan=1},{encryption="psk2"},{disabled=true}}) do
     assert(snapshot({"r5"},nil,conflict).aps[1].inform_binding==nil)
 end
+local single = local_ap(snapshot("r5",{mlo="0"},{mlo=false},nil,nil,"0"))
+assert(single.standalone and not single.inform_mlo)
+assert(not local_ap(snapshot("r5")).standalone)
+assert(not local_ap(snapshot("r5",{mlo="0"},{mlo=true},nil,nil,"0")).standalone)
+assert(not local_ap(snapshot("r5",{mlo="0"},{mlo=false},nil,nil,"1")).standalone)
 print("restored local AP inventory, MLO, ownership and conflicts passed")

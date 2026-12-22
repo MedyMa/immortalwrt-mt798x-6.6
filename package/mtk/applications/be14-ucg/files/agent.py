@@ -32,7 +32,7 @@ STATE = Path("/etc/be14-ucg/state.json")
 LOCK = "/var/run/be14-ucg.lock"
 BRIDGE = "/usr/lib/be14-ucg/wireless.lua"
 MODEL = "E7"
-DEFAULT_VERSION = "8.8.14.20179"
+DEFAULT_VERSION = "8.8.16.20189"
 LAST_INFORM = Path("/var/run/be14-ucg.last-inform")
 LAST_FAILURE = Path("/var/run/be14-ucg.last-failure")
 PARKED = Path("/var/run/be14-ucg-schedule-parked")
@@ -316,6 +316,76 @@ def binding_signature(snapshot):
     return signature
 
 
+def local_report_candidates(snapshot, state):
+    """No provisioning authority. Match only the exact BSS on the observed LAN."""
+    if (snapshot.get("vap_inventory_incomplete") or snapshot.get("missing_selection")
+            or state.get("wlan_model") != MODEL or state.get("key") in (None, FACTORY_KEY)
+            or not unicast(state.get("adopted_mac")) or state.get("url") != snapshot.get("url")
+            or not (state.get("gcm") or state.get("url", "").startswith("https://"))):
+        return {}
+    learned, choices = state.get("report_wlans"), state.get("automatic_wlans")
+    if not isinstance(learned, dict) or not isinstance(choices, list):
+        return {}
+    aps = snapshot.get("aps", ())
+    names = Counter((a["radio"], a["essid"]) for a in aps)
+    ports = Counter(a["name"] for a in aps)
+    macs = Counter(a.get("bssid") for a in aps)
+    candidates = {}
+    for ap in aps:
+        band, ssid, bssid = ap["radio"], ap["essid"], ap.get("bssid")
+        if (band not in BANDS.values() or ap.get("inform_binding") != "local"
+                or ap.get("standalone") is not True or ap.get("identity_network") or ap.get("inform_mlo")
+                or not ap.get("address_device") or not ap.get("address_network")
+                or not ap.get("section") or not unicast(bssid) or macs[bssid] != 1
+                or ports[ap["name"]] != 1 or names[band, ssid] != 1):
+            continue
+        catalogue = learned.get(band)
+        if not isinstance(catalogue, dict):
+            continue
+        ident = catalogue.get(ssid)
+        if (not valid_wlan_id(ident) or ident == snapshot.get("wlan_id")
+                or list(catalogue.values()).count(ident) != 1):
+            continue
+        offers = [o for o in choices if isinstance(o, dict) and isinstance(o.get("bands"), list)
+                  and o.get("id") == ident and o.get("ssid") == ssid and band in o["bands"]]
+        if len(offers) == 1:
+            candidates[band, ssid] = {k: ap[k] for k in (
+                "section", "name", "bssid", "radio", "essid", "address_network", "address_device")}
+            candidates[band, ssid]["id"] = ident
+    return candidates
+
+
+def pin_local_reports(snapshot, state, requested):
+    candidates = local_report_candidates(snapshot, state)
+    if not requested or any(key not in candidates for key in requested) or len(set(requested)) != len(requested):
+        raise ValueError("local WLAN association is incomplete or ambiguous")
+    return [candidates[key] for key in requested]
+
+
+def attach_local_reports(snapshot, state, payload, identity):
+    # Assign the statistical ID only AFTER normalization. Never use this ID as
+    # ownership proof for a station, an MLD, another bridge or a configuration.
+    pins = state.get("local_reports")
+    if not isinstance(pins, list) or not pins or state.get("adopted_mac") != payload.get("mac"):
+        return
+    verified = getattr(identity, "local_ports", ())
+    candidates = local_report_candidates(snapshot, state)
+    for v in payload.get("vap_table", ()):
+        pin = candidates.get((v["radio"], v["essid"]))
+        if (not pin or (v["name"], v["bssid"]) not in verified or pins.count(pin) != 1
+                or "id" in v or "num_sta" not in v
+                or not isinstance(v.get("sta_table"), list) or len(v["sta_table"]) != v["num_sta"]
+                or pin["bssid"] != v["bssid"] or pin["name"] != v["name"]):
+            continue
+        v["id"] = pin["id"]
+        for sta in v["sta_table"]:
+            sta.update(essid=v["essid"], bssid=v["bssid"])
+            # An observed model is a device hint, never a custom fingerprint.
+            hint = identity.local_models.get((v["name"], sta["mac"]))
+            if hint:
+                sta.setdefault("device_name", hint)
+
+
 def report(snapshot, state):
     mac = inform_mac(snapshot, state, {})
     ipaddress.IPv4Address(snapshot["ip"])
@@ -353,6 +423,7 @@ def report(snapshot, state):
             # to the controller as deleted or disconnected.
             for field in ("vap_table", "fingerprints", "num_sta"):
                 msg.pop(field, None)
+        attach_local_reports(snapshot, state, msg, INFORM_IDENTITY)
         msg.update(uplink_report(snapshot))
         # An adopted U7 record may have acknowledged a WLAN configuration
         # that omitted 6 GHz. Request a fresh one with the E7 capabilities.
@@ -592,12 +663,19 @@ def finish_pending(state, read=None, reload=None, wait=time.sleep):
     elif not all(matches(bindings[c], ch, "after") for c, ch in changes.items()):
         raise ValueError("concurrent local WLAN edit, pending revision withheld")
     try:
+        # A restore can boot netifd with the fully committed group before
+        # the agent resumes. Never reload that live group a second time.
         if changes and "mlo_reload_at" not in pending:
+            restored = False
             if mlo_reload:
-                pending.update(mlo_reload_at=int(time.time()), mlo_boot=BOOT_ID.read_text().strip(),
-                               mlo_uptime=int(time.monotonic()))
+                boot = BOOT_ID.read_text().strip()
+                restored = (pending.get("started_boot") != boot
+                            and all(matches(bindings[c], ch, "after") for c, ch in changes.items())
+                            and active(bindings, pending["expected"]))
+                pending.update(mlo_reload_at=int(time.time()), mlo_boot=boot, mlo_uptime=int(time.monotonic()))
                 save(state)
-            reload()
+            if not restored:
+                reload()
         attempts = 1 if mlo_reload else 21
         for attempt in range(attempts):
             fresh = read("snapshot", stations=False)
@@ -686,7 +764,7 @@ def wireless_counts(vaps):
     return counts
 
 
-def wireless_breakdown(payload, snapshot):
+def wireless_breakdown(payload, snapshot, state=None):
     # Attribute only exact, unique BSSes from the original measurement.
     # A same-name catalogue entry or an absent ID cannot establish ownership.
     if "vap_table" not in payload:
@@ -704,10 +782,15 @@ def wireless_breakdown(payload, snapshot):
     matched = unique(aps) & unique(vaps)
     bindings = {port(ap): ap.get("inform_binding") for ap in aps if port(ap) in matched}
     groups = {"local": [], "managed": [], "unconfirmed": []}
+    candidates = local_report_candidates(snapshot, state) if state and state.get("local_reports") else {}
     for v in vaps:
         owner = bindings.get(port(v))
+        pin = candidates.get((v.get("radio"), v.get("essid")))
         group = "unconfirmed"
         if owner == "local" and "id" not in v:
+            group = "local"
+        elif (owner == "local" and pin and v.get("id") == pin["id"]
+              and pin in state["local_reports"]):
             group = "local"
         elif valid_wlan_id(owner) and v.get("id") == owner:
             group = "managed"
@@ -729,7 +812,12 @@ def observe_report(msg, payload, state, domains, snapshot=None):
                 lldp_neighbors=len(payload["lldp_table"]) if "lldp_table" in payload else None)
     if snapshot is not None:
         data["inventory_incomplete"] = bool(snapshot.get("vap_inventory_incomplete"))
-        data["by_binding"] = wireless_breakdown(payload, snapshot)
+        data["by_binding"] = wireless_breakdown(payload, snapshot, state)
+        local = {a["name"] for a in snapshot.get("aps", ()) if a.get("inform_binding") == "local"}
+        mapped = [v for v in vaps if v["name"] in local and valid_wlan_id(v.get("id"))]
+        data["local_mapped"] = wireless_counts(mapped) if "vap_table" in payload else None
+        data["fingerprint_hosts"] = len(payload.get("fingerprints", {}).get("hosts", ()))
+        data["model_links"] = sum(bool(s.get("device_name")) for v in vaps for s in v.get("sta_table", ()))
     # Only BML2-verified MLD links from the normalized payload. Traffic
     # requires matching bridge, current STA evidence and two stable samples.
     links = []

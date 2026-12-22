@@ -690,6 +690,15 @@ local function snapshot()
                                 and not c.be14_ucg_scheduled and not previous_networks[section] then
                                 ap.inform_binding = "local"
                                 if grouped then ap.inform_mlo = c.encryption end
+                                -- Only an independently running standalone local AP can
+                                -- opt in to statistical association with a WLAN.
+                                local function off(v)
+                                    return v == nil or v == "0" or v == 0 or v == false or v == "false"
+                                end
+                                if group == "0" and off(c.mldgroup) and off(applied) and off(c.mlo)
+                                    and off(vif.config.mlo) and not c.be14_direct and vif.config.mode == "ap" then
+                                    ap.standalone = true
+                                end
                             end
                         end
                         if n then

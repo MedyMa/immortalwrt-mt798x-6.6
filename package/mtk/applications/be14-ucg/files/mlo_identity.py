@@ -488,7 +488,41 @@ def _l3_evidence(devices, cache=None, claims=None, controller=False, display_v6=
             for mac in macs:
                 addresses[dev, mac, ipaddress.ip_address(ip).version].discard(ip)
                 names.pop((dev, mac, ip), None)
+    # dnsmasq + odhcpd-ipv6only does not expose dhcp.ipv4leases.
+    # Global leases may name an existing live local neighbor, never add
+    # an address, create a client or resolve conflicting bridge owners.
+    if not groups and any(family == 4 and values for (_, _, family), values in addresses.items()):
+        leases = _json_rows(["ubus", "-t", "1", "call", "luci-rpc", "getDHCPLeases",
+                             '{"family":4}'], dict).get("dhcp_leases")
+        _lease_names(leases, devices, addresses, names)
     return addresses, names
+
+
+def _lease_names(leases, devices, addresses, names):
+    if not isinstance(leases, list):
+        return
+    candidates = defaultdict(list)
+    for lease in leases:
+        if not isinstance(lease, dict):
+            continue
+        value, expires = lease.get("ipaddr"), lease.get("expires")
+        if isinstance(value, str) and type(expires) is int and expires > 0:
+            candidates[value].append(lease)
+    ports = defaultdict(set)
+    for (dev, mac, family), ips in addresses.items():
+        if family == 4:
+            for ip in ips:
+                ports[ip].add((dev, mac))
+    for ip, rows in candidates.items():
+        if len(rows) != 1 or len(ports[ip]) != 1:
+            continue
+        dev, mac = next(iter(ports[ip]))
+        lease = rows[0]
+        name = lease.get("hostname")
+        if (len(devices.get(dev, ())) == 1 and str(lease.get("macaddr", "")).lower() == mac
+                and _unicast(mac) and isinstance(name, str) and len(name) <= 96
+                and re.fullmatch(r"[a-zA-Z0-9_][a-zA-Z0-9_.-]*", name) and not names.get((dev, mac, ip))):
+            names[dev, mac, ip].add(name)
 
 
 def _learned_ports():
@@ -875,6 +909,8 @@ def inform_binding(ap):
     # by a second read. L3 loss on the *same* proven bridge is harmless.
     group = ap.get("inform_mlo")
     device = (ap.get("address_device") or ap.get("bridge_device")) if group else None
+    if ap.get("standalone") is True and not group and ap["inform_binding"] == "local":
+        return ("local", None, ap.get("address_device"), ap.get("address_network"), ap.get("section"))
     return ap["inform_binding"], group, device
 
 
@@ -921,6 +957,8 @@ class InformIdentity:
         self.mld_links = set()
         prior_sources, self.confirmed_sources = self.confirmed_sources, {}
         self.model_edits = {}
+        self.local_ports = set()
+        self.local_models = {}
         vaps = report.get("vap_table", ())
         if runtime_abi() != 2:
             for table in ("vap_table", "radio_table", "radio_table_stats"):
@@ -1161,6 +1199,21 @@ class InformIdentity:
             for owner, setup in primary.items():
                 primary[owner] = _report_link(keys[owner], vaps, before, after, setup, active.get(owner))
         self.incomplete_vaps = {vaps[i].get("name") for i in bad | uncertain}
+        # A reporting alias may decorate verified ordinary rows only. It
+        # cannot make a partial census or an unproven bridge trustworthy.
+        if self.controller:
+            for i, v in enumerate(vaps):
+                p = _port(v)
+                if (i in bad or i in uncertain or p not in before or p not in after
+                        or p[:2] not in proof or len(proof[p[:2]]) != 5
+                        or before[p] != ((None, proof[p[:2]]), after[p])):
+                    continue
+                binding = proof[p[:2]]
+                if (binding[0] == "local" and binding[2] and binding[3]
+                        and report.address_domains.get(p[:2]) == (binding[3], binding[2])
+                        and _l3_device(after[p][1], binding[2], vlan_cache)
+                        and all(row[4] == 1 for row in rows.get(i, ()))):
+                    self.local_ports.add(p[:2])
         configured = {h["mac"]: h["custom"]["product_model"]
                       for h in report.get("fingerprints", {}).get("hosts", ())
                       if h.get("custom", {}).get("product_model")}
@@ -1318,6 +1371,9 @@ class InformIdentity:
             for i, station, link, *_ in group:
                 if i in bad:
                     continue
+                if (name and self.controller and not manual[key] and not mlo
+                        and (vaps[i]["name"], vaps[i]["bssid"]) in self.local_ports):
+                    self.local_models[vaps[i]["name"], link] = name
                 if name and (manual[key] or not self.controller):
                     station["device_name"] = name
                     if not self.controller:

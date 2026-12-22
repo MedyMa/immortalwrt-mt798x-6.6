@@ -26,13 +26,23 @@ local function merge(owner, other)
     return owner
 end
 
+-- Multiple addresses on the same bridge may name a single device. Keep
+-- one deterministic address for the live neighbor check. The owner merge
+-- still vetoes *every* disagreement, including between address families.
+local function source_address(current, addr)
+    if type(addr) ~= "string" then return current end
+    if type(current) ~= "string" then return addr end
+    if current:find(":", 1, true) and not addr:find(":", 1, true) then return addr end
+    return current
+end
+
 local function addresses_owner(owners, rec)
     local owner, source
     for _, key in ipairs({"ipv4", "ipv6"}) do
         for _, ip in ipairs(values(rec[key])) do
             local addr = address(ip)
             owner = merge(owner, owners[addr])
-            source = merge(source, addr)
+            if owners[addr] then source = source_address(source, addr) end
         end
     end
     return owner, source
@@ -47,7 +57,7 @@ local function consider(candidate, txt, spec, label, source, iface)
                     candidate.rank, candidate.model, candidate.source, candidate.iface = spec.rank, model, source, iface
                 elseif spec.rank == candidate.rank then
                     candidate.model = merge(candidate.model, model)
-                    candidate.source = merge(candidate.source, source)
+                    candidate.source = source_address(candidate.source, source)
                     candidate.iface = merge(candidate.iface, iface)
                 end
             end
@@ -91,7 +101,7 @@ return function(aps, hosts, call, label)
     for hostname, record in pairs(call("umdns", "hosts", {array=true})) do
         local owner, source = addresses_owner(owners, record)
         host_owners[hostname:lower()] = merge(host_owners[hostname:lower()], owner)
-        host_sources[hostname:lower()] = merge(host_sources[hostname:lower()], source)
+        host_sources[hostname:lower()] = source_address(host_sources[hostname:lower()], source)
         local name = local_name(hostname)
         if name and owner and stations[owner] then stations[owner].names[name] = true end
     end
@@ -103,7 +113,7 @@ return function(aps, hosts, call, label)
         for instance, record in pairs(records) do
             local host = type(record.host) == "string" and record.host:lower()
             local owner, source = addresses_owner(owners, record)
-            owner, source = merge(owner, host_owners[host]), merge(source, host_sources[host])
+            owner, source = merge(owner, host_owners[host]), source_address(source, host_sources[host])
             local item = stations[owner]
             if item and (not record.iface or record.iface == item.bridge) and services[service] then
                 consider(item, record.txt, services[service], label, source, record.iface)
@@ -114,7 +124,7 @@ return function(aps, hosts, call, label)
                 names[instance] = merge(names[instance], owner)
                 local ips = sources[record.iface] or {}
                 sources[record.iface] = ips
-                ips[instance] = merge(ips[instance], source)
+                ips[instance] = source_address(ips[instance], source)
             end
         end
     end
@@ -162,7 +172,7 @@ return function(aps, hosts, call, label)
                         if (rec.type == "A" or rec.type == "AAAA") and rec.name:lower() == hostname:lower() then
                             local addr = address(rec.target)
                             owner = merge(owner, owners[addr])
-                            source = merge(source, addr)
+                            if owners[addr] then source = source_address(source, addr) end
                         end
                     end
                     local linked = (instances[bridge] or {})[name]

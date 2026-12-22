@@ -1,21 +1,56 @@
 #!/usr/bin/python3 -B
 """Show local BE14 associations and the WLAN assignments used in inform."""
 import json
+import os
+import subprocess
 import sys
 
 sys.path.insert(0, "/usr/lib/be14-ucg")
-from agent import FACTORY_KEY, MODEL, local, report_info, state_for
+from agent import (AgentBusy, FACTORY_KEY, MODEL, local, local_report_candidates, locked,
+                   pin_local_reports, report_info, save, state_for)
 from telemetry import wireless_report
 from mlo_identity import runtime_abi
 
 
+def configure(args):
+    os.umask(0o077)
+    with locked(blocking=False):
+        if args == ["--unlink-local"]:
+            state = state_for(local("settings")["url"])
+            if state.pop("local_reports", None) is not None:
+                save(state)
+            print("Local reporting associations removed")
+            return
+        requested = [tuple(value.split("=", 1)) for value in args[1:]]
+        snapshot = local("snapshot")
+        state = state_for(snapshot["url"])
+        pins = pin_local_reports(snapshot, state, requested)
+        info = report_info(state)
+        if not info or info.get("inventory_incomplete") is not False or "pending" in state:
+            raise ValueError("wait for current authenticated inventory")
+        if pins != state.get("local_reports"):
+            state["local_reports"] = pins
+            save(state)
+        print("Local reporting associations:", len(pins))
+
+
 def main():
+    if len(sys.argv) > 1 and sys.argv[1] in ("--link-local", "--unlink-local"):
+        try:
+            if sys.argv[1] == "--unlink-local" and len(sys.argv) != 2:
+                raise ValueError("unexpected option")
+            configure(sys.argv[1:])
+        except (OSError, ValueError, KeyError, TypeError, RuntimeError, AgentBusy, subprocess.SubprocessError):
+            sys.exit("Association not confirmed. Check the live APs and authenticated WLAN catalogue.")
+        return
     if sys.argv[1:] == ["--report"]:
         cfg = local("settings")
         print(json.dumps(report_info(state_for(cfg["url"])) or {"status": "unavailable"}))
         return
     snapshot = local("snapshot")
     state = state_for(snapshot["url"])
+    pins = state.get("local_reports") or []
+    candidates = local_report_candidates(snapshot, state) if pins else {}
     learned = state.get("report_wlans", {})
     report = wireless_report(snapshot, learned)
     paired = state["key"] != FACTORY_KEY
@@ -50,7 +85,8 @@ def main():
             elif "id" in ap:
                 match = "matched"
             elif bindings.get(ap["name"]) == "local":
-                match = "local (no WLAN ID)"
+                pin = candidates.get((band, ssid))
+                match = "local (statistics only)" if pin and pin in pins else "local (no WLAN ID)"
             elif not received:
                 match = "awaiting controller WLAN settings"
             elif not bindings.get(ap["name"]):
