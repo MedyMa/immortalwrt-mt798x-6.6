@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: GPL-2.0-only
 # R4 FIT restore journal. The last 4 KiB of fitrw contain the pending
 # record. A second record sits 64 KiB earlier.
-# The tar precedes both, outside the bounded ext4.
+# The tar (v1) or a smaller gzip stream (v2) precedes both, outside ext4.
 # Never use a path or a command supplied by the on-disk record.
 
 r4_digest() {
@@ -33,15 +33,26 @@ r4_check_config() (
 
 r4_record() {
 	# Keep two copies so damage to one magic cannot hide a pending restore.
-	local i
+	local i version=1
+	[ -z "$packed" ] || version=2
 	for i in 1 2; do
-		printf 'R4FIT1 %s %s %s %s\n' "$sectors" "$length" "$image" "$digest" |
+		printf 'R4FIT%s %s %s %s %s%s\n' "$version" "$sectors" "$length" "$image" "$digest" "${packed:+ $packed}" |
 			dd bs=2048 conv=sync 2>/dev/null || return 1
 	done
 }
 
 r4_read() {
 	dd if="$dev" bs=64k iflag=skip_bytes,count_bytes skip="$1" count="$2" 2>/dev/null
+}
+
+# Always check the same uncompressed tar. Limit even a corrupt stream
+# before it reaches tmpfs, and leave pipefail enabled for gzip CRC errors.
+r4_payload() {
+	if [ -n "$packed" ]; then
+		r4_read "$start" "$packed" | gzip -dc | head -c "$((length + 1))"
+	else
+		r4_read "$start" "$length"
+	fi
 }
 
 r4_write() {
@@ -84,6 +95,7 @@ r4_journal() (
 	umask 077
 	local action="$1" dev=/dev/fitrw tar=/tmp/sysupgrade.tar
 	local sectors end guard start length image digest dir tag saved hash magic
+	local packed= stored payload="$tar"
 	read -r sectors < /sys/class/block/fitrw/size || exit 1
 	case "$sectors" in ''|*[!0-9]*) exit 1;; esac
 	end=$((sectors * 512 - 4096))
@@ -138,23 +150,21 @@ r4_journal() (
 		*) exit 1;;
 		esac
 	fi
-	magic=$(hexdump -n 6 -ve '1/1 "%02x"' "$dir/header") || exit 1
-	if [ "$magic" != 523446495431 ]; then
-		magic=$(hexdump -s 2048 -n 6 -ve '1/1 "%02x"' "$dir/header") || exit 1
-	fi
-	if [ "$magic" != 523446495431 ]; then
-		magic=$(hexdump -n 6 -ve '1/1 "%02x"' "$dir/guard") || exit 1
-	fi
-	if [ "$magic" != 523446495431 ]; then
-		magic=$(hexdump -s 2048 -n 6 -ve '1/1 "%02x"' "$dir/guard") || exit 1
-	fi
-	if [ "$magic" = 523446495431 ]; then
+	# Recognize either generation in either header or its duplicate.
+	local offset
+	for tag in "$dir/header" "$dir/guard"; do
+		for offset in 0 2048; do
+			magic=$(hexdump -s "$offset" -n 6 -ve '1/1 "%02x"' "$tag") || exit 1
+			case "$magic" in 52344649543[12]) break 2 ;; esac
+		done
+	done
+	if [ "$magic" = 523446495431 ] || [ "$magic" = 523446495432 ]; then
 		cmp -s "$dir/header" "$dir/guard" || exit 1
 		[ "$action" != prepare ] && [ "$action" != idle ] || {
 			echo "BPI-R4: unfinished restore, refusing another upgrade" >&2
 			exit 1
 		}
-		read -r tag saved length image digest < "$dir/header" || exit 1
+		read -r tag saved length image digest packed < "$dir/header" || exit 1
 		case "$length" in ''|0*|*[!0-9]*) exit 1;; esac
 		[ "${#length}" -le 9 ] && [ "$saved" = "$sectors" ] &&
 			r4_record | cmp -s - "$dir/header" || exit 1
@@ -183,30 +193,51 @@ r4_journal() (
 	# the filesystem. Round down, leaving the final partial block unused.
 	[ "$length" -gt 0 ] && [ "$length" -le 134217728 ] &&
 		[ $((length % 512)) = 0 ] || exit 1
-	start=$(((guard - length) / 4096 * 4096))
+	if [ "$action" = prepare ]; then
+		r4_unmounted && r4_check_config "$tar" || exit 1
+		# Use v1 if compression is unavailable or saves less than a block.
+		# Validate the compressed copy before publishing either header.
+		if gzip -c < "$tar" > "$dir/gz" && stored=$(wc -c < "$dir/gz") &&
+			[ "$stored" -gt 0 ] && [ $((stored + 4096)) -le "$length" ] &&
+			gzip -dc < "$dir/gz" | cmp -s - "$tar"; then
+			packed=$stored
+			payload=$dir/gz
+		else
+			rm -f "$dir/gz"
+		fi
+	fi
+	stored=$length
+	if [ -n "$packed" ]; then
+		case "$packed" in 0*|*[!0-9]*) exit 1 ;; esac
+		[ "${#packed}" -le 9 ] && [ "$packed" -lt "$length" ] || exit 1
+		stored=$packed
+	fi
+	start=$(((guard - stored) / 4096 * 4096))
 	[ "$start" -ge 134217728 ] && [ "$start" -ge $((2 * length)) ] || exit 1
 
 	case "$action" in
 	prepare)
-		r4_unmounted || exit 1
-		r4_check_config "$tar" && r4_record > "$dir/commit" &&
-			r4_write "$tar" "$start" "$length" &&
+		r4_record > "$dir/commit" &&
+			r4_write "$payload" "$start" "$stored" &&
 			r4_write "$dir/commit" "$guard" 4096 &&
 			r4_write "$dir/commit" "$end" 4096 || exit 1
 		;;
 	resume)
-		r4_read "$start" "$length" > "$dir/archive" &&
+		r4_payload > "$dir/archive" && [ "$(wc -c < "$dir/archive")" = "$length" ] &&
 			hash=$(r4_digest "$dir/archive") && [ "$hash" = "$digest" ] &&
 			r4_check_config "$dir/archive" && mv "$dir/archive" "$tar" || exit 1
 		;;
 	verify|finish)
-		r4_bounds && r4_read "$start" "$length" | cmp -s - "$tar" || exit 1
+		r4_bounds && [ "$(wc -c < "$tar")" = "$length" ] && r4_payload | cmp -s - "$tar" || exit 1
 		[ "$(cat /tmp/mtk-restored)" = "$digest" ] &&
 			[ "$(r4_digest "$tar")" = "$digest" ] &&
 			r4_persistent ext4 || exit 1
 		[ "$action" = finish ] || exit 0
 		[ "$(readlink /overlay/.fs_state)" = 2 ] || exit 1
 		# mount_root done, sync and root verification precede this commit.
+		# The existing recovery seal needs only the sector-rounded extent
+		# to clear. It never decompresses or reapplies committed content.
+		length=$(((stored + 511) / 512 * 512))
 		r4_seal > "$dir/seal" && r4_write "$dir/seal" "$seal" 512 &&
 			r4_retire
 		exit $?
@@ -228,7 +259,7 @@ r4_journal() (
 		mkfs.ext4 -q -F -E nodiscard -b 4096 -L rootfs_data "$dev" "$((start / 4096))" &&
 			sync || exit 1
 	fi
-	r4_bounds && r4_read "$start" "$length" | cmp -s - "$tar"
+	r4_bounds && [ "$(wc -c < "$tar")" = "$length" ] && r4_payload | cmp -s - "$tar"
 )
 
 # Reject a foreign or expanded filesystem before mounting or clearing.
@@ -348,6 +379,17 @@ r4_restore() (
 	echo "- BPI-R4 config restore -"
 	cp /etc/passwd /etc/group /etc/shadow /tmp/ &&
 		tar -C / -xpf "$tar" && tar -C / -df "$tar" || exit 1
+	# Hand off a reference only from the tar just verified, never from
+	# the live upper. Preinit runs before uci-defaults removes this member.
+	# No restored code runs here. An older image has no such reference.
+	local old ref=/overlay/.nvme-keep
+	rm -f "$ref" || echo "BPI-R4: could not clear stale handoff" >&2
+	old=$(tar -xOf "$tar" etc/uci-defaults/10_disable_services 2>/dev/null |
+		sed -nE 's/^# r4-keep-v1 ([.](nvme|r4)-root[.][A-Za-z0-9]{6}) [a-f0-9-]{36}$/\1/p')
+	if [ -n "$old" ]; then
+		(set -C; printf '%s %s\n' "$old" "$digest" > "$ref") ||
+			echo "BPI-R4: retaining old NVMe root; cannot save handoff" >&2
+	fi
 	for name in passwd group shadow; do
 		missing_lines "/tmp/$name" "/etc/$name" >> "/etc/$name" || exit 1
 		rm -f "/tmp/$name"
@@ -423,6 +465,9 @@ r4_done() {
 	elif [ -e /tmp/mtk-cleanup ]; then
 		R4_DONE_STAGE=journal-cleanup
 		r4_journal cleanup && rm -f /tmp/mtk-cleanup || return 1
+	elif [ ! -f /tmp/mtk-restored ] && [ ! -e /tmp/nvme-trial ]; then
+		# Do not carry a skipped migration into a later unrelated boot.
+		rm -f /overlay/.nvme-keep || echo "BPI-R4: stale NVMe handoff" >&2
 	fi
 	R4_DONE_STAGE=boot-receipt
 	rm -f /sysupgrade.tgz /tmp/sysupgrade.tar /tmp/mtk-restored /tmp/mtk-pending &&

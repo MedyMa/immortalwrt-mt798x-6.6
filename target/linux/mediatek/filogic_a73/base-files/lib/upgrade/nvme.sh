@@ -108,15 +108,20 @@ nvme_clone() (
 	# Extract into a fresh directory. A failed or interrupted copy never
 	# modifies an earlier root or any files at the top of the partition.
 	# Raw overlay uppers also need trusted.overlay.* attributes.
-	if [ "$3" = upper ]; then
-		set -- '--xattrs-include=*'
+	local attrs=
+	[ "$3" != upper ] || attrs='--xattrs-include=*'
+	# Files from the checked archive go straight into the new tree, not
+	# through an intermediate write of their previous contents. Use the
+	# exact same literal, anchored names for copying and verification.
+	if [ -n "$4" ]; then
+		set -- --anchored --no-wildcards -X "$4"
 	else
 		set --
 	fi
-	tar --numeric-owner --one-file-system --xattrs --acls -C "$source" -cf - . |
-		tar --numeric-owner --xattrs "$@" --acls -C "$dest" -xpf - || return 1
+	tar --numeric-owner --one-file-system --xattrs --acls "$@" -C "$source" -cf - . |
+		tar --numeric-owner --xattrs ${attrs:+"$attrs"} --acls -C "$dest" -xpf - || return 1
 	sync || return 1
-	before=$(tar --numeric-owner --one-file-system --format=gnu --sort=name -C "$source" -cf - . | sha256sum) &&
+	before=$(tar --numeric-owner --one-file-system --format=gnu --sort=name "$@" -C "$source" -cf - . | sha256sum) &&
 		after=$(tar --numeric-owner --one-file-system --format=gnu --sort=name -C "$dest" -cf - . | sha256sum) &&
 		[ "$before" = "$after" ] || return 1
 )
@@ -196,6 +201,37 @@ nvme_volume() {
 	END {exit !(n == 1 && ok && seen[fs] <= 1)}' /proc/self/mountinfo
 }
 
+# Ordinary keep only. Bind this boot's managed source to one specific
+# verified tar, even for two successive upgrades of an unchanged system.
+nvme_keep_ref() (
+	local slot nonce
+	slot=$(awk '$5 == "/" {print substr($4, 2)}' /proc/self/mountinfo)
+	echo "$slot" | grep -Eq '^\.(nvme|r4)-root\.[A-Za-z0-9]{6}$' &&
+		read -r nonce < /proc/sys/kernel/random/uuid && [ "${#nonce}" = 36 ] &&
+		echo "$slot $nonce"
+)
+
+nvme_keep_offer() (
+	set -o pipefail
+	local digest
+	[ "${2% *}" = "$(awk '$5 == "/" {print substr($4, 2)}' /proc/self/mountinfo)" ] &&
+		digest=$(gzip -dc < "$1" | sha256sum) &&
+		/usr/libexec/mtk-nvme-commit offer "${2% *}" "${digest%% *}"
+)
+
+# Only a verified first migration may pair the source with its replacement.
+# The read-back digest is outside the backed-up namespace. A name, a local
+# configuration file or an uploaded archive alone cannot authorize removal.
+nvme_keep_pair() (
+	local disk="$1" next="$2" key="$3" ref=/tmp/overlay/.nvme-keep
+	local old digest extra config
+	[ -f "$ref" ] && [ ! -L "$ref" ] || exit 0
+	read -r old digest extra < "$ref" && [ -z "$extra" ] &&
+		rm -f "$ref" && sync &&
+		config=$(nvme_config_digest "$disk/$next") &&
+		(cd "$disk" && /usr/libexec/mtk-nvme-commit pair "$old" "$next" "$key" "$digest" "$config")
+)
+
 nvme_select() (
 	set -o pipefail
 	local dev="$1" uuid="$2" target="$3" state backing expected
@@ -223,7 +259,10 @@ nvme_select() (
 
 	mkdir -p "$disk" || return 1
 	mount -t ext4 -o rw,noatime "$dev" "$disk" || return 1
-	trap 'umount "$disk"' EXIT
+	local fresh=
+	# Remove only the still-private directory allocated by *this* call.
+	# Keep the small .pending record as a retry guard after a failed copy.
+	trap '[ -z "$fresh" ] || rm -rf "$fresh"; umount "$disk"' EXIT
 	if [ -z "$slot" ]; then
 		# Only migrate a configured R4 full-root clone. Refuse unrelated disks.
 		[ ! -L "$disk/sbin" ] && [ ! -L "$disk/etc" ] &&
@@ -232,6 +271,7 @@ nvme_select() (
 			grep -qx "DISTRIB_TARGET='mediatek/filogic_a73'" "$disk/etc/openwrt_release" ||
 			return 1
 		slot=$(mktemp -d "$disk/.nvme-root.XXXXXX") || return 1
+		fresh=$slot
 		slot=${slot##*/}
 		echo "$uuid-$digest $slot" > "$state.pending" && sync || return 1
 		nvme_log "copying the verified internal system into $slot"
@@ -253,6 +293,10 @@ nvme_select() (
 	}
 	# Do this before pivot, while the verified internal copy is still
 	# available and before any service can legitimately rewrite UCI.
+	if [ -n "$fresh" ]; then
+		nvme_keep_pair "$disk" "$slot" "$uuid-$digest" ||
+			nvme_log "cannot pair upgraded root, retaining previous NVMe slot"
+	fi
 	expected=$(/usr/libexec/mtk-nvme-commit pending "$disk/$slot") || return 1
 	if [ -n "$expected" ]; then
 		actual=$(nvme_config_digest "$disk/$slot") && [ "$actual" = "$expected" ] || {
@@ -263,6 +307,8 @@ nvme_select() (
 	fi
 	echo "$uuid-$digest $slot" > "$trial" && sync || return 1
 	mount --bind "$disk/$slot" "$target" || return 1
+	# A bound or published root is never a cleanup target on failure.
+	fresh=
 	if [ -f "$state.pending" ]; then
 		mv "$state.pending" "$state" && sync || return 1
 	fi

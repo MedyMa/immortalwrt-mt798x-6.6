@@ -107,8 +107,8 @@ r4_mmc_fit() (
 			backup="$normalized"
 		fi
 		size=$(wc -c < "$backup") && [ "$size" -gt 0 ] || return 1
-		# Leave room for both the source gzip and the independent
-		# uncompressed journal, plus a usable, bounded ext4.
+		# Reserve the uncompressed worst case. Compression is optional and
+		# cannot be a prerequisite for finishing a flash safely.
 		local expanded
 		expanded=$(gzip -dc < "$backup" | wc -c) &&
 			[ "$expanded" -gt 0 ] && [ "$expanded" -le 134217728 ] &&
@@ -118,8 +118,9 @@ r4_mmc_fit() (
 			return 1
 		}
 	fi
-	# fitblk needs more than 16 free sectors after the FIT to map fitrw.
-	[ $((start / 512 + 16)) -le "$sectors" ] &&
+	# A reset marker fitting on disk does not make a usable rootfs_data.
+	# Leave at least 2 MiB for a journaled ext4 even on the -n path.
+	[ $((start + 2097152)) -le $((sectors * 512)) ] &&
 		[ $((start + size)) -le $((sectors * 512)) ] || {
 		echo "BPI-R4: insufficient space for FIT and overlay on $dev" >&2
 		return 1

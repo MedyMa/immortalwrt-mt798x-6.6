@@ -156,15 +156,15 @@ check_targets() {
 			case "$dir" in */*) dir=${dir%/*} ;; *) break ;; esac
 		done
 		if [ -L "$root/$name" ] || [ -f "$root/$name" ]; then
-			[ -z "$root" ] || continue
+			[ "$2" = undo ] || continue
 			printf '%s\n' "$name" >> old || exit 1
 		elif [ ! -e "$root/$name" ]; then
-			[ -z "$root" ] || continue
+			[ "$2" = undo ] || continue
 			printf '%s\n' "$name" >> new || exit 1
 		else
 			die "目标文件冲突 /$name"
 		fi
-	done < files
+	done < "${3:-files}"
 }
 
 # Avoid filling the running filesystem with a second root. Allow space
@@ -178,6 +178,7 @@ nvme_space() {
 
 restore_nvme() {
 	local dev id uuid identity active slot state backing internal config rc
+	local same_disk= same_fit= target next
 	. /lib/upgrade/mtk_restore.sh
 	[ ! -e /tmp/nvme-candidate ] &&
 		[ ! -e /tmp/mtk-restored ] && backing=$(nvme_backing) &&
@@ -215,29 +216,50 @@ restore_nvme() {
 		[ "disk/$slot" -ef / ] && [ source -ef / ] ||
 		die "内置配置卷与当前 NVMe 根不匹配。"
 
-	# Clone the offline upper, including overlay whiteouts and opaque dirs.
-	# An ordinary bind of / omits child mounts, even a second view of this
-	# same NVMe partition. Keep non-archived NVMe files in the new slot.
-	nvme_space fit/upper fit || die "内置配置卷没有足够空间保留恢复副本。"
-	nvme_space source disk || die "NVMe 没有足够空间保留原根和新根。"
-	stage=$(mktemp -d "$work/fit/.nvme-restore.XXXXXX") || die "内置空间不足。"
-	mkdir "$stage/upper" "$stage/work" &&
-		nvme_clone "$work/fit/upper" "$stage/upper" upper &&
-		mount -t overlay -o "lowerdir=/rom,upperdir=$stage/upper,workdir=$stage/work" overlay view ||
-		die "无法准备内置配置副本，请检查内置空间。"
-	view=1
-	dest=$(mktemp -d "$work/disk/.nvme-root.XXXXXX") &&
-		nvme_clone "$work/source" "$dest" ||
-		die "无法完整复制 NVMe 根，请检查可用空间和正在写入的文件。"
-	tar -C data -cf ready --verbatim-files-from -T files || die "无法暂存恢复数据。"
-	for root in "$work/view" "$dest"; do
-		check_targets "$root"
-		tar -C "$root" -xpf ready --unlink-first && tar -C "$root" -df ready ||
-			die "配置写入或回读失败，未切换系统。"
-	done
-	[ "$(nvme_id "$dest")" = "$identity" ] || die "备份与当前 NVMe 启动文件不兼容。"
-	umount view || die "内置配置卷仍在使用。"
-	view=
+	# Never create another root for an identical import. Compare the
+	# fallback as an overlay (including whiteouts), not its upper alone.
+	check_targets "$work/source"
+	tar -C data -cf ready --verbatim-files-from -T files &&
+		sed 's|^|./|' files > omit || die "无法暂存恢复数据。"
+	tar -C source -df ready >/dev/null 2>&1 && same_disk=1
+	if mount -t overlay -o "ro,lowerdir=$work/fit/upper:/rom" overlay view; then
+		view=1
+		check_targets "$work/view"
+		tar -C view -df ready >/dev/null 2>&1 && same_fit=1
+		umount view || die "内置配置卷仍在使用。"
+		view=
+	fi
+	[ -n "$same_fit" ] || nvme_space fit/upper fit || die "内置配置卷没有足够空间保留恢复副本。"
+	[ -n "$same_disk" ] || nvme_space source disk || die "NVMe 没有足够空间保留原根和新根。"
+	rm -rf data || die "无法释放临时文件。"
+	if [ -z "$same_fit" ] || [ -z "$same_disk" ]; then
+		stage=$(mktemp -d "$work/fit/.nvme-restore.XXXXXX") || die "内置空间不足。"
+	fi
+	if [ -z "$same_fit" ]; then
+		mkdir "$stage/upper" "$stage/work" &&
+			nvme_clone "$work/fit/upper" "$stage/upper" upper "$work/omit" &&
+			mount -t overlay -o "lowerdir=/rom,upperdir=$stage/upper,workdir=$stage/work" overlay view ||
+			die "无法准备内置配置副本，请检查内置空间。"
+		view=1
+		check_targets "$work/view"
+		tar -C view -xpf ready --unlink-first && tar -C view -df ready ||
+			die "内置配置写入或回读失败，未切换系统。"
+		umount view || die "内置配置卷仍在使用。"
+		view=
+	fi
+	target=$work/source
+	next=$slot
+	if [ -z "$same_disk" ]; then
+		dest=$(mktemp -d "$work/disk/.nvme-root.XXXXXX") &&
+			nvme_clone "$work/source" "$dest" root "$work/omit" ||
+			die "无法完整复制 NVMe 根，请检查可用空间和正在写入的文件。"
+		check_targets "$dest"
+		tar -C "$dest" -xpf ready --unlink-first && tar -C "$dest" -df ready ||
+			die "NVMe 配置写入或回读失败，未切换系统。"
+		target=$dest
+		next=${dest##*/}
+	fi
+	[ "$(nvme_id "$target")" = "$identity" ] || die "备份与当前 NVMe 启动文件不兼容。"
 	restore_ready && [ "$backing" = "$(nvme_backing)" ] && [ "$state" = "$(nvme_state_path fit)" ] &&
 		nvme_read_state "$state" fit && [ "$active" = "$uuid-${identity%% *}" ] &&
 		[ "disk/$slot" -ef / ] && [ ! -e "disk/$slot/.nvme-trial" ] ||
@@ -245,11 +267,14 @@ restore_nvme() {
 
 	# Even if killed immediately after the exchange, this boot must not
 	# export or upgrade from the now superseded live slot.
-	config=$(nvme_config_digest "$dest") || die "无法确认新根的启动配置，原系统保留。"
+	[ -z "$same_disk" ] || tar -C source -df ready || die "恢复期间配置已改变。"
+	[ -n "$stage" ] || return 0
+	config=$(nvme_config_digest "$target") || die "无法确认新根的启动配置，原系统保留。"
 	touch /tmp/mtk-nvme-reboot || die "无法记录待重启状态。"
 	publishing=1
 	rc=0
-	(cd "$stage" && /usr/libexec/mtk-nvme-commit "../${state##*/}" "$active" "$slot" "${dest##*/}" "$dest" "$config") || rc=$?
+	(cd "$stage" && /usr/libexec/mtk-nvme-commit "../${state##*/}" "$active" \
+		"$slot" "$next" "$target" "$config" "${same_fit:-0}") || rc=$?
 	case "$rc" in
 		0) ;;
 		1) publishing=; rm -f /tmp/mtk-nvme-reboot; die "无法提交内置配置，原系统保留。" ;;
@@ -313,9 +338,9 @@ cd "$work" || exit 1
 mode=
 [ "$op" != preserve ] || mode=--local
 /usr/libexec/mtk-archive $mode < input > archive || die "原始数据缺失、损坏或不受支持，未执行恢复"
+rm -f input || die "无法释放临时文件"
 mkdir data uci && tar -C data -xpf archive && tar --quoting-style=literal -tf archive > list ||
 	die "无法完整展开归档，未执行恢复"
-rm -f input
 for item in network system; do
 	file=data/etc/config/$item
 	[ -s "$file" ] && [ ! -L "$file" ] || die "缺少原始配置 /etc/config/$item，未执行恢复"
@@ -364,7 +389,7 @@ fi
 
 if [ "$op" = preview ]; then
 	[ ! -s /tmp/nvme-device ] ||
-		echo "将在内置存储和 NVMe 上分别准备配置副本，需要额外空间。重启后按备份中的挂载设置生效，仅在新 NVMe 根启动成功后清理本次替换的旧根。" >&2
+		echo "仅为有差异的内置配置或 NVMe 根准备临时副本，需要额外空间。重启后按备份中的挂载设置生效，仅在新 NVMe 根启动成功后清理本次替换的旧根。" >&2
 	cat files
 	exit $?
 fi
@@ -393,14 +418,25 @@ fi
 : > old
 : > new
 check_targets ""
+/usr/libexec/mtk-archive --changed / < files > changed || die "无法比对现有配置"
+check_targets "" undo changed
 
-tar -C / -cf undo --verbatim-files-from -T old &&
-	tar -C data -cf ready --verbatim-files-from -T files ||
+# Keep one verified image and a rollback of just the affected targets.
+# Never pass an empty selection to tar (some implementations extract all).
+tar -C data -cf ready --verbatim-files-from -T files && rm -rf data &&
+	tar -C / -cf undo --verbatim-files-from -T old ||
 	die "无法暂存原始配置或恢复数据"
 restore_ready || exit 1
-writing=1
-tar -C / -xpf ready --unlink-first && tar -C / -df ready && nvme_check_running && sync && restore_ready ||
+if [ -s changed ]; then
+	writing=1
+	tar -C / -xpf ready --unlink-first --verbatim-files-from -T changed ||
+		die "写入配置失败"
+fi
+tar -C / -df ready && nvme_check_running && sync && restore_ready ||
 	die "写入或回读校验失败"
+# An internal import supersedes a still outstanding keep upgrade.
+# A later migration must not retire the source on an obsolete receipt.
+rm -f /overlay/.nvme-keep || die "无法撤销上次 NVMe 迁移记录"
 if [ "$refresh" = 1 ]; then
 	# Invalidate the old selection only after verification. The existing
 	# boot path copies into a fresh slot or stays on internal storage.

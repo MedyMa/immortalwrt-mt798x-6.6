@@ -1,6 +1,10 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /* Validate one gzip stream, repair the old sysupgrade block boundary and
  * emit a conventional tar to a private file. Never extract into / here. */
+#include <errno.h>
+#include <fcntl.h>
+#include <sys/stat.h>
+#include <unistd.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -132,8 +136,105 @@ static void check_names(void)
 	}
 }
 
+/* Commit only an already checked local export. Keep both directories
+ * pinned and never fall back to copying over an existing destination. */
+static int publish(const char *stage, const char *name)
+{
+	struct stat st;
+	int dir, parent = -1, file = -1, rc = 1;
+
+	if (!*name || strchr(name, '/') || !strcmp(name, ".") || !strcmp(name, ".."))
+		return 1;
+	dir = open(stage, O_RDONLY | O_DIRECTORY | O_NOFOLLOW);
+	if (dir < 0)
+		goto out;
+	parent = openat(dir, "..", O_RDONLY | O_DIRECTORY);
+	if (parent < 0)
+		goto out;
+	file = openat(dir, "backup", O_RDONLY | O_NOFOLLOW | O_NONBLOCK);
+	if (file < 0 || fstat(file, &st) || !S_ISREG(st.st_mode) ||
+	    st.st_nlink != 1 || st.st_size <= 0 || fsync(file))
+		goto out;
+	if (!fstatat(parent, name, &st, AT_SYMLINK_NOFOLLOW)) {
+		if (!S_ISREG(st.st_mode))
+			goto out;
+	} else if (errno != ENOENT) {
+		goto out;
+	}
+	if (renameat(dir, "backup", parent, name))
+		goto out;
+	if (fsync(parent)) {
+		fprintf(stderr, "备份已替换，但目录同步失败，请核对目标文件。\n");
+		rc = 2;
+	} else {
+		rc = 0;
+	}
+out:
+	if (rc == 1)
+		fprintf(stderr, "备份未替换，请检查目标路径及剩余空间。\n");
+	if (file >= 0)
+		close(file);
+	if (parent >= 0)
+		close(parent);
+	if (dir >= 0)
+		close(dir);
+	return rc;
+}
+
+/* On the live overlay even extracting an identical lower file copies it up.
+ * Compare regular files only. Links, shared inodes and uncertain metadata
+ * go through the normal restore. The whole post-image is still verified. */
+static int identical(int a, int b)
+{
+	struct stat src, dst;
+	unsigned char buf[sizeof(in)];
+	ssize_t n;
+
+	if (a < 0 || b < 0 || fstat(a, &src) || fstat(b, &dst) ||
+	    !S_ISREG(src.st_mode) || src.st_mode != dst.st_mode ||
+	    dst.st_nlink != 1 || src.st_uid != dst.st_uid || src.st_gid != dst.st_gid ||
+	    src.st_mtime != dst.st_mtime || src.st_size != dst.st_size)
+		return 0;
+	while ((n = read(a, in, sizeof(in))) > 0)
+		if (read(b, buf, n) != n || memcmp(in, buf, n))
+			return 0;
+	return !n && read(b, buf, 1) == 0;
+}
+
+static int changed(const char *root)
+{
+	char name[PATH_MAX + 1];
+	int src = open("data", O_DIRECTORY | O_RDONLY | O_NOFOLLOW);
+	int dst = open(root, O_DIRECTORY | O_RDONLY | O_NOFOLLOW);
+	int flags = O_RDONLY | O_NOFOLLOW | O_NONBLOCK;
+
+	if (src < 0 || dst < 0)
+		return 1;
+	while (fgets(name, sizeof(name), stdin)) {
+		size_t len = strlen(name);
+		if (!len || name[len - 1] != '\n')
+			return 1;
+		name[len - 1] = 0;
+		if (!safe(name))
+			return 1;
+		int a = openat(src, name, flags), b = openat(dst, name, flags);
+		int same = identical(a, b);
+		if (a >= 0)
+			close(a);
+		if (b >= 0)
+			close(b);
+		if (!same && puts(name) < 0)
+			return 1;
+	}
+	return !feof(stdin) || ferror(stdin) || fflush(stdout);
+}
+
 int main(int argc, char **argv)
 {
+	if (argc == 3 && !strcmp(argv[1], "--changed"))
+		return changed(argv[2]);
+	if (argc == 4 && !strcmp(argv[1], "--publish"))
+		return publish(argv[2], argv[3]);
 	int local = argc == 2 && !strcmp(argv[1], "--local");
 	if (argc != 1 && !local)
 		return 1;

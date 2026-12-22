@@ -297,9 +297,14 @@ r4_require_source() {
 }
 
 mtk_backup=
+mtk_keep=
 scratch=
 if [ -f /lib/upgrade/nvme.sh ] && [ "$(board_name)" = bananapi,bpi-r4 ]; then
 	mtk_backup=/sbin/mtk-backup
+	if [ "$SAVE_CONFIG" = 0 ] && [ -n "$CONF_IMAGE" ]; then
+		echo "BPI-R4: -n and -f select conflicting restore modes" >&2
+		exit 1
+	fi
 	# -r delegates to mtk-backup which acquires the same lock itself.
 	if [ -z "$CONF_RESTORE" ]; then
 		nvme_lock || {
@@ -353,6 +358,9 @@ create_backup_archive() {
 				fi
 			done
 			disabled="$disabled\nexit 0"
+			# This single-use reference is inert. It is absent from -b, -f
+			# and ordinary internal upgrades and confers no deletion right.
+			[ -z "$mtk_keep" ] || disabled="$disabled\n# r4-keep-v1 $mtk_keep"
 			tar_print_member "/etc/uci-defaults/10_disable_services" "$(echo -e $disabled)" || ret=1
 		fi
 
@@ -415,21 +423,42 @@ if [ $CONF_BACKUP_LIST -eq 1 ]; then
 fi
 
 if [ -n "$CONF_BACKUP" ]; then
-	if [ -n "$mtk_backup" ] && [ "$SAVE_OVERLAY$SKIP_UNCHANGED" = 00 ]; then
-		umask 077
-		scratch=$(mktemp -d /tmp/mtk-export.XXXXXX) || exit 1
-		trap 'rm -rf "$scratch"; rm -f "$CONFFILES"' EXIT
-		create_backup_archive "$scratch/backup" >&2 || exit 1
-		"$mtk_backup" verify "$scratch/backup" "$scratch/list" "$SAVE_INSTALLED_PKGS" || exit 1
-		if [ "$CONF_BACKUP" = - ]; then
-			cat "$scratch/backup"
-		else
-			mv -f "$scratch/backup" "$CONF_BACKUP"
-		fi
-		exit $?
+	# Keep the original streaming semantics for incremental stdout and
+	# other boards. No regular R4 export opens the previous file for writing.
+	if [ -z "$mtk_backup" ] || { [ "$CONF_BACKUP" = - ] && [ "$SAVE_OVERLAY$SKIP_UNCHANGED" != 00 ]; }; then
+		create_backup_archive "$CONF_BACKUP"
+		exit
 	fi
-	create_backup_archive "$CONF_BACKUP"
-	exit
+	umask 077
+	export_dir=/tmp
+	if [ "$CONF_BACKUP" != - ]; then
+		case "$CONF_BACKUP" in
+			/*) export_path=$CONF_BACKUP ;;
+			*) export_path=$PWD/$CONF_BACKUP ;;
+		esac
+		export_dir=${export_path%/*}
+		export_name=${export_path##*/}
+		[ -n "$export_name" ] && [ ! -L "$export_path" ] &&
+			{ [ ! -e "$export_path" ] || [ -f "$export_path" ]; } || exit 1
+	fi
+	# An empty directory is invisible to the file-only list builder.
+	# Even -o can stream to a large disk without a second copy in RAM.
+	export_tmp=$(mktemp -d "$export_dir/.mtk-export.XXXXXX") || exit 1
+	trap 'rm -f "$CONFFILES" "$export_tmp/backup" "$export_tmp/list"; rmdir "$export_tmp"' EXIT
+	trap 'exit 1' HUP INT TERM
+	[ "$SAVE_OVERLAY$SKIP_UNCHANGED" != 00 ] || scratch=$export_tmp
+	create_backup_archive "$export_tmp/backup" >&2 || exit 1
+	if [ -n "$scratch" ]; then
+		"$mtk_backup" verify "$scratch/backup" "$scratch/list" "$SAVE_INSTALLED_PKGS" || exit 1
+	else
+		gzip -t "$export_tmp/backup" || exit 1
+	fi
+	if [ "$CONF_BACKUP" = - ]; then
+		cat "$export_tmp/backup"
+	else
+		/usr/libexec/mtk-archive --publish "$export_tmp" "$export_name"
+	fi
+	exit $?
 fi
 
 if [ -n "$CONF_RESTORE" ]; then
@@ -517,6 +546,9 @@ elif ask_bool $SAVE_CONFIG "Keep config files over reflash"; then
 	if [ "$TEST" -eq 0 ]; then
 		if [ -n "$mtk_backup" ]; then
 			r4_require_source
+			if [ -s /tmp/nvme-device ]; then
+				mtk_keep=$(nvme_keep_ref) || mtk_keep=
+			fi
 			umask 077
 			CONFFILES=$(mktemp /tmp/mtk-list.XXXXXX) || exit 1
 			# Never reuse a leftover archive if no new backup was produced.
@@ -557,6 +589,10 @@ if [ -n "$mtk_backup" ]; then
 	intent_file=$(mktemp /tmp/mtk-intent.XXXXXX) &&
 		echo "$intent" > "$intent_file" &&
 		mv -f "$intent_file" /tmp/mtk-upgrade-intent || exit 1
+	if [ "$SAVE_CONFIG" = 1 ] && [ -n "$mtk_keep" ]; then
+		nvme_keep_offer "$CONF_TAR" "$mtk_keep" ||
+			echo "BPI-R4: cannot mark this NVMe root, retaining it after upgrade" >&2
+	fi
 fi
 
 install_bin /sbin/upgraded
