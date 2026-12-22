@@ -166,55 +166,19 @@ list_static_conffiles() {
 		\( -type f -o -type l \) $filter 2>/dev/null
 }
 
-# Do not depend on package metadata to enumerate live R4 UCI files.
-# Even incremental backups retain the two mandatory boot configurations.
-r4_complete_list() (
-	set -o pipefail
-	{
-		cat "$1" || exit 1
-		if [ "$SAVE_OVERLAY$SKIP_UNCHANGED" = 00 ]; then
-			find /etc/config \( -type f -o -type l \) || exit 1
-		fi
-		printf '%s\n' /etc/config/network /etc/config/system
-	} | sed 's,^/*,/,' | LC_ALL=C sort -u > "$1.full" &&
-		mv "$1.full" "$1"
-)
-
 build_list_of_backup_config_files() {
 	local file="$1"
 
-	if [ -n "$mtk_backup" ]; then
-		# Optional paths may be absent. Once selected, a failed traversal
-		# must not be turned into a successful, shorter list by sort.
-		(
-			set -o pipefail
-			{
-				sed -ne '/^[[:space:]]*$/d; /^#/d; p' \
-					/etc/sysupgrade.conf /lib/upgrade/keep.d/* |
-				while IFS= read -r pattern; do
-					case "$pattern" in /*) ;; *) exit 1;; esac
-					# Expand path globs without splitting spaces in names.
-					IFS=
-					for path in $pattern; do
-						[ -e "$path" ] || [ -L "$path" ] || continue
-						( unset IFS; find "$path" \( -type f -o -type l \) $find_filter ) || exit 1
-					done
-				done || exit 1
-				list_changed_conffiles
-			} | LC_ALL=C sort -u > "$file"
-		)
-		return $?
-	fi
-
 	( list_static_conffiles "$find_filter"; list_changed_conffiles ) |
 		sort -u > "$file"
+	return 0
 }
 
 build_list_of_backup_overlay_files() {
-	local file="$1" status
+	local file="$1"
 
 	local packagesfiles=$1.packagesfiles
-	touch "$packagesfiles" || return 1
+	touch "$packagesfiles"
 
 	if [ "$SAVE_OVERLAY_PATH" = / ]; then
 		local conffiles=$1.conffiles
@@ -246,24 +210,18 @@ build_list_of_backup_overlay_files() {
 	# busybox grep bug when file is empty
 	[ -s "$packagesfiles" ] || echo > $packagesfiles
 
-	(
-		set -o pipefail
-		cd /overlay/upper/ || exit 1
-		find .$SAVE_OVERLAY_PATH \( -type f -o -type l \) $find_filter | sed \
+	( cd /overlay/upper/; find .$SAVE_OVERLAY_PATH \( -type f -o -type l \) $find_filter | sed \
 		-e 's,^\.,,' \
 		-e '\,^/etc/board.json$,d' \
 		-e '\,/[^/]*-opkg$,d' \
 		-e '\,^/etc/urandom.seed$,d' \
 		-e "\,^$INSTALLED_PACKAGES$,d" \
 		-e '\,^/usr/lib/opkg/.*,d' \
-		| {
-			# No matches is an empty selection, not a read error.
-			grep -v -x -F -f "$packagesfiles" || [ "$?" -eq 1 ]
-		}
-	) > "$file"
-	status=$?
+	) | grep -v -x -F -f $packagesfiles > "$file"
+
 	rm -f "$packagesfiles"
-	return "$status"
+
+	return 0
 }
 
 if [ $SAVE_OVERLAY = 1 ]; then
@@ -287,37 +245,6 @@ fi
 
 include /lib/upgrade
 
-# A ramoverlay also reports "overlay". Never export its defaults over
-# an existing backup or use them as the source for a keep upgrade.
-r4_require_source() {
-	r4_config_ready export || {
-		echo "BPI-R4: persistent root not ready, cannot save configuration." >&2
-		exit 1
-	}
-}
-
-mtk_backup=
-mtk_keep=
-scratch=
-if [ -f /lib/upgrade/nvme.sh ] && [ "$(board_name)" = bananapi,bpi-r4 ]; then
-	mtk_backup=/sbin/mtk-backup
-	if [ "$SAVE_CONFIG" = 0 ] && [ -n "$CONF_IMAGE" ]; then
-		echo "BPI-R4: -n and -f select conflicting restore modes" >&2
-		exit 1
-	fi
-	# -r delegates to mtk-backup which acquires the same lock itself.
-	if [ -z "$CONF_RESTORE" ]; then
-		nvme_lock || {
-			echo "BPI-R4: configuration operation pending. Check its result before continuing." >&2
-			exit 1
-		}
-	fi
-	[ -z "$CONF_BACKUP" ] || r4_require_source
-	if [ -n "$CONF_BACKUP" ] || [ "$CONF_BACKUP_LIST" = 1 ]; then
-		CONFFILES=$(mktemp /tmp/mtk-list.XXXXXX) || exit 1
-	fi
-fi
-
 create_backup_archive() {
 	local conf_tar="$1"
 	local disabled
@@ -328,39 +255,25 @@ create_backup_archive() {
 		ask_bool 0 "Abort" && exit
 		return 0
 	}
-	run_hooks "$CONFFILES" $sysupgrade_init_conffiles || exit 1
-	if [ -n "$mtk_backup" ]; then
-		r4_complete_list "$CONFFILES" || exit 1
-	fi
+	run_hooks "$CONFFILES" $sysupgrade_init_conffiles
 	ask_bool 0 "Edit config file list" && vi "$CONFFILES"
 
 	[ "$conf_tar" != "-" ] || conf_tar=""
 
 	v "Saving config files..."
 	[ "$VERBOSE" -gt 1 ] && TAR_V="v" || TAR_V=""
-	sed -i -e 's,^/,,' "$CONFFILES" || return 1
-	if [ -n "$mtk_backup" ]; then
-		# These members are generated below, even if an older restore
-		# left copies in a directory selected by sysupgrade.conf.
-		sed -i '/^etc\/uci-defaults\/10_disable_services$/d' "$CONFFILES" || return 1
-		if [ "$SAVE_INSTALLED_PKGS" = 1 ]; then
-			sed -i '/^etc\/backup\/installed_packages\.txt$/d' "$CONFFILES" || return 1
-		fi
-	fi
+	sed -i -e 's,^/,,' "$CONFFILES"
 	set -o pipefail
 	{
 		local ret=0
 
 		if [ $ret -eq 0 ]; then
 			for service in /etc/init.d/*; do
-				if ! "$service" enabled >/dev/null 2>&1; then
+				if ! $service enabled; then
 				disabled="$disabled$service disable\n"
 				fi
 			done
 			disabled="$disabled\nexit 0"
-			# This single-use reference is inert. It is absent from -b, -f
-			# and ordinary internal upgrades and confers no deletion right.
-			[ -z "$mtk_keep" ] || disabled="$disabled\n# r4-keep-v1 $mtk_keep"
 			tar_print_member "/etc/uci-defaults/10_disable_services" "$(echo -e $disabled)" || ret=1
 		fi
 
@@ -379,7 +292,7 @@ create_backup_archive() {
 
 		# Rest of archive with config files and ending padding
 		if [ $ret -eq 0 ]; then
-			tar c${TAR_V} -C / ${mtk_backup:+--verbatim-files-from --hard-dereference} -T "$CONFFILES" || ret=1
+			tar c${TAR_V} -C / -T "$CONFFILES" || ret=1
 		fi
 
 		[ $ret -eq 0 ]
@@ -388,34 +301,17 @@ create_backup_archive() {
 	set +o pipefail
 
 	if [ "$err" -ne 0 ]; then
-		echo "Failed to create the configuration backup." >&2
+		echo "Failed to create the configuration backup."
 		[ -f "$conf_tar" ] && rm -f "$conf_tar"
 	fi
 
-	if [ -n "$mtk_backup" ] && [ "$err" = 0 ] &&
-	   { [ -n "$scratch" ] || [ -z "$CONF_BACKUP" ]; }; then
-		echo etc/uci-defaults/10_disable_services >> "$CONFFILES" || return 1
-		if [ "$SAVE_INSTALLED_PKGS" = 1 ]; then
-			echo "${INSTALLED_PACKAGES#/}" >> "$CONFFILES" || return 1
-		fi
-		if [ -n "$scratch" ]; then
-			mv "$CONFFILES" "$scratch/list" || return 1
-		else
-			"$mtk_backup" preserve "$conf_tar" "$CONFFILES" "$SAVE_INSTALLED_PKGS" || return 1
-			rm -f "$CONFFILES"
-		fi
-	else
-		rm -f "$CONFFILES"
-	fi
+	rm -f "$CONFFILES"
 
 	return "$err"
 }
 
 if [ $CONF_BACKUP_LIST -eq 1 ]; then
-	run_hooks "$CONFFILES" $sysupgrade_init_conffiles || exit 1
-	if [ -n "$mtk_backup" ]; then
-		r4_complete_list "$CONFFILES" || exit 1
-	fi
+	run_hooks "$CONFFILES" $sysupgrade_init_conffiles
 	[ "$SAVE_INSTALLED_PKGS" -eq 1 ] && echo ${INSTALLED_PACKAGES} >> "$CONFFILES"
 	cat "$CONFFILES"
 	rm -f "$CONFFILES"
@@ -423,46 +319,11 @@ if [ $CONF_BACKUP_LIST -eq 1 ]; then
 fi
 
 if [ -n "$CONF_BACKUP" ]; then
-	# Keep the original streaming semantics for incremental stdout and
-	# other boards. No regular R4 export opens the previous file for writing.
-	if [ -z "$mtk_backup" ] || { [ "$CONF_BACKUP" = - ] && [ "$SAVE_OVERLAY$SKIP_UNCHANGED" != 00 ]; }; then
-		create_backup_archive "$CONF_BACKUP"
-		exit
-	fi
-	umask 077
-	export_dir=/tmp
-	if [ "$CONF_BACKUP" != - ]; then
-		case "$CONF_BACKUP" in
-			/*) export_path=$CONF_BACKUP ;;
-			*) export_path=$PWD/$CONF_BACKUP ;;
-		esac
-		export_dir=${export_path%/*}
-		export_name=${export_path##*/}
-		[ -n "$export_name" ] && [ ! -L "$export_path" ] &&
-			{ [ ! -e "$export_path" ] || [ -f "$export_path" ]; } || exit 1
-	fi
-	# An empty directory is invisible to the file-only list builder.
-	# Even -o can stream to a large disk without a second copy in RAM.
-	export_tmp=$(mktemp -d "$export_dir/.mtk-export.XXXXXX") || exit 1
-	trap 'rm -f "$CONFFILES" "$export_tmp/backup" "$export_tmp/list"; rmdir "$export_tmp"' EXIT
-	trap 'exit 1' HUP INT TERM
-	[ "$SAVE_OVERLAY$SKIP_UNCHANGED" != 00 ] || scratch=$export_tmp
-	create_backup_archive "$export_tmp/backup" >&2 || exit 1
-	if [ -n "$scratch" ]; then
-		"$mtk_backup" verify "$scratch/backup" "$scratch/list" "$SAVE_INSTALLED_PKGS" || exit 1
-	else
-		gzip -t "$export_tmp/backup" || exit 1
-	fi
-	if [ "$CONF_BACKUP" = - ]; then
-		cat "$export_tmp/backup"
-	else
-		/usr/libexec/mtk-archive --publish "$export_tmp" "$export_name"
-	fi
-	exit $?
+	create_backup_archive "$CONF_BACKUP"
+	exit
 fi
 
 if [ -n "$CONF_RESTORE" ]; then
-	[ -z "$mtk_backup" ] || exec "$mtk_backup" restore "$CONF_RESTORE"
 	if [ "$CONF_RESTORE" != "-" ] && [ ! -f "$CONF_RESTORE" ]; then
 		echo "Backup archive '$CONF_RESTORE' not found." >&2
 		exit 1
@@ -511,9 +372,8 @@ json_load "$(/usr/libexec/validate_firmware_image "$IMAGE")" || {
 	exit 1
 }
 json_get_var valid "valid"
-json_get_var forceable "forceable"
 [ "$valid" -eq 0 ] && {
-	if [ $FORCE -eq 1 ] && [ "$forceable" -eq 1 ]; then
+	if [ $FORCE -eq 1 ]; then
 		echo "Image check failed but --force given - will update anyway!" >&2
 	else
 		echo "Image check failed." >&2
@@ -521,7 +381,6 @@ json_get_var forceable "forceable"
 	fi
 }
 
-mtk_staged_config=
 if [ -n "$CONF_IMAGE" ]; then
 	case "$(get_magic_word $CONF_IMAGE cat)" in
 		# .gz files
@@ -531,68 +390,18 @@ if [ -n "$CONF_IMAGE" ]; then
 			exit 1
 		;;
 	esac
-	if [ -n "$mtk_backup" ]; then
-		r4_require_source
-		# Keep the supplied archive and any previous backup intact on
-		# dry runs and failed preflights, including -f /tmp/sysupgrade.tgz.
-		mtk_staged_config=$(mktemp /tmp/sysupgrade-config.XXXXXX) || exit 1
-		trap 'rm -f "$mtk_staged_config"' EXIT
-		"$mtk_backup" upgrade "$CONF_IMAGE" > "$mtk_staged_config" || exit 1
-	else
-		get_image "$CONF_IMAGE" "cat" > "$CONF_TAR" || exit 1
-	fi
+	get_image "$CONF_IMAGE" "cat" > "$CONF_TAR"
 	export SAVE_CONFIG=1
 elif ask_bool $SAVE_CONFIG "Keep config files over reflash"; then
-	if [ "$TEST" -eq 0 ]; then
-		if [ -n "$mtk_backup" ]; then
-			r4_require_source
-			if [ -s /tmp/nvme-device ]; then
-				mtk_keep=$(nvme_keep_ref) || mtk_keep=
-			fi
-			umask 077
-			CONFFILES=$(mktemp /tmp/mtk-list.XXXXXX) || exit 1
-			# Never reuse a leftover archive if no new backup was produced.
-			mtk_staged_config=$(mktemp /tmp/sysupgrade-config.XXXXXX) || exit 1
-			trap 'rm -f "$mtk_staged_config" "$CONFFILES"' EXIT
-		fi
-		create_backup_archive "${mtk_staged_config:-$CONF_TAR}" || exit 1
-	fi
+	[ $TEST -eq 1 ] || create_backup_archive "$CONF_TAR" || exit
 	export SAVE_CONFIG=1
 else
 	[ $TEST -eq 1 ] || rm -f "$CONF_TAR"
 	export SAVE_CONFIG=0
 fi
 
-# A dry run only has an archive to validate when -f supplied one.
-if [ "$SAVE_CONFIG" -eq 1 ] && { [ $TEST -eq 0 ] || [ -n "$CONF_IMAGE" ]; } &&
-   type platform_check_backup >/dev/null 2>&1; then
-	platform_check_backup "$IMAGE" "${mtk_staged_config:-$CONF_TAR}" || exit 1
-fi
-
 if [ $TEST -eq 1 ]; then
 	exit 0
-fi
-
-if [ -n "$mtk_staged_config" ]; then
-	mv -f "$mtk_staged_config" "$CONF_TAR" || exit 1
-	trap - EXIT
-fi
-
-# /tmp survives the ramfs pivot. Bind the keep decision to the actual
-# bytes so a dropped UPGRADE_BACKUP cannot be mistaken for an explicit -n.
-if [ -n "$mtk_backup" ]; then
-	r4_upgrade_idle || exit 1
-	intent=discard
-	if [ "$SAVE_CONFIG" = 1 ]; then
-		intent=$(r4_digest "$CONF_TAR") || exit 1
-	fi
-	intent_file=$(mktemp /tmp/mtk-intent.XXXXXX) &&
-		echo "$intent" > "$intent_file" &&
-		mv -f "$intent_file" /tmp/mtk-upgrade-intent || exit 1
-	if [ "$SAVE_CONFIG" = 1 ] && [ -n "$mtk_keep" ]; then
-		nvme_keep_offer "$CONF_TAR" "$mtk_keep" ||
-			echo "BPI-R4: cannot mark this NVMe root, retaining it after upgrade" >&2
-	fi
 fi
 
 install_bin /sbin/upgraded
@@ -615,11 +424,5 @@ else
 	[ $USE_CURR_PART -eq 1 ] && json_add_boolean use_curr_part 1
 	json_close_object
 
-	# procd validates the full FIT again before exec. A client timeout
-	# cannot cancel that request and must never prompt an automatic retry.
-	if [ -n "$mtk_backup" ]; then
-		ubus -t 180 call system sysupgrade "$(json_dump)"
-	else
-		ubus call system sysupgrade "$(json_dump)"
-	fi
+	ubus call system sysupgrade "$(json_dump)"
 fi

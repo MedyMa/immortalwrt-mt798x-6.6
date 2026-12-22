@@ -75,26 +75,11 @@ define Build/check-r4-recovery-size
 	}
 endef
 
-# Only a freshly flashed standard R4 SD image requests a new overlay.
-# pad-rootfs leaves non-blank EOF sectors in fitrw. Place the same explicit
-# 4 KiB record as mtk_fit.sh at the next sector, outside the upgrade FIT.
-define Build/append-r4-sd-reset
-	@bytes=$$(stat -c %s "$@") && [ $$((bytes % 512)) -eq 4 ] && \
-		[ "$$(tail -c 4 "$@" | od -An -tx1 | tr -d '[:space:]')" = deadc0de ] || { \
-		echo "BPI-R4 SD: missing aligned FIT end marker" >&2; exit 1; \
-	}
-	dd if=/dev/zero bs=508 count=1 >> "$@"
-	printf 'R4RESET1\n' >> "$@"
-	dd if=/dev/zero bs=4080 count=1 >> "$@"
-	printf 'R4END1\n' >> "$@"
-endef
-
 define Device/bananapi_bpi-r4
   DEVICE_MODEL := BPi-R4
   DEVICE_DTS := mt7988a-bananapi-bpi-r4
   DEVICE_DTS_CONFIG := config-mt7988a-bananapi-bpi-r4
-  $(call Device/bananapi_bpi-r4-common,$(CONFIG_TARGET_ROOTFS_INITRAMFS),append-r4-sd-reset)
-  DEVICE_PACKAGES += kmod-nvme kmod-fs-ext4 block-mount tar flock unshare
+  $(call Device/bananapi_bpi-r4-common,$(CONFIG_TARGET_ROOTFS_INITRAMFS))
 endef
 TARGET_DEVICES += bananapi_bpi-r4
 
@@ -129,7 +114,7 @@ define Device/bananapi_bpi-r4-common
 				   pad-to 52M | mt7988-bl31-uboot $$(DEVICE_NAME)-emmc |\
 				   pad-to 56M | mt798x-gpt emmc |\
 				$(if $(CONFIG_TARGET_ROOTFS_SQUASHFS),\
-				   pad-to 64M | append-image squashfs-sysupgrade.itb | $(if $(2),$(2) | )check-size |\
+				   pad-to 64M | append-image squashfs-sysupgrade.itb | check-size |\
 				) \
 				  gzip
   IMAGE_SIZE := $$(shell expr 64 + $$(CONFIG_TARGET_ROOTFS_PARTSIZE))m
