@@ -170,7 +170,7 @@ and other writers are distinct. No extra MIB reader or forwarding hook.
  	  Unmarked packets retain the vendor legacy accounting path.
 +
 +config NF_HNAT_CT_SOURCES
-+	bool "Expose CT byte sources for MediaTek HNAT (experimental)"
++	bool "Expose CT byte sources for MediaTek HNAT"
 +	depends on NF_HNAT_PACKET_ACCOUNTING && NF_CONNTRACK_PROCFS
 +	default n
 +	help
