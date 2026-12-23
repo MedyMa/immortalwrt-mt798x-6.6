@@ -379,6 +379,9 @@ def attach_local_reports(snapshot, state, payload, identity, candidates):
             continue
         v["id"] = pin["id"]
         for sta in v["sta_table"]:
+            # A copied snapshot cannot supply a rate for this ACK interval.
+            for field in ("throughput", "rx_bytes-r", "tx_bytes-r"):
+                sta.pop(field, None)
             sta.update(essid=v["essid"], bssid=v["bssid"], active=True, ap_mac=payload["mac"])
             seconds = idle.get(v["name"], {}).get(sta["mac"])
             if type(seconds) is int and type(sta.get("uptime")) is int and 0 <= seconds <= sta["uptime"]:
@@ -386,6 +389,9 @@ def attach_local_reports(snapshot, state, payload, identity, candidates):
             ip = identity.local_ipv4.get((v["name"], sta["mac"]))
             if ip:
                 sta.setdefault("ip", ip)
+                name = identity.local_hostnames.get((v["name"], sta["mac"], sta["ip"]))
+                if name and sta["ip"] == ip:
+                    sta.setdefault("hostname", name)
             # An observed model is a device hint, never a custom fingerprint.
             hint = identity.local_models.get((v["name"], sta["mac"]))
             if hint:
@@ -809,11 +815,15 @@ class LocalActivity:
                 dt = now - start
                 if not 0.25 <= dt <= 75 or rx < old_rx or tx < old_tx:
                     continue
-                # Station throughput is total bytes/s. Keep directional
-                # counters cumulative and PHY rates in Kbit/s for Network.
-                rate = int(((rx - old_rx) + (tx - old_tx)) / dt)
+                # Use the same AP perspective as the cumulative counters:
+                # AP RX is client upload, AP TX is client download. These
+                # are WLAN bytes/s, including LAN traffic, never WAN or DPI.
+                up, down = rx - old_rx, tx - old_tx
+                rate = int((up + down) / dt)
                 if rate <= 0x7fffffff:
                     sta["throughput"] = rate
+                    sta["rx_bytes-r"] = int(up / dt)
+                    sta["tx_bytes-r"] = int(down / dt)
         # Cadence is AP-wide. Never change it for mixed or unverified inventories.
         if pending and all(a.get("inform_binding") == "local" for a in snapshot["aps"]):
             payload["inform_min_interval"] = 1
@@ -899,6 +909,13 @@ def observe_report(msg, payload, state, domains, snapshot=None):
             data["local_activity"] = dict(ipv4_links=sum(bool(s.get("ip")) for s in stations),
                                           sampled_links=sum("throughput" in s for s in stations),
                                           moving_links=sum(s.get("throughput", 0) > 0 for s in stations))
+            # Summarize the exact wire sample, without retaining client
+            # identifiers. A receipt only confirms transport to Network.
+            rates = [s for s in stations if "rx_bytes-r" in s and "tx_bytes-r" in s]
+            data["local_rates"] = dict(hostname_links=sum(bool(s.get("hostname")) for s in stations),
+                                       sampled_links=len(rates),
+                                       upload_links=sum(s["rx_bytes-r"] > 0 for s in rates),
+                                       download_links=sum(s["tx_bytes-r"] > 0 for s in rates))
             if typ == "noop" and type(msg.get("interval")) is int:
                 data["local_activity"]["requested_seconds"] = msg["interval"]
         data["fingerprint_hosts"] = len(payload.get("fingerprints", {}).get("hosts", ()))

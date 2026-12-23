@@ -105,7 +105,7 @@ class LocalReports(unittest.TestCase):
         station.update(uptime=120)
         self.ap["local_idle"] = {self.sta: 8}
         row = dict(dev=dev, dst=ip, lladdr=self.sta, confirmed=65, state=["STALE"])
-        lease = dict(macaddr=self.sta, ipaddr=ip, expires=100)
+        lease = dict(macaddr=self.sta, ipaddr=ip, expires=100, hostname="Test-Phone")
         fdb = {(dev, self.sta): [("rai0", None, 60)]}
         subnets = {(dev, 5): {identity.ipaddress.IPv4Network("192.0.2.0/24")}}
         def check(rows, leases, ports=fdb, own=None):
@@ -125,6 +125,15 @@ class LocalReports(unittest.TestCase):
         for state in ("STALE", "DELAY", "PROBE"):
             s = check([dict(row, state=[state])], [lease])
             self.assertEqual((s["ip"], s["idletime"], s["active"], s["ap_mac"]), (ip, 8, True, self.mac))
+            self.assertEqual(s["hostname"], "Test-Phone")
+        for invalid in ("", "bad name", "-", "x" * 97, "test\n", 123):
+            s = check([row], [dict(lease, hostname=invalid)])
+            self.assertEqual(s["ip"], ip)
+            self.assertNotIn("hostname", s)
+        for ports in ({}, {(dev, self.sta): [("rai0", None, 119)]}):
+            s = check([row], [lease], ports)
+            self.assertNotIn("hostname", s)
+            self.assertNotIn("ip", s)
         self.assertEqual(check([dict(row, state=["REACHABLE"])], [], {})["ip"], ip)
         for bad in (dict(confirmed=300), dict(state=["FAILED"]), dict(dev="br-guest"),
                     dict(flags=["proxy"]), dict(extern_learn=True), dict(confirmed=119)):
@@ -143,12 +152,12 @@ class LocalReports(unittest.TestCase):
         del subnets["br-test", 6]
         self.state.pop("local_reports")
         result = check([row], [lease])
-        for field in ("idletime", "active", "ap_mac", "ip"):
+        for field in ("idletime", "active", "ap_mac", "ip", "hostname"):
             self.assertNotIn(field, result)
 
     def test_throughput_is_bound_to_acknowledged_session(self):
         sample = agent.LocalActivity()
-        def frame(t, rx, tx, ack=True, gen=1):
+        def frame(t, rx, tx, ack=True, gen=1, rates=None):
             payload = self.report()
             snap = dict(self.snap, _be14_before=self.inst.before())
             for _, (_, _, _, records) in snap["_be14_before"].values():
@@ -162,15 +171,20 @@ class LocalReports(unittest.TestCase):
             self.assertEqual((row["rx_rate"], row["tx_rate"], row["rx_bytes"], row["tx_bytes"]),
                              (123000, 456000, rx, tx))
             self.assertEqual(payload.get("inform_min_interval"), 1 if pending else None)
+            if rates is None:
+                self.assertNotIn("rx_bytes-r", row)
+                self.assertNotIn("tx_bytes-r", row)
+            else:
+                self.assertEqual((row["rx_bytes-r"], row["tx_bytes-r"]), rates)
             return row.get("throughput")
         self.assertIsNone(frame(0, 100, 200))
-        self.assertEqual(frame(2, 150, 550), 200)
-        self.assertEqual(frame(3, 150, 550), 0)
+        self.assertEqual(frame(2, 150, 550, rates=(25, 175)), 200)
+        self.assertEqual(frame(3, 150, 550, rates=(0, 0)), 0)
         self.assertIsNone(frame(4, 149, 890))
         self.assertIsNone(frame(5, 250, 900, gen=2))
         self.assertIsNone(frame(6, 250, 1200))
         self.assertIsNone(frame(90, 300, 1250))
-        self.assertEqual(frame(91, 301, 1251, ack=False), 2)
+        self.assertEqual(frame(91, 301, 1251, ack=False, rates=(1, 1)), 2)
         self.assertIsNone(frame(92, 350, 1300))
         self.assertIsNone(frame(93, None, 1400))
         self.assertIsNone(frame(94, 450, 1500))
@@ -182,6 +196,32 @@ class LocalReports(unittest.TestCase):
         self.assertIsNone(frame(97, 600, 1800))
         self.assertEqual(agent.live_delay(1, 0.25), 0.75)
         self.assertEqual(agent.live_delay(1, 1.5), 1.5)
+
+    def test_local_rates_follow_each_peer_not_row_order(self):
+        sampler = agent.LocalActivity()
+        second = "02:00:00:00:00:bb"
+        fields = ("throughput", "rx_bytes-r", "tx_bytes-r")
+        self.ap["sta_table"][0].update(dict.fromkeys(fields, 9999))
+
+        def frame(at, first_bytes, second_bytes, gen=1):
+            payload = self.report()
+            snap = dict(self.snap, _be14_before=self.inst.before())
+            for _, (_, _, _, records) in snap["_be14_before"].values():
+                records[second] = (1, second, gen, 0)
+            vap, = payload["vap_table"]
+            first, = vap["sta_table"]
+            first.update(rx_bytes=first_bytes[0], tx_bytes=first_bytes[1])
+            other = dict(first, mac=second, rx_bytes=second_bytes[0], tx_bytes=second_bytes[1])
+            vap.update(num_sta=2, sta_table=[other, first] if at == 2 else [first, other])
+            with patch.object(agent.time, "monotonic", return_value=at):
+                sampler.previous = sampler.prepare(payload, snap, self.state)
+            return [tuple(row.get(k) for k in fields) for row in (first, other)]
+
+        empty = (None, None, None)
+        self.assertEqual(frame(0, (100, 100), (200, 200)), [empty, empty])
+        self.assertEqual(frame(2, (100, 400), (620, 200)), [(150, 0, 150), (210, 210, 0)])
+        self.assertEqual(frame(4, (101, 403), (630, 290), 2), [(2, 0, 1), empty])
+        self.assertEqual(frame(6, (100, 406), (650, 302), 2), [empty, (16, 10, 6)])
 
     def test_live_tick_requires_receipt_and_local_only_inventory(self):
         self.state.update(key="12"*16)
@@ -207,10 +247,13 @@ class LocalReports(unittest.TestCase):
             interval = 14
             with patch.object(agent.time, "monotonic", return_value=2):
                 self.assertEqual(agent.tick(), 14)
-                self.assertEqual(received[-1]["vap_table"][0]["sta_table"][0]["throughput"], 0)
+                sent = received[-1]["vap_table"][0]["sta_table"][0]
+                self.assertEqual((sent["throughput"], sent["rx_bytes-r"], sent["tx_bytes-r"]), (0, 0, 0))
                 data = agent.report_info(self.state)
                 self.assertEqual(data["local_activity"], dict(ipv4_links=1, sampled_links=1,
                                  moving_links=0, requested_seconds=14))
+                self.assertEqual(data["local_rates"], dict(hostname_links=0, sampled_links=1,
+                                 upload_links=0, download_links=0))
                 self.assertNotIn(self.sta, json.dumps(data))
             interval = None
             self.assertEqual(agent.tick(), 15)

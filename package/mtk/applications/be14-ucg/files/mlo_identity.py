@@ -437,7 +437,9 @@ def _local_lease_evidence(rows, leases, devices, claims):
         matches = [(name, net) for (name, _), nets in subnets.items() for net in nets if address in net]
         if (len(matches) == 1 and matches[0][0] == dev and
                 address not in (matches[0][1].network_address, matches[0][1].broadcast_address)):
-            result[dev, mac] = ip, age
+            # Keep the name bound to this exact lease. Publish neither
+            # field until the FDB and association-age tests have passed.
+            result[dev, mac] = ip, age, _lease_hostname(lease)
     return result
 
 
@@ -560,6 +562,13 @@ def _l3_evidence(devices, cache=None, claims=None, controller=False, display_v6=
     return addresses, names
 
 
+def _lease_hostname(lease):
+    name = lease.get("hostname")
+    if (isinstance(name, str) and len(name) <= 96
+            and re.fullmatch(r"[a-zA-Z0-9_][a-zA-Z0-9_.-]*", name)):
+        return name
+
+
 def _lease_names(leases, devices, addresses, names):
     if not isinstance(leases, list):
         return
@@ -580,10 +589,9 @@ def _lease_names(leases, devices, addresses, names):
             continue
         dev, mac = next(iter(ports[ip]))
         lease = rows[0]
-        name = lease.get("hostname")
+        name = _lease_hostname(lease)
         if (len(devices.get(dev, ())) == 1 and str(lease.get("macaddr", "")).lower() == mac
-                and _unicast(mac) and isinstance(name, str) and len(name) <= 96
-                and re.fullmatch(r"[a-zA-Z0-9_][a-zA-Z0-9_.-]*", name) and not names.get((dev, mac, ip))):
+                and _unicast(mac) and name and not names.get((dev, mac, ip))):
             names[dev, mac, ip].add(name)
 
 
@@ -1022,6 +1030,7 @@ class InformIdentity:
         self.local_ports = set()
         self.local_models = {}
         self.local_ipv4 = {}
+        self.local_hostnames = {}
         vaps = report.get("vap_table", ())
         if runtime_abi() != 2:
             for table in ("vap_table", "radio_table", "radio_table_stats"):
@@ -1285,10 +1294,14 @@ class InformIdentity:
                     for _, sta, link, owner, *_ in rows.get(i, ()):
                         if neighbors.get((dev, owner, 4)):
                             continue
-                        ip = _cache_hint(local_leases.get((dev, owner)), learned, after[p][1],
-                                         owner, p[0], sta.get("uptime"))
+                        lease = local_leases.get((dev, owner))
+                        if not lease:
+                            continue
+                        ip = _cache_hint(lease[:2], learned, after[p][1], owner, p[0], sta.get("uptime"))
                         if ip:
                             self.local_ipv4[p[0], link] = ip
+                            if lease[2]:
+                                self.local_hostnames[p[0], link, ip] = lease[2]
         configured = {h["mac"]: h["custom"]["product_model"]
                       for h in report.get("fingerprints", {}).get("hosts", ())
                       if h.get("custom", {}).get("product_model")}
