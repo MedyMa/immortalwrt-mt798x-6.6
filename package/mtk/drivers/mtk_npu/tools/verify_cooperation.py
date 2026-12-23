@@ -27,8 +27,9 @@ import sequence
 COMMAND = 0xc8985281
 MODULE = acc.MODULE
 RPC_HASHES = (
-    '7909bd1d4cc8d3b2b5d56fa71e333270853a1fb1eccca69b88d4513e3fad2c88',  # r60
-    'eea38b57c861519daed0aa09bc928cd0c63e1c52956c617657d3be6db3b63739',  # r63
+    '7909bd1d4cc8d3b2b5d56fa71e333270853a1fb1eccca69b88d4513e3fad2c88',  # r60/r61
+    'eea38b57c861519daed0aa09bc928cd0c63e1c52956c617657d3be6db3b63739',  # r62/r63
+    'd6802d4cf3febfb16b1b7d040c2332fb93959ce90a44230b8d80209f38a63d87',  # r64-r66
 )
 
 
