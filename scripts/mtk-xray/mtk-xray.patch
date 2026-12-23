@@ -1,0 +1,261 @@
+--- /dev/null
++++ b/transport/internet/tls/mtk_linux.go
+@@ -0,0 +1,23 @@
++package tls
++
++import (
++	"context"
++
++	"github.com/xtls/xray-core/common/net"
++	"github.com/xtls/xray-core/common/session"
++)
++
++// Xray sets the name before dialing. Keep mux, UDP and non-Trojan
++// transports on their original paths, including the gRPC connection pool.
++func MTKTrojan(ctx context.Context) bool {
++	obs := session.OutboundsFromContext(ctx)
++	if len(obs) == 0 {
++		return false
++	}
++	ob := obs[len(obs)-1]
++	if ob == nil || ob.Name != "trojan" || ob.Target.Network != net.Network_TCP || ob.Target.Address == nil {
++		return false
++	}
++	// Xray's mux worker also uses a TCP destination, even for UDP traffic.
++	return ob.Target.Address != net.DomainAddress("v1.mux.cool")
++}
+--- /dev/null
++++ b/transport/internet/tls/mtk_linux_test.go
+@@ -0,0 +1,31 @@
++package tls_test
++
++import (
++	"context"
++	"testing"
++
++	"github.com/xtls/xray-core/common/net"
++	"github.com/xtls/xray-core/common/session"
++	"github.com/xtls/xray-core/transport/internet/tls"
++)
++
++func TestMTKTrojan(t *testing.T) {
++	dst := net.TCPDestination(net.LocalHostIP, 443)
++	for _, tc := range []struct {
++		name string
++		ob   *session.Outbound
++		want bool
++	}{
++		{"tcp", &session.Outbound{Name: "trojan", Target: dst}, true},
++		{"udp", &session.Outbound{Name: "trojan", Target: net.UDPDestination(net.LocalHostIP, 53)}, false},
++		{"mux", &session.Outbound{Name: "trojan", Target: net.TCPDestination(net.DomainAddress("v1.mux.cool"), 9527)}, false},
++		{"other", &session.Outbound{Name: "vless", Target: dst}, false},
++		{"no address", &session.Outbound{Name: "trojan", Target: net.Destination{Network: net.Network_TCP}}, false},
++		{"missing", nil, false},
++	} {
++		ctx := session.ContextWithOutbounds(context.Background(), []*session.Outbound{tc.ob})
++		if got := tls.MTKTrojan(ctx); got != tc.want {
++			t.Errorf("%s: got %v, want %v", tc.name, got, tc.want)
++		}
++	}
++}
+--- a/transport/internet/tcp/dialer.go
++++ b/transport/internet/tcp/dialer.go
+@@ -5,0 +6 @@
++	"github.com/xtls/xray-core/common/mtkeip"
+@@ -101,2 +102,15 @@
+ 	tcpSettings := streamSettings.ProtocolSettings.(*Config)
++	if tcpSettings.HeaderSettings == nil && streamSettings.FinalMask == nil &&
++		tls.ConfigFromStreamSettings(streamSettings) != nil && tls.MTKTrojan(ctx) {
++		switch c := conn.(type) {
++		case *tls.Conn:
++			if len(c.ConnectionState().VerifiedChains) > 0 {
++				conn = mtkeip.Wrap(conn, mtkeip.TCP)
++			}
++		case *tls.UConn:
++			if len(c.ConnectionState().VerifiedChains) > 0 {
++				conn = mtkeip.Wrap(conn, mtkeip.TCP)
++			}
++		}
++	}
+ 	if tcpSettings.HeaderSettings != nil {
+--- a/transport/internet/websocket/dialer.go
++++ b/transport/internet/websocket/dialer.go
+@@ -6,0 +7 @@
++	"github.com/xtls/xray-core/common/mtkeip"
+@@ -74,0 +76 @@
++		mtk := tls.MTKTrojan(ctx) && streamSettings.FinalMask == nil && wsSettings.Ed == 0 && !tlsConfig.InsecureSkipVerify
+@@ -100,0 +103,3 @@
++				if mtk {
++					return mtkeip.Wrap(cn, mtkeip.WS), nil
++				}
+@@ -101,0 +107,13 @@
++			}
++		} else if mtk {
++			dialer.NetDialTLSContext = func(dctx context.Context, network, addr string) (net.Conn, error) {
++				raw, err := dialer.NetDial(network, addr)
++				if err != nil {
++					return nil, err
++				}
++				c := tls.Client(raw, tlsConfig).(*tls.Conn)
++				if err = c.HandshakeContext(dctx); err != nil {
++					raw.Close()
++					return nil, err
++				}
++				return mtkeip.Wrap(c, mtkeip.WS), nil
+--- a/transport/internet/grpc/dial.go
++++ b/transport/internet/grpc/dial.go
+@@ -4,0 +5 @@
++	"github.com/xtls/xray-core/common/mtkeip"
+@@ -41,0 +43 @@
++	mtk bool
+@@ -85,0 +88 @@
++	mtk := tls.MTKTrojan(ctx) && streamSettings.FinalMask == nil
+@@ -88 +91 @@
+-	if client, found := globalDialerMap[dialerConf{dest, streamSettings}]; found && client.GetState() != connectivity.Shutdown {
++	if client, found := globalDialerMap[dialerConf{mtk, dest, streamSettings}]; found && client.GetState() != connectivity.Shutdown {
+@@ -134,0 +138,17 @@
++					if mtk && !config.InsecureSkipVerify {
++						var secure net.Conn
++						if fp := tls.GetFingerprint(tlsConfig.Fingerprint); fp != nil {
++							secure = tls.UClient(c, config, fp)
++						} else {
++							secure = tls.Client(c, config)
++						}
++						client := secure.(tls.Interface)
++						if err := client.HandshakeContext(gctx); err != nil {
++							c.Close()
++							return nil, err
++						}
++						if client.NegotiatedProtocol() == "h2" {
++							return mtkeip.Wrap(secure, mtkeip.GRPC), nil
++						}
++						return secure, nil
++					}
+@@ -200 +220 @@
+-	globalDialerMap[dialerConf{dest, streamSettings}] = conn
++	globalDialerMap[dialerConf{mtk, dest, streamSettings}] = conn
+--- /dev/null
++++ b/common/mtkeip/vision_linux.go
+@@ -0,0 +1,5 @@
++package mtkeip
++
++// Xray leaves direct transfers with its original readv/splice implementation.
++func (s *Stream) CountDirectTX(n int) { s.add(directTX, n) }
++func (s *Stream) Active() bool        { return s.rx.Load() }
+--- a/proxy/vless/outbound/outbound.go
++++ b/proxy/vless/outbound/outbound.go
+@@ -7,0 +8 @@
++	"github.com/xtls/xray-core/common/mtkeip"
+@@ -201 +202,7 @@
+-	defer conn.Close()
++	var mtk *mtkeip.Stream
++	defer func(original net.Conn) {
++		if mtk != nil && mtk.Active() {
++			proxy.SuppressOuterCloseNotify(original)
++		}
++		original.Close()
++	}(conn)
+@@ -277,0 +285,14 @@
++			if request.Command == protocol.RequestCommandTCP && h.encryption == nil {
++				verified := false
++				switch t := iConn.(type) {
++				case *tls.Conn:
++					verified = len(t.ConnectionState().VerifiedChains) > 0
++				case *tls.UConn:
++					verified = len(t.ConnectionState().VerifiedChains) > 0
++				case *reality.UConn:
++					verified = t.Verified
++				}
++				if verified {
++					mtk = mtkeip.New(target, mtkeip.Vision)
++				}
++			}
+@@ -318,0 +340,3 @@
++		if w, ok := serverWriter.(*proxy.VisionWriter); ok {
++			w.MTK = mtk
++		}
+@@ -380 +404,3 @@
+-			serverReader = proxy.NewVisionReader(serverReader, trafficState, false, ctx, conn, input, rawInput, ob)
++			reader := proxy.NewVisionReader(serverReader, trafficState, false, ctx, conn, input, rawInput, ob)
++			reader.MTK = mtk
++			serverReader = reader
+--- a/proxy/proxy.go
++++ b/proxy/proxy.go
+@@ -11,0 +12 @@
++	"github.com/xtls/xray-core/common/mtkeip"
+@@ -176,0 +178 @@
++	MTK *mtkeip.Stream
+@@ -246,0 +249,4 @@
++			// Only completed non-direct framing permits outer TLS handoff.
++			if w.MTK != nil && !w.isUplink && w.trafficState.Outbound.RemainingCommand == -1 {
++				w.Reader = buf.NewReader(mtkCounted(w.conn, w.MTK))
++			}
+@@ -268,0 +275,3 @@
++				if w.MTK != nil {
++					w.MTK.DirectRead(int(rawInputBuffer.Len()))
++				}
+@@ -293,0 +303,2 @@
++	MTK       *mtkeip.Stream
++	directMTK bool
+@@ -350,0 +362 @@
++		w.directMTK = true
+@@ -351,0 +364,5 @@
++	}
++	wasPadding := *isPadding
++	var length int32
++	if w.MTK != nil && w.directMTK {
++		length = mb.Len()
+@@ -402,0 +420,7 @@
++	if w.MTK != nil {
++		if w.directMTK {
++			w.MTK.CountDirectTX(int(length))
++		} else if wasPadding && !*isPadding && !*switchToDirectCopy {
++			w.Writer = buf.NewWriter(mtkCounted(w.conn, w.MTK))
++		}
++	}
+@@ -735,0 +760,19 @@
++func mtkCounted(c net.Conn, s *mtkeip.Stream) net.Conn {
++	if sc, ok := c.(*stat.CounterConnection); ok {
++		return &stat.CounterConnection{Connection: s, ReadCounter: sc.ReadCounter, WriteCounter: sc.WriteCounter}
++	}
++	return s
++}
++
++type directCounter struct {
++	stats.Counter
++	stream *mtkeip.Stream
++}
++
++func (r directCounter) Add(n int64) int64 {
++	r.stream.DirectRead(int(n))
++	if r.Counter != nil {
++		return r.Counter.Add(n)
++	}
++	return 0
++}
+@@ -736,0 +780,3 @@
++	return CopyVision(nil, ctx, readerConn, writerConn, writer, timer, inTimer)
++}
++func CopyVision(stream *mtkeip.Stream, ctx context.Context, readerConn net.Conn, writerConn net.Conn, writer buf.Writer, timer *signal.ActivityTimer, inTimer *signal.ActivityTimer) error {
+@@ -737,0 +784,3 @@
++	if stream != nil {
++		readCounter = directCounter{readCounter, stream}
++	}
+@@ -778 +827,6 @@
+-			w, err := tc.ReadFrom(readerConn)
++			var source io.Reader = readerConn
++			// Keep splice and refresh counters on long-lived flows.
++			if stream != nil {
++				source = io.LimitReader(source, 1<<20)
++			}
++			w, err := tc.ReadFrom(source)
+@@ -786,0 +841,3 @@
++			}
++			if stream != nil && err == nil && w == 1<<20 {
++				continue
+--- a/proxy/vless/encoding/encoding.go
++++ b/proxy/vless/encoding/encoding.go
+@@ -185,0 +186,3 @@
++				if v, ok := reader.(*proxy.VisionReader); ok && !isUplink && v.MTK != nil {
++					return proxy.CopyVision(v.MTK, ctx, conn, writerConn, writer, timer, inTimer)
++				}

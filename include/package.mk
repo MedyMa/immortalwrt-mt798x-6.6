@@ -14,6 +14,10 @@ ifeq ($(PKG_NAME):$(firstword $(filter y,$(CONFIG_TARGET_mediatek_filogic) $(CON
   endif
 endif
 
+ifneq ($(filter xray-core Xray-core,$(PKG_NAME)),)
+  include $(TOPDIR)/scripts/mtk-xray/xray.mk
+endif
+
 PKG_BUILD_DIR ?= $(BUILD_DIR)/$(if $(BUILD_VARIANT),$(PKG_NAME)-$(BUILD_VARIANT)/)$(PKG_NAME)$(if $(PKG_VERSION),-$(PKG_VERSION))
 PKG_INSTALL_DIR ?= $(PKG_BUILD_DIR)/ipkg-install
 PKG_BUILD_PARALLEL ?=
