@@ -526,7 +526,11 @@ local function snapshot()
     local networks = {}
     local owned = selected()
     local stale_mlo = {}
-    local mlo_busy = automatic and group_reserved() or false
+    -- This boot only. Never reconstruct a group just detached by S18
+    -- from the restored schedule or an immediate controller replay.
+    local recovered = automatic and config.wlan_id and config.wlan_id ~= ""
+        and fs.readfile("/var/run/be14-ucg-mlo-recovered") == config.wlan_id .. "\n"
+    local mlo_busy = automatic and (recovered or group_reserved()) or false
     for name, dev in pairs(profile.devname_ridx) do
         local band = l1.device_band(dev)
         local code = codes[band]
@@ -813,7 +817,7 @@ local function snapshot()
         firmware_version=config.firmware_version, candidates=candidates, sshd_port=tonumber(config.sshd_port or 22),
         automatic=automatic, slots=slots, direct_radios=req.direct and direct_radios or nil,
         driver_policy=fs.stat("/sys/module/mt_wifi/parameters/bss_policy") ~= nil,
-        mlo_busy=mlo_busy, stale_mlo=next(stale_mlo) and stale_mlo or nil,
+        mlo_recovered=recovered or nil, mlo_busy=mlo_busy, stale_mlo=next(stale_mlo) and stale_mlo or nil,
         other_ssids=other_ssids, missing_selection=next(owned) ~= nil,
         management_network=mgmt_net, provision_network=net, provision_device=dev, provision_mac=device_mac(dev),
         upstream_bridge=upstream_error == nil, upstream_error=upstream_error,

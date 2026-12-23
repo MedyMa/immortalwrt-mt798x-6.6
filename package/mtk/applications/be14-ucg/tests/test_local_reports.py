@@ -266,7 +266,7 @@ class Restore(unittest.TestCase):
             self.assertEqual(bool(names),valid)
 
     def test_resumed_live_mlo_group_skips_duplicate_network_reload(self):
-        for old,live,want in ((True,True,0),(False,True,1),(True,False,1)):
+        for old,live,want in ((True,True,0),(False,True,1),(True,False,0),(False,False,1)):
             settings=dict(ssid="lab",be14_ucg_mlo="42",mldgroup="1",be14_ucg_managed="1")
             expected,changes,bindings={},{},{}
             for band in ("na","6e"):
@@ -287,3 +287,36 @@ class Restore(unittest.TestCase):
                 agent.finish_pending(state, read=read, reload=reload)
             self.assertEqual(reload.call_count,want)
             self.assertEqual("pending" in state,not live)
+            if not live:
+                self.assertIn("mlo_uptime", state["pending"])
+                with patch.object(agent, "save"):
+                    agent.finish_pending(state, read=read, reload=reload)
+                    self.assertEqual(reload.call_count, want)
+                    if old:
+                        snap["mlo_recovered"] = True
+                        state["pending"]["rollback"] = True
+                        state["applied_binding"] = ["old"]
+                        agent.finish_pending(state, read=read, reload=reload)
+                        self.assertNotIn("pending", state)
+                        self.assertNotIn("applied_binding", state)
+                        reload.assert_not_called()
+
+    def test_precommit_mlo_restore_waits_for_fresh_plan(self):
+        expected, changes, bindings = {}, {}, {}
+        for band in ("na", "6e"):
+            base = dict(device=band, section="sec_" + band)
+            settings = dict(mldgroup="1", be14_ucg_mlo="42")
+            expected[band] = dict(base, settings=settings)
+            changes[band] = dict(base, before=dict(mldgroup="0"), after=settings)
+            bindings[band] = dict(base, mldgroup="0", mlo_capable=True)
+        snap = dict(bindings=bindings, wlan_id="42")
+        for started in ("old", None):
+            state = dict(applied_binding=["old"], pending=dict(wlan_id="42", version="v",
+                started_boot=started, changes=changes, expected=expected))
+            read = Mock(return_value=snap)
+            reload = Mock()
+            with patch.object(agent, "save"):
+                agent.finish_pending(state, read=read, reload=reload)
+            self.assertEqual(state, {})
+            read.assert_called_once_with("snapshot", stations=False)
+            reload.assert_not_called()

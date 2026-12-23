@@ -651,15 +651,27 @@ def finish_pending(state, read=None, reload=None, wait=time.sleep):
                 # A fresh full revision can reopen eligible links once the clock and bridge settle.
                 provision(cache["rows"], state, snap, cache["version"], closing_only=True, supersede=True)
                 return
+    # S18 can detach a broken restored group before netifd. An old
+    # transaction no longer owns those fields. Re-plan from the controller.
+    if mlo_reload and snap.get("mlo_recovered") and pending.get("started_boot") != BOOT_ID.read_text().strip():
+        del state["pending"]
+        state.pop("applied_binding", None)
+        save(state)
+        return
+
     if pending.get("rollback"):
         rollback()
         return
 
     # Resume safely on either side of UCI's atomic file replacement.
+    written_here = False
     if changes and all(matches(bindings[c], ch, "before") for c, ch in changes.items()):
         links = [b for b, target in pending["expected"].items() if target.get("settings", {}).get("be14_ucg_mlo")]
-        if links and (snap.get("mlo_busy") or snap.get("stale_mlo") or not all(bindings[b].get("mlo_capable") for b in links)):
-            # A local MLO or radio edit won the race before this transaction wrote any UCI changes.
+        if links and (pending.get("started_boot") != BOOT_ID.read_text().strip()
+                      or snap.get("mlo_busy") or snap.get("stale_mlo")
+                      or not all(bindings[b].get("mlo_capable") for b in links)):
+            # A pre-commit backup or a local edit needs a new plan. Never
+            # apply a previous boot's uncommitted MLO group to live radios.
             del state["pending"]
             state.pop("applied_binding", None)
             save(state)
@@ -669,6 +681,7 @@ def finish_pending(state, read=None, reload=None, wait=time.sleep):
                  and not controller_bridge(snap))):
             raise ValueError("controller uplink unavailable")
         replace(changes)
+        written_here = True
     elif not all(matches(bindings[c], ch, "after") for c, ch in changes.items()):
         raise ValueError("concurrent local WLAN edit, pending revision withheld")
     try:
@@ -678,9 +691,9 @@ def finish_pending(state, read=None, reload=None, wait=time.sleep):
             restored = False
             if mlo_reload:
                 boot = BOOT_ID.read_text().strip()
-                restored = (pending.get("started_boot") != boot
-                            and all(matches(bindings[c], ch, "after") for c, ch in changes.items())
-                            and active(bindings, pending["expected"]))
+                # If the committed group predates this boot, netifd already
+                # owns startup, including DFS. Do not reload while it settles.
+                restored = not written_here and pending.get("started_boot") != boot
                 pending.update(mlo_reload_at=int(time.time()), mlo_boot=boot, mlo_uptime=int(time.monotonic()))
                 save(state)
             if not restored:
