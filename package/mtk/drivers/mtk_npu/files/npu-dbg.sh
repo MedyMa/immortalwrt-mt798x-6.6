@@ -20,11 +20,11 @@ dump_reg 0x09234580 26
 echo "============ TDMA Rx Desc #0 ============"
 dump_reg 0x09818000 7
 echo "============ TDMA Rx Desc #1 ============"
-dump_reg 0x0981b250 7
+dump_reg 0x0981b640 7
 echo "============ TDMA Rx Desc #2 ============"
-dump_reg 0x0981e4a0 7
+dump_reg 0x0981ec80 7
 echo "============ TDMA Rx Desc #3 ============"
-dump_reg 0x098216f0 7
+dump_reg 0x098222c0 7
 
 cat /proc/npu/tnl
 cat /proc/npu/multicast/group

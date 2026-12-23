@@ -93,7 +93,7 @@ static void inject(void){
  case 2:R(SLOT(4))=1;R(SLOT(4)+12)=0x400;irq(6);break;
  case 3:R(WDT_STATUS)=1;irq(7);break;
  case 4:R(NPU_TOP_AP_TO_CM_CMD_SET)=1;break;
- case 5:td[TDMA_RX_MAX_CNT_X(3)/4]=52;td[TDMA_RX_BASE_X(3)/4]=0x098216f0;break;
+ case 5:td[TDMA_RX_MAX_CNT_X(3)/4]=52;td[TDMA_RX_BASE_X(3)/4]=0x098222c0;break;
  case 6:td[TDMA_GLO_CFG0/4]=RX_DMA_EN;break;
  case 7:R(HP_START(2))=1;break;
  case 8:td[TDMA_TX_BASE_0/4]=0x09830000;break;

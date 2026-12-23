@@ -98,7 +98,7 @@ static u32 netsys_read(unsigned addr) {assert(addr==0x1b4);return pages;}
 static unsigned flip_at,desc_reads;
 static u32 live_read(void *p){
  unsigned offset=(unsigned)((unsigned char*)p-(unsigned char*)memory);
- assert(offset>=0x18000 && offset < 0x18000+3*0x3250+52*32);
+ assert(offset>=0x18000 && offset < 0x18000+3*0x3640+52*32);
  desc_reads++;
  if(flip_at==desc_reads)regs[TDMA_RX_CRX_IDX_X(1)/4]=0;
  if(flip_at==100 && desc_reads==8) return 0;
@@ -122,10 +122,17 @@ static void test_live(void){
  u32 same[24];assert(!rx_live_checked(same) && !memcmp(v,same,sizeof(v)));
  pages=U32_MAX;assert(rx_live_checked(v)==-EIO && rx_live(v)==-EOPNOTSUPP);pages=0;
  fw_rx=0;assert(rx_live_checked(v)==-EOPNOTSUPP && rx_live(v)==-EOPNOTSUPP);fw_rx=1;
+ for(unsigned i=1;i<4;i++){
+  u32 *base=&regs[TDMA_RX_BASE_X(i)/4],saved=*base;
+  *base=0x09818000+i*0x3250;
+  assert(rx_live_checked(v)==-EPROTO && rx_live(v)==-EOPNOTSUPP && !desc_reads);
+  *base=saved;
+ }
+ puts("PASS R4 readback rejects stale offsets before touching descriptor SRAM");
  u32 saved_cfg=regs[TDMA_GLO_CFG0/4];regs[TDMA_GLO_CFG0/4]=0;
  assert(rx_live_checked(v)==-EPROTO && rx_live(v)==-EOPNOTSUPP);
  regs[TDMA_GLO_CFG0/4]=saved_cfg;
- npu.size=0x18000+3*0x3250+52*32-1;
+ npu.size=0x18000+3*0x3640+52*32-1;
  assert(rx_live_checked(v)==-ERANGE && rx_live(v)==-EOPNOTSUPP);npu.size++;
  fault=1;assert(rx_live_checked(v)==-ENODEV && rx_live(v)==-EOPNOTSUPP);fault=0;
  assert(!memcmp(same,v,sizeof(v)) && !desc_reads);
@@ -134,7 +141,7 @@ static void test_live(void){
   for(unsigned i=0;i<4;i++){
    regs[TDMA_RX_CRX_IDX_X(i)/4]=(slot+51)%52;
    regs[TDMA_RX_DRX_IDX_X(i)/4]=(slot+1)%52;
-   u32 *d=memory+(0x18000+i*0x3250+slot*32)/4;
+   u32 *d=memory+(0x18000+i*0x3640+slot*32)/4;
    d[0]=0x09700200+i*0x40000+slot*2048;
    d[1]=0xc0000000+((slot%2?16:1600)<<8);
    d[2]=(i&2?9:5)<<8;d[4]=(i&1?(slot%2?8:13):5)<<16;
@@ -144,7 +151,7 @@ static void test_live(void){
   assert(!memcmp(before,memory,sizeof(before)));
   for(unsigned i=0;i<4;i++){
    assert(v[8+i]==(slot+51)%52 && v[12+i]==(slot+1)%52);
-   u32 *d=memory+(0x18000+i*0x3250+slot*32)/4;
+   u32 *d=memory+(0x18000+i*0x3640+slot*32)/4;
    if(i==0)d[0]++;else d[1]=i==1?0x80004000:i==2?0xc0064100:0xc0000f00;
   }
   assert(!rx_live(v) && v[4]==15 && !v[5] && !v[6] && !v[7]);
@@ -152,7 +159,7 @@ static void test_live(void){
  for(unsigned i=0;i<4;i++){
   regs[TDMA_RX_CRX_IDX_X(i)/4]=51;
   regs[TDMA_RX_DRX_IDX_X(i)/4]=1;
-  u32 *d=memory+(0x18000+i*0x3250)/4;
+  u32 *d=memory+(0x18000+i*0x3640)/4;
   d[0]=0x09700200+i*0x40000;d[1]=0xc0004000;
  }
  flip_at=2;desc_reads=0;assert(!rx_live(v) && v[4]==13 && v[5]==13 && v[6]==8 && v[7]==12);
@@ -181,7 +188,9 @@ int main(void)
  assert(rx_open(NULL,&f)==-EOPNOTSUPP);
  regs[TDMA_GLO_CFG0/4]=RX_DMA_EN;
  for(unsigned i=0;i<4;i++){
-  regs[TDMA_RX_BASE_X(i)/4]=0x09818000+i*0x3250;
+  /* BPI-R4 readback, independent of driver constants. */
+  const u32 bases[]={0x09818000,0x0981b640,0x0981ec80,0x098222c0};
+  regs[TDMA_RX_BASE_X(i)/4]=bases[i];
   regs[TDMA_RX_MAX_CNT_X(i)/4]=52;
   regs[TDMA_RX_CRX_IDX_X(i)/4]=51;
  }

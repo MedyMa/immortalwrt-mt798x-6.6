@@ -49,7 +49,7 @@ int main(void)
     f.private_data = &s;
     regs[TDMA_GLO_CFG0 / 4] = valid;
     for (unsigned i = 0; i < TDMA_RING_NUM; i++) {
-        regs[TDMA_RX_BASE_X(i) / 4] = 0x09818000 + i * 0x3250;
+        regs[TDMA_RX_BASE_X(i) / 4] = 0x09818000 + i * 0x3640;
         regs[TDMA_RX_MAX_CNT_X(i) / 4] = 52;
         regs[TDMA_RX_CRX_IDX_X(i) / 4] = 51;
     }

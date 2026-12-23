@@ -4,6 +4,61 @@
 from pathlib import Path
 import subprocess
 import tempfile
+import sys
+import errno
+import struct
+from unittest.mock import patch, mock_open
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'tools'))
+import verify_account as v
+import verify_cooperation as joint
+
+
+def pin_blob(pins):
+    return b"".join(s.encode() + b"\0" for s in pins.values())
+
+
+for pins in (v.REBB_F195E6C, v.REBB_RX7):
+    assert v.rebb_pins(pin_blob(pins)) == pins
+for mix in (b"", pin_blob(v.REBB_RX7)[:-1], pin_blob(v.REBB_RX7) + pin_blob(v.REBB_F195E6C)):
+    try:
+        v.rebb_pins(mix)
+    except ValueError:
+        pass
+    else:
+        raise AssertionError("accepted ambiguous or incomplete ReBB profile")
+print("PASS independent v6/v7 firmware sets, ambiguous and incomplete module rejected")
+
+# Exercise both real reader ABIs without opening any device.
+def snapshot(*answers):
+    with patch('builtins.open', mock_open()), patch.object(joint.fcntl, 'ioctl', side_effect=answers) as call:
+        try:
+            return joint.rx_snapshot()
+        finally:
+            expected = [0x80605282, 0x80605275][:len(answers)]
+            assert [row.args[1] for row in call.call_args_list] == expected
+
+
+words = [1, 0, 0, 0, 15, 0, 0, 0] + [51]*4 + [0]*12
+sample = struct.pack('<24I', *words)
+assert snapshot(sample) == snapshot(OSError(errno.ENOTTY, 'old'), sample)
+for error in (errno.EPROTO, errno.EOPNOTSUPP, errno.EPERM, errno.EAGAIN):
+    try:
+        snapshot(OSError(error, 'unavailable'))
+    except OSError as ex:
+        assert ex.errno == error
+    else:
+        raise AssertionError('silenced checked RX failure')
+for idx, bad in ((3, 0xffffffff), (4, 16), (5, 1), (6, 1), (7, 1), (12, 52)):
+    row = words.copy()
+    row[idx] = bad
+    try:
+        snapshot(struct.pack('<24I', *row))
+    except ValueError:
+        continue
+    raise AssertionError('accepted invalid TDMA head')
+print('PASS checked/legacy cooperation reader, four errors and six malformed snapshots')
+
 
 source = (Path(__file__).resolve().parents[1] / 'src/firmware.c').read_text()
 selector = source[source.index('static bool try_extension('):

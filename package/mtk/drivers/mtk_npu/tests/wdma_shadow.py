@@ -934,7 +934,7 @@ static void startup_ownership(void)
 		PREF_EN, PREF_EN, PREF_BUSY, PREF_BUSY,
 		WRBK_EN, WRBK_EN, WRBK_BUSY, WRBK_BUSY,
 		GLO_TX_EN, GLO_RX_EN, GLO_TX_BUSY, GLO_RX_BUSY, 1u << 24,
-		0x098216f0u, 52, TXN, TXN, 1,
+		0x098222c0u, 52, TXN, TXN, 1,
 	};
 	u32 cases = 0, faults = sizeof(regs) / sizeof(regs[0]);
 	for (u32 mode = 0; mode < 3; ++mode) {
@@ -949,7 +949,7 @@ static void startup_ownership(void)
 			} else if (i < faults + 6 * NRX) {
 				u32 r = (i - faults) % NRX;
 				switch ((i - faults) / NRX) {
-				case 0: SET(RX_BASE(r), 0x09818000u + 0x3250u * r); break;
+				case 0: SET(RX_BASE(r), 0x09818000u + 0x3640u * r); break;
 				case 1: SET(RX_CNT(r), 52); break;
 				case 2: SET(RX_CRX(r), RXN); break;
 				case 3: SET(RX_DRX(r), RXN); break;
@@ -961,7 +961,7 @@ static void startup_ownership(void)
 				for (u32 r = 0; r < NRX; ++r)
 					SET(RX_BASE(r), 0);
 				if (i == faults + 6 * NRX)
-					SET(RX_BASE(3), 0x098216f0u);
+					SET(RX_BASE(3), 0x098222c0u);
 				else
 					SET(RX_CNT(3), ~0u);
 			}

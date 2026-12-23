@@ -4,6 +4,9 @@
 typedef unsigned int u32;
 #define REG(a) (*(volatile const u32 *)(a))
 #define TDMA 0x15106000u
+/* Same RX_DMA_EN and !LB_MODE requirement as the host, including
+ * rejecting a missing device that reads as all ones. */
+#define NATIVE_RX() ((REG(TDMA + 0x204) & 0x01000004u) == 4)
 #define SLOTS 52u
 #define DONE 0xc0000000u
 #define LIMIT 512u
@@ -422,8 +425,8 @@ void observe_rx(u32 ring, volatile u32 *control, u32 generation)
 	s->end = 0;
 	s->attempts++;
 	r = TDMA + 0x100 + 16 * ring;
-	base = 0x09818000u + ring * 0x3250;
-	if (!(REG(TDMA + 0x204) & 4) || REG(r) != base || REG(r+4) != SLOTS)
+	base = 0x09818000u + ring * 0x3640;
+	if (!NATIVE_RX() || REG(r) != base || REG(r+4) != SLOTS)
 		goto reject;
 	head = REG(r+8);
 	drx = REG(r+12);
@@ -534,7 +537,7 @@ void observe_rx(u32 ring, volatile u32 *control, u32 generation)
 		drx = REG(r+12);
 		if (drx >= SLOTS || drx == slot || REG(d+8) != h->dst || REG(d+16) != h->src ||
 		    REG(d+4) != h->flags || REG(d) != buf || REG(r+8) != head ||
-		    REG(r) != base || REG(r+4) != SLOTS || !(REG(TDMA + 0x204) & 4))
+		    REG(r) != base || REG(r+4) != SLOTS || !NATIVE_RX())
 			goto reject;
 		if ((drx > head ? drx - head - 1 : SLOTS + drx - head - 1) < pending)
 			goto reject;

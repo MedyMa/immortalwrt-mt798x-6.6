@@ -14,8 +14,8 @@ import build
 
 ROOT = Path(__file__).resolve().parent
 SITE = 0x5ca3
-SOURCES = 'd7b8595cb6934c36f3722a1881184c8a30ab71b127804bda15dff7f1b8efb6ec'
-EXPECTED = '01ec10d7ac086403eb97c55a60798ee037121797c8c2d095bd96c32b0c3d71a7'
+SOURCES = '97d50c0fc0d9da9266346f5b1c377658c4387de9acc87a07f77cd2cc9912e87a'
+EXPECTED = '507e945e05927522c844d3966ae2f90f2f493033654dc08039f64a96ef9f3f25'
 
 
 def assemble(prefix, tmp):
@@ -60,7 +60,7 @@ def image(original, code):
     payload = bytearray(original[112:off+0xe000])
     payload[off-112+SITE:off-112+SITE+3] = code[:3]
     payload += code[3:].ljust(5120, b'\0') + bytes(3072)
-    payload += original[off+0xe000:].replace(b'cx0-net-v6-', b'cx0-rxt-v6-')
+    payload += original[off+0xe000:].replace(b'cx0-net-v6-', b'cx0-rxt-v7-')
     struct.pack_into('<I', hdr, 84, 0x10000)
     struct.pack_into('<4I', hdr, 32, crc32(hdr[48:]), len(payload), crc32(payload), 112+len(payload))
     struct.pack_into('<I', hdr, 8, 0)

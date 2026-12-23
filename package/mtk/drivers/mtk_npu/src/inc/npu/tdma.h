@@ -104,6 +104,12 @@
 #define TDMA_RING_NUM_MOD			(TDMA_RING_NUM - 1)
 
 #define TDMA_RX_BASE_X(idx) (0x100 + 0x10 * (idx))
+/* Pinned ReBB f195e6c, native RX only. Each per-core block includes
+ * vendor state after its 52 descriptors. Never derive an MMIO pointer
+ * from a live register or reuse this layout for the dedicated rings.
+ */
+#define TDMA_REBB_RX_STRIDE 0x3640U
+#define TDMA_REBB_RX_BASE(i) (0x09818000U + (i) * TDMA_REBB_RX_STRIDE)
 struct mtk_tdma_rx_cursor {
 	u32 crx[TDMA_RING_NUM];
 	u32 drx[TDMA_RING_NUM];

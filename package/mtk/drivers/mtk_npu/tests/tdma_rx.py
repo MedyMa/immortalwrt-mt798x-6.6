@@ -23,9 +23,10 @@ test=r'''
 static unsigned fixture[400],length=64,stream,append,extra,from=8,to=5;
 static unsigned h,drx,ring,reads,fault,branch,slots[52],copies[52];
 static unsigned readword(unsigned a) {
- unsigned r=TDMA+0x100+16*ring, b=0x09818000u+0x3250*ring, p=0x09700200u+0x40000*ring;
+ unsigned r=TDMA+0x100+16*ring, b=0x09818000u+0x3640*ring, p=0x09700200u+0x40000*ring;
  assert(!(a&3));
- if(a==TDMA+0x204)return 4;
+ if(a==TDMA+0x204)return fault==40 ? ~0u : fault==41 || (fault==42 && reads) ? 0x01000004u : 4;
+ if(a==r && fault==43)return 0x09818000u+0x3250*ring;
  if(a==r)return b;
  if(a==r+4)return 52;
  if(a==r+8)return h+(fault==1&&reads!=0);
@@ -131,6 +132,16 @@ static void copy_boundaries(unsigned *ctl){
 int main(void){
  unsigned ctl[32*24],n=0;
  window=ctl;
+ for(ring=0;ring<4;ring++)for(fault=40;fault<=43;fault++){
+  if(fault==43 && !ring)continue;
+  memset(ctl,0,sizeof ctl);
+  h=51;drx=1;slots[0]=1;reads=0;ctl[0]=1;
+  observe_rx(ring,ctl,1);
+  struct stats *s=(struct stats *)(ctl+(ring+1)*32);
+  assert(!s->frames && !s->candidates && s->rejected==1);
+  if(fault!=42)assert(!reads);
+ }
+ puts("PASS reject loopback, late loopback, missing MMIO and stale ReBB ring base");
  for(ring=0;ring<4;ring++)for(branch=0;branch<3;branch++)
  for(h=0;h<52;h++)for(unsigned len=1;len<52;len++){
   unsigned orig=h;

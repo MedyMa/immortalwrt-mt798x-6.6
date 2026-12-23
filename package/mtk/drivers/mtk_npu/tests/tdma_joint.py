@@ -22,7 +22,7 @@ static unsigned rd(unsigned addr)
 #include "flow.h"
 static unsigned readword(unsigned addr)
 {
-    unsigned r = TDMA + 0x100 + ring * 16, b = 0x09818000 + 0x3250 * ring;
+    unsigned r = TDMA + 0x100 + ring * 16, b = 0x09818000 + 0x3640 * ring;
     unsigned slot = (head + 1) % 52, d = b + 32 * slot;
     unsigned p = 0x09700200 + 0x40000 * ring + 2048 * slot;
     if (addr == TDMA + 0x204) return 4;

@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: GPL-2.0-only
 """Isolated standard R4 only. Couple one S07 ASM observation to one ACC6 reply."""
 import argparse
+import errno
 import fcntl
 import hashlib
 import ipaddress
@@ -25,7 +26,10 @@ import sequence
 
 COMMAND = 0xc8985281
 MODULE = acc.MODULE
-RPC_HASH = '7909bd1d4cc8d3b2b5d56fa71e333270853a1fb1eccca69b88d4513e3fad2c88'
+RPC_HASHES = (
+    '7909bd1d4cc8d3b2b5d56fa71e333270853a1fb1eccca69b88d4513e3fad2c88',  # r60
+    'eea38b57c861519daed0aa09bc928cd0c63e1c52956c617657d3be6db3b63739',  # r63
+)
 
 
 def digest(data):
@@ -88,10 +92,20 @@ def rx_snapshot():
     # RX_LIVE is a read of the stock cursors. Opening mirror-rx would
     # instead start a second observation and invalidate the first one.
     with open(acc.BASE+'mirror', 'rb', buffering=0) as f:
-        values = struct.unpack('<24I', fcntl.ioctl(f.fileno(), 0x80605275, bytes(96)))
+        try:
+            data = fcntl.ioctl(f.fileno(), 0x80605282, bytes(96))
+        except OSError as err:
+            if err.errno != errno.ENOTTY:
+                raise
+            data = fcntl.ioctl(f.fileno(), 0x80605275, bytes(96))
+        values = struct.unpack('<24I', data)
     epoch = values[0] | values[1] << 32
-    check(epoch and values[2] < 4096 and all(x < 16 for x in values[4:8]) and
-          all(x < 52 for x in values[8:16]), 'invalid native TDMA layout')
+    stable, done, src, dst = values[4:8]
+    check(epoch and values[2] < 4096 and stable < 16 and not (done & ~stable)
+          and not ((src | dst) & ~done) and values[3] != 0xffffffff
+          and all(x < 52 for x in values[8:16])
+          and all(not (done & (1 << i)) or (values[12+i] - values[8+i] - 1) % 52
+                  for i in range(4)), 'invalid native TDMA layout')
     return dict(epoch=epoch, active=values[3], stable_mask=values[4])
 
 
@@ -135,7 +149,7 @@ def inspect(native):
 
 
 def preflight():
-    check(digest(acc.read_node(asm.RPC, 256*1024)) == RPC_HASH, 'need the matching DPDK monitor')
+    check(digest(acc.read_node(asm.RPC, 256*1024)) in RPC_HASHES, 'need the matching DPDK monitor')
     acc.check_veto()
     board = acc.board()
     admission = acc.boot_gate()

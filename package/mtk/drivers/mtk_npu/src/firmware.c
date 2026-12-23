@@ -759,7 +759,7 @@ static bool select_mirror(const char *path, const struct firmware **fw)
 
 	if (rx_observer) {
 		if (try_extension(fw, NPU_RX_IMG,
-				  "01ec10d7ac086403eb97c55a60798ee037121797c8c2d095bd96c32b0c3d71a7"))
+				  "507e945e05927522c844d3966ae2f90f2f493033654dc08039f64a96ef9f3f25"))
 			return true;
 		/* Contract and capability checks must follow the selected image. */
 		rx_observer = false;
@@ -859,7 +859,7 @@ static bool has_mirror_contract(void)
 		const struct npu_fw_attr *a = &fw->attrs[i];
 
 		if (a->property && a->value && !strcmp(a->property, "r4-mirror") &&
-		    !strcmp(a->value, rx_observer ? "cx0-rxt-v6-clust-com-d000" :
+		    !strcmp(a->value, rx_observer ? "cx0-rxt-v7-clust-com-d000" :
 			     "cx0-net-v6-clust-com-d000"))
 			return true;
 	}

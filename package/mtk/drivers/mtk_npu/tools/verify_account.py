@@ -43,6 +43,19 @@ REBB_F195E6C = {
 }
 
 
+# Same vendor pair, new native RX observer. Select from the module,
+# never from the supplied .img file. Refuse mixed or ambiguous pins.
+REBB_RX7 = dict(REBB_F195E6C)
+REBB_RX7['/lib/firmware/mediatek/tops-offload-rx.img'] = '507e945e05927522c844d3966ae2f90f2f493033654dc08039f64a96ef9f3f25'
+
+
+def rebb_pins(blob):
+    matches = [pins for pins in (REBB_F195E6C, REBB_RX7)
+               if all(v.encode('ascii') + b'\0' in blob for v in pins.values())]
+    check(len(matches) == 1, 'missing or ambiguous firmware generation')
+    return dict(matches[0])
+
+
 def check(value, msg):
     if not value:
         raise ValueError(msg)
@@ -346,10 +359,9 @@ def reference_profile(root, *, with_features=False):
     key, revision = image_profile(external('/etc/openwrt_release'))
     blob = read_node(external(MODULE), 8 << 20)
     check(blob[:6] == b'\x7fELF\x02\x01' and blob[16:20] == b'\x01\x00\xb7\x00' and
-          b'\x00name=npu\x00' in blob and f'vermagic={KERNEL_RELEASE} '.encode('ascii') in blob and
-          all(v.encode('ascii') + b'\x00' in blob for v in REBB_F195E6C.values()),
+          b'\x00name=npu\x00' in blob and f'vermagic={KERNEL_RELEASE} '.encode('ascii') in blob,
           'wrong module or firmware generation')
-    pins = dict(REBB_F195E6C)
+    pins = rebb_pins(blob)
     pins[MODULE] = hashlib.sha256(blob).hexdigest()
     pins[USAGE] = FILES[USAGE]
     for name, digest in {**pins, '/etc/modules.d/70-npu-autoload': AUTOLOAD}.items():
@@ -420,6 +432,7 @@ TRAFFIC = Path('/usr/share/traffic')
 LAB = Path(__file__).resolve().parent
 POLICY_SHA = '03047e0f8ab80e78f6bc78088b74492d6bc2da49f3f71264d02542c897b16214'
 PREVIOUS_POLICY_SHA = '8d925411cdbd3b0b5c175f4cd65830583cfb6cd2d2fc73d8e6b5a4fb30376a4a'
+FITRW_POLICY_SHA = '1a745b1e4340393d2944e681492f888643741e99210e89a3eff58a6e27becb87'
 V201_R1_SHA = 'a2e3a371e3b3ff68bfb4453468fb135e8eaf0d529772bbe285bef771304e9edb'
 R64_SHA = '139c6088058c993845983ba0d588d0bd24afb579ad301409b4c399674b454e29'
 R61_SHA = 'a52a850d8891bce8007b3af7cf9de9b4b70e158fc7134cb8786f97815d1fe503'
@@ -479,7 +492,11 @@ def boot_gate():
     policy = pin(path)
     check(0 < policy[3] <= 16384, 'wrong policy size')
     source = path.read_bytes()
-    check(hashlib.sha256(source).hexdigest() == POLICY_SHA, 'boot policy mismatch')
+    # Only the installed Traffic 2.0.1 collector can use its fitrw boot
+    # witness. Keep the legacy lab copy and the other collectors pinned.
+    digest = hashlib.sha256(source).hexdigest()
+    check(digest == POLICY_SHA or (digest == FITRW_POLICY_SHA and path == installed
+          and version == V201_R1_SHA), 'boot policy mismatch')
     # Execute only the pinned source already read. No import search, second
     # file read, bytecode cache or persistent writes on a lab target.
     scope = {'__name__': 'cx0_boot', '__file__': str(path)}

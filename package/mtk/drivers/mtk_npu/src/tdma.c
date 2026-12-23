@@ -87,7 +87,7 @@ bool mtk_npu_tdma_rx_layout(struct mtk_tdma_rx_cursor *cursor)
 	if (!cursor || !tdma.base || (tdma_read(TDMA_GLO_CFG0) & mode) != RX_DMA_EN)
 		return false;
 	for (i = 0; i < TDMA_RING_NUM; ++i) {
-		if (tdma_read(TDMA_RX_BASE_X(i)) != 0x09818000 + i * 0x3250 ||
+		if (tdma_read(TDMA_RX_BASE_X(i)) != TDMA_REBB_RX_BASE(i) ||
 		    tdma_read(TDMA_RX_MAX_CNT_X(i)) != 52)
 			return false;
 		cursor->crx[i] = tdma_read(TDMA_RX_CRX_IDX_X(i));
@@ -97,7 +97,7 @@ bool mtk_npu_tdma_rx_layout(struct mtk_tdma_rx_cursor *cursor)
 	}
 	/* Cursors may advance during sampling. Ring ownership cannot. */
 	for (i = 0; i < TDMA_RING_NUM; ++i)
-		if (tdma_read(TDMA_RX_BASE_X(i)) != 0x09818000 + i * 0x3250 ||
+		if (tdma_read(TDMA_RX_BASE_X(i)) != TDMA_REBB_RX_BASE(i) ||
 		    tdma_read(TDMA_RX_MAX_CNT_X(i)) != 52)
 			return false;
 	return (tdma_read(TDMA_GLO_CFG0) & mode) == RX_DMA_EN;

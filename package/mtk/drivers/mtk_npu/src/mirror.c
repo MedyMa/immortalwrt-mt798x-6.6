@@ -1475,7 +1475,6 @@ free:
 /* Same payload on success. Preserve RX_LIVE's original errno contract. */
 #define RX_LIVE_CHECKED _IOR('R', 0x82, __u32[24])
 #define RX_DESC_OFFSET (CLUST_L2SRAM_COM + 0x18000)
-#define RX_DESC_STRIDE 0x3250
 #define RX_DESC_SIZE 32
 
 static bool rx_wifi_port(u32 port)
@@ -1502,7 +1501,7 @@ static long rx_live_checked(void __user *ptr)
 		ret = -EOPNOTSUPP;
 		goto out;
 	}
-	if (npu.size < RX_DESC_OFFSET + (TDMA_RING_NUM - 1) * RX_DESC_STRIDE +
+	if (npu.size < RX_DESC_OFFSET + (TDMA_RING_NUM - 1) * TDMA_REBB_RX_STRIDE +
 		       RX_DESC_SLOTS * RX_DESC_SIZE) {
 		ret = -ERANGE;
 		goto out;
@@ -1520,7 +1519,7 @@ static long rx_live_checked(void __user *ptr)
 	v[3] = rx_active_generation;
 	for (i = 0; i < TDMA_RING_NUM; i++) {
 		u32 slot = (a.crx[i] + 1) % RX_DESC_SLOTS;
-		void __iomem *d = npu.base + RX_DESC_OFFSET + i * RX_DESC_STRIDE +
+		void __iomem *d = npu.base + RX_DESC_OFFSET + i * TDMA_REBB_RX_STRIDE +
 				  slot * RX_DESC_SIZE;
 		u32 flags, len, src, dst, buf;
 
