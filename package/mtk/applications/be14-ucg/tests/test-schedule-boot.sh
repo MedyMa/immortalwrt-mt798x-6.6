@@ -17,8 +17,13 @@ config_load(){
    return
  fi
  for k in 1 2; do
-   config wifi-device radio$k;option htmode EHT80
-   config wifi-iface base$k; option mode ap;option device radio$k;option network lan;option mldgroup 1
+   config wifi-device radio$k;option type mtwifi;option htmode EHT80
+   config wifi-iface base$k; option mode ap;option device radio$k;option network lan;option mldgroup 0
+   case "$testcase" in
+   collision) option mldgroup 1; option ssid Local ;;
+   legacy_peer) option mldgroup ''; option mlo 1 ;;
+   group_off) option mlo 1 ;;
+   esac
    config wifi-iface uc$k; option mode ap;option device radio$k;option network wan;option mldgroup 1
    option be14_ucg_managed 1;option be14_ucg_mlo 42;option encryption sae;option ssid Example;option key secret-a;option ieee80211w 2
    option be14_direct ''; option mlo 0; option be14_ucg_scheduled 0
@@ -33,6 +38,13 @@ config_load(){
    local) option network lan;;
    esac
  done
+ case "$testcase" in
+ late_peer|unrelated|inactive)
+   config wifi-device extra;option type mtwifi
+   [ "$testcase" != unrelated ] || option type mac80211
+   config wifi-iface guest;option mode ap;option device extra;option network lan;option mldgroup 1
+   [ "$testcase" != inactive ] || option disabled 1 ;;
+ esac
  return 0
 }
 uci(){
@@ -41,7 +53,7 @@ uci(){
  if [ "$testcase" = failure ] && [ "$1" = commit ];then return 1; fi
  return 0
 }
-for testcase in okay mixed orphan legacy direct local scheduled badschedule disabled failure; do (
+for testcase in okay collision legacy_peer group_off late_peer unrelated inactive mixed orphan legacy direct local scheduled badschedule disabled failure; do (
  rm -f fixture/be14-*
  : >fixture/uci
  if [ "$testcase" = failure ]; then
@@ -52,13 +64,13 @@ for testcase in okay mixed orphan legacy direct local scheduled badschedule disa
    exit 0
  fi
  boot || exit 1
- ! grep -E 'base[12]|key|ssid|encrypt|network' fixture/uci || exit 1
+ ! grep -E 'base[12]|guest|key|ssid|encrypt|network' fixture/uci || exit 1
  case "$testcase" in
- okay|direct|local) [ ! -s fixture/uci ];;
+ okay|direct|local|unrelated|inactive|group_off) [ ! -s fixture/uci ];;
  *) grep -q '^commit wireless' fixture/uci; [ "$(grep -c ^commit fixture/uci)" = 1 ];;
  esac
  case "$testcase" in
- mixed|legacy|badschedule|disabled) [ "$(grep -c mldgroup=0 fixture/uci)" = 2 ];[ "$(cat fixture/be14-ucg-mlo-recovered)" = 42 ];;
+ collision|legacy_peer|late_peer|mixed|legacy|badschedule|disabled) [ "$(grep -c mldgroup=0 fixture/uci)" = 2 ];[ "$(cat fixture/be14-ucg-mlo-recovered)" = 42 ];;
  orphan) [ "$(grep -c mldgroup=0 fixture/uci)" = 1 ] && ! grep -q uc2 fixture/uci || exit 1;;
  esac
  case "$testcase" in scheduled|badschedule) [ "$(grep -c disabled=1 fixture/uci)" = 2 ];[ "$(wc -l <fixture/be14-ucg-schedule-parked)" = 2 ];; esac

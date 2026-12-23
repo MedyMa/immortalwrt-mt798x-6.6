@@ -56,6 +56,28 @@ inspect_mlo() {
 	count=$((count + 1))
 }
 
+# BE14 has one MLD group. A restored pair can be internally consistent
+# while colliding with a primary or a different controller's AP. Inspect
+# those APs only after collecting our own links, independent of UCI order.
+check_mlo_peer() {
+	local section="$1" mode device driver group legacy disabled
+	case " $links " in *" $section "*) return 0 ;; esac
+	config_get mode "$section" mode
+	[ "$mode" = ap ] || return 0
+	config_get device "$section" device
+	[ -n "$device" ] || return 0
+	config_get driver "$device" type
+	[ "$driver" = mtwifi ] || return 0
+	config_get_bool disabled "$device" disabled 0
+	[ "$disabled" = 0 ] || return 0
+	config_get_bool disabled "$section" disabled 0
+	[ "$disabled" = 0 ] || return 0
+	config_get group "$section" mldgroup
+	config_get_bool legacy "$section" mlo 0
+	# An explicit mldgroup takes precedence over the legacy flag.
+	case "$group:$legacy" in 1:*|:1) invalid=1 ;; esac
+}
+
 detach_invalid_mlo() {
 	local section legacy
 	[ "$count" -gt 0 ] || return 0
@@ -122,6 +144,7 @@ boot() {
 	config_load wireless || return 1
 	savedir="$(mktemp -d /tmp/be14-schedule.XXXXXX)" || return 1
 	config_foreach inspect_mlo wifi-iface
+	[ "$count" -lt 2 ] || config_foreach check_mlo_peer wifi-iface
 	detach_invalid_mlo || result=1
 	[ "$changed" = 0 ] || detached="$links"
 	seen_devices=''
