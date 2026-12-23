@@ -8,7 +8,6 @@ from contextlib import contextmanager
 from pathlib import Path
 
 import gateway as g
-import pilot
 
 
 @contextmanager
@@ -43,6 +42,34 @@ def request(udp=False, port=443, ipv6=False):
         return s.recv(100)
 
 
+def check_dns(address):
+    family = socket.AF_INET6 if ":" in address else socket.AF_INET
+    query = (
+        os.urandom(2)
+        + bytes.fromhex("01000001000000000000")
+        + b"\x09downloads\x07openwrt\x03org\0\0\1\0\1"
+    )
+    for tcp in (False, True):
+        with socket.socket(family, socket.SOCK_STREAM if tcp else socket.SOCK_DGRAM) as resolver:
+            resolver.settimeout(6)
+            resolver.connect((address, 53))
+            if tcp:
+                resolver.sendall(len(query).to_bytes(2, "big") + query)
+                prefix = resolver.recv(2, socket.MSG_WAITALL)
+                assert len(prefix) == 2
+                size = int.from_bytes(prefix, "big")
+                response = resolver.recv(size, socket.MSG_WAITALL)
+                assert len(response) == size
+            else:
+                resolver.send(query)
+                response = resolver.recv(4096)
+            assert len(response) >= 12 and response[:2] == query[:2]
+            assert response[2] & 0x80 and (response[3] & 0x0F) == 0
+            assert int.from_bytes(response[6:8], "big") > 0
+            assert socket.inet_aton("151.101.194.132") in response
+            print("DNS", "TCP" if tcp else "UDP", "OK", len(response), flush=True)
+
+
 if not Path("/work/.be14-lab").exists():
     sys.exit("VM only")
 p = service()
@@ -53,7 +80,7 @@ try:
             result = request(udp)
             print("Echo", udp, result)
             assert result == b"192.168.1.6:check"
-        pilot.execute("dns", None)
+        check_dns("223.5.5.5")
 finally:
     g.status()
     p.terminate()
@@ -159,16 +186,7 @@ with ns("station"):
 before_dns = g.return_counters(True)
 assert before_dns["v6_proxy"] > 0 and before_dns["v6_response"] > 0, before_dns
 with ns("station"):
-    dns = bytes.fromhex("123401000001000000000000") + b"\x09downloads\x07openwrt\x03org\0\0\1\0\1"
-    with socket.socket(socket.AF_INET6, socket.SOCK_DGRAM) as resolver:
-        resolver.settimeout(4)
-        resolver.connect((g.DNS6, 53))
-        resolver.send(dns)
-        assert socket.inet_aton("151.101.194.132") in resolver.recv(1024)
-    with socket.create_connection((g.DNS6, 53), timeout=4) as resolver:
-        resolver.sendall(len(dns).to_bytes(2, "big") + dns)
-        size = int.from_bytes(resolver.recv(2, socket.MSG_WAITALL), "big")
-        assert socket.inet_aton("151.101.194.132") in resolver.recv(size, socket.MSG_WAITALL)
+    check_dns(g.DNS6)
     with socket.socket(socket.AF_INET6, socket.SOCK_DGRAM) as denied:
         denied.sendto(b"not allowed", ("fd88::9", 443))
 time.sleep(0.3)
@@ -223,7 +241,7 @@ with ns("ucg"):
 baseline = g.verify_return()
 assert baseline["connected"]
 with ns("native"):
-    pilot.execute("dns", None)
+    check_dns("223.5.5.5")
 assert g.verify_return() == baseline
 with ns("native"):
     for udp in (False, True):
