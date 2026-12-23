@@ -82,6 +82,7 @@ struct warp_fwdl_ops {
 
 int warp_fwdl(struct warp_entry *warp);
 int warp_fwdl_clear(struct warp_entry *warp);
+void warp_fwdl_boot_io(struct warp_fwdl_ctrl *ctrl, unsigned long off, u32 *value, bool write);
 void warp_fwdl_reset(struct warp_fwdl_ctrl *ctrl, bool en, u8 wed_idx);
 void warp_fwdl_write_start_address(struct warp_fwdl_ctrl *ctrl, u32 addr, u8 wed_idx);
 void warp_fwdl_get_wo_heartbeat(struct warp_fwdl_ctrl *ctrl, u32 *hb_val, u8 wed_idx);

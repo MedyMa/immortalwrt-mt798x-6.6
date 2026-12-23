@@ -296,6 +296,33 @@ class LocalReports(unittest.TestCase):
 
 
 class Restore(unittest.TestCase):
+    def test_restore_state_permissions_and_identity(self):
+        url = "http://192.0.2.1:8080/inform"
+        with TemporaryDirectory() as d, patch.object(agent, "STATE", Path(d, "ucg", "state.json")):
+            path = agent.STATE
+            path.parent.mkdir()
+            path.parent.chmod(0o755)
+            state = dict(url=url, key="ab" * 16, cfgversion="42")
+            path.write_text(json.dumps(state))
+            path.chmod(0o644)
+            self.assertEqual(agent.state_for(url), state)
+            self.assertEqual(path.stat().st_mode & 0o777, 0o600)
+            self.assertEqual(path.parent.stat().st_mode & 0o777, 0o700)
+            with self.assertRaises(ValueError):
+                agent.state_for("http://192.0.2.2:8080/inform")
+            path.write_text("{")
+            with self.assertRaises(ValueError):
+                agent.state_for(url)
+            self.assertEqual(path.read_text(), "{")
+            path.unlink()
+            other = Path(d, "other")
+            other.write_text(json.dumps(state))
+            other.chmod(0o644)
+            path.symlink_to(other)
+            with self.assertRaises(ValueError):
+                agent.state_for(url)
+            self.assertEqual(other.stat().st_mode & 0o777, 0o644)
+
     def test_dnsmasq_name_only_for_confirmed_lease(self):
         mac="02:00:00:00:00:aa"
         lease=dict(macaddr=mac.upper(),hostname="tablet",ipaddr="192.0.2.8",expires=60)

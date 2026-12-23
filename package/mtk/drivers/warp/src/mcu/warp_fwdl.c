@@ -16,22 +16,11 @@
 #include "warp.h"
 #include "warp_hw.h"
 #include <linux/firmware.h>
+#include <linux/delay.h>
 
 #define WOCPU_DATA_DEV_NODE "mediatek,wocpu_data"
 #define WOCPU_BOOT_DEV_NODE "mediatek,wocpu_boot"
-#define FW_DL_TIMEOUT		((3000 * HZ)/1000)	/* system ticks -- 100 ms*/
-
-struct fw_dl_buf {
-	u8 *img_ptr;
-	u32 img_dest_addr;
-	u32 img_size;
-	u8 feature_set;
-	/* decompress features are supported in CONNAC */
-	u32 decomp_crc;
-	u32 decomp_img_size;
-	u32 decomp_block_size;
-};
-
+#define FW_DL_TIMEOUT		(3 * HZ)
 
 struct wo_fwdl_host_mode_ctrl *wo_host_exist = NULL;
 EXPORT_SYMBOL(wo_host_exist);
@@ -52,7 +41,7 @@ static void img_get_32bit(u32 *dest, u8 **src, u32 cnt)
 	u32 i;
 
 	for (i = 0; i < cnt; i++) {
-		dest[i] = (u32)((*(*src + (i * 4) + 3) << 24) |
+		dest[i] = (u32)(((u32)*(*src + (i * 4) + 3) << 24) |
 						   (*(*src + (i * 4) + 2) << 16) |
 						   (*(*src + (i * 4) + 1) <<  8) |
 						   (*(*src + (i * 4))     <<  0));
@@ -77,6 +66,9 @@ static int get_region_info(struct fwdl_region *region, const char *compat, u8 dt
 		return -1;
 	}
 	rc = of_address_to_resource(node, dts_idx, &res);
+	region->shared = 0;
+	of_property_read_u32_index(node, "shared", 0, &region->shared);
+	of_node_put(node);
 	if (rc){
 		warp_dbg(WARP_DBG_ERR,
 		"%s(rc = %d): wed_idx = %d, base_addr = 0x%p, size = 0x%x, "
@@ -85,10 +77,13 @@ static int get_region_info(struct fwdl_region *region, const char *compat, u8 dt
 		region->base_addr_pa, region->shared);
 		return -1;
 	}
+	if (!resource_size(&res) || resource_size(&res) > U32_MAX)
+		return -EINVAL;
 	region->base_addr = ioremap(res.start, resource_size(&res));
+	if (!region->base_addr)
+		return -ENOMEM;
 	region->base_addr_pa = res.start;
 	region->size = resource_size(&res);
-	of_property_read_u32_index(node, "shared", 0, &region->shared);
 
 	warp_dbg(WARP_DBG_INF,
 		"%s(): wed_idx = %d, base_addr = 0x%p, size = 0x%x, "
@@ -99,10 +94,34 @@ static int get_region_info(struct fwdl_region *region, const char *compat, u8 dt
 	return 0;
 }
 
+/* Monitor and proc readers can overlap a firmware reset. */
+static DEFINE_SPINLOCK(wo_boot_lock);
+
+void warp_fwdl_boot_io(struct warp_fwdl_ctrl *ctrl, unsigned long off,
+		       u32 *value, bool write)
+{
+	struct fwdl_region *boot = &ctrl->boot_setting;
+	unsigned long flags;
+
+	spin_lock_irqsave(&wo_boot_lock, flags);
+	if (boot->base_addr && boot->size >= sizeof(u32) &&
+	    off <= boot->size - sizeof(u32) && !(off & 3)) {
+		if (write)
+			writel(*value, boot->base_addr + off);
+		else
+			*value = readl(boot->base_addr + off);
+	} else if (!write) {
+		*value = 0;
+	}
+	spin_unlock_irqrestore(&wo_boot_lock, flags);
+}
+
 static int warp_fwdl_ctrl_init_mcu_mode(struct warp_fwdl_ctrl *ctrl, u8 wed_idx)
 {
 	int ret;
 	u8 dts_idx = wed_idx;
+	struct fwdl_region boot = {};
+	unsigned long flags;
 
 	/* for backward compatible */
 	warp_get_dts_idx(&dts_idx);
@@ -125,9 +144,21 @@ static int warp_fwdl_ctrl_init_mcu_mode(struct warp_fwdl_ctrl *ctrl, u8 wed_idx)
 		return ret;
 	}
 
-	ret = get_region_info(&ctrl->boot_setting, WOCPU_BOOT_DEV_NODE, wed_idx);
+	ret = get_region_info(&boot, WOCPU_BOOT_DEV_NODE, wed_idx);
 	if (ret)
 		warp_dbg(WARP_DBG_OFF, "WOCPU_BOOT_DEV_NODE fail\n");
+#ifdef CONFIG_WARP_V3
+	/* MT7988 COM_REG0 is the last register used (offset 0x200). */
+	if (!ret && boot.size < 0x204) {
+		iounmap(boot.base_addr);
+		return -EINVAL;
+	}
+#endif
+	if (!ret) {
+		spin_lock_irqsave(&wo_boot_lock, flags);
+		ctrl->boot_setting = boot;
+		spin_unlock_irqrestore(&wo_boot_lock, flags);
+	}
 
 	return ret;
 }
@@ -237,11 +268,20 @@ static int warp_fw_init(struct warp_entry *warp)
 		goto err_out;
 #endif	/* CONFIG_WARP_WO_EMBEDDED_LOAD */
 	} else {
+		if (fw_entry->size > MAX_FWDL_SIZE) {
+			release_firmware(fw_entry);
+			return -EFBIG;
+		}
 		ctrl->bin_size = fw_entry->size;
 		ctrl->bin_mode = WO_FW_BIN;
 	}
 
-	ctrl->bin_ptr = (u8 *)kmalloc(ctrl->bin_size, GFP_KERNEL);
+	if (ctrl->bin_size < FW_V3_COMMON_TAILER_SIZE) {
+		if (ctrl->bin_mode == WO_FW_BIN)
+			release_firmware(fw_entry);
+		return -EINVAL;
+	}
+	ctrl->bin_ptr = kmalloc(ctrl->bin_size, GFP_KERNEL);
 	if (ctrl->bin_ptr) {
 		memset(ctrl->bin_ptr, 0, ctrl->bin_size);
 
@@ -260,6 +300,8 @@ static int warp_fw_init(struct warp_entry *warp)
 	} else {
 		warp_dbg(WARP_DBG_ERR,
 			"%s:allocate memory for firmware failed!\n", __func__);
+		if (ctrl->bin_mode == WO_FW_BIN)
+			release_firmware(fw_entry);
 		goto err_out;
 	}
 
@@ -269,110 +311,75 @@ err_out:
 
 static int warp_fwdl_mcu_mode(struct warp_fwdl_ctrl *ctrl, struct wed_entry *wed, u8 wed_idx)
 {
-	u8 *img_ptr = NULL, fw_info_str[50] = {0};
-	u8 *img_ptr_tail = NULL;
-	struct fw_info_t *fw_info = &ctrl->fw_info;
-	u32 num_of_region = 0, i, offset = 0;
-	static u8 shared_dl_flag[MAX_REGION_SIZE] = {0};
+	struct fw_info_t *info = &ctrl->fw_info;
+	struct fwdl_region *dest[MAX_REGION_SIZE];
+	u32 len[MAX_REGION_SIZE], offset = 0, available, count, i, j;
+	static bool shared_dl_flag[MAX_REGION_SIZE];
+	u8 *tail, *ptr;
+	int ret;
 
-	warp_dbg(WARP_DBG_INF, "%s(): mcu mode, need fwdl\n", __func__);
+	ret = warp_fw_init(wed->warp);
+	if (ret)
+		return ret;
 
-	if (warp_fw_init(wed->warp) == 0) {
-		img_ptr_tail = ctrl->bin_ptr + ctrl->bin_size;
+	available = ctrl->bin_size - FW_V3_COMMON_TAILER_SIZE;
+	tail = ctrl->bin_ptr + available;
+	ptr = tail;
+	img_get_8bit(&info->chip_id, &ptr, 1);
+	img_get_8bit(&info->eco_ver, &ptr, 1);
+	img_get_8bit(&info->num_of_region, &ptr, 1);
+	img_get_8bit(&info->format_ver, &ptr, 1);
+	img_get_8bit(&info->format_flag, &ptr, 1);
+	ptr += 2;
+	img_get_8bit(info->ram_ver, &ptr, sizeof(info->ram_ver));
+	img_get_8bit(info->ram_built_date, &ptr, sizeof(info->ram_built_date));
+	img_get_32bit(&info->crc, &ptr, 1);
 
-		img_ptr = img_ptr_tail - FW_V3_COMMON_TAILER_SIZE;
+	count = info->num_of_region;
+	if (!count || count > MAX_REGION_SIZE ||
+	    count > available / FW_V3_REGION_TAILER_SIZE)
+		return -EINVAL;
+	available -= count * FW_V3_REGION_TAILER_SIZE;
 
-		img_get_8bit(&fw_info->chip_id, &img_ptr, sizeof(fw_info->chip_id));
-		img_get_8bit(&fw_info->eco_ver, &img_ptr, sizeof(fw_info->eco_ver));
-		img_get_8bit(&fw_info->num_of_region, &img_ptr, sizeof(fw_info->num_of_region));
-		img_get_8bit(&fw_info->format_ver, &img_ptr, sizeof(fw_info->format_ver));
-		img_get_8bit(&fw_info->format_flag, &img_ptr, sizeof(fw_info->format_flag));
-		img_ptr += 2; /* bypass reserved field */
-		img_get_8bit(fw_info->ram_ver, &img_ptr, sizeof(fw_info->ram_ver));
-		img_get_8bit(fw_info->ram_built_date, &img_ptr, sizeof(fw_info->ram_built_date));
-		img_get_32bit(&fw_info->crc, &img_ptr, 1);
+	/* Validate the complete image before writing any execution region. */
+	for (i = 0; i < count; ++i) {
+		u32 addr;
 
-		num_of_region = fw_info->num_of_region;
+		ptr = tail - (count - i) * FW_V3_REGION_TAILER_SIZE + 16;
+		img_get_32bit(&addr, &ptr, 1);
+		img_get_32bit(&len[i], &ptr, 1);
+		for (j = 0; j < MAX_REGION_SIZE; ++j)
+			if (ctrl->region[j].base_addr && ctrl->region[j].base_addr_pa == addr)
+				break;
+		if (j == MAX_REGION_SIZE || !len[i] || len[i] > available ||
+		    len[i] > ctrl->region[j].size)
+			return -EINVAL;
+		dest[i] = &ctrl->region[j];
+		for (j = 0; j < i; ++j)
+			if (dest[j] == dest[i])
+				return -EINVAL;
+		available -= len[i];
+	}
+	for (i = 0; i < count; ++i)
+		if (dest[i] == &ctrl->region[0])
+			break;
+	if (i == count)
+		return -EINVAL;
 
-		warp_dbg(WARP_DBG_OFF, "########## WO Firmware ##########\n");
-		warp_dbg(WARP_DBG_OFF, "Chip ID: 0x%04x\n", fw_info->chip_id);
-		warp_dbg(WARP_DBG_OFF, "ECO version:%d\n", fw_info->eco_ver);
-		fw_info_str[0] = '\0';
-		for (i = 0 ; i < sizeof(fw_info->ram_ver) ; i++)
-			strncat(fw_info_str, fw_info->ram_ver+i, sizeof(u8));
-		warp_dbg(WARP_DBG_OFF, "Version: %s\n", fw_info_str);
-		fw_info_str[0] = '\0';
-		for (i = 0 ; i < sizeof(fw_info->ram_built_date) ; i++)
-			strncat(fw_info_str, fw_info->ram_built_date+i, sizeof(u8));
-		warp_dbg(WARP_DBG_OFF, "Build date: %s\n", fw_info_str);
-		warp_dbg(WARP_DBG_OFF, "Total region:%d\n", fw_info->num_of_region);
-		warp_dbg(WARP_DBG_OFF, "#################################\n");
-
-		for (i = 0; i < num_of_region; i++) {
-			struct fw_dl_buf region_info = {0};
-			struct fwdl_region *region = NULL;
-			u32 dl_addr = 0, dl_len = 0, decomp_crc= 0, decomp_len = 0, decomp_block_size = 0;
-			u8 dl_feature_set = 0;
-			u8 j = 0;
-
-			warp_dbg(WARP_DBG_OFF, "Parsing tailer region %d\n", i);
-
-			img_ptr = img_ptr_tail - FW_V3_COMMON_TAILER_SIZE - (num_of_region - i) * FW_V3_REGION_TAILER_SIZE;
-			img_get_32bit(&decomp_crc, &img_ptr, 1);
-			warp_dbg(WARP_DBG_INF, "\tDecomp crc: 0x%x\n", decomp_crc);
-
-			img_get_32bit(&decomp_len, &img_ptr, 1);
-			warp_dbg(WARP_DBG_INF, "\tDecomp size: 0x%x\n", decomp_len);
-
-			img_get_32bit(&decomp_block_size, &img_ptr, 1);
-			warp_dbg(WARP_DBG_INF, "\tDecomp block size: 0x%x\n", decomp_block_size);
-
-			img_ptr += 4; /* bypass reserved field */
-
-			img_get_32bit(&dl_addr, &img_ptr, 1);
-			warp_dbg(WARP_DBG_OFF, "\tTarget address: 0x%x\n", dl_addr);
-
-			img_get_32bit(&dl_len, &img_ptr, 1);
-			warp_dbg(WARP_DBG_OFF, "\tDownload size: %d\n", dl_len);
-
-			if (dl_len > MAX_FWDL_SIZE) {
-				warp_dbg(WARP_DBG_ERR, "\terror:wrong fwdl size:%d\n", dl_len);
-				return -1;
-			}
-			img_get_8bit(&dl_feature_set, &img_ptr, 1);
-
-			for (j = 0; j < MAX_REGION_SIZE; j++) {
-				region = &ctrl->region[j];
-
-				if (!region->base_addr) {
-					break;
-				} else if (dl_addr == region->base_addr_pa) {
-					if (!region->shared) {
-						memcpy(region->base_addr, ctrl->bin_ptr + offset, dl_len);
-					} else {
-						if (!shared_dl_flag[i]) {
-							memcpy(region->base_addr, ctrl->bin_ptr + offset, dl_len);
-							shared_dl_flag[i] = true;
-						}
-					}
-				}
-			}
-
-			region_info.img_dest_addr = dl_addr;
-			region_info.img_size = dl_len;
-			region_info.feature_set = dl_feature_set;
-			region_info.decomp_crc = decomp_crc;
-			region_info.decomp_img_size = decomp_len;
-			region_info.decomp_block_size = decomp_block_size;
-			region_info.img_ptr = ctrl->bin_ptr + offset;
-			offset += dl_len;
+	warp_dbg(WARP_DBG_INF, "WO%u firmware %.*s built %.*s, %u regions\n",
+		 wed_idx, (int)sizeof(info->ram_ver), info->ram_ver,
+		 (int)sizeof(info->ram_built_date), info->ram_built_date, count);
+	for (i = 0; i < count; ++i) {
+		j = dest[i] - ctrl->region;
+		if (!dest[i]->shared || !shared_dl_flag[j]) {
+			memcpy_toio(dest[i]->base_addr, ctrl->bin_ptr + offset, len[i]);
+			if (dest[i]->shared)
+				shared_dl_flag[j] = true;
 		}
-
-		warp_fwdl_write_start_address(ctrl, ctrl->region[0].base_addr_pa, wed_idx);
-		warp_fwdl_reset(ctrl, 1, wed_idx);
-	} else
-		warp_dbg(WARP_DBG_ERR, "[%s]Prepare firmware failed!\n", __func__);
-	
+		offset += len[i];
+	}
+	warp_fwdl_write_start_address(ctrl, ctrl->region[0].base_addr_pa, wed_idx);
+	warp_fwdl_reset(ctrl, 1, wed_idx);
 	return 0;
 }
 
@@ -391,6 +398,8 @@ static int warp_fwdl_ready_check_mcu_mode(struct warp_fwdl_ctrl *ctrl,
 	warp_dbg(WARP_DBG_INF, "%s(): waiting for wocpu\n", __func__);
 	do {
 		warp_dummy_cr_get(wed, WED_DUMMY_CR_FWDL, &v);
+		if (v)
+			usleep_range(500, 1000);
 	} while (v != 0 && !time_after(jiffies, timeout));
 
 	if (v != 0) {
@@ -400,34 +409,32 @@ static int warp_fwdl_ready_check_mcu_mode(struct warp_fwdl_ctrl *ctrl,
 		warp_dbg(WARP_DBG_OFF, "%s(): wocpu is ready\n", __func__);
 	}
 
-	if (ctrl->bin_ptr) {
-		kfree(ctrl->bin_ptr);
-		ctrl->bin_ptr = NULL;
-	}
-	/*unmap */
-	if (ctrl->region[0].base_addr) {
-		iounmap(ctrl->region[0].base_addr);
-		ctrl->region[0].base_addr = NULL;
-	}
-
-	if (ctrl->region[1].base_addr) {
-		iounmap(ctrl->region[1].base_addr);
-		ctrl->region[1].base_addr = NULL;
-	}
-
-	if (ctrl->region[2].base_addr) {
-		iounmap(ctrl->region[2].base_addr);
-		ctrl->region[2].base_addr = NULL;
-	}
 	return ret;
+}
+
+static void warp_fwdl_release_image(struct warp_fwdl_ctrl *ctrl)
+{
+	int i;
+
+	kfree(ctrl->bin_ptr);
+	ctrl->bin_ptr = NULL;
+	for (i = 0; i < MAX_REGION_SIZE; ++i) {
+		if (ctrl->region[i].base_addr)
+			iounmap(ctrl->region[i].base_addr);
+		ctrl->region[i].base_addr = NULL;
+	}
 }
 
 static int warp_fwdl_ready_check_host_mode(struct warp_fwdl_ctrl *ctrl,
 		struct wed_entry *wed)
 {
-	struct wo_fwdl_host_mode_ctrl *wo_host_exist = *ctrl->wo_host_exist;
+	struct wo_fwdl_host_mode_ctrl *wo_host_exist = READ_ONCE(*ctrl->wo_host_exist);
+
+	if (!wo_host_exist)
+		return -ENODEV;
 	complete(&wo_host_exist->fwdl_warp_notify_wo);
-	wait_for_completion(&wo_host_exist->fwdl_wo_notify_warp);
+	if (!wait_for_completion_timeout(&wo_host_exist->fwdl_wo_notify_warp, FW_DL_TIMEOUT))
+		return -ETIMEDOUT;
 	if (wo_host_exist->wed_idx != UNDEFINE_WED_IDX) {
 		warp_dbg(WARP_DBG_OFF, "%s(): wed_idx should be 0xff instead of %d\n", __func__,
 			 wo_host_exist->wed_idx);
@@ -463,10 +470,15 @@ static int warp_fwdl_done_check_host_mode(struct warp_fwdl_ctrl *ctrl) {
 }
 
 static int warp_fwdl_clear_mcu_mode(struct warp_fwdl_ctrl *ctrl) {
-	if (ctrl->boot_setting.base_addr) {
-		iounmap(ctrl->boot_setting.base_addr);
-	}
+	unsigned long flags;
+	void *base;
+
+	spin_lock_irqsave(&wo_boot_lock, flags);
+	base = ctrl->boot_setting.base_addr;
 	ctrl->boot_setting.base_addr = NULL;
+	spin_unlock_irqrestore(&wo_boot_lock, flags);
+	if (base)
+		iounmap(base);
 	return 0;
 }
 
@@ -501,15 +513,14 @@ struct warp_fwdl_ops mcu_mode_fwdl_ops = {
 	.fwdl_clear = warp_fwdl_clear_mcu_mode,
 };
 
-struct warp_fwdl_ops *fwdl_ops;
-
 
 
 int warp_fwdl(struct warp_entry *warp)
 {
 	struct woif_entry *woif = &warp->woif;
 	struct warp_fwdl_ctrl *ctrl = &woif->fwdl_ctrl;
-	int ret = 0;
+	const struct warp_fwdl_ops *fwdl_ops;
+	int ret;
 
 	if (IS_WO_HOST_MODE)
 		fwdl_ops = &host_mode_fwdl_ops;
@@ -517,43 +528,38 @@ int warp_fwdl(struct warp_entry *warp)
 		fwdl_ops = &mcu_mode_fwdl_ops;
 
 	ret = fwdl_ops->fwdl_done_check(ctrl);
-	if (ret != 0) {
-		warp_dbg(WARP_DBG_ERR, "%s(): fwdl ctrl done check, no need to do again\n", __func__);
-		goto end;
-	}
+	if (ret)
+		return ret;
 
 	ret = fwdl_ops->init(ctrl, warp->idx);
-	if (ret != 0) {
-		warp_dbg(WARP_DBG_ERR, "%s(): fwdl ctrl init fail\n", __func__);
-		goto end;
+	if (!ret)
+		ret = fwdl_ops->write_wed_idx(ctrl, &warp->wed, warp->idx);
+	if (!ret)
+		ret = fwdl_ops->do_fwdl(ctrl, &warp->wed, warp->idx);
+	if (!ret) {
+		ret = fwdl_ops->fwdl_ready_check(ctrl, &warp->wed);
+#ifdef CONFIG_WARP_V3
+		if (ret && ctrl->boot_setting.base_addr)
+			warp_fwdl_reset(ctrl, 0, warp->idx);
+#endif
 	}
-
-	ret = fwdl_ops->write_wed_idx(ctrl, &warp->wed, warp->idx);
-	if (ret != 0) {
-		warp_dbg(WARP_DBG_ERR, "%s(): write wed_idx fail\n", __func__);
-		goto end;
+	if (fwdl_ops == &mcu_mode_fwdl_ops)
+		warp_fwdl_release_image(ctrl);
+	if (ret) {
+		/* An old boot mapping must never turn a retry into ALREADY_DONE. */
+		fwdl_ops->fwdl_clear(ctrl);
+		warp_dbg(WARP_DBG_ERR, "WO%u firmware startup failed: %d\n", warp->idx, ret);
+	} else {
+		ctrl->status = WO_FWDL_SUCCESS;
 	}
-
-	ret = fwdl_ops->do_fwdl(ctrl, &warp->wed, warp->idx);
-	if (ret != 0) {
-		warp_dbg(WARP_DBG_ERR, "%s(): fwdl fail\n", __func__);
-		goto end;
-	}
-
-	ret = fwdl_ops->fwdl_ready_check(ctrl, &warp->wed);
-	if (ret != 0) {
-		warp_dbg(WARP_DBG_ERR, "%s(): fwdl_ready_check fail\n", __func__);
-		goto end;
-	}
-end:
 	return ret;
 }
 
 int warp_fwdl_clear(struct warp_entry *warp)
 {
-	struct woif_entry *woif = &warp->woif;
-	struct warp_fwdl_ctrl *ctrl = &woif->fwdl_ctrl;
+	struct warp_fwdl_ctrl *ctrl = &warp->woif.fwdl_ctrl;
 
-	return fwdl_ops->fwdl_clear(ctrl);
+	if (ctrl->wo_host_exist)
+		return warp_fwdl_clear_host_mode(ctrl);
+	return warp_fwdl_clear_mcu_mode(ctrl);
 }
-

@@ -481,8 +481,10 @@ warp_probe(struct platform_device *pdev)
 	ret = woif_init(warp, bus);
 	if (ret < 0) {
 		warp_dbg(WARP_DBG_INF, "%s(): WO FM DL failed!\n", __func__);
-		warp_fwdl_get_wo_heartbeat(&warp->woif.fwdl_ctrl, &heart_beat, warp->idx);
-		warp_dbg(WARP_DBG_ERR, "%s()wo heartbeat: 0x%x!\n", __func__, heart_beat);
+		if (warp->woif.fwdl_ctrl.boot_setting.base_addr) {
+			warp_fwdl_get_wo_heartbeat(&warp->woif.fwdl_ctrl, &heart_beat, warp->idx);
+			warp_dbg(WARP_DBG_ERR, "%s()wo heartbeat: 0x%x!\n", __func__, heart_beat);
+		}
 		/* dump WO PC LR log for 2 times*/
 		warp_dbg(WARP_DBG_ERR, "%s()======WO PC LR dump======\n", __func__);
 		for (i = 0; i < 2; i++) {
@@ -573,6 +575,13 @@ warp_remove(struct platform_device *pdev)
 	if (wifi->ops->set_attach)
 		wifi->ops->set_attach(wifi->hw.priv, false);
 
+	/* Drain WO callbacks before releasing their Wi-Fi and WDMA state. */
+#ifdef WED_RX_HW_RRO_2_0
+	wo_proc_exit(warp);
+	wo_exep_proc_exit(warp);
+	woif_exit(&warp->woif);
+#endif
+
 	/*free irq*/
 	wifi_chip_set_irq(wifi, WIFI_FREE_IRQ, wed->irq);
 	/*restore pcie msi group setting*/
@@ -589,11 +598,6 @@ warp_remove(struct platform_device *pdev)
 	/*remove wed related setting*/
 #ifdef WED_RX_D_SUPPORT
 	rxbm_proc_exit(warp, wed);
-#endif
-#ifdef WED_RX_HW_RRO_2_0
-	wo_proc_exit(warp);
-	wo_exep_proc_exit(warp);
-	woif_exit(&warp->woif);
 #endif
 	wed_entry_proc_exit(warp, wed);
 	wed_exit(pdev, wed);
@@ -926,7 +930,7 @@ warp_cr_search(struct warp_entry *entry, u32 cr)
 /*
 *
 */
-static void
+static int
 warp_wpdma_ring_init_hw(struct wed_entry *wed, struct wifi_entry *wifi)
 {
 #if defined(WED_RX_HW_RRO_3_0) || defined(WED_RX_HW_RRO_3_1)
@@ -974,7 +978,9 @@ warp_wpdma_ring_init_hw(struct wed_entry *wed, struct wifi_entry *wifi)
 #ifdef WED_RX_HW_RRO_2_0
 	warp_rx_rro_init_hw(wed, wifi);
 #endif
-	warp_rx_route_qm_init_hw(wed, wifi);
+	return warp_rx_route_qm_init_hw(wed, wifi);
+#else
+	return 0;
 #endif
 }
 
@@ -1240,7 +1246,7 @@ warp_ring_init(void *priv_data)
 	struct wifi_entry *wifi = NULL;
 	struct warp_bus *bus = warp_bus_get();
 
-#if defined(CONFIG_MTK_WDMA_SHADOW) && defined(CONFIG_WARP_V3)
+#ifdef CONFIG_WARP_V3
 	if (!check_and_update_warp(&warp, &wed, &wdma, &wifi, priv_data))
 		return -ENODEV;
 #else
@@ -1298,7 +1304,9 @@ warp_ring_init(void *priv_data)
 	}
 #endif /* WED_DYNAMIC_RXBM_SUPPORT */
 	/*hw setting for wed enable*/
-	warp_wpdma_ring_init_hw(wed, wifi);
+	ret = warp_wpdma_ring_init_hw(wed, wifi);
+	if (ret)
+		goto end;
 	/*enable wed interrupt*/
 	warp_int_ctrl_hw(wed, wifi, wdma, ALL_INT_AGENT,
 			true, bus->pcie_ints_offset, warp->idx);
@@ -1314,7 +1322,7 @@ warp_ring_init(void *priv_data)
 #endif
 
 #ifdef WED_HIF_TXD_SUPPORT
-#if defined(CONFIG_MTK_WDMA_SHADOW) && defined(CONFIG_WARP_V3)
+#ifdef CONFIG_WARP_V3
 	ret = hif_txd_init(wed);
 	if (ret)
 		goto end;
@@ -1330,7 +1338,7 @@ warp_ring_init(void *priv_data)
 	cmpxchg(&wed->shadow_stage, WED_SHADOW_PREPARING, WED_SHADOW_PREPARED);
 #endif
 end:
-#if defined(CONFIG_MTK_WDMA_SHADOW) && defined(CONFIG_WARP_V3)
+#ifdef CONFIG_WARP_V3
 	/* The failed bus has no START flag. Its normal stop path will
 	 * skip it, so tear down any partial allocations here. */
 	if (ret)

@@ -5,6 +5,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path[:0] = [str(ROOT / "files"), str(ROOT / "tools")]
@@ -43,12 +44,101 @@ class GatewayTests(unittest.TestCase):
         self.assertIn("option mode 'restricted'", text)
         self.assertNotIn("wireless", (ROOT / "files/init").read_text())
 
-    def test_scoped_cleanup(self):
-        from unittest.mock import patch
+    def test_dual_stack_is_opt_in(self):
+        self.assertIn("option ipv6 '0'", (ROOT / "files/config").read_text())
+        self.assertNotIn(g.PEER6, g.rules("9.9.9.9"))
+        with self.assertRaises(ValueError):
+            g.rules("9.9.9.9", source6="2001:db8::1")
+        with patch.object(g, "server_key", return_value="public"):
+            info = g.pair("server", "")
+            self.assertEqual(info["address6"], g.PEER6 + "/128")
+            self.assertEqual(info["dns6"], g.DNS6)
+            self.assertNotIn("private", info)
 
-        data = (
-            'counter accept comment "be14-ucg-gw-proxy" # handle 17\naccept comment "user" # handle 3\n'
-        )
+    def test_family_specific_direct_sets(self):
+        for match in ["ip6 daddr @psw_chn6", "tcp dport 8443 ip6 daddr @psw_white6_static"]:
+            rule = match + " counter return # handle 8"
+            self.assertEqual(g.exceptions(rule, ipv6=True), [(match, "8")])
+            with self.assertRaises(RuntimeError):
+                g.exceptions(rule)
+        for match in [
+            "ip daddr @psw_chn",
+            "ip6 daddr @psw_lan6",
+            "ip6 daddr @psw_vps6",
+            "ip6 daddr @psw_white6 accept",
+        ]:
+            with self.assertRaises(RuntimeError):
+                g.exceptions(match + " return # handle 1", ipv6=True)
+        with patch.object(
+            g, "run", return_value='accept comment "be14-ucg-gw-direct6" # handle 15'
+        ):
+            self.assertEqual(g.handles(g.POLICY6), [("direct6", "15")])
+            self.assertFalse(g.handles(g.POLICY))
+
+    def test_pair_persistence(self):
+        for enabled, dual, value in [(True, True, "1"), (True, False, "0"), (False, True, "0")]:
+            with patch.object(g, "run") as command:
+                g.save_pair(enabled, dual)
+            settings = [c.args[-1] for c in command.call_args_list if c.args[-2] == "set"]
+            self.assertIn("be14_gateway.main.ipv6=" + value, settings)
+
+    def test_incomplete_restore_does_not_generate_or_expose_keys(self):
+        with (
+            tempfile.TemporaryDirectory() as d,
+            patch.object(g, "CONFIG", Path(d)),
+            patch.object(g, "setting", return_value="1"),
+            patch.object(g, "secure_folder"),
+            patch.object(g, "run") as run,
+        ):
+            self.assertEqual(
+                g.pairing(), dict(paired=True, incomplete=True, ipv6=True, active=False, connected=False)
+            )
+            with self.assertRaises(RuntimeError):
+                g.server_key()
+            self.assertFalse((Path(d) / "gw.key").exists())
+            run.assert_not_called()
+
+    def test_saved_pair_matches_live_interface(self):
+        with (
+            patch.object(g, "setting", return_value="1"),
+            patch.object(g, "secure_folder"),
+            patch.object(g, "read_key", side_effect=lambda p, *a: p.name),
+            patch.object(g, "run") as run,
+            patch.object(g.time, "time", return_value=1000),
+        ):
+            run.side_effect = [g.DEV, "old", "new"]
+            self.assertTrue(g.pairing()["incomplete"])
+            for stamp, connected in [(0, False), (820, False), (821, True), (1001, False)]:
+                run.side_effect = [g.DEV, "public", "public", "peer " + str(stamp)]
+                self.assertEqual(g.pairing()["connected"], connected)
+
+    def test_rescan_after_passwall_reload(self):
+        def handles(chain):
+            if chain == g.INPUT:
+                return [("proxy", "11")]
+            if chain == g.POLICY and not delete.call_count:
+                return [("direct", "51")]
+            return []
+
+        with (
+            patch.object(g, "handles", side_effect=handles),
+            patch.object(g, "run", return_value="table inet " + g.TABLE),
+            patch.object(g.time, "sleep"),
+            patch.object(g, "nft", side_effect=[RuntimeError("rule disappeared"), None]) as delete,
+        ):
+            g.remove_rules()
+            self.assertIn("handle 51", delete.call_args_list[0].args[0])
+            self.assertEqual(
+                delete.call_args_list[1].args[0],
+                "delete rule inet fw4 input handle 11\ndelete table inet " + g.TABLE,
+            )
+            delete.side_effect = RuntimeError("still changing")
+            with self.assertRaises(RuntimeError):
+                g.remove_rules()
+            self.assertEqual(delete.call_count, 6)
+
+    def test_scoped_cleanup(self):
+        data = 'counter accept comment "be14-ucg-gw-proxy" # handle 17\naccept comment "user" # handle 3\n'
         with patch.object(g, "run", return_value=data):
             self.assertEqual(g.handles(), [("proxy", "17")])
             self.assertFalse(g.handles(g.HOOK))

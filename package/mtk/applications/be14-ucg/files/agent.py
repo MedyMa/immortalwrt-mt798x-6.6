@@ -9,6 +9,7 @@ import os
 from pathlib import Path
 import re
 import socket
+import stat
 import subprocess
 import sys
 import tempfile
@@ -117,9 +118,19 @@ def locked(blocking=True):
         yield
 
 
+def private_state_dir(folder):
+    # Only tighten permissions on our own directory, never follow a restored symlink.
+    folder.mkdir(mode=0o700, exist_ok=True)
+    info = folder.lstat()
+    if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.geteuid() or info.st_mode & 0o022:
+        raise ValueError("unsafe UniFi state directory")
+    if info.st_mode & 0o077:
+        folder.chmod(0o700)
+
+
 def save(state, path=None):
     path = STATE if path is None else path
-    path.parent.mkdir(mode=0o700, exist_ok=True)
+    private_state_dir(path.parent)
     fd, name = tempfile.mkstemp(dir=path.parent)
     try:
         with os.fdopen(fd, "w") as file:
@@ -139,8 +150,15 @@ def save(state, path=None):
 
 def state_for(url):
     endpoint(url)
-    if not STATE.exists():
+    try:
+        info = STATE.lstat()
+    except FileNotFoundError:
         return dict(url=url, key=FACTORY_KEY, gcm=False, cfgversion="0")
+    private_state_dir(STATE.parent)
+    if not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid() or info.st_mode & 0o022:
+        raise ValueError("unsafe UniFi state file")
+    if info.st_mode & 0o077:
+        STATE.chmod(0o600)
     state = json.loads(STATE.read_text())
     if (not isinstance(state, dict) or state.get("url") != url or not isinstance(state.get("key"), str)
             or not re.fullmatch(r"[0-9a-f]{32}", state["key"])):

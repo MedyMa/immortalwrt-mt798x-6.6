@@ -1,0 +1,909 @@
+HNAT: handle early Wi-Fi notifications and unwind partial probes
+
+Prepare the timer and table users before publishing controls. Cache only
+borrowed netdev pointers under RTNL, including on multi-PPE warm restart.
+Never interpret unrelated Wi-Fi or virtual device private data as a MAC.
+Keep the normal Ethernet path until a return device is available.
+
+--- a/drivers/net/ethernet/mediatek/mtk_hnat/hnat.c
++++ b/drivers/net/ethernet/mediatek/mtk_hnat/hnat.c
+@@ -34,6 +34,7 @@
+ #include "hnat_api.h"
+ 
+ struct mtk_hnat *hnat_priv;
++extern struct net_device *ppd_dev;
+ 
+ #define HNAT_ROAM_MAX_PENDING 128U
+ 
+@@ -805,9 +806,6 @@
+ 		cr_set_field(hnat_priv->ppe_base[ppe_id] + PPE_MIB_CAH_CTRL, MIB_CAH_EN, 1);
+ 	}
+ 
+-	hnat_priv->g_ppdev = dev_get_by_name(&init_net, hnat_priv->ppd);
+-	hnat_priv->g_wandev = dev_get_by_name(&init_net, hnat_priv->wan);
+-
+ 	dev_info(hnat_priv->dev, "PPE%d hwnat start\n", ppe_id);
+ 
+ 	return 0;
+@@ -1008,19 +1006,21 @@
+ 	int i;
+ 	struct extdev_entry *ext_entry;
+ 
+-	for (i = 0; i < MAX_EXT_DEVS && hnat_priv->ext_if[i]; i++) {
+-		ext_entry = hnat_priv->ext_if[i];
++	/* ext_if_del() compacts the array. All producers are stopped. */
++	while ((ext_entry = hnat_priv->ext_if[0])) {
+ 		if (ext_entry->dev)
+ 			dev_put(ext_entry->dev);
+ 		ext_if_del(ext_entry);
+ 		kfree(ext_entry);
+ 	}
+-
+-	if (hnat_priv->g_ppdev)
+-		dev_put(hnat_priv->g_ppdev);
+-
+-	if (hnat_priv->g_wandev)
+-		dev_put(hnat_priv->g_wandev);
++	for (i = 1; i < MAX_IF_NUM; i++) {
++		if (hnat_priv->wifi_hook_if[i])
++			dev_put(hnat_priv->wifi_hook_if[i]);
++		hnat_priv->wifi_hook_if[i] = NULL;
++	}
++	WRITE_ONCE(ppd_dev, NULL);
++	WRITE_ONCE(hnat_priv->g_ppdev, NULL);
++	WRITE_ONCE(hnat_priv->g_wandev, NULL);
+ }
+ 
+ static struct notifier_block nf_hnat_netdevice_nb __read_mostly = {
+@@ -1224,6 +1224,11 @@
+ 	.func   = mtk_hqos_ptype_cb,
+ };
+ 
++static void hnat_forget_device(void *data)
++{
++	cmpxchg(&hnat_priv, (struct mtk_hnat *)data, NULL);
++}
++
+ static int hnat_probe(struct platform_device *pdev)
+ {
+ 	int i;
+@@ -1236,10 +1241,16 @@
+ 	struct property *prop;
+ 	struct extdev_entry *ext_entry;
+ 	const struct of_device_id *match;
+-
+-	hnat_priv = devm_kzalloc(&pdev->dev, sizeof(struct mtk_hnat), GFP_KERNEL);
+-	if (!hnat_priv)
++	struct mtk_hnat *priv;
++
++	priv = devm_kzalloc(&pdev->dev, sizeof(*priv), GFP_KERNEL);
++	if (!priv)
+ 		return -ENOMEM;
++	if (cmpxchg(&hnat_priv, NULL, priv))
++		return -EBUSY;
++	err = devm_add_action_or_reset(&pdev->dev, hnat_forget_device, priv);
++	if (err)
++		return err;
+ 
+ 	hnat_priv->foe_etry_num = DEF_ETRY_NUM;
+ 	/* Warm initialization must not reinitialize locks held by live hooks. */
+@@ -1309,9 +1320,10 @@
+ 	err = of_property_read_u32_index(np, "mtketh-ppe-num", 0, &val);
+ 
+ 	if (err < 0)
+-		hnat_priv->ppe_num = 1;
+-	else
+-		hnat_priv->ppe_num = val;
++		val = 1;
++	if (!val || val > MAX_PPE_NUM)
++		return dev_err_probe(&pdev->dev, -EINVAL, "invalid PPE count %u\n", val);
++	hnat_priv->ppe_num = val;
+ 
+ 	dev_info(&pdev->dev, "ppe num = %d\n", hnat_priv->ppe_num);
+ 
+@@ -1340,13 +1352,14 @@
+ 	hnat_priv->guest_en = true; /* enable guest wifi by default */
+ 	hnat_priv->dscp_en = false;
+ 	hnat_priv->macvlan_support = false;
+-	err = hnat_init_debugfs(hnat_priv);
+-	if (err)
+-		return err;
+ 	index = 0;
+ 	prop = of_find_property(np, "ext-devices", NULL);
+ 	for (name = of_prop_next_string(prop, NULL); name;
+ 	     name = of_prop_next_string(prop, name), index++) {
++		if (index >= MAX_EXT_DEVS) {
++			err = -E2BIG;
++			goto err_out1;
++		}
+ 		ext_entry = kzalloc(sizeof(*ext_entry), GFP_KERNEL);
+ 		if (!ext_entry) {
+ 			err = -ENOMEM;
+@@ -1376,6 +1389,8 @@
+ 
+ 	hnat_priv->lvid = 1;
+ 	hnat_priv->wvid = 2;
++	INIT_LIST_HEAD(&hnat_priv->xlat.map_list);
++	timer_setup(&hnat_priv->hnat_sma_build_entry_timer, hnat_sma_build_entry, 0);
+ 
+ 	for (i = 0; i < CFG_PPE_NUM; i++) {
+ 		err = hnat_start(i);
+@@ -1414,7 +1429,6 @@
+ 			hnat_mcast_enable(i);
+ 	}
+ 
+-	timer_setup(&hnat_priv->hnat_sma_build_entry_timer, hnat_sma_build_entry, 0);
+ 	if (hnat_priv->data->version == MTK_HNAT_V1_3) {
+ 		timer_setup(&hnat_priv->hnat_reset_timestamp_timer, hnat_reset_timestamp, 0);
+ 		hnat_priv->hnat_reset_timestamp_timer.expires = jiffies;
+@@ -1430,15 +1444,19 @@
+ 	if (err)
+ 		pr_warn("hnat FDB roaming unavailable: %d\n", err);
+ 
+-	INIT_LIST_HEAD(&hnat_priv->xlat.map_list);
+ 	platform_set_drvdata(pdev, hnat_priv);
+ 	hnat_flow_gc_start();
+ 
+-	hnat_passwall_init(hnat_priv);
++	/* Only publish controls after tables, hooks and timers are live. */
++	if (!hnat_init_debugfs(hnat_priv)) {
++		hnat_api_init_debugfs(hnat_priv->root);
++		hnat_passwall_init(hnat_priv);
++	} else {
++		dev_warn(&pdev->dev, "HNAT debugfs unavailable\n");
++	}
+ 	return 0;
+ 
+ err_out:
+-	hnat_deinit_debugfs(hnat_priv);
+ 	hnat_api_deinit();
+ 	if (hnat_netdevice_registered) {
+ 		unregister_netdevice_notifier(&nf_hnat_netdevice_nb);
+@@ -1455,16 +1473,12 @@
+ 		hnat_unregister_nf_hooks();
+ 	synchronize_net();
+ 	hook_toggle = 0;
++	timer_shutdown_sync(&hnat_priv->hnat_sma_build_entry_timer);
+ 	hnat_account_cleanup(hnat_priv);
+ 	for (i = 0; i < CFG_PPE_NUM; i++)
+ 		hnat_stop(i);
+ err_out1:
+-	hnat_deinit_debugfs(hnat_priv);
+-	for (i = 0; i < MAX_EXT_DEVS && hnat_priv->ext_if[i]; i++) {
+-		ext_entry = hnat_priv->ext_if[i];
+-		ext_if_del(ext_entry);
+-		kfree(ext_entry);
+-	}
++	hnat_release_netdev();
+ 	return err;
+ }
+ 
+--- a/drivers/net/ethernet/mediatek/mtk_hnat/hnat_api.c
++++ b/drivers/net/ethernet/mediatek/mtk_hnat/hnat_api.c
+@@ -1219,7 +1219,6 @@
+ 	spin_lock_bh(&hnat_callback_lock);
+ 	hnat_api_online = true;
+ 	spin_unlock_bh(&hnat_callback_lock);
+-	hnat_api_init_debugfs(hnat_priv->root);
+ 	return 0;
+ }
+ 
+--- a/drivers/net/ethernet/mediatek/mtk_hnat/hnat_debugfs.c
++++ b/drivers/net/ethernet/mediatek/mtk_hnat/hnat_debugfs.c
+@@ -1482,14 +1482,16 @@
+ 	int i;
+ 	struct net_device *dev;
+ 
++	rcu_read_lock();
+ 	for (i = 0; i < MAX_IF_NUM; i++) {
+-		dev = hnat_priv->wifi_hook_if[i];
++		dev = READ_ONCE(hnat_priv->wifi_hook_if[i]);
+ 		if (dev)
+ 			seq_printf(m, "%d:%s\n", i, dev->name);
+ 		else
+ 			continue;
+ 	}
+ 
++	rcu_read_unlock();
+ 	return 0;
+ }
+ 
+@@ -2187,15 +2189,19 @@
+ {
+ 	int i;
+ 	struct extdev_entry *ext_entry;
+-
+-	for (i = 0; i < MAX_EXT_DEVS && hnat_priv->ext_if[i]; i++) {
+-		ext_entry = hnat_priv->ext_if[i];
+-		if (ext_entry->dev)
++	struct net_device *dev;
++
++	rcu_read_lock();
++	for (i = 0; i < MAX_EXT_DEVS; i++) {
++		ext_entry = smp_load_acquire(&hnat_priv->ext_if[i]);
++		if (!ext_entry)
++			break;
++		dev = READ_ONCE(ext_entry->dev);
++		if (dev)
+ 			seq_printf(m, "ext devices [%d] = %s,  (dev=%p, ifindex=%d)\n",
+-				   i, ext_entry->dev->name, ext_entry->dev,
+- 				   ext_entry->dev->ifindex);
+-	}
+-
++				   i, dev->name, dev, dev->ifindex);
++	}
++	rcu_read_unlock();
+ 	return 0;
+ }
+ 
+@@ -2228,33 +2234,26 @@
+ 
+ 	tmp = buf;
+ 	p = strsep(&tmp, "\n\r ");
+-	dev = dev_get_by_name(&init_net, p);
+-
++	if (!rtnl_trylock())
++		return -EBUSY;
++	dev = __dev_get_by_name(&init_net, p);
+ 	if (dev) {
+-		if (hnat_priv->g_ppdev)
+-			dev_put(hnat_priv->g_ppdev);
+-		hnat_priv->g_ppdev = dev;
+-
+-		strncpy(hnat_priv->ppd, p, IFNAMSIZ - 1);
+-		pr_info("hnat_priv ppd = %s\n", hnat_priv->ppd);
+-	} else {
+-		pr_info("no such device!\n");
+-	}
+-
++		strscpy(hnat_priv->ppd, p, IFNAMSIZ);
++		WRITE_ONCE(hnat_priv->g_ppdev, dev);
++	}
++	rtnl_unlock();
++	if (!dev)
++		return -ENODEV;
+ 	return count;
+ }
+ 
+ static int hnat_ppd_if_read(struct seq_file *m, void *private)
+ {
+-	pr_info("hnat_priv ppd = %s\n", hnat_priv->ppd);
+-
+-	if (hnat_priv->g_ppdev) {
+-		pr_info("hnat_priv g_ppdev name = %s\n",
+-			hnat_priv->g_ppdev->name);
+-	} else {
+-		pr_info("hnat_priv g_ppdev is null!\n");
+-	}
+-
++	if (!rtnl_trylock())
++		return -EBUSY;
++	seq_printf(m, "ppd=%s device=%s\n", hnat_priv->ppd,
++		   hnat_priv->g_ppdev ? hnat_priv->g_ppdev->name : "none");
++	rtnl_unlock();
+ 	return 0;
+ }
+ 
+@@ -3320,7 +3319,7 @@
+ 	char name[16], name_symlink[48];
+ 
+ 	root = debugfs_create_dir("hnat", NULL);
+-	if (!root) {
++	if (IS_ERR_OR_NULL(root)) {
+ 		dev_notice(h->dev, "%s:err at %d\n", __func__, __LINE__);
+ 		ret = -ENOMEM;
+ 		goto err0;
+@@ -3423,7 +3422,7 @@
+ 	return 0;
+ 
+ err1:
+-	debugfs_remove_recursive(root);
++	hnat_deinit_debugfs(h);
+ err0:
+ 	return ret;
+ }
+--- a/drivers/net/ethernet/mediatek/mtk_hnat/hnat_nf_hook.c
++++ b/drivers/net/ethernet/mediatek/mtk_hnat/hnat_nf_hook.c
+@@ -100,6 +100,11 @@
+ {
+ 	atomic64_inc(&hnat_tunnel_events[event]);
+ }
++/* Wi-Fi callbacks and NETDEV events can both own the same external
++ * interface. Tables grow monotonically until all readers have drained. */
++static DEFINE_SPINLOCK(hnat_ext_lock);
++static void mtk_ppe_dev_unregister_hook_body(struct net_device *dev);
++
+ static inline uint8_t get_wifi_hook_if_index_from_dev(const struct net_device *dev)
+ {
+ 	int i;
+@@ -138,10 +143,12 @@
+ 	int i;
+ 	struct extdev_entry *ext_entry;
+ 
+-	for (i = 0; i < MAX_EXT_DEVS && hnat_priv->ext_if[i]; i++) {
+-		ext_entry = hnat_priv->ext_if[i];
+-		if (dev == ext_entry->dev)
+-			return ext_entry->dev->ifindex;
++	for (i = 0; i < MAX_EXT_DEVS; i++) {
++		ext_entry = smp_load_acquire(&hnat_priv->ext_if[i]);
++		if (!ext_entry)
++			break;
++		if (dev && dev == READ_ONCE(ext_entry->dev))
++			return dev->ifindex;
+ 	}
+ 	return 0;
+ }
+@@ -152,26 +159,22 @@
+ 	struct extdev_entry *ext_entry;
+ 	struct net_device *dev = 0;
+ 
+-	for (i = 0; i < MAX_EXT_DEVS && hnat_priv->ext_if[i]; i++) {
+-		ext_entry = hnat_priv->ext_if[i];
+-		if (ext_entry->dev && index == ext_entry->dev->ifindex) {
+-			dev = ext_entry->dev;
++	for (i = 0; i < MAX_EXT_DEVS; i++) {
++		ext_entry = smp_load_acquire(&hnat_priv->ext_if[i]);
++		if (!ext_entry)
+ 			break;
+-		}
+-	}
+-		if (index == 1234)
+-			dev = ppd_dev;
+-	return dev;
++		dev = READ_ONCE(ext_entry->dev);
++		if (dev && index == dev->ifindex)
++			return dev;
++	}
++	return index == 1234 ? READ_ONCE(ppd_dev) : NULL;
+ }
+ 
+ static inline struct net_device *get_wandev_from_index(int index)
+ {
+-	if (!hnat_priv->g_wandev)
+-		hnat_priv->g_wandev = __dev_get_by_name(&init_net, hnat_priv->wan);
+-
+-	if (hnat_priv->g_wandev && hnat_priv->g_wandev->ifindex == index)
+-		return hnat_priv->g_wandev;
+-	return NULL;
++	struct net_device *dev = READ_ONCE(hnat_priv->g_wandev);
++
++	return dev && dev->ifindex == index ? dev : NULL;
+ }
+ 
+ static inline int extif_match(const char *name)
+@@ -208,7 +211,12 @@
+ {
+ 	struct extdev_entry *ext_entry;
+ 	int extif_index, number;
+-
++	int i;
++
++	/* ndo_open can register before NETDEV_UP, including a prefix match. */
++	for (i = 0; i < MAX_EXT_DEVS && hnat_priv->ext_if[i]; i++)
++		if (hnat_priv->ext_if[i]->dev == dev)
++			return dev->ifindex;
+ 	extif_index = extif_match(dev->name);
+ 
+ 	if (extif_index < 0) {
+@@ -221,7 +229,7 @@
+ 				return -1;
+ 			}
+ 
+-			ext_entry = kzalloc(sizeof(*ext_entry), GFP_KERNEL);
++			ext_entry = kzalloc(sizeof(*ext_entry), GFP_ATOMIC);
+ 			if (!ext_entry)
+ 				return -1;
+ 
+@@ -235,7 +243,7 @@
+ 		}
+ 	} else {
+ 		dev_hold(dev);
+-		hnat_priv->ext_if[extif_index]->dev = dev;
++		WRITE_ONCE(hnat_priv->ext_if[extif_index]->dev, dev);
+ 		pr_info("%s(%s)\n", __func__, dev->name);
+ 		return dev->ifindex;
+ 	}
+@@ -251,7 +259,7 @@
+ 	for (i = 0; i < MAX_EXT_DEVS && hnat_priv->ext_if[i]; i++) {
+ 		ext_entry = hnat_priv->ext_if[i];
+ 		if (ext_entry->dev == dev) {
+-			ext_entry->dev = NULL;
++			WRITE_ONCE(ext_entry->dev, NULL);
+ 			dev_put(dev);
+ 			pr_info("%s(%s)\n", __func__, dev->name);
+ 
+@@ -266,10 +274,46 @@
+ {
+ 	int len = get_ext_device_number();
+ 
+-	if (len < MAX_EXT_DEVS)
+-		hnat_priv->ext_if[len++] = ext_entry;
++	if (len < MAX_EXT_DEVS) {
++		smp_store_release(&hnat_priv->ext_if[len], ext_entry);
++		len++;
++	}
+ 
+ 	return len;
++}
++
++/* Match a real MAC by its driver's registered netdev array. Names
++ * such as eth1.10/bond0 are not proof that netdev_priv contains mtk_mac.
++ */
++static struct mtk_mac *hnat_eth_mac(const struct net_device *dev)
++{
++	struct mtk_eth *eth;
++	unsigned int i;
++
++	if (!dev || !dev->dev.parent || !dev->dev.parent->of_node ||
++	    (!of_device_is_compatible(dev->dev.parent->of_node, "mediatek,mt7988-eth") &&
++	     !of_device_is_compatible(dev->dev.parent->of_node, "mediatek,mt7987-eth") &&
++	     !of_device_is_compatible(dev->dev.parent->of_node, "mediatek,mt7986-eth") &&
++	     !of_device_is_compatible(dev->dev.parent->of_node, "mediatek,mt7981-eth") &&
++	     !of_device_is_compatible(dev->dev.parent->of_node, "mediatek,mt7622-eth") &&
++	     !of_device_is_compatible(dev->dev.parent->of_node, "mediatek,mt7623-eth")))
++		return NULL;
++	eth = dev_get_drvdata(dev->dev.parent);
++	if (!eth)
++		return NULL;
++	for (i = 0; i < MTK_MAX_DEVS; i++)
++		if (eth->netdev[i] == dev)
++			return eth->mac[i];
++	return NULL;
++}
++
++/* Tunnel offload remains restricted to MT7988. */
++static struct mtk_mac *hnat_tunnel_eth_mac(const struct net_device *dev)
++{
++	if (!dev || !dev->dev.parent ||
++	    !of_device_is_compatible(dev->dev.parent->of_node, "mediatek,mt7988-eth"))
++		return NULL;
++	return hnat_eth_mac(dev);
+ }
+ 
+ static void foe_clear_ethdev_bind_entries(struct net_device *dev)
+@@ -286,7 +330,9 @@
+ 	u32 total = 0;
+ 	/* Get the master device if the device is slave device */
+ 	port_id = hnat_dsa_get_port(&master_dev);
+-	mac = netdev_priv(master_dev);
++	mac = hnat_eth_mac(master_dev);
++	if (!mac)
++		return;
+ 	gmac = HNAT_GMAC_FP(mac->id);
+ 	if (gmac < 0)
+ 		return;
+@@ -453,7 +499,9 @@
+ 	if (netdev_uses_dsa(master_dev))
+ 		hnat_dsa_get_port(&master_dev);
+ 
+-	mac = netdev_priv(master_dev);
++	mac = hnat_eth_mac(master_dev);
++	if (!mac)
++		return;
+  
+ 
+ 	if (mac->id == MTK_GMAC1_ID)
+@@ -464,54 +512,37 @@
+ 		set_gmac_ppe_fwd(NR_GMAC3_PORT, 1);
+ }
+ 
+-
+-void ppd_dev_setting(void)
+-{
+-	struct net_device *br_dev;
+-	br_dev = __dev_get_by_name(&init_net, "br-lan");
+-        if (br_dev) {
+-                struct net_device *dev;
+-                struct list_head *pos;
+-                netdev_for_each_lower_dev(br_dev, dev, pos) {
+-                        if (dev->flags & IFF_UP) {
+-                            if (netif_carrier_ok(dev)){
+-                                ppd_dev = __dev_get_by_name(&init_net, dev->name);
+-                                hnat_priv->g_ppdev = __dev_get_by_name(&init_net, dev->name);
+-                                break;
+-                                        }
+-                                }
+-                        }
+-                } 
+-       	br_dev = __dev_get_by_name(&init_net, "eth2");
+-        if (br_dev){
+-        if (br_dev->flags & IFF_UP){
+-		if (netif_carrier_ok(br_dev))
+-			hnat_priv->g_ppdev = __dev_get_by_name(&init_net, "eth2");
+-                }
+-		}
+-		br_dev = __dev_get_by_name(&init_net, "hnat");
+-        if (br_dev){
+-        if (br_dev->flags & IFF_UP){
+-		if (netif_carrier_ok(br_dev))
+-                hnat_priv->g_ppdev = __dev_get_by_name(&init_net, "hnat");
+-                }
+-		}
+-        br_dev = __dev_get_by_name(&init_net, "eth1");
+-        if (br_dev){
+-        if (br_dev->flags & IFF_UP){
+-		if (netif_carrier_ok(br_dev))
+-                hnat_priv->g_ppdev = __dev_get_by_name(&init_net, "eth1");
+-                }
+-		}
+-		br_dev = __dev_get_by_name(&init_net, "eth0");
+-        if (br_dev){
+-        if (br_dev->flags & IFF_UP){
+-		if (netif_carrier_ok(br_dev))
+-                hnat_priv->g_ppdev = __dev_get_by_name(&init_net, "eth0");
+-                }
+-		}
+-	pr_info("%s : now rx dev: %s, tx dev: %s\n", 
+-		__func__, hnat_priv->g_ppdev->name, ppd_dev->name);
++/* RTNL writers publish borrowed pointers. Network readers take one
++ * snapshot in their RCU section and never repopulate a retired device. */
++static void ppd_dev_setting(struct net_device *skip)
++{
++	static const char * const ports[] = { "eth0", "eth1", "hnat", "eth2" };
++	struct net_device *br, *dev, *lower = NULL, *tx = NULL;
++	struct list_head *pos;
++	unsigned int i;
++
++	br = __dev_get_by_name(&init_net, "br-lan");
++	if (br && br != skip) {
++		netdev_for_each_lower_dev(br, dev, pos) {
++			if (dev != skip && (dev->flags & IFF_UP) && netif_carrier_ok(dev)) {
++				lower = dev;
++				break;
++			}
++		}
++	}
++	for (i = 0; i < ARRAY_SIZE(ports); i++) {
++		dev = __dev_get_by_name(&init_net, ports[i]);
++		if (dev && dev != skip && (dev->flags & IFF_UP) && netif_carrier_ok(dev)) {
++			tx = dev;
++			break;
++		}
++	}
++	if (!tx)
++		tx = lower ?: __dev_get_by_name(&init_net, hnat_priv->ppd);
++	dev = __dev_get_by_name(&init_net, hnat_priv->wan);
++	WRITE_ONCE(ppd_dev, lower);
++	WRITE_ONCE(hnat_priv->g_ppdev, tx == skip ? NULL : tx);
++	WRITE_ONCE(hnat_priv->g_wandev, dev == skip ? NULL : dev);
+ }
+ 
+ static void hnat_flow_drop_dev(struct net_device *dev);
+@@ -522,10 +553,12 @@
+ 	struct net_device *dev;
+ 
+ 	dev = netdev_notifier_info_to_dev(ptr);
++	if (!net_eq(dev_net(dev), &init_net))
++		return NOTIFY_DONE;
+ 
+ 	switch (event) {
+ 	case NETDEV_UP:
+-		ppd_dev_setting();		
++		ppd_dev_setting(NULL);
+ 		if (!hnat_priv->guest_en) {
+ 			if (!strcmp(dev->name, "ra1") || !strcmp(dev->name, "rax1"))
+ 				break;
+@@ -533,13 +566,15 @@
+ 		
+ 		gmac_ppe_fwd_enable(dev);
+ 
+-		extif_set_dev(dev,1);
++		spin_lock_bh(&hnat_ext_lock);
++		extif_set_dev(dev, 1);
++		spin_unlock_bh(&hnat_ext_lock);
+ 
+ 		break;
+ 
+ 	case NETDEV_CHANGE:
+ 		/* Clear PPE entries if the slave of bond device physical link down */
+-		ppd_dev_setting();
++		ppd_dev_setting(NULL);
+ 		if (!netif_is_bond_slave(dev) ||
+ 		    (!IS_LAN_GRP(dev) && !IS_WAN(dev)))
+ 			break;
+@@ -549,9 +584,11 @@
+ 		break;
+ 		
+ 	case NETDEV_GOING_DOWN:
+-		ppd_dev_setting();
++		ppd_dev_setting(dev);
++		spin_lock_bh(&hnat_ext_lock);
+ 		if (!get_wifi_hook_if_index_from_dev(dev))
+ 			extif_put_dev(dev);
++		spin_unlock_bh(&hnat_ext_lock);
+ 
+ 		if (!IS_LAN_GRP(dev) && !IS_WAN(dev) &&
+ 		    !find_extif_from_devname(dev->name) &&
+@@ -566,30 +603,24 @@
+ 		break;
+ 
+ 	case NETDEV_DOWN:
++		ppd_dev_setting(dev);
+ 		hnat_account_retire_pppoe(hnat_pppoe_cookie(dev));
+ 		break;
+ 	case NETDEV_UNREGISTER:
++		/* The Wi-Fi stop hook may have been disabled during teardown. */
++		spin_lock_bh(&hnat_ext_lock);
++		mtk_ppe_dev_unregister_hook_body(dev);
++		spin_unlock_bh(&hnat_ext_lock);
+ 		hnat_flow_drop_dev(dev);
+-		ppd_dev_setting();
+-		if (hnat_priv->g_ppdev == dev) {
+-			hnat_priv->g_ppdev = NULL;
+-		}
+-		if (hnat_priv->g_wandev == dev) {
+-			hnat_priv->g_wandev = NULL;
+-			dev_put(dev);
+-		}
+-
++		ppd_dev_setting(dev);
+ 		break;
+ 	case NETDEV_REGISTER:
+-		ppd_dev_setting();
+-		if (IS_PPD(dev) && !hnat_priv->g_ppdev)
+-			hnat_priv->g_ppdev = __dev_get_by_name(&init_net, hnat_priv->ppd);
+-		if (IS_WAN(dev) && !hnat_priv->g_wandev)
+-			hnat_priv->g_wandev = __dev_get_by_name(&init_net, hnat_priv->wan);
+-
++	case NETDEV_CHANGENAME:
++	case NETDEV_CHANGEUPPER:
++		ppd_dev_setting(NULL);
+ 		break;
+ 	case MTK_FE_RESET_NAT_DONE:
+-		ppd_dev_setting();
++		ppd_dev_setting(NULL);
+ 		pr_info("[%s] HNAT driver starts to do warm init !\n", __func__);
+ 		hnat_warm_init();
+ 		break;
+@@ -755,7 +786,9 @@
+ unsigned int do_hnat_ext_to_ge(struct sk_buff *skb, const struct net_device *in,
+ 			       const char *func)
+ {
+-	if (hnat_priv->g_ppdev && hnat_priv->g_ppdev->flags & IFF_UP) {
++	struct net_device *tx = READ_ONCE(hnat_priv->g_ppdev);
++
++	if (tx && (tx->flags & IFF_UP)) {
+ 		if (skb_headroom(skb) < FOE_INFO_LEN + ETH_HLEN)
+ 			return -1;
+ 		if (!hnat_ext_tag_fits(skb, in->ifindex)) {
+@@ -772,7 +805,7 @@
+ 		set_to_ppe(skb);
+ 		__vlan_hwaccel_put_tag(skb, htons(ETH_P_8021Q),
+ 				       VLAN_CFI_MASK | in->ifindex);
+-		skb->dev = hnat_priv->g_ppdev;
++		skb->dev = tx;
+ 		dev_queue_xmit(skb);
+ 		return 0;
+ 	}
+@@ -1023,6 +1056,10 @@
+ 
+ 	/* WAN -> LAN/WLAN MapE. */
+ 	if (mape_toggle && (ip6h->nexthdr == NEXTHDR_IPIP)) {
++		struct net_device *tx = READ_ONCE(hnat_priv->g_ppdev);
++
++		if (!tx || !(tx->flags & IFF_UP))
++			return -1;
+ 		iph = skb_header_pointer(skb, IPV6_HDR_LEN, sizeof(_iphdr), &_iphdr);
+ 		if (unlikely(!iph))
+ 			return -1;
+@@ -1049,10 +1086,7 @@
+ 		set_to_ppe(skb);
+ 
+ 		__vlan_hwaccel_put_tag(skb, htons(ETH_P_8021Q), VLAN_CFI_MASK | (in->ifindex & VLAN_VID_MASK));
+-		if (!hnat_priv->g_ppdev)
+-			hnat_priv->g_ppdev = __dev_get_by_name(&init_net, hnat_priv->ppd);
+-
+-		skb->dev = hnat_priv->g_ppdev;
++		skb->dev = tx;
+ 		skb->protocol = htons(ETH_P_IP);
+ 
+ 		dev_queue_xmit(skb);
+@@ -1305,14 +1339,9 @@
+  * Rebuilds HNAT head descriptor and cb[44] PPE metadata because
+  * GSO allocates fresh skb heads that lack these vendor fields.
+  */
+-static void hnat_cpu_to_ge_xmit(struct sk_buff *skb)
++static void hnat_cpu_to_ge_xmit(struct sk_buff *skb, struct net_device *tx)
+ {
+ 	u16 vlan_id;
+-
+-	if (unlikely(!hnat_priv || !hnat_priv->g_ppdev)) {
+-		dev_kfree_skb_any(skb);
+-		return;
+-	}
+ 
+ 	vlan_id = skb_vlan_tag_get_id(skb);
+ 
+@@ -1340,13 +1369,14 @@
+ 	/* Set where the reinjected packet came from. */
+ 	__vlan_hwaccel_put_tag(skb, htons(ETH_P_8021Q),
+ 			       VLAN_CFI_MASK | (1234 & VLAN_VID_MASK));
+-	skb->dev = hnat_priv->g_ppdev;
++	skb->dev = tx;
+ 	dev_queue_xmit(skb);
+ }
+ 
+ static unsigned int do_hnat_cpu_to_ge(struct sk_buff *skb)
+ {
+ 	struct sk_buff *segs, *seg, *next;
++	struct net_device *tx = READ_ONCE(hnat_priv->g_ppdev);
+ 	netdev_features_t features;
+ 
+ 	if (unlikely(skb_shinfo(skb)->frag_list))
+@@ -1364,8 +1394,7 @@
+ 		return -1;
+ 	}
+ 
+-	if (unlikely(!hnat_priv || !hnat_priv->g_ppdev) ||
+-	    unlikely(!(hnat_priv->g_ppdev->flags & IFF_UP)))
++	if (unlikely(!tx || !(tx->flags & IFF_UP)))
+ 		return -1;
+ 
+ 	/* The bridge hook has pulled the Ethernet header.  Put it back before
+@@ -1377,7 +1406,7 @@
+ 	skb_reset_mac_len(skb);
+ 
+ 	if (!skb_is_gso(skb)) {
+-		hnat_cpu_to_ge_xmit(skb);
++		hnat_cpu_to_ge_xmit(skb, tx);
+ 		return 0;
+ 	}
+ 
+@@ -1387,7 +1416,7 @@
+ 	 * heads, so the transmit helper deliberately restores both
+ 	 * MediaTek metadata areas after segmentation.
+ 	 */
+-	features = hnat_priv->g_ppdev->features & ~NETIF_F_GSO_MASK;
++	features = tx->features & ~NETIF_F_GSO_MASK;
+ 	segs = skb_gso_segment(skb, features);
+ 	if (IS_ERR(segs)) {
+ 		pr_warn_ratelimited("HNAT: CPU-to-WiFi GSO segmentation failed: %ld\n",
+@@ -1397,14 +1426,14 @@
+ 	}
+ 
+ 	if (!segs) {
+-		hnat_cpu_to_ge_xmit(skb);
++		hnat_cpu_to_ge_xmit(skb, tx);
+ 		return 0;
+ 	}
+ 
+ 	consume_skb(skb);
+ 	skb_list_walk_safe(segs, seg, next) {
+ 		skb_mark_not_on_list(seg);
+-		hnat_cpu_to_ge_xmit(seg);
++		hnat_cpu_to_ge_xmit(seg, tx);
+ 	}
+ 
+ 	return 0;
+@@ -1793,9 +1822,6 @@
+ 	/* packets from external devices -> xxx ,step 1 , learning stage & bound stage*/
+ 	if ((skb_hnat_iface(skb) == FOE_MAGIC_EXT) && !is_from_extge(skb) &&
+ 	    !is_multicast_ether_addr(eth_hdr(skb)->h_dest)) {
+-		if (!hnat_priv->g_ppdev)
+-			hnat_priv->g_ppdev = __dev_get_by_name(&init_net, hnat_priv->ppd);
+-
+ 		if (!do_hnat_ext_to_ge(skb, state->in, __func__))
+ 			return NF_STOLEN;
+ 		return NF_ACCEPT;
+@@ -3257,7 +3283,9 @@
+ 			if (hnat_dsa_fill_stag(dev, &entry, skb, mape) < 0)
+ 				return hnat_diag_skip(skb, HNAT_DIAG_VLAN_POLICY);
+ 		}
+-		mac = netdev_priv(master_dev);
++		mac = hnat_eth_mac(master_dev);
++		if (!mac)
++			return hnat_diag_skip(skb, HNAT_DIAG_UNSUPPORTED_DEVICE);
+ 		gmac = HNAT_GMAC_FP(mac->id);
+ 		if (IS_WAN(dev) && mape_toggle && mape == 1) {
+ 			gmac = NR_PDMA_PORT;
+@@ -3978,7 +4006,7 @@
+ 				return;
+ 			}
+ 
+-			ext_entry = kzalloc(sizeof(*ext_entry), GFP_KERNEL);
++			ext_entry = kzalloc(sizeof(*ext_entry), GFP_ATOMIC);
+ 			if (!ext_entry)
+ 				return;
+ 
+@@ -3989,7 +4017,7 @@
+ 
+ add_wifi_hook_if:
+ 			dev_hold(dev);
+-			hnat_priv->wifi_hook_if[i] = dev;
++			WRITE_ONCE(hnat_priv->wifi_hook_if[i], dev);
+ 
+ 			break;
+ 		}
+@@ -4001,8 +4029,11 @@
+ {
+ 	if (!hnat_external_callback_enter())
+ 		return;
+-	if (hnat_priv->data->whnat)
++	spin_lock_bh(&hnat_ext_lock);
++	if (dev && hnat_priv->data->whnat && net_eq(dev_net(dev), &init_net) &&
++	    READ_ONCE(dev->reg_state) == NETREG_REGISTERED)
+ 		mtk_ppe_dev_register_hook_body(dev);
++	spin_unlock_bh(&hnat_ext_lock);
+ 	hnat_external_callback_exit();
+ }
+ 
+@@ -4012,23 +4043,26 @@
+ 
+ 	for (i = 1; i < MAX_IF_NUM; i++) {
+ 		if (hnat_priv->wifi_hook_if[i] == dev) {
+-			hnat_priv->wifi_hook_if[i] = NULL;
++			WRITE_ONCE(hnat_priv->wifi_hook_if[i], NULL);
+ 			dev_put(dev);
+ 
+ 			break;
+ 		}
+ 	}
+ 
+-	extif_put_dev(dev);
+-	pr_info("%s : ineterface %s set null (%d)\n", __func__, dev->name, i);
++	/* Also drain duplicate holds from an earlier prefix match. */
++	while (!extif_put_dev(dev))
++		;
+ }
+ 
+ void mtk_ppe_dev_unregister_hook(struct net_device *dev)
+ {
+ 	if (!hnat_external_callback_enter())
+ 		return;
+-	if (hnat_priv->data->whnat)
++	spin_lock_bh(&hnat_ext_lock);
++	if (dev && hnat_priv->data->whnat)
+ 		mtk_ppe_dev_unregister_hook_body(dev);
++	spin_unlock_bh(&hnat_ext_lock);
+ 	hnat_external_callback_exit();
+ }
+ 
+@@ -4502,26 +4536,6 @@
+ 	       ntohl(ip->daddr) == entry->ipv4_hnapt.new_dip &&
+ 	       ntohs(ports->src) == entry->ipv4_hnapt.new_sport &&
+ 	       ntohs(ports->dst) == entry->ipv4_hnapt.new_dport;
+-}
+-
+-/* Match a real MT7988 MAC by its driver's registered netdev array. Names
+- * such as eth1.10/bond0 are not proof that netdev_priv contains mtk_mac.
+- */
+-static struct mtk_mac *hnat_tunnel_eth_mac(const struct net_device *dev)
+-{
+-	struct mtk_eth *eth;
+-	unsigned int i;
+-
+-	if (!dev->dev.parent || !dev->dev.parent->of_node ||
+-	    !of_device_is_compatible(dev->dev.parent->of_node, "mediatek,mt7988-eth"))
+-		return NULL;
+-	eth = dev_get_drvdata(dev->dev.parent);
+-	if (!eth)
+-		return NULL;
+-	for (i = 0; i < MTK_MAX_DEVS; i++)
+-		if (eth->netdev[i] == dev)
+-			return eth->mac[i];
+-	return NULL;
+ }
+ 
+ /* Only a verified saved INNER flow may retain offload eligibility across
+--- a/drivers/net/ethernet/mediatek/mtk_eth_soc.c
++++ b/drivers/net/ethernet/mediatek/mtk_eth_soc.c
+@@ -3043,7 +3043,15 @@
+-		if (sent_ppd && ppd_dev){
+-			skb->protocol = eth_hdr(skb)->h_proto;
+-			skb->dev = ppd_dev;
+-			skb->mark = 0x78681415;
++		if (sent_ppd && !tnl_dev) {
++			struct net_device *port = READ_ONCE(ppd_dev);
++
++			/* Deliver through the existing reference-counted path
++			 * rather than another device's GRO cache. */
++			if (port) {
++				dev_hold(port);
++				tnl_dev = port;
++				skb->protocol = eth_hdr(skb)->h_proto;
++				skb->dev = port;
++				skb->mark = 0x78681415;
++			}
+ 		}
+ 		skb_record_rx_queue(skb, 0);
+ 		if (tnl_dev) {

@@ -23,7 +23,8 @@ HOOK = ("passwall", "mangle_prerouting")
 INPUT = ("fw4", "input")
 FORWARD = ("fw4", "forward")
 POLICY = ("passwall", "PSW_MANGLE")
-OWNED = (INPUT, HOOK, FORWARD, POLICY)
+POLICY6 = ("passwall", "PSW_MANGLE_V6")
+OWNED = (INPUT, HOOK, FORWARD, POLICY, POLICY6)
 DIRECT = "0x42453134"
 NONPUBLIC = (
     "0.0.0.0/8, 10.0.0.0/8, 100.64.0.0/10, 127.0.0.0/8, 169.254.0.0/16, "
@@ -33,22 +34,28 @@ NONPUBLIC = (
 MARK = "0x50005731"
 WG = "10.222.254.1"
 PEER = "10.222.254.2"
+WG6 = "fd42:be14:222::1"
+PEER6 = "fd42:be14:222::2"
+DNS6 = "2400:3200::1"
 PORT = 51821
 UPLINK = "br-wan"
 LOCAL = "192.168.1.6"
 ROUTER = "192.168.1.1"
 DNS = "192.168.2.1"
 LABELS = {
-    INPUT: ("handshake", "proxy", "dns", "probe"),
-    HOOK: ("resolver",),
+    INPUT: ("handshake", "proxy", "dns", "probe", "proxy6", "dns6", "probe6"),
+    HOOK: ("resolver", "resolver6"),
+    POLICY6: ("direct6",),
     POLICY: ("direct",),
-    FORWARD: ("out", "back"),
+    FORWARD: ("out", "back", "out6", "back6"),
 }
 CONFIG = Path("/etc/be14-gateway")
 
 
 def run(*args, data=None, optional=False):
-    result = subprocess.run(args, input=data, text=True, capture_output=True, check=False, timeout=10)
+    result = subprocess.run(
+        args, input=data, text=True, capture_output=True, check=False, timeout=10
+    )
     if result.returncode and not optional:
         raise RuntimeError(args[0] + " failed: " + result.stderr[:240].strip())
     return result.stdout.strip() if not result.returncode else ""
@@ -86,12 +93,20 @@ def targets(text):
 
 
 def preflight():
-    if ip("-4", "route", "show", "default").split()[:5] != ["default", "via", ROUTER, "dev", UPLINK]:
+    if ip("-4", "route", "show", "default").split()[:5] != [
+        "default",
+        "via",
+        ROUTER,
+        "dev",
+        UPLINK,
+    ]:
         raise RuntimeError("unexpected default gateway")
     for name, addr in [(UPLINK, LOCAL), ("br-lan", DNS)]:
         if not any(
             row["local"] == addr and row["prefixlen"] == 24
-            for row in json.loads(ip("-j", "-4", "addr", "show", "dev", name))[0].get("addr_info", [])
+            for row in json.loads(ip("-j", "-4", "addr", "show", "dev", name))[0].get(
+                "addr_info", []
+            )
         ):
             raise RuntimeError("unexpected interface address: " + name)
     if not ip("-4", "route", "get", ROUTER).startswith(ROUTER + " dev " + UPLINK + " "):
@@ -133,15 +148,113 @@ def preflight():
         raise RuntimeError("require enabled PassWall with a shared policy and per-device ACL off")
 
 
-def exceptions(text):
+def check_v6():
+    """Validate the live IPv6 path. Never substitute IPv4 rules for an IPv6 policy."""
+    rules6 = ip("-6", "rule")
+    if DIRECT in rules6:
+        raise RuntimeError("IPv6 direct mark already in use")
+    if not re.search(r"fwmark " + MARK + r"\s+lookup 999\b", rules6) or not re.search(
+        r"local (default|::/0) dev lo", ip("-6", "route", "show", "table", "999")
+    ):
+        raise RuntimeError("missing PassWall IPv6 policy route")
+    hook = run("nft", "-s", "list", "chain", "inet", *HOOK)
+    if not re.search(
+        r"^\s*meta nfproto (?:ipv6|\{\s*ipv6\s*\}) (?:counter )?jump PSW_MANGLE_V6(?: comment .*)?$",
+        hook,
+        re.MULTILINE,
+    ):
+        raise RuntimeError("missing PassWall IPv6 prerouting jump")
+    psw = run("nft", "-s", "list", "chain", "inet", *POLICY6)
+    for proto in ("tcp", "udp"):
+        ports = re.findall(
+            r"^\s*meta l4proto "
+            + proto
+            + r" (?:counter )?meta mark (?:set )?"
+            + MARK
+            + r" tproxy ip6 to :(\d+)(?: accept)?(?: comment .*)?$",
+            psw,
+            re.MULTILINE,
+        )
+        listeners = {
+            int(line.split()[1].split(":")[1], 16)
+            for line in proc_sockets(proto + "6")
+            if line.split()[3] == ("0A" if proto == "tcp" else "07")
+        }
+        if len(ports) != 1 or int(ports[0]) not in listeners:
+            raise RuntimeError("PassWall IPv6 TPROXY not ready: " + proto)
+    # This is a local kernel route lookup. Require the normal R4 uplink, not the tunnel.
+    routes = json.loads(ip("-j", "-6", "route", "get", DNS6))
+    if not routes:
+        raise RuntimeError("IPv6 uplink unavailable")
+    route = routes[0]
+    source = ipaddress.IPv6Address(route.get("prefsrc", "::"))
+    if route.get("dev") != UPLINK or source not in ipaddress.IPv6Network("2000::/3"):
+        raise RuntimeError("IPv6 uplink unavailable")
+    return str(source)
+
+
+def check_v6_subnet():
+    net = ipaddress.IPv6Network(WG6 + "/126", strict=False)
+    for route in json.loads(ip("-j", "-6", "route", "show", "table", "all")):
+        prefix = route.get("dst", "default")
+        if prefix not in ("default", "::/0") and ipaddress.IPv6Network(
+            prefix, strict=False
+        ).overlaps(net):
+            raise RuntimeError("IPv6 tunnel subnet already in use")
+
+
+def rules_v6(source):
+    # Use a separate guard chain. No broad forward permission, even for established flows.
+    source = str(ipaddress.IPv6Address(source))
+    traffic = "meta l4proto { tcp, udp } th dport != 53"
+    outbound = f'iifname "{DEV}" oifname "{UPLINK}" ip6 saddr {PEER6} ct direction original ct status != dnat meta mark {DIRECT} {traffic}'
+    inbound = f'iifname "{UPLINK}" oifname "{DEV}" ip6 daddr {PEER6} ct direction reply ct state established,related ct status snat'
+    allow = exceptions(run("nft", "-s", "-a", "list", "chain", "inet", *POLICY6), ipv6=True)
+    decisions = "\n".join(
+        f'insert rule inet passwall PSW_MANGLE_V6 position {handle} iifname "{DEV}" ip6 saddr {PEER6} meta mark 0 {condition} counter meta mark set {DIRECT} return comment "{TAG}direct6"'
+        for condition, handle in allow
+    )
+    return f"""add chain inet {TABLE} clients6
+insert rule inet {TABLE} guard iifname "{DEV}" meta nfproto ipv6 goto clients6
+add rule inet {TABLE} clients6 ip6 saddr != {PEER6} counter drop
+add rule inet {TABLE} clients6 ip6 daddr {WG6} icmpv6 type echo-request limit rate 5/second counter accept
+add rule inet {TABLE} clients6 ip6 daddr {DNS6} meta l4proto {{ udp, tcp }} th dport 53 counter accept
+add rule inet {TABLE} clients6 ip6 daddr != 2000::/3 counter drop
+add rule inet {TABLE} clients6 ip6 daddr {{ 2001:db8::/32, 2002::/16, 3fff::/20 }} counter drop
+add rule inet {TABLE} clients6 fib daddr type local counter drop
+add rule inet {TABLE} clients6 fib daddr oifname != "{UPLINK}" counter drop
+add rule inet {TABLE} clients6 {traffic} counter accept
+add rule inet {TABLE} clients6 counter drop
+add rule inet {TABLE} dns iifname "{DEV}" ip6 saddr {PEER6} ip6 daddr {DNS6} meta l4proto {{ tcp, udp }} th dport 53 counter dnat ip6 to [{WG6}]:53
+insert rule inet {TABLE} forward {outbound} counter accept
+insert rule inet {TABLE} forward {inbound} counter accept
+add rule inet {TABLE} post iifname "{DEV}" oifname "{UPLINK}" ip6 saddr {PEER6} meta mark {DIRECT} counter snat ip6 to {source}
+add rule inet {TABLE} reply oifname "{DEV}" ip6 daddr {PEER6} counter
+add rule inet {TABLE} reply oifname "{DEV}" ip6 daddr {PEER6} ct direction reply ct state established ct status != dnat meta l4proto {{ tcp, udp }} th sport != 53 counter comment "{TAG}response6"
+{decisions}
+insert rule inet passwall mangle_prerouting iifname "{DEV}" ip6 saddr {PEER6} ip6 daddr {{ {DNS6}, {WG6} }} meta l4proto {{ tcp, udp }} th dport 53 counter return comment "{TAG}resolver6"
+insert rule inet fw4 input iifname "{DEV}" ip6 saddr {PEER6} {traffic} meta mark {MARK} counter accept comment "{TAG}proxy6"
+insert rule inet fw4 input iifname "{DEV}" ip6 saddr {PEER6} ip6 daddr {WG6} ct status dnat meta l4proto {{ tcp, udp }} th dport 53 counter accept comment "{TAG}dns6"
+insert rule inet fw4 input iifname "{DEV}" ip6 saddr {PEER6} ip6 daddr {WG6} icmpv6 type echo-request counter accept comment "{TAG}probe6"
+insert rule inet fw4 forward {outbound} counter accept comment "{TAG}out6"
+insert rule inet fw4 forward {inbound} counter accept comment "{TAG}back6" """
+
+
+def exceptions(text, ipv6=False):
     # Only mirror explicit bypass sets. A missing jump or an emptied chain
     # must never turn a proxy decision into an unrestricted WAN route.
     chosen = []
+    family = r"(?:meta l4proto (?:tcp|udp) )?" if ipv6 else r"(?:ip protocol (?:tcp|udp) )?"
+    sets = r"ip6 daddr @psw_(?:white|chn)6" if ipv6 else r"ip daddr @psw_(?:white|chn)"
+    pattern = (
+        r"\s*("
+        + family
+        + r"(?:(?:tcp|udp) dport [0-9]{1,5} )?"
+        + sets
+        + r'(?:_static)?(?: meta mark != 0x50005731)?) (?:counter )?return(?: comment "[^"]*")?\s+# handle (\d+)'
+    )
     for row in text.splitlines():
-        match = re.fullmatch(
-            r'\s*((?:ip protocol (?:tcp|udp) )?(?:(?:tcp|udp) dport [0-9]{1,5} )?ip daddr @psw_(?:white|chn)(?:_static)?(?: meta mark != 0x50005731)?) (?:counter )?return(?: comment "[^"]*")?\s+# handle (\d+)',
-            row,
-        )
+        match = re.fullmatch(pattern, row)
         if match:
             chosen.append(match.groups())
     if not 1 <= len(chosen) <= 16:
@@ -149,7 +262,9 @@ def exceptions(text):
     return chosen
 
 
-def rules(destinations, shared=False):
+def rules(destinations, shared=False, source6=None):
+    if source6 and not shared:
+        raise ValueError("IPv6 requires shared policy mode")
     # Skip TPROXY for tunnel DNS even if kernel NAT dispatch follows mangle.
     # The separate guard only permits one DNS destination and one peer.
     # Only shared mode permits a PassWall decision to use the native uplink.
@@ -194,11 +309,14 @@ add rule inet {TABLE} forward iifname "{DEV}" counter drop
 add rule inet {TABLE} forward oifname "{DEV}" counter drop
 add chain inet {TABLE} reply {{ type filter hook output priority 0; policy accept; }}
 add rule inet {TABLE} reply oifname "{DEV}" ip daddr {PEER} counter
+add rule inet {TABLE} reply oifname "{DEV}" ip daddr {PEER} ct direction reply ct state established ct status != dnat meta l4proto {{ tcp, udp }} th sport != 53 counter comment "{TAG}response"
 insert rule inet passwall mangle_prerouting iifname "{DEV}" ip saddr {PEER} ip daddr {{ 223.5.5.5, {DNS} }} meta l4proto {{ tcp, udp }} th dport 53 counter return comment "{TAG}resolver"
 insert rule inet fw4 input iifname "{UPLINK}" ip saddr {ROUTER} ip daddr {LOCAL} udp dport {PORT} counter accept comment "{TAG}handshake"
 insert rule inet fw4 input iifname "{DEV}" ip saddr {PEER} {web} meta mark {MARK} counter accept comment "{TAG}proxy"
 insert rule inet fw4 input iifname "{DEV}" ip saddr {PEER} ip daddr {DNS} ct status dnat meta l4proto {{ tcp, udp }} th dport 53 counter accept comment "{TAG}dns"
-insert rule inet fw4 input iifname "{DEV}" ip saddr {PEER} ip daddr {WG} icmp type echo-request counter accept comment "{TAG}probe" """
+insert rule inet fw4 input iifname "{DEV}" ip saddr {PEER} ip daddr {WG} icmp type echo-request counter accept comment "{TAG}probe" """ + (
+        "\n" + rules_v6(source6) if source6 else ""
+    )
 
 
 def handles(chain=INPUT):
@@ -210,15 +328,25 @@ def handles(chain=INPUT):
 
 
 def remove_rules():
-    lines = [
-        "delete rule inet " + " ".join(chain) + " handle " + h
-        for chain in OWNED
-        for _, h in handles(chain)
-    ]
-    if "table inet " + TABLE in run("nft", "list", "tables").splitlines():
-        lines.append("delete table inet " + TABLE)
-    if lines:
-        nft("\n".join(lines))
+    # A concurrent fw4 or PassWall reload can invalidate handles during the
+    # scan. nft rejects the whole batch. Always rescan before retrying.
+    for attempt in range(4):
+        lines = [
+            "delete rule inet " + " ".join(chain) + " handle " + h
+            for chain in OWNED
+            for _, h in handles(chain)
+        ]
+        if "table inet " + TABLE in run("nft", "list", "tables").splitlines():
+            lines.append("delete table inet " + TABLE)
+        if not lines:
+            return
+        try:
+            nft("\n".join(lines))
+            return
+        except RuntimeError:
+            if attempt == 3:
+                raise
+            time.sleep(0.1 * (attempt + 1))
 
 
 def status():
@@ -227,11 +355,15 @@ def status():
         return
     for what in ("latest-handshakes", "transfer"):
         print(what, *run("wg", "show", DEV, what).split()[1:])
-    for chain in ("clients", "forward", "reply"):
+    chains = ["clients", "forward", "reply"]
+    if setting("ipv6") == "1":
+        chains.append("clients6")
+    for chain in chains:
         print(
             chain,
             re.findall(
-                r"counter packets (\d+) bytes (\d+)", run("nft", "list", "chain", "inet", TABLE, chain)
+                r"counter packets (\d+) bytes (\d+)",
+                run("nft", "list", "chain", "inet", TABLE, chain),
             ),
         )
     for line in run("nft", "list", "chain", "inet", "fw4", "input").splitlines():
@@ -242,10 +374,17 @@ def status():
             )
 
 
-def check(folder, force_shared=False):
+def secure_folder(folder, repair=True):
     st = folder.lstat()
     if not stat.S_ISDIR(st.st_mode) or st.st_uid or st.st_mode & 0o022:
         raise RuntimeError("unsafe configuration directory")
+    # sysupgrade archives individual files. tar may recreate their parent as 0755.
+    if repair and folder == CONFIG and st.st_mode & 0o077:
+        folder.chmod(0o700)
+
+
+def check(folder, force_shared=False, dual=None):
+    secure_folder(folder)
     key = folder / "gw.key"
     server = run("wg", "pubkey", data=read_key(key, True) + chr(10))
     peer = read_key(folder / "peer")
@@ -255,10 +394,27 @@ def check(folder, force_shared=False):
     if mode not in ("restricted", "shared"):
         raise RuntimeError("invalid mode")
     shared = force_shared or mode == "shared"
-    dest = "" if shared else targets((folder / "targets").read_text())
+    dest = ""
+    if not shared:
+        allow = folder / "targets"
+        info = allow.lstat()
+        if not stat.S_ISREG(info.st_mode) or info.st_uid or info.st_mode & 0o022 or info.st_size > 4096:
+            raise ValueError("unsafe destination list")
+        dest = targets(allow.read_text())
     if shared and DIRECT in ip("-4", "rule"):
         raise RuntimeError("direct mark conflicts with policy routing")
     preflight()
+    if dual is None:
+        configured = setting("ipv6") if folder == CONFIG else ""
+        if configured not in ("", "0", "1"):
+            raise RuntimeError("invalid IPv6 mode")
+        dual = configured == "1"
+    source6 = None
+    if dual:
+        if not shared:
+            raise RuntimeError("IPv6 requires shared policy mode")
+        check_v6_subnet()
+        source6 = check_v6()
     if (
         DEV in [row["ifname"] for row in json.loads(ip("-j", "link", "show"))]
         or any(handles(c) for c in OWNED)
@@ -273,13 +429,15 @@ def check(folder, force_shared=False):
         ).overlaps(net):
             raise RuntimeError("tunnel subnet already in use")
     if any(
-        int(s.split()[1].split(":")[1], 16) == PORT for f in ("udp", "udp6") for s in proc_sockets(f)
+        int(s.split()[1].split(":")[1], 16) == PORT
+        for f in ("udp", "udp6")
+        for s in proc_sockets(f)
     ):
         raise RuntimeError("port already in use")
-    run("nft", "-c", "-f", "-", data=rules(dest, shared) + chr(10))
+    run("nft", "-c", "-f", "-", data=rules(dest, shared, source6) + chr(10))
     if (folder / "stop").exists():
         raise RuntimeError("stop marker is present")
-    return key, peer, dest, shared
+    return key, peer, dest, shared, source6
 
 
 def proc_sockets(name):
@@ -295,28 +453,38 @@ def cleanup(index):
         ip("link", "del", DEV)
 
 
-def fingerprint(shared):
+def fingerprint(shared, source6=None):
     # Ignore live counters. Compare the complete private table, not just its name.
     table = run("nft", "-s", "list", "table", "inet", TABLE)
     tagged = []
     for chain in OWNED:
+        if chain == POLICY6 and not source6:
+            continue
         tagged.extend(
             line.strip()
             for line in run("nft", "-s", "list", "chain", "inet", *chain).splitlines()
             if TAG in line
         )
-    expected = [*LABELS[INPUT], "resolver"]
+    expected = ["handshake", "proxy", "dns", "probe", "resolver"]
     if shared:
         policy = run("nft", "-s", "-a", "list", "chain", "inet", *POLICY)
         expected.extend(["direct"] * len(exceptions(policy)) + ["out", "back"])
-    if sorted(re.findall(TAG + r"([a-z]+)", chr(10).join(tagged))) != sorted(expected):
+    if source6:
+        policy6 = run("nft", "-s", "-a", "list", "chain", "inet", *POLICY6)
+        expected.extend(
+            ["direct6"] * len(exceptions(policy6, ipv6=True))
+            + ["proxy6", "dns6", "probe6", "resolver6", "out6", "back6"]
+        )
+    if sorted(re.findall(TAG + r"([a-z0-9]+)", chr(10).join(tagged))) != sorted(expected):
         raise RuntimeError("firewall changed")
     baseline = [run("nft", "-s", "list", "chain", "inet", *c) for c in (HOOK, POLICY)]
+    if source6:
+        baseline.append(run("nft", "-s", "list", "chain", "inet", *POLICY6))
     return table, tagged, baseline
 
 
 def serve(folder, ttl=0):
-    key, peer, dest, shared = check(folder)
+    key, peer, dest, shared, source6 = check(folder)
     stopping = False
 
     def finish(*_):
@@ -330,13 +498,13 @@ def serve(folder, ttl=0):
         ip("link", "add", DEV, "type", "wireguard")
         index = int(Path("/sys/class/net", DEV, "ifindex").read_text())
         try:
-            nft(rules(dest, shared))
+            nft(rules(dest, shared, source6))
         except Exception:
             cleanup(index)
             raise
         stack.callback(remove_rules)
         stack.callback(cleanup, index)
-        initial = fingerprint(shared)
+        initial = fingerprint(shared, source6)
         run(
             "wg",
             "set",
@@ -348,9 +516,11 @@ def serve(folder, ttl=0):
             "peer",
             peer,
             "allowed-ips",
-            PEER + "/32",
+            PEER + "/32" + ("," + PEER6 + "/128" if source6 else ""),
         )
         ip("address", "add", WG + "/30", "dev", DEV)
+        if source6:
+            ip("-6", "address", "add", WG6 + "/126", "dev", DEV, "nodad")
         ip("link", "set", DEV, "mtu", "1420", "up")
         print("active", DEV, "peer", PEER, "allowed", dest or "shared", flush=True)
         while not stopping and (not deadline or time.monotonic() < deadline):
@@ -363,7 +533,9 @@ def serve(folder, ttl=0):
             if int(Path("/sys/class/net", DEV, "ifindex").read_text()) != index:
                 raise RuntimeError("interface replaced")
             preflight()
-            if fingerprint(shared) != initial:
+            if source6 and check_v6() != source6:
+                raise RuntimeError("IPv6 uplink changed")
+            if fingerprint(shared, source6) != initial:
                 raise RuntimeError("firewall changed; stopping")
     print("stopped", flush=True)
 
@@ -373,11 +545,11 @@ INIT = "/etc/init.d/be14-gateway"
 
 def server_key():
     CONFIG.mkdir(mode=0o700, exist_ok=True)
-    st = CONFIG.lstat()
-    if not stat.S_ISDIR(st.st_mode) or st.st_uid or st.st_mode & 0o077:
-        raise RuntimeError("require a root-owned 0700 directory")
+    secure_folder(CONFIG)
     key = CONFIG / "gw.key"
     if not key.exists():
+        if setting("managed") == "1" or (CONFIG / "peer").exists():
+            raise RuntimeError("restore the original server key or unpair first")
         with key.open("x") as stream:
             subprocess.run(["wg", "genkey"], stdout=stream, check=True)
     return run("wg", "pubkey", data=read_key(key, True) + chr(10))
@@ -389,16 +561,69 @@ def setting(name):
 
 def pairing():
     paired = setting("managed") == "1"
-    data = {"paired": paired, "active": False, "connected": False}
-    if paired and DEV in run("wg", "show", "interfaces").split():
+    data = {
+        "ipv6": paired and setting("ipv6") == "1",
+        "paired": paired,
+        "active": False,
+        "connected": False,
+    }
+    if not paired:
+        return data
+    try:
+        secure_folder(CONFIG, repair=False)
+        private = read_key(CONFIG / "gw.key", True)
         peer = read_key(CONFIG / "peer")
+    except (OSError, ValueError, RuntimeError):
+        # Keep Disconnect available for an incomplete restore. Never generate keys here.
+        return dict(data, incomplete=True)
+    if DEV in run("wg", "show", "interfaces").split():
+        if run("wg", "show", DEV, "public-key") != run("wg", "pubkey", data=private + chr(10)):
+            return dict(data, incomplete=True)
         hs = run("wg", "show", DEV, "latest-handshakes").split()
         if len(hs) == 2 and hs[0] == peer:
-            data.update(active=True, connected=int(hs[1]) > 0 and 0 <= time.time() - int(hs[1]) < 180)
+            data.update(
+                active=True, connected=int(hs[1]) > 0 and 0 <= time.time() - int(hs[1]) < 180
+            )
     return data
 
 
-def save_pair(enabled):
+def return_counters(ipv6):
+    # Do not treat WireGuard keepalives, resolver requests, direct traffic or
+    # traffic before the start of a test as proof of a working proxy.
+    index = int(Path("/sys/class/net", DEV, "ifindex").read_text())
+    rows = []
+    for table, chain in [INPUT, (TABLE, "reply")]:
+        rows.extend(run("nft", "list", "chain", "inet", table, chain).splitlines())
+    result = {"index": index}
+    for family, suffix in [("v4", ""), ("v6", "6")]:
+        if suffix and not ipv6:
+            continue
+        for direction in ("proxy", "response"):
+            ident = f'comment "{TAG}{direction}{suffix}"'
+            found = [
+                int(match[1])
+                for line in rows
+                if ident in line and (match := re.search(r"counter packets (\d+) bytes ", line))
+            ]
+            if len(found) != 1:
+                raise RuntimeError("missing proxy counters")
+            result[family + "_" + direction] = found[0]
+    if int(Path("/sys/class/net", DEV, "ifindex").read_text()) != index:
+        raise RuntimeError("gateway changed during sample")
+    return result
+
+
+def verify_return():
+    state = pairing()
+    if not state["paired"] or not state["active"] or setting("mode") != "shared":
+        return {"error": "inactive"}
+    preflight()
+    if state["ipv6"]:
+        check_v6()
+    return {"connected": state["connected"], "sample": return_counters(state["ipv6"])}
+
+
+def save_pair(enabled, dual=False):
     import tempfile
 
     with tempfile.TemporaryDirectory() as delta:
@@ -406,6 +631,7 @@ def save_pair(enabled):
         for name, value in (
             ("enabled", str(int(enabled))),
             ("managed", str(int(enabled))),
+            ("ipv6", str(int(enabled and dual))),
             ("mode", "shared" if enabled else "restricted"),
         ):
             run(*prefix, "set", "be14_gateway.main." + name + "=" + value)
@@ -442,10 +668,14 @@ def pair(action, value):
             "endpoint": LOCAL,
             "port": PORT,
             "address": PEER + "/32",
+            "address6": PEER6 + "/128",
+            "dns6": DNS6,
             "dns": "223.5.5.5",
         }
     if run("uci", "-q", "changes", "be14_gateway") or setting("backhaul") != "0":
         raise RuntimeError("another configuration is active")
+    if CONFIG.exists() or CONFIG.is_symlink():
+        secure_folder(CONFIG)
     peer = CONFIG / "peer"
     if action == "unpair":
         if setting("managed") != "1":
@@ -455,7 +685,7 @@ def pair(action, value):
         peer.unlink(missing_ok=True)
         return {"saved": True}
     if (
-        action != "pair"
+        action not in ("pair", "pair-dual")
         or setting("enabled") != "0"
         or setting("mode") != "restricted"
         or setting("managed") == "1"
@@ -470,8 +700,9 @@ def pair(action, value):
         out.write(value + "\n")
     persisted = False
     try:
-        check(CONFIG, force_shared=True)
-        save_pair(True)
+        dual = action == "pair-dual"
+        check(CONFIG, force_shared=True, dual=dual)
+        save_pair(True, dual)
         persisted = True
         run(INIT, "start")
         for _ in range(20):
@@ -495,6 +726,8 @@ def main():
     os.umask(0o077)
     if sys.argv[1:] == ["status"]:
         status()
+    elif sys.argv[1:] == ["verify-return"]:
+        print(json.dumps(verify_return()))
     elif sys.argv[1:] == ["check"]:
         check(CONFIG)
         print("preflight OK")
@@ -502,19 +735,29 @@ def main():
         with Path("/var/run/be14-pair.lock").open("a") as lock:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
             print(server_key())
-    elif len(sys.argv) == 2 and sys.argv[1] in ("pair-status", "server", "pair", "unpair"):
+    elif len(sys.argv) == 2 and sys.argv[1] in (
+        "pair-status",
+        "server",
+        "pair",
+        "pair-dual",
+        "unpair",
+    ):
         with Path("/var/run/be14-pair.lock").open("a") as lock:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
             print(
                 json.dumps(
-                    pair(sys.argv[1], sys.stdin.read(81).strip() if sys.argv[1] == "pair" else "")
+                    pair(
+                        sys.argv[1],
+                        sys.stdin.read(81).strip() if sys.argv[1] in ("pair", "pair-dual") else "",
+                    )
                 )
             )
     elif sys.argv[1:] in (["serve"], ["pilot"]):
         with Path("/var/run/be14-ucg-gateway.lock").open("a") as lock:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
             serve(
-                Path.cwd() if sys.argv[1] == "pilot" else CONFIG, 2400 if sys.argv[1] == "pilot" else 0
+                Path.cwd() if sys.argv[1] == "pilot" else CONFIG,
+                2400 if sys.argv[1] == "pilot" else 0,
             )
     else:
         sys.exit("usage: be14-gateway keygen | check | serve | pilot | status")

@@ -61,6 +61,7 @@ struct woif_bus {
 	void (*clear_int) (struct woif_bus *bus);
 	struct page_frag_cache woif_tx_page;
 	struct page_frag_cache woif_rx_page;
+	bool online;
 };
 
 struct woif_entry {

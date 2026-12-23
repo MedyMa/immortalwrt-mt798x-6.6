@@ -1,0 +1,4 @@
+/etc/be14-gateway/gw.key
+/etc/be14-gateway/peer
+/etc/be14-gateway/targets
+/etc/be14-gateway/stop

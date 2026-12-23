@@ -470,6 +470,11 @@ static int __init mtk_npu_hw_disabled(void)
 		goto out;
 	}
 
+	if (resource_size(&res) < EFUSE_NPU_POWER_OFF + sizeof(u32)) {
+		ret = -EINVAL;
+		goto out;
+	}
+
 	/* since we are not probed yet, we cannot use devm_* API */
 	efuse_base = ioremap(res.start, resource_size(&res));
 	if (!efuse_base) {

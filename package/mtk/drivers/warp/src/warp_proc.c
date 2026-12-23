@@ -120,10 +120,7 @@ warp_hal_cr_handle(
 		break;
 #ifdef WED_RX_HW_RRO_2_0
 	case WHNAT_CR_WOCPU:
-		if (is_write)
-			fwdl_io_write32(fwdl_ctrl, addr, *cr_value);
-		else
-			fwdl_io_read32(fwdl_ctrl, addr, cr_value);
+		warp_fwdl_boot_io(fwdl_ctrl, addr, cr_value, is_write);
 		break;
 #endif
 	default:

@@ -51,7 +51,7 @@ typedef uint8_t u8;
 typedef int32_t s32;
 typedef uint32_t u32;
 typedef uint64_t dma_addr_t;
-#define CONFIG_MTK_WDMA_SHADOW
+#define __get_free_pages(gfp,order) ((unsigned long)block(65536))
 #define CONFIG_WARP_V3
 #define CONFIG_WARP_64BIT_SUPPORT
 #define WED_INTER_AGENT_SUPPORT
@@ -253,7 +253,7 @@ static bool check_and_update_warp(struct warp_entry **w,struct wed_entry **e,
 #define warp_wdma_ring_init_hw(...) ((void)0)
 #define warp_wed_init_hw(...) ((void)0)
 #define warp_wdma_init_hw(...) ((void)0)
-#define warp_wpdma_ring_init_hw(...) ((void)0)
+#define warp_wpdma_ring_init_hw(...) (inject() ? -ETIMEDOUT : 0)
 #define warp_int_ctrl_hw(...) ((void)0)
 #define warp_eint_init_hw(...) ((void)0)
 #define warp_eint_ctrl_hw(...) ((void)0)
@@ -268,12 +268,20 @@ void warp_ring_exit(void *priv_data);
 check = r"""
 static unsigned trial(unsigned fail) {
     step=optional=0;
+#ifdef CONFIG_MTK_WDMA_SHADOW
     online=1;
+#else
+    online=0;
+#endif
     fail_at=fail;
     int rc=warp_ring_init(&radio);
     if (!fail || optional) {
-        assert(rc==0 && !online && tickets==(optional?32:39));
-        assert(radio.shadow_stage==WED_SHADOW_PREPARED && mapped==53 && owned==7);
+        assert(rc==0 && !online && mapped==53 && owned==7);
+#ifdef CONFIG_MTK_WDMA_SHADOW
+        assert(tickets==(optional?32:39) && radio.shadow_stage==WED_SHADOW_PREPARED);
+#else
+        assert(!tickets && !optional);
+#endif
         warp_ring_exit(&radio);
     } else assert(rc && !online);
     assert(!online && !tracked && !tickets && mapped==owned && radio.shadow_stage==WED_SHADOW_OFF);
@@ -307,10 +315,13 @@ int main(void) {
 if __name__ == '__main__':
     with tempfile.TemporaryDirectory(prefix='wdma-start-') as tmp:
         binary = Path(tmp) / 'startup'
-        subprocess.run([os.environ.get('HOSTCC', 'cc'), '-std=gnu11', '-Wall', '-Wextra',
+        for mode in ('stock', 'shadow'):
+            print('WARP V3', mode, flush=True)
+            flags = ['-DCONFIG_MTK_WDMA_SHADOW'] if mode == 'shadow' else []
+            subprocess.run([os.environ.get('HOSTCC', 'cc'), *flags, '-std=gnu11', '-Wall', '-Wextra',
                         '-Werror', '-Wno-unused-function', '-Wno-unused-parameter',
                         '-Wno-unused-variable', '-Wno-unused-but-set-variable', '-Wno-sign-compare',
                         '-O1', '-no-pie', '-fsanitize=address,undefined', '-fno-sanitize-recover=all',
                         '-x', 'c', '-', '-o', str(binary)], check=True,
                        input=stubs + constructors() + check, text=True)
-        subprocess.run([str(binary)], check=True)
+            subprocess.run([str(binary)], check=True)

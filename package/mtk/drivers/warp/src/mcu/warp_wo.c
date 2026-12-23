@@ -99,6 +99,11 @@ static int tx_dma_cb_init(
 
 	if (unlikely(dma_mapping_error(&pdev->dev, dma_cb->pkt_pa))){
 		warp_dbg(WARP_DBG_ERR, "%s(): dma map for bus fail!\n", __func__);
+#ifdef WED_MEM_LEAK_DBG
+		pkt_free_mem((unsigned char *)dma_cb->pkt);
+#endif
+		page_frag_free(dma_cb->pkt);
+		memset(dma_cb, 0, sizeof(*dma_cb));
 		goto err;
 	}
 
@@ -123,7 +128,7 @@ static void tx_dma_cb_exit(
 {
 
 	if (bus && dma_cb) {
-		if (dma_cb->pkt_pa && dma_cb->pkt) {
+		if (dma_cb->pkt) {
 #ifdef WED_MEM_LEAK_DBG
 			pkt_free_mem((unsigned char *)dma_cb->pkt);
 #endif	/* WED_MEM_LEAK_DBG */
@@ -150,7 +155,7 @@ static int tx_ring_init(struct woif_bus *bus, struct wo_ring_ctrl *tx_ctrl)
 
 	spin_lock_init(&tx_ctrl->lock);
 	tx_ctrl->pkt_len = CMD_BUFFER_LEN;
-	tx_ctrl->ring_len = ring_len;
+	tx_ctrl->ring_len = 0;
 	memset(desc, 0, sizeof(struct warp_dma_buf));
 
 	if (warp_dma_buf_alloc(bus->pdev, desc, len) < 0) {
@@ -159,7 +164,9 @@ static int tx_ring_init(struct woif_bus *bus, struct wo_ring_ctrl *tx_ctrl)
 	}
 
 	for (i = 0 ; i < ring_len; i++) {
-		tx_dma_cb_init(bus, desc, i, &tx_ring->cell[i]);
+		if (tx_dma_cb_init(bus, desc, i, &tx_ring->cell[i]))
+			return -ENOMEM;
+		tx_ctrl->ring_len++;
 	}
 	return 0;
 }
@@ -176,6 +183,7 @@ static void tx_ring_exit(
 	for (i = 0 ; i < ring_len ; i++) {
 		tx_dma_cb_exit(bus, &tx_ring->cell[i]);
 	}
+	tx_ctrl->ring_len = 0;
 	warp_dma_buf_free(bus->pdev, &tx_ring->desc);
 }
 
@@ -218,6 +226,11 @@ static int rx_dma_cb_init(
 
 	if (unlikely(dma_mapping_error(&pdev->dev, dma_cb->pkt_pa))){
 		warp_dbg(WARP_DBG_ERR, "%s(): dma map for bus fail!\n", __func__);
+#ifdef WED_MEM_LEAK_DBG
+		pkt_free_mem((unsigned char *)dma_cb->pkt);
+#endif
+		page_frag_free(dma_cb->pkt);
+		memset(dma_cb, 0, sizeof(*dma_cb));
 		goto err;
 	}
 #else
@@ -251,7 +264,7 @@ static void rx_dma_cb_exit(
 	struct warp_dma_cb *dma_cb)
 {
 	if (dma_cb && bus) {
-		if (dma_cb->pkt_pa && dma_cb->pkt) {
+		if (dma_cb->pkt) {
 #ifdef WED_MEM_LEAK_DBG
 			pkt_free_mem((void *)dma_cb->pkt);
 #endif /* WED_MEM_LEAK_DBG */
@@ -259,7 +272,7 @@ static void rx_dma_cb_exit(
 			dma_unmap_single(&bus->pdev->dev, dma_cb->pkt_pa, dma_cb->pkt_size, DMA_FROM_DEVICE);
 			page_frag_free(dma_cb->pkt);
 #else
-			dma_free_coherent(&bus->pdev->dev, dma_cb->alloc_size, dma_cb->pkt_va, dma_cb->pkt_pa);
+			dma_free_coherent(&bus->pdev->dev, dma_cb->pkt_size, dma_cb->pkt_va, dma_cb->pkt_pa);
 #endif
 		}
 		dma_cb->pkt = NULL;
@@ -282,7 +295,7 @@ static int rx_ring_init(struct woif_bus *bus, struct wo_ring_ctrl *rx_ctrl)
 
 	spin_lock_init(&rx_ctrl->lock);
 	rx_ctrl->pkt_len = CMD_BUFFER_LEN;
-	rx_ctrl->ring_len = ring_len;
+	rx_ctrl->ring_len = 0;
 
 	memset(desc, 0, sizeof(struct warp_dma_buf));
 	if (warp_dma_buf_alloc(bus->pdev, desc, len) < 0) {
@@ -291,7 +304,9 @@ static int rx_ring_init(struct woif_bus *bus, struct wo_ring_ctrl *rx_ctrl)
 	}
 
 	for (i = 0 ; i < ring_len; i++) {
-		rx_dma_cb_init(bus, desc, i, &rx_ring->cell[i]);
+		if (rx_dma_cb_init(bus, desc, i, &rx_ring->cell[i]))
+			return -ENOMEM;
+		rx_ctrl->ring_len++;
 	}
 	return 0;
 }
@@ -308,14 +323,16 @@ static void rx_ring_exit(
 	for (i = 0 ; i < ring_len ; i++) {
 		rx_dma_cb_exit(bus, &rx_ring->cell[i]);
 	}
+	rx_ctrl->ring_len = 0;
 	warp_dma_buf_free(bus->pdev, &rx_ring->desc);
 }
 
 
-static void bus_ring_init(struct woif_bus *bus)
+static int bus_ring_init(struct woif_bus *bus)
 {
-	tx_ring_init(bus, &bus->tx_ring);
-	rx_ring_init(bus, &bus->rx_ring);
+	if (tx_ring_init(bus, &bus->tx_ring))
+		return -ENOMEM;
+	return rx_ring_init(bus, &bus->rx_ring);
 }
 
 
@@ -366,20 +383,23 @@ static void bus_rx_task(unsigned long data)
 	u32 msg_len;
 	u32 didx, cidx;
 	u32 ctrl;
+	u32 budget;
 	bool reschedule = false;
 
-	if (!bus->hw) {
-		warp_dbg(WARP_DBG_INF, "%s(): hw unregister do nothing!\n", __func__);
-		goto end;
-	}
+	if (!smp_load_acquire(&bus->online))
+		return;
+	budget = rx_ctrl->ring_len;
 
-	if(bus->check_excpetion(bus) == true) {
-		warp_dbg(WARP_DBG_ERR, "%s(): Error: wo excpetion\n", __func__);
+	if (bus->check_excpetion(bus)) {
+		struct wo_exception_ctrl *exp = &woif->wo_exp_ctrl;
 
-		dma_unmap_single(&bus->pdev->dev, woif->wo_exp_ctrl.phys,
-			woif->wo_exp_ctrl.log_size, DMA_FROM_DEVICE);
-		if (woif->wo_exp_ctrl.log != NULL) {
-			warp_dbg(WARP_DBG_ERR, "%s(): wo dump\n%s\n", __func__, (u8*) woif->wo_exp_ctrl.log);
+		if (smp_load_acquire(&exp->log)) {
+			dma_sync_single_for_cpu(&bus->pdev->dev, exp->phys,
+						exp->log_size, DMA_FROM_DEVICE);
+			warp_dbg(WARP_DBG_ERR, "%s(): wo dump\n%.*s\n",
+				 __func__, exp->log_size, (char *)exp->log);
+			dma_sync_single_for_device(&bus->pdev->dev, exp->phys,
+						   exp->log_size, DMA_FROM_DEVICE);
 		}
 #if defined(CONFIG_MTK_AEE_FEATURE)
 		aee_kernel_exception("wed_wo", "wed_wo exception happen\nDetail in SYS_WO_DUMP file\nCRDISPATCH_KEY:WED/WOCPU\n");
@@ -402,20 +422,32 @@ static void bus_rx_task(unsigned long data)
 
 	warp_woif_bus_get_rx_res(bus, &didx, &cidx);
 
-	while(didx != cidx) {
+	while (didx != cidx && budget--) {
+		if (didx >= rx_ctrl->ring_len || cidx >= rx_ctrl->ring_len) {
+			warp_dbg(WARP_DBG_ERR, "invalid CCIF index %u/%u\n", didx, cidx);
+			goto end;
+		}
 		cidx = (cidx + 1) % rx_ctrl->ring_len;
 		dma_cb = &rx_ring->cell[cidx];
 		rxd = (struct bus_dmad *) dma_cb->alloc_va;
 
 		/* check cidx ddone is set or not,if ddone is 1 update cidx, if 0 reschedule. */
-		if ((rxd->ctrl & WED_CTL_DMA_DONE) != 0) {
-			ctrl = rxd->ctrl;
-
-			/*unmap dma for coherence*/
-			dma_unmap_single(&bus->pdev->dev, dma_cb->pkt_pa, dma_cb->pkt_size, DMA_FROM_DEVICE);
-			msg = (u8 *) rx_ring->cell[cidx].pkt_va;
+		ctrl = le32_to_cpu(READ_ONCE(rxd->ctrl));
+		if (ctrl & WED_CTL_DMA_DONE) {
+			msg = dma_cb->pkt_va;
 			msg_len = (ctrl & WED_CTL_SD_LEN0) >> WED_CTL_SD_LEN0_SHIFT;
-			warp_cmd_process_wo_ring(woif->idx, msg, msg_len);
+			if (msg_len >= sizeof(struct warp_cmd_header) && msg_len <= dma_cb->pkt_size) {
+#if CCIF_PAGE_ALLOC
+				/* This streaming mapping lives until rx_ring_exit. */
+				dma_sync_single_for_cpu(&bus->pdev->dev, dma_cb->pkt_pa,
+							dma_cb->pkt_size, DMA_FROM_DEVICE);
+#endif
+				warp_cmd_process_wo_ring(woif->idx, msg, msg_len);
+#if CCIF_PAGE_ALLOC
+				dma_sync_single_for_device(&bus->pdev->dev, dma_cb->pkt_pa,
+							   dma_cb->pkt_size, DMA_FROM_DEVICE);
+#endif
+			}
 
 			/*clear ddone and description*/
 			WRITE_ONCE(rxd->ctrl, 0);
@@ -428,58 +460,17 @@ static void bus_rx_task(unsigned long data)
 			bus->post_rx(bus);
 
 			rx_ctrl->dbg_ddone_check = 0;
-		} else if ((rxd->ctrl & WED_CTL_DMA_DONE) == 0) {
-			warp_dbg(WARP_DBG_INF, "%s(): ddone is not done! rxd->ctrl:0x%x\n",
-				 __func__, rxd->ctrl);
-			reschedule = true;
-			rx_ctrl->dbg_ddone_check++;
-
-			if (rx_ctrl->dbg_ddone_check < 10) {
-				/* do reschedule */
-				goto end;
-			} else {
-				u8 sendmsg_buf[128] = {0};
-				struct warp_msg_cmd cmd = {0};
-				u8 *addr;
-				u32 size;
-
-				warp = warp_entry_get_by_idx(woif->idx);
-				if (warp == NULL) {
-					goto end;
-				}
-
-				cmd.param.cmd_id = WO_CMD_CCIF_RING_DUMP;
-				cmd.msg = sendmsg_buf;
-				cmd.param.to_id = MODULE_ID_WO;
-				cmd.param.wait_type = WARP_MSG_WAIT_TYPE_NONE;
-				cmd.param.timeout = 3000;
-				cmd.param.rsp_hdlr = NULL;
-
-				warp_msg_send_cmd(warp->idx , &cmd);
-				warp_dbg(WARP_DBG_OFF,
-						 "(%s) Host keep waiting cidx:%d ddone for 10 times! Acquire WO dump CCIF ring!\n",
-						 __func__, cidx);
-				warp_dbg(WARP_DBG_ERR, "%s(): didx:0x%x cidx:0x%xx\n", __func__, didx, cidx);
-				warp_dbg(WARP_DBG_ERR, "=========cidx %d CCIF_RING=========\n", cidx);
-				warp_dump_dmacb(&rx_ring->cell[cidx]);
-				addr = (unsigned char *) rx_ring->cell[cidx].alloc_va;
-				size = rx_ring->cell[cidx].alloc_size;
-				warp_dump_raw("CCIF_RING", addr, size);
-				warp_dbg(WARP_DBG_ERR, "=========cidx %d CCIF_RING=========\n", cidx);
-				warp_dbg(WARP_DBG_ERR, "=========didx %d CCIF_RING=========\n", didx);
-				warp_dump_dmacb(&rx_ring->cell[didx]);
-				addr = (unsigned char *) rx_ring->cell[didx].alloc_va;
-				size = rx_ring->cell[didx].alloc_size;
-				warp_dump_raw("CCIF_RING", addr, size);
-				warp_dbg(WARP_DBG_ERR, "=========didx %d CCIF_RING=========\n", didx);
-
+		} else {
+			/* Never spin in softirq on a stalled firmware producer. */
+			if (++rx_ctrl->dbg_ddone_check < 10)
+				reschedule = true;
+			else {
+				warp_dbg(WARP_DBG_ERR, "CCIF descriptor %u stalled\n", cidx);
 				rx_ctrl->dbg_ddone_check = 0;
 			}
-			} else {
-				warp_dbg(WARP_DBG_ERR, "wrong ddone bit 0x%x: %lu", cidx,
-					 (rxd->ctrl & WED_CTL_DMA_DONE));
-			}
+			goto end;
 		}
+	}
 
 	if (didx != cidx) {
 		warp_dbg(WARP_DBG_INF, "%s(): didx is updated, so re-schedule, dma_idx:%d->%d\n",
@@ -489,7 +480,7 @@ static void bus_rx_task(unsigned long data)
 
 end:
 	spin_unlock(&rx_ctrl->lock);
-	if (reschedule)
+	if (reschedule && READ_ONCE(bus->online))
 		tasklet_hi_schedule(&bus->rx_task);
 }
 
@@ -502,52 +493,69 @@ static irqreturn_t woif_bus_isr(int irq, void *data)
 
 	warp_dbg(WARP_DBG_LOU, "%s(): receive msg from interrupt, irq:%d!\n", __func__, irq);
 
+	if (!smp_load_acquire(&bus->online))
+		return IRQ_HANDLED;
 	bus->pre_rx(bus);
-
 
 	tasklet_hi_schedule(&bus->rx_task);
 	return IRQ_HANDLED;
 }
 
-static void woif_bus_init(struct woif_entry *woif,
+static int woif_bus_init(struct woif_entry *woif,
 	struct platform_device *pdev, unsigned long trig_flag)
 {
 	struct woif_bus *bus = &woif->bus;
 
 	ccif_bus_register(bus);
 	bus->pdev = pdev;
-	bus->init(&woif->bus, woif->idx, (void *) woif_bus_isr, trig_flag);
-	bus_ring_init(bus);
-	warp_woif_bus_init_hw(bus);
 	tasklet_init(&bus->rx_task, bus_rx_task, (unsigned long)woif);
+	bus->rx_ring.dbg_ddone_check = 0;
+	if (bus_ring_init(bus))
+		return -ENOMEM;
+	if (bus->init(bus, woif->idx, (void *)woif_bus_isr, trig_flag))
+		return -EIO;
+	return 0;
 }
 
 static void woif_bus_exit(struct woif_entry *woif)
 {
 	struct woif_bus *bus = &woif->bus;
 
-	if (bus->exit) {
+	/* Drain TX before unmapping CCIF. Its exit drains IRQ and RX. */
+	spin_lock_bh(&bus->tx_ring.lock);
+	WRITE_ONCE(bus->online, false);
+	spin_unlock_bh(&bus->tx_ring.lock);
+	if (bus->exit)
 		bus->exit(bus);
-	}
-	tasklet_kill(&bus->rx_task);
 	bus_ring_exit(bus);
 }
 
 int woif_bus_tx(u8 idx, u8 *msg, u32 msg_len)
 {
 	struct warp_entry *warp = warp_entry_get_by_idx(idx);
-	struct woif_bus *bus = &warp->woif.bus;
-	struct wo_ring_ctrl *tx_ctrl = &bus->tx_ring;
-	struct warp_bus_ring *tx_ring  = &tx_ctrl->ring;
+	struct woif_bus *bus;
+	struct wo_ring_ctrl *tx_ctrl;
+	struct warp_bus_ring *tx_ring;
 	struct warp_dma_cb *dma_cb;
 	struct bus_dmad *txd;
 	u32 ctrl = 0;
 	int res_idx;
 	int ret = 0;
 
-	spin_lock(&tx_ctrl->lock);
+	if (!warp || !msg || !msg_len)
+		return -EINVAL;
+	bus = &warp->woif.bus;
+	if (!smp_load_acquire(&bus->online))
+		return -ENODEV;
+	tx_ctrl = &bus->tx_ring;
+	tx_ring = &tx_ctrl->ring;
+	spin_lock_bh(&tx_ctrl->lock);
+	if (!bus->online || msg_len > tx_ctrl->pkt_len) {
+		ret = -EINVAL;
+		goto err;
+	}
 	res_idx = warp_woif_bus_get_tx_res(bus);
-	if (res_idx < 0) {
+	if (res_idx < 0 || res_idx >= tx_ctrl->ring_len) {
 		warp_dbg(WARP_DBG_INF, "%s(): no hw resouce for tx!\n", __func__);
 		ret = -1;
 		goto err;
@@ -577,7 +585,7 @@ int woif_bus_tx(u8 idx, u8 *msg, u32 msg_len)
 	bus->kickout(bus);
 	warp_dbg(WARP_DBG_INF, "%s(): kick msg: idx is %d!\n", __func__, res_idx);
 err:
-	spin_unlock(&tx_ctrl->lock);
+	spin_unlock_bh(&tx_ctrl->lock);
 	return ret;
 }
 
@@ -683,22 +691,20 @@ static void wo_exception_init(struct woif_entry *woif)
 	struct warp_msg_cmd cmd = {0};
 	u8 sendmsg_buf[128] = {0};
 	struct wo_cmd_query *query = (struct wo_cmd_query *)sendmsg_buf;
+	void *log = NULL;
 
-	//init dma buffer
-	exp_ctrl->log_size = (32*1024*sizeof(char));
-	warp_os_alloc_mem((unsigned char **)&exp_ctrl->log , exp_ctrl->log_size, GFP_ATOMIC);
-
-	if (unlikely(!exp_ctrl->log)){
-		warp_dbg(WARP_DBG_ERR, "%s(): alloc exp_ctrl->log error\n", __func__);
+	exp_ctrl->log_size = 32 * 1024;
+	warp_os_alloc_mem((unsigned char **)&log, exp_ctrl->log_size, GFP_ATOMIC);
+	if (!log)
+		return;
+	memset(log, 0, exp_ctrl->log_size);
+	exp_ctrl->phys = dma_map_single(&bus->pdev->dev, log,
+					exp_ctrl->log_size, DMA_FROM_DEVICE);
+	if (dma_mapping_error(&bus->pdev->dev, exp_ctrl->phys)) {
+		warp_os_free_mem(log);
 		return;
 	}
-	memset(exp_ctrl->log, 0, exp_ctrl->log_size);
-	exp_ctrl->phys = dma_map_single(&bus->pdev->dev, exp_ctrl->log,
-		exp_ctrl->log_size, DMA_FROM_DEVICE);
-	if (unlikely(dma_mapping_error(&bus->pdev->dev, exp_ctrl->phys))) {
-		warp_dbg(WARP_DBG_ERR, "%s(): dma map error\n", __func__);
-		return;
-	}
+	smp_store_release(&exp_ctrl->log, log);
 
 	//set hw
 	cmd.param.cmd_id = WO_CMD_EXCEPTION_INIT;
@@ -720,11 +726,9 @@ static void wo_exception_exit(struct woif_entry *woif)
 	struct wo_exception_ctrl *exp_ctrl = &woif->wo_exp_ctrl;
 	struct woif_bus *bus = &woif->bus;
 
-	if (exp_ctrl->phys) {
+	if (exp_ctrl->log) {
 		dma_unmap_single(&bus->pdev->dev, exp_ctrl->phys,
 			exp_ctrl->log_size, DMA_FROM_DEVICE);
-	}
-	if(exp_ctrl->log) {
 		warp_os_free_mem(exp_ctrl->log);
 		exp_ctrl->log = NULL;
 	}
@@ -740,7 +744,11 @@ int32_t woif_init(struct warp_entry *warp, struct warp_bus *bus)
 	woif->idx = warp->idx;
 
 	/*initial AP side wo bus for communication before fwdl*/
-	woif_bus_init(woif, warp->pdev, bus->trig_flag);
+	ret = woif_bus_init(woif, warp->pdev, bus->trig_flag);
+	if (ret) {
+		ctrl->status = WO_FWDL_FAIL;
+		return ret;
+	}
 	/* wo fwdl */
 	ret = warp_fwdl(warp);
 
@@ -748,8 +756,13 @@ int32_t woif_init(struct warp_entry *warp, struct warp_bus *bus)
 		ctrl->status = WO_FWDL_FAIL;
 		return -1;
 	} else if (ret == WARP_ALREADY_DONE_STATUS) {
-		/* enable wo */
+		/* A prior bus failure must not poison a successful warm restart. */
 		warp_woctrl_enter_state(warp, WO_STATE_ENABLE);
+		if (woif->wo_ctrl.cur_state != WO_STATE_ENABLE) {
+			ctrl->status = WO_FWDL_FAIL;
+			return -EIO;
+		}
+		ctrl->status = WO_FWDL_SUCCESS;
 	} else {
 		/* init wo */
 		warp_woctrl_init_state(warp);

@@ -1072,7 +1072,7 @@ err_alloc:
 		free_pages((unsigned long)hif_txd_ctrl->hif_txd_addr[i], 4);
 	}
 
-#if defined(CONFIG_MTK_WDMA_SHADOW) && defined(CONFIG_WARP_V3)
+#ifdef CONFIG_WARP_V3
 	hif_txd_ctrl->hif_txd_segment_nums = 0;
 #endif
 	return -ENOMEM;
@@ -1099,7 +1099,7 @@ hif_txd_exit(struct wed_entry *wed)
 #endif
 		free_pages((unsigned long)hif_txd_ctrl->hif_txd_addr[i], 4);
 	}
-#if defined(CONFIG_MTK_WDMA_SHADOW) && defined(CONFIG_WARP_V3)
+#ifdef CONFIG_WARP_V3
 	hif_txd_ctrl->hif_txd_segment_nums = 0;
 #endif
 };

@@ -4368,19 +4368,18 @@ warp_rx_route_qm_init_hw(struct wed_entry *wed, struct wifi_entry *wifi)
 {
 	struct warp_entry *warp = (struct warp_entry *)wed->warp;
 	struct wdma_entry *wdma = &warp->wdma;
-	u32 value;
+	u32 value, retry;
+	const u32 mask = BIT(WED_MOD_RST_FLD_RX_ROUTE_QM);
 
-	/* Reset RX_ROUTE_QM */
-	value = (1 << WED_MOD_RST_FLD_RX_ROUTE_QM);
-	warp_io_write32(wed, WED_MOD_RST, value);
-
-	do {
+	warp_io_write32(wed, WED_MOD_RST, mask);
+	for (retry = 0; retry < WED_POLL_MAX; retry++) {
 		udelay(100);
 		warp_io_read32(wed, WED_MOD_RST, &value);
-
-		if (!(value & WED_MOD_RST_FLD_RX_ROUTE_QM))
+		if (!(value & mask))
 			break;
-	} while (1);
+	}
+	if (value & mask)
+		return -ETIMEDOUT;
 
 	/* Configure RX_ROUTE_QM */
 	warp_io_read32(wed, WED_RTQM_ENQ_CFG0, &value);

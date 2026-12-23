@@ -65,7 +65,7 @@ wed_rx_bm_ring_exit(
 
 	for (i = 0; i < ring_len; i++) {
 #ifdef WED_MEM_LEAK_DBG
-#if defined(CONFIG_MTK_WDMA_SHADOW) && defined(CONFIG_WARP_V3)
+#ifdef CONFIG_WARP_V3
 		if (i < res->pkt_num && ring->cell[i].pkt)
 			pkt_free_mem(ring->cell[i].pkt);
 #else
@@ -125,8 +125,6 @@ wed_rx_bm_dma_cb_init(struct platform_device *pdev,
 			pkt = mtk_shadow_frag(&res->rx_page[i],
 						SKB_DATA_ALIGN(SKB_BUF_HEADROOM_RSV + dma_cb->pkt_size)
 						+ SKB_DATA_ALIGN(SKB_BUF_TAILROOM_RSV), GFP_ATOMIC);
-			if (!pkt)
-				return -ENOMEM;
 #elif (KERNEL_VERSION(4, 10, 0) <= LINUX_VERSION_CODE)
 			pkt = page_frag_alloc(&res->rx_page[i],
 						SKB_DATA_ALIGN(SKB_BUF_HEADROOM_RSV + dma_cb->pkt_size)
@@ -135,6 +133,10 @@ wed_rx_bm_dma_cb_init(struct platform_device *pdev,
 			pkt = __alloc_page_frag(&res->rx_page[i],
 						SKB_DATA_ALIGN(SKB_BUF_HEADROOM_RSV + dma_cb->pkt_size)
 						+ SKB_DATA_ALIGN(SKB_BUF_TAILROOM_RSV), GFP_ATOMIC);
+#endif
+#ifdef CONFIG_WARP_V3
+			if (!pkt)
+				return -ENOMEM;
 #endif
 			dma_cb->pkt = (struct sk_buff *)(pkt);
 #ifdef WED_MEM_LEAK_DBG
@@ -148,7 +150,7 @@ wed_rx_bm_dma_cb_init(struct platform_device *pdev,
 			dma_cb->pkt_pa = dma_map_single(&wdev->dev, dma_cb->pkt_va, dma_cb->pkt_size,
 							DMA_FROM_DEVICE);
 
-#if defined(CONFIG_MTK_WDMA_SHADOW) && defined(CONFIG_WARP_V3)
+#ifdef CONFIG_WARP_V3
 			if (dma_mapping_error(&wdev->dev, dma_cb->pkt_pa)) {
 #ifdef WED_MEM_LEAK_DBG
 				pkt_free_mem(pkt);
@@ -181,7 +183,7 @@ wed_rx_bm_dma_cb_init(struct platform_device *pdev,
 	return ret;
 }
 
-#if defined(CONFIG_MTK_WDMA_SHADOW) && defined(CONFIG_WARP_V3)
+#ifdef CONFIG_WARP_V3
 /* Never free a packet already transferred to an HWIFI token.
  * Its normal release path unmaps it during device teardown. */
 static void wed_discard_unowned(struct wed_rx_bm_res *res,
@@ -223,7 +225,7 @@ wed_rx_bm_ring_init(
 	}
 
 	len =  sizeof(struct warp_dma_cb) * res->ring_len;
-#if defined(CONFIG_MTK_WDMA_SHADOW) && defined(CONFIG_WARP_V3)
+#ifdef CONFIG_WARP_V3
 	ring->cell = vzalloc(len);
 #else
 	ring->cell = (struct warp_dma_cb *)vmalloc(len);
@@ -231,13 +233,13 @@ wed_rx_bm_ring_init(
 
 	if (!ring->cell) {
 		warp_dbg(WARP_DBG_ERR, "%s(): allocate ring->cell faild\n", __func__);
-#if defined(CONFIG_MTK_WDMA_SHADOW) && defined(CONFIG_WARP_V3)
+#ifdef CONFIG_WARP_V3
 		warp_dma_buf_free(wed->pdev, desc);
 #endif
 		return ret;
 	}
 
-#if defined(CONFIG_MTK_WDMA_SHADOW) && defined(CONFIG_WARP_V3)
+#ifdef CONFIG_WARP_V3
 	for (i = 0; i < res->ring_len; i++) {
 		ret = wed_rx_bm_dma_cb_init(wed->pdev, res, desc, i, &ring->cell[i]);
 		if (ret) {
@@ -314,7 +316,7 @@ wed_rx_bm_token_init(
 
 		dmad = (struct warp_bm_rxdmad *)cb[pkt_idx].alloc_va;
 		/* register packet information once switch DMAD bwtween host/warp */
-#if defined(CONFIG_MTK_WDMA_SHADOW) && defined(CONFIG_WARP_V3)
+#ifdef CONFIG_WARP_V3
 		ret = wed_acquire_rx_token(wed, &cb[pkt_idx], &tkn_rx_id);
 		/* HWIFI returns a signed errno through the unsigned callback.
 		 * A positive unencodable token still belongs to HWIFI. */
@@ -340,7 +342,7 @@ wed_rx_bm_token_init(
 				warp_dbg(WARP_DBG_OFF, "%s(): init bm rx ring[%d][%d] end w/ token:%d\n",
 							__func__, ring_idx, pkt_idx, tkn_rx_id);
 #endif
-#if !defined(CONFIG_MTK_WDMA_SHADOW) || !defined(CONFIG_WARP_V3)
+#ifndef CONFIG_WARP_V3
 		} else
 			warp_dbg(WARP_DBG_LOU, "%s(): init bm rx ring[%d] pkt[%d] w/o token!\n",
 							__func__, ring_idx, pkt_idx);
@@ -972,7 +974,7 @@ wed_rx_bm_init(struct wed_entry *wed, struct wifi_hw *hw)
 		res->rxd_len = sizeof(struct warp_bm_rxdmad);
 		extra_res->rxd_len = sizeof(struct warp_bm_rxdmad);
 		res->pkt_num = hw->hw_rx_token_num;
-#if defined(CONFIG_MTK_WDMA_SHADOW) && defined(CONFIG_WARP_V3)
+#ifdef CONFIG_WARP_V3
 		if (res->pkt_num > res->ring_len)
 			return -EINVAL;
 #endif
@@ -1063,7 +1065,7 @@ wed_rx_bm_init(struct wed_entry *wed, struct wifi_hw *hw)
 			warp_dbg(WARP_DBG_ERR, "%s(): init rx bm rx ring faild\n", __func__);
 			goto err;
 		}
-#if defined(CONFIG_MTK_WDMA_SHADOW) && defined(CONFIG_WARP_V3)
+#ifdef CONFIG_WARP_V3
 		if (wed_rx_bm_token_init(wed, 0, res, res->pkt_num))
 			goto err;
 #else

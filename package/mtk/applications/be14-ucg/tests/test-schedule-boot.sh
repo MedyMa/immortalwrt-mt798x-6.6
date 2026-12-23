@@ -48,6 +48,7 @@ config_load(){
  return 0
 }
 uci(){
+ [ "$1 $2" = "-q -t" ] || return 1
  shift 3
  echo "$*" >>fixture/uci
  if [ "$testcase" = failure ] && [ "$1" = commit ];then return 1; fi

@@ -34,7 +34,9 @@ export PATH=/tmp/bin:$PATH
 cat >/tmp/bin/uci <<'SCRIPT'
 #!/bin/sh
 case "$3" in
+*ipv6) cat /tmp/ipv6;;
 *mode) cat /tmp/mode;;
+*managed) [ -f peer ] && echo 1 || echo 0;;
 *enabled) echo 1;;
 *acl_enable) cat /tmp/acl;;
 *) exit 1;;
@@ -43,6 +45,7 @@ SCRIPT
 chmod 700 /tmp/bin/uci
 echo 0 >/tmp/acl
 echo restricted >/tmp/mode
+echo 0 >/tmp/ipv6
 python3 -B /work/gateway.py keygen >server.pub
 python3 -B /work/gateway.py keygen >again.pub
 cmp server.pub again.pub
@@ -51,7 +54,7 @@ wg pubkey </tmp/client.key >peer
 echo 151.101.194.132 >targets
 ucg() { /usr/bin/ip netns exec ucg "$@"; }
 ucg /usr/bin/ip link add wc type wireguard
-ucg wg set wc private-key /tmp/client.key peer "$(cat server.pub)" endpoint 192.168.1.6:51821 allowed-ips 0.0.0.0/0
+ucg wg set wc private-key /tmp/client.key peer "$(cat server.pub)" endpoint 192.168.1.6:51821 allowed-ips 0.0.0.0/0,::/0
 ucg /usr/bin/ip address add 10.222.254.2/32 dev wc
 ucg /usr/bin/ip link set wc up
 ucg /usr/bin/ip route add 10.222.254.1/32 dev wc
@@ -80,6 +83,38 @@ NFT
 /usr/bin/ip -n station link set br-test up
 /usr/bin/ip -n station addr add 192.168.222.96/24 dev br-test
 /usr/bin/ip -n station route add default via 192.168.222.1
+# Routing and source translation are confined to the VM. The documentation
+# prefix is the uplink. The mock service and both DNS addresses are local.
+v6() { /usr/bin/ip -6 "$@"; }
+v6 addr add 2001:db8:1::6/64 dev br-wan nodad
+ucg /usr/bin/ip -6 addr add 2001:db8:1::1/64 dev port6 nodad
+ucg /usr/bin/ip -6 addr add fd42:be14:222::2/128 dev wc nodad
+ucg /usr/bin/ip -6 addr add fd42:222::1/64 dev vlan222 nodad
+/usr/bin/ip netns add outside
+/usr/bin/ip -n ucg link add mock-wan type veth peer name remote netns outside
+/usr/bin/ip -n ucg link set mock-wan up
+/usr/bin/ip -n outside link set remote up
+/usr/bin/ip -n outside link set lo up
+/usr/bin/ip -n ucg -6 addr add 2606:4700:4700::1/64 dev mock-wan nodad
+/usr/bin/ip -n outside -6 addr add 2606:4700:4700::1111/64 dev remote nodad
+/usr/bin/ip -n outside -6 route add default via 2606:4700:4700::1
+v6 route add default via 2001:db8:1::1 dev br-wan
+/usr/bin/ip -n station -6 addr add fd42:222::96/64 dev br-test nodad
+/usr/bin/ip -n station -6 route add default via fd42:222::1
+ucg /usr/bin/ip -6 rule add priority 100 iif vlan222 lookup 222
+ucg /usr/bin/ip -6 route add default dev wc table 222
+ucg sh -c 'echo 1 >/proc/sys/net/ipv6/conf/all/forwarding'
+ucg nft -f - <<'NFT'
+table ip6 ucg {
+ chain nat {
+  type nat hook postrouting priority 100; policy accept;
+  oifname "wc" ip6 saddr fd42:222::/64 counter snat to fd42:be14:222::2
+ }
+}
+NFT
+v6 rule add priority 999 fwmark 0x50005731 table 999
+v6 route add local default dev lo table 999
+echo 1 >/proc/sys/net/ipv6/conf/all/forwarding
 /usr/bin/ip rule add priority 999 fwmark 0x50005731 table 999
 /usr/bin/ip route add local default dev lo table 999
 echo 1 >/proc/sys/net/ipv4/ip_forward
@@ -87,6 +122,7 @@ nft -f - <<'NFT'
 table inet fw4 {
  chain input {
   type filter hook input priority 0; policy drop;
+  icmpv6 type { nd-neighbor-solicit, nd-neighbor-advert } accept
   ct state established,related accept
   iifname lo accept
  }
@@ -96,6 +132,15 @@ table inet fw4 {
 }
 table inet passwall {
  set psw_white { type ipv4_addr; elements = { 151.101.194.132 } }
+ set psw_white6 { type ipv6_addr; elements = { 2606:4700:4700::1111 } }
+ chain PSW_MANGLE_V6 {
+  iifname != "r4ucgwg" return
+  ct direction reply return
+  ip6 daddr fc00::/7 return
+  tcp dport 8443 ip6 daddr @psw_white6 counter return
+  meta l4proto tcp counter meta mark set 0x50005731 tproxy ip6 to :1042 accept
+  meta l4proto udp counter meta mark set 0x50005731 tproxy ip6 to :1042 accept
+ }
  chain PSW_MANGLE {
   iifname != "r4ucgwg" return
   iifname "lo" return
@@ -108,6 +153,7 @@ table inet passwall {
  }
  chain mangle_prerouting {
   type filter hook prerouting priority -151; policy accept;
+  meta nfproto { ipv6 } counter jump PSW_MANGLE_V6
   ip protocol tcp counter jump PSW_MANGLE
   ip protocol udp counter jump PSW_MANGLE
  }
@@ -115,9 +161,10 @@ table inet passwall {
 NFT
 dnsmasq --no-resolv --no-hosts --address=/downloads.openwrt.org/151.101.194.132 --user=root --group=nogroup --no-daemon --log-queries &
 cat >/tmp/proxy.json <<'JSON'
-{"log":{"level":"error"},"inbounds":[{"type":"tproxy","listen":"0.0.0.0","listen_port":1041}],"outbounds":[{"type":"direct"}]}
+{"log":{"level":"error"},"inbounds":[{"type":"tproxy","listen":"0.0.0.0","listen_port":1041},{"type":"tproxy","listen":"::","listen_port":1042}],"outbounds":[{"type":"direct"}]}
 JSON
 sing-box run -c /tmp/proxy.json &
 ucg python3 /work/echo.py &
+/usr/bin/ip netns exec outside python3 /work/echo.py ipv6 &
 sleep 1
 python3 /work/integration.py
