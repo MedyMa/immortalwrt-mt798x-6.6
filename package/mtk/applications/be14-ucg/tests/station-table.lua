@@ -46,3 +46,19 @@ for _,name in ipairs({"rai0","rai1"}) do
     assert(reads==3 and old[1].rx.rate==123456 and old[1].rx.bytes==0 and old[2].rx.rate==80000)
     print("PASS",name,"duplicates, invalid MAC, true zero, absent rates, retry duplicates, reassociation, reordered samples")
 end
+
+req.op="snapshot"
+local ap={name="rai0",radio="na",standalone=true,inform_binding="local"}
+local s=sta(a,54000)
+s.inactive=2300
+local row=station_table({s}, {}, ap)[1]
+assert(ap.local_idle[a]==2 and row.idletime==nil)
+ap.local_idle=nil
+s.inactive=11000
+station_table({s}, {}, ap)
+assert(ap.local_idle==nil)
+s.inactive=0
+ap.inform_binding="42"
+station_table({s}, {}, ap)
+assert(ap.local_idle==nil)
+print("PASS idle age, previous association and managed interface")

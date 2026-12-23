@@ -15,6 +15,8 @@ import agent
 import mlo_identity as identity
 import telemetry
 
+REAL_L3 = identity._l3_evidence
+
 
 class LocalReports(unittest.TestCase):
     def setUp(self):
@@ -95,6 +97,132 @@ class LocalReports(unittest.TestCase):
         self.assertNotIn("id",self.report([dict(self.ap,standalone=False)])["vap_table"][0])
         self.scope=("br-guest",None)
         self.assertNotIn("id",self.report()["vap_table"][0])
+
+    def test_only_confirmed_local_lease_survives_neighbor_aging(self):
+        ip = "192.0.2.44"
+        dev = "br-lan"
+        station = self.ap["sta_table"][0]
+        station.update(uptime=120)
+        self.ap["local_idle"] = {self.sta: 8}
+        row = dict(dev=dev, dst=ip, lladdr=self.sta, confirmed=65, state=["STALE"])
+        lease = dict(macaddr=self.sta, ipaddr=ip, expires=100)
+        fdb = {(dev, self.sta): [("rai0", None, 60)]}
+        subnets = {(dev, 5): {identity.ipaddress.IPv4Network("192.0.2.0/24")}}
+        def check(rows, leases, ports=fdb, own=None):
+            def read(args, _):
+                if args[0] == "ip":
+                    return rows
+                if "luci-rpc" in args:
+                    return {"dhcp_leases": leases}
+                return {}
+            with patch.object(identity, "_l3_evidence", REAL_L3), \
+                 patch.object(identity, "_json_rows", side_effect=read), \
+                 patch.object(identity, "_local_subnets", return_value=(subnets, own or set())), \
+                 patch.object(identity, "_learned_ports", return_value=ports):
+                result = self.report()["vap_table"][0]["sta_table"][0]
+                self.assertEqual(result["rx_rate"], 123000)
+                return result
+        for state in ("STALE", "DELAY", "PROBE"):
+            s = check([dict(row, state=[state])], [lease])
+            self.assertEqual((s["ip"], s["idletime"], s["active"], s["ap_mac"]), (ip, 8, True, self.mac))
+        self.assertEqual(check([dict(row, state=["REACHABLE"])], [], {})["ip"], ip)
+        for bad in (dict(confirmed=300), dict(state=["FAILED"]), dict(dev="br-guest"),
+                    dict(flags=["proxy"]), dict(extern_learn=True), dict(confirmed=119)):
+            self.assertNotIn("ip", check([dict(row, **bad)], [lease]))
+        other = "02:00:00:00:00:bb"
+        for leases in ([], [lease, lease], [dict(lease, expires=0)], [dict(lease, macaddr=other)],
+                       [lease, dict(lease, ipaddr="192.0.2.45")], [lease, dict(lease, macaddr=other)]):
+            self.assertNotIn("ip", check([row], leases))
+        for bad in (dict(lladdr=other), dict(dst="192.0.2.45"), dict(dev="br-test")):
+            self.assertNotIn("ip", check([row, dict(row, **bad)], [lease]))
+        for bad in ([], [None], [("rai1", None, 5)], [("rai0", 2, 5)], [("rai0", None, 119)]):
+            self.assertNotIn("ip", check([row], [lease], {(dev, self.sta): bad}))
+        self.assertNotIn("ip", check([row], [lease], own={ip}))
+        subnets[("br-test", 6)] = subnets[dev, 5]
+        self.assertNotIn("ip", check([row], [lease]))
+        del subnets["br-test", 6]
+        self.state.pop("local_reports")
+        result = check([row], [lease])
+        for field in ("idletime", "active", "ap_mac", "ip"):
+            self.assertNotIn(field, result)
+
+    def test_throughput_is_bound_to_acknowledged_session(self):
+        sample = agent.LocalActivity()
+        def frame(t, rx, tx, ack=True, gen=1):
+            payload = self.report()
+            snap = dict(self.snap, _be14_before=self.inst.before())
+            for _, (_, _, _, records) in snap["_be14_before"].values():
+                records[self.sta] = (1, self.sta, gen, 0)
+            row = payload["vap_table"][0]["sta_table"][0]
+            row.update(rx_bytes=rx, tx_bytes=tx)
+            with patch.object(agent.time, "monotonic", return_value=t):
+                pending = sample.prepare(payload, snap, self.state)
+            if ack:
+                sample.previous = pending
+            self.assertEqual((row["rx_rate"], row["tx_rate"], row["rx_bytes"], row["tx_bytes"]),
+                             (123000, 456000, rx, tx))
+            self.assertEqual(payload.get("inform_min_interval"), 1 if pending else None)
+            return row.get("throughput")
+        self.assertIsNone(frame(0, 100, 200))
+        self.assertEqual(frame(2, 150, 550), 200)
+        self.assertEqual(frame(3, 150, 550), 0)
+        self.assertIsNone(frame(4, 149, 890))
+        self.assertIsNone(frame(5, 250, 900, gen=2))
+        self.assertIsNone(frame(6, 250, 1200))
+        self.assertIsNone(frame(90, 300, 1250))
+        self.assertEqual(frame(91, 301, 1251, ack=False), 2)
+        self.assertIsNone(frame(92, 350, 1300))
+        self.assertIsNone(frame(93, None, 1400))
+        self.assertIsNone(frame(94, 450, 1500))
+        self.state["key"] = "changed"
+        self.assertIsNone(frame(95, 500, 1550))
+        with patch.dict(self.ap, inform_binding="42", standalone=False):
+            self.assertIsNone(frame(96, 550, 1550))
+            self.assertFalse(sample.previous)
+        self.assertIsNone(frame(97, 600, 1800))
+        self.assertEqual(agent.live_delay(1, 0.25), 0.75)
+        self.assertEqual(agent.live_delay(1, 1.5), 1.5)
+
+    def test_live_tick_requires_receipt_and_local_only_inventory(self):
+        self.state.update(key="12"*16)
+        raw = bytes.fromhex(self.mac.replace(":", ""))
+        self.inst.remember(self.snap["aps"])
+        snapshot = dict(self.snap, _be14_before=self.inst.before())
+        received = []
+        interval = 1
+        def receive(url, body):
+            received.append(agent.unpack(body, raw, self.state["key"], True))
+            if interval is None:
+                return None
+            return agent.packet(dict(_type="noop", interval=interval), raw, self.state["key"], True)
+        with TemporaryDirectory() as d, patch.multiple(
+                agent, LAST_FAILURE=Path(d)/"failure", LAST_INFORM=Path(d)/"receipt", LOCK=Path(d)/"lock",
+                REPORT_INFO=Path(d)/"report", LOCAL_ACTIVITY=agent.LocalActivity(), INFORM_IDENTITY=self.inst,
+                RADIO_SURVEYS=None, state_for=lambda url:self.state, local=lambda op:deepcopy(snapshot),
+                post=receive, reload_wifi=Mock(side_effect=AssertionError), save=Mock(side_effect=AssertionError)):
+            with patch.object(agent.time, "monotonic", return_value=1):
+                self.assertEqual(agent.tick(), 1)
+                self.assertEqual(received[-1]["inform_min_interval"], 1)
+                self.assertNotIn("throughput", received[-1]["vap_table"][0]["sta_table"][0])
+            interval = 14
+            with patch.object(agent.time, "monotonic", return_value=2):
+                self.assertEqual(agent.tick(), 14)
+                self.assertEqual(received[-1]["vap_table"][0]["sta_table"][0]["throughput"], 0)
+                data = agent.report_info(self.state)
+                self.assertEqual(data["local_activity"], dict(ipv4_links=1, sampled_links=1,
+                                 moving_links=0, requested_seconds=14))
+                self.assertNotIn(self.sta, json.dumps(data))
+            interval = None
+            self.assertEqual(agent.tick(), 15)
+            self.assertFalse(agent.LOCAL_ACTIVITY.previous)
+            interval = 1
+            with patch.object(agent.time, "monotonic", return_value=5):
+                self.assertEqual(agent.tick(), 1)
+            self.assertNotIn("throughput", received[-1]["vap_table"][0]["sta_table"][0])
+            snapshot["aps"].append(dict(self.ap, name="rai1", bssid="02:00:00:00:01:02",
+                                        standalone=False, essid="managed", inform_binding="43", sta_table=[]))
+            self.assertEqual(agent.tick(), 3)
+            self.assertNotIn("inform_min_interval", received[-1])
 
     def test_model_requires_live_scoped_address(self):
         self.ap["sta_table"][0].update(model_source="mdns", model_address="192.0.2.44",

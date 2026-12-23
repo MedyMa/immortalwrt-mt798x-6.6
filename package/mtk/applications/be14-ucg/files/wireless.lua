@@ -182,6 +182,12 @@ local function station_table(stations, hosts, ap)
                 uptime=sta.connected_time, signal=dbm(sta.signal), noise=dbm(sta.noise),
                 ip=(host.ipaddrs or {})[1], hostname=label(host.name),
                 device_name=override, model_source=override and "manual"}
+            if req.op == "snapshot" and ap.standalone and ap.inform_binding == "local"
+                and type(sta.inactive) == "number" and type(row.uptime) == "number"
+                and sta.inactive >= 0 and sta.inactive <= row.uptime * 1000 then
+                ap.local_idle = ap.local_idle or {}
+                ap.local_idle[mac] = math.floor(sta.inactive / 1000)
+            end
             if #(host.ip6addrs or {}) > 0 then row.ipv6 = host.ip6addrs end
             -- Older iwinfo versions may wrap an out-of-range noise floor
             -- or report signal == noise when the SNR query failed.

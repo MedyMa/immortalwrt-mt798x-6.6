@@ -362,14 +362,14 @@ def pin_local_reports(snapshot, state, requested):
     return [candidates[key] for key in requested]
 
 
-def attach_local_reports(snapshot, state, payload, identity):
+def attach_local_reports(snapshot, state, payload, identity, candidates):
     # Assign the statistical ID only AFTER normalization. Never use this ID as
     # ownership proof for a station, an MLD, another bridge or a configuration.
     pins = state.get("local_reports")
     if not isinstance(pins, list) or not pins or state.get("adopted_mac") != payload.get("mac"):
         return
+    idle = {a["name"]: a["local_idle"] for a in snapshot["aps"] if isinstance(a.get("local_idle"), dict)}
     verified = getattr(identity, "local_ports", ())
-    candidates = local_report_candidates(snapshot, state)
     for v in payload.get("vap_table", ()):
         pin = candidates.get((v["radio"], v["essid"]))
         if (not pin or (v["name"], v["bssid"]) not in verified or pins.count(pin) != 1
@@ -379,7 +379,13 @@ def attach_local_reports(snapshot, state, payload, identity):
             continue
         v["id"] = pin["id"]
         for sta in v["sta_table"]:
-            sta.update(essid=v["essid"], bssid=v["bssid"])
+            sta.update(essid=v["essid"], bssid=v["bssid"], active=True, ap_mac=payload["mac"])
+            seconds = idle.get(v["name"], {}).get(sta["mac"])
+            if type(seconds) is int and type(sta.get("uptime")) is int and 0 <= seconds <= sta["uptime"]:
+                sta["idletime"] = seconds
+            ip = identity.local_ipv4.get((v["name"], sta["mac"]))
+            if ip:
+                sta.setdefault("ip", ip)
             # An observed model is a device hint, never a custom fingerprint.
             hint = identity.local_models.get((v["name"], sta["mac"]))
             if hint:
@@ -415,15 +421,18 @@ def report(snapshot, state):
         msg.update(management_addresses(snapshot))
         static_networks = {(a["name"], a["bssid"]): a["identity_network"] for a in snapshot.get("aps", ())
                            if a.get("identity_network")}
-        msg.update(INFORM_IDENTITY.finish(wireless_report(snapshot, state.get("report_wlans", {}), RADIO_SURVEYS),
-                                          snapshot.get("_be14_before", {}), static_networks))
+        wireless = wireless_report(snapshot, state.get("report_wlans", {}), RADIO_SURVEYS)
+        pins = state.get("local_reports")
+        candidates = local_report_candidates(snapshot, state) if isinstance(pins, list) and pins else {}
+        wireless.local_pins = {(p["name"], p["bssid"]) for p in candidates.values() if pins.count(p) == 1}
+        msg.update(INFORM_IDENTITY.finish(wireless, snapshot.get("_be14_before", {}), static_networks))
         if snapshot.get("vap_inventory_incomplete"):
             # A partial (or empty-on-error) VAP list is not an inventory.
             # Keep verified radio measurements; never describe omitted APs
             # to the controller as deleted or disconnected.
             for field in ("vap_table", "fingerprints", "num_sta"):
                 msg.pop(field, None)
-        attach_local_reports(snapshot, state, msg, INFORM_IDENTITY)
+        attach_local_reports(snapshot, state, msg, INFORM_IDENTITY, candidates)
         msg.update(uplink_report(snapshot))
         # An adopted U7 record may have acknowledged a WLAN configuration
         # that omitted 6 GHz. Request a fresh one with the E7 capabilities.
@@ -751,6 +760,62 @@ def counted(row):
     return all(type(row.get(field)) is int and row[field] >= 0 for field in ("rx_bytes", "tx_bytes"))
 
 
+class LocalActivity:
+    """One acknowledged sample per pinned association, in this process only."""
+    def __init__(self):
+        self.previous = {}
+
+    def prepare(self, payload, snapshot, state):
+        previous, self.previous = self.previous, {}
+        pending = {}
+        if (not state.get("local_reports") or state.get("key") == FACTORY_KEY
+                or payload.get("default") is not False or state.get("adopted_mac") != payload.get("mac")):
+            return pending
+        scope = report_scope(state, payload["mac"])
+        now = time.monotonic()
+        for v in payload.get("vap_table", ()):
+            port = tuple(v.get(k) for k in ("name", "bssid", "essid", "radio"))
+            before = snapshot.get("_be14_before", {}).get(port)
+            if not before or not valid_wlan_id(v.get("id")):
+                continue
+            binding, (index, bridge, cookie, peers) = before
+            for sta in v.get("sta_table", ()):
+                mac = sta.get("mac")
+                # Only attach_local_reports marks ordinary, verified local
+                # rows. Never sample a managed WLAN or an MLD as a side effect.
+                if (sta.get("active") is not True or sta.get("ap_mac") != payload["mac"]
+                        or not binding or not binding[1] or binding[1][0] != "local"
+                        or mac not in peers or peers[mac][0] != 1 or not counted(sta)):
+                    continue
+                key = (scope, port, v["id"], binding, index, bridge, cookie, peers[mac])
+                rx, tx = sta["rx_bytes"], sta["tx_bytes"]
+                pending[key] = now, rx, tx
+                if key not in previous:
+                    continue
+                start, old_rx, old_tx = previous[key]
+                dt = now - start
+                if not 0.25 <= dt <= 75 or rx < old_rx or tx < old_tx:
+                    continue
+                # Station throughput is total bytes/s. Keep directional
+                # counters cumulative and PHY rates in Kbit/s for Network.
+                rate = int(((rx - old_rx) + (tx - old_tx)) / dt)
+                if rate <= 0x7fffffff:
+                    sta["throughput"] = rate
+        # Cadence is AP-wide. Never change it for mixed or unverified inventories.
+        if pending and all(a.get("inform_binding") == "local" for a in snapshot["aps"]):
+            payload["inform_min_interval"] = 1
+        return pending
+
+
+LOCAL_ACTIVITY = LocalActivity()
+
+
+def live_delay(requested, elapsed):
+    # No concurrent polls or catch-up loops. Leave at least half the cycle
+    # free when radio collection or the controller is slow.
+    return max(requested - elapsed, elapsed, 0.5)
+
+
 def wireless_counts(vaps):
     """Count only links present in this inform. Unknown counters stay unknown."""
     tables = [v["sta_table"] for v in vaps if isinstance(v.get("sta_table"), list)]
@@ -816,6 +881,13 @@ def observe_report(msg, payload, state, domains, snapshot=None):
         local = {a["name"] for a in snapshot.get("aps", ()) if a.get("inform_binding") == "local"}
         mapped = [v for v in vaps if v["name"] in local and valid_wlan_id(v.get("id"))]
         data["local_mapped"] = wireless_counts(mapped) if "vap_table" in payload else None
+        stations = [s for v in mapped for s in v.get("sta_table", ())]
+        if stations:
+            data["local_activity"] = dict(ipv4_links=sum(bool(s.get("ip")) for s in stations),
+                                          sampled_links=sum("throughput" in s for s in stations),
+                                          moving_links=sum(s.get("throughput", 0) > 0 for s in stations))
+            if typ == "noop" and type(msg.get("interval")) is int:
+                data["local_activity"]["requested_seconds"] = msg["interval"]
         data["fingerprint_hosts"] = len(payload.get("fingerprints", {}).get("hosts", ()))
         data["model_links"] = sum(bool(s.get("device_name")) for v in vaps for s in v.get("sta_table", ()))
     # Only BML2-verified MLD links from the normalized payload. Traffic
@@ -1045,6 +1117,7 @@ def verify_replacement(snapshot, state, identity, wire_mac):
 
 
 def tick():
+    started = time.monotonic()
     snap = local("snapshot")
     state = state_for(snap["url"])
     if snap.get("automatic") and snap.get("wlan_id") and snap.get("stale_mlo") and "pending" not in state:
@@ -1098,6 +1171,7 @@ def tick():
     domains = {(a.get("name"), a.get("bssid")): a.get("address_device")
                for a in snap.get("aps", ()) if a.get("address_network")}
     mac = bytes.fromhex(payload["mac"].replace(":", ""))
+    pending_activity = LOCAL_ACTIVITY.prepare(payload, measured, state)
     body = packet(payload, mac, state["key"], state["gcm"])
 
     replacement = None
@@ -1167,6 +1241,11 @@ def tick():
             # Never delay WLAN provisioning or invalidate a good reply on I/O errors.
             with contextlib.suppress(OSError, ValueError, KeyError, TypeError, AttributeError):
                 observe_report(msg, payload, state, domains, measured)
+            LOCAL_ACTIVITY.previous = pending_activity
+            requested = msg.get("interval")
+            if (payload.get("inform_min_interval") == 1 and msg["_type"] == "noop" and type(requested) is int
+                    and requested in (1, 2)):
+                return live_delay(requested, time.monotonic() - started)
         return min(interval, 5) if state.get("schedule") else interval
 
 
