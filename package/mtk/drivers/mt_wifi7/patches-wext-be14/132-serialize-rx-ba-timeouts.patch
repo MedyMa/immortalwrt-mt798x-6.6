@@ -1,0 +1,880 @@
+Subject: [PATCH] mt_wifi7: track pending RX BA queues on the shared reorder timer
+
+Coalesce producers across links and claim work once per bitmap word.
+Drain expired frames under the recipient lock, release contiguous frames
+without skipping a missing successor, and detach recycled A-MSDU blocks.
+Leave hardware RRO, WED ownership and the negotiated BA window unchanged.
+
+--- a/mt_wifi/include/tr_ba.h
++++ b/mt_wifi/include/tr_ba.h
+@@ -49,7 +49,8 @@ struct reordering_mpdu {
+ 	struct reordering_mpdu *next;
+ 	//struct reordering_list AmsduList;
+ 	PNDIS_PACKET pPacket;	/* coverted to 802.3 frame */
+-	int Sequence;		/* sequence number of MPDU */
++	u16 Sequence;		/* 12-bit MPDU sequence */
++	u16 queued_at;		/* low 16 bits of jiffies */
+ 	BOOLEAN bAMSDU;
+ 	UCHAR OpMode;
+ 	UCHAR band;
+@@ -59,7 +60,8 @@ struct reordering_mpdu {
+ 	struct reordering_mpdu *next;
+ 	struct reordering_list AmsduList;
+ 	PNDIS_PACKET pPacket;	/* coverted to 802.3 frame */
+-	int Sequence;		/* sequence number of MPDU */
++	u16 Sequence;		/* 12-bit MPDU sequence */
++	u16 queued_at;		/* low 16 bits of jiffies */
+ 	BOOLEAN bAMSDU;
+ 	UCHAR OpMode;
+ 	UCHAR band;
+@@ -207,7 +209,9 @@ struct ba_control {
+ 	ULONG dbg_flag;
+ 	u8 rx_ba_disable;
+ 	RALINK_TIMER_STRUCT FlushTimer;
++	/* -2 stopping, -1 uninitialized, 0 idle, 1 armed */
+ 	atomic_t SetFlushTimer;
++	unsigned long flush_pending[BITS_TO_LONGS(MAX_LEN_OF_BA_REC_TABLE)];
+ #ifdef CONFIG_BA_REORDER_ARRAY_SUPPORT
+ 	struct ba_buf free_ba_buf[BUF_FREE_ID_SIZE];
+ 	u32 free_ba_buf_id[BUF_FREE_ID_SIZE];
+--- a/mt_wifi/common/ba_action.c
++++ b/mt_wifi/common/ba_action.c
+@@ -50,7 +50,7 @@ static inline void update_last_in_sn(struct BA_REC_ENTRY *pBAEntry, u16 sn)
+ 	pBAEntry->LastIndSeq = sn;
+ #ifdef CONFIG_BA_REORDER_ARRAY_SUPPORT
+ 	pBAEntry->head_sn = (sn + 1) & MAXSEQ;
+-	pBAEntry->head_index = pBAEntry->head_sn % pBAEntry->BAWinSize;
++	pBAEntry->head_index = pBAEntry->head_sn % CHIP_BA_WINSIZE;
+ #endif
+ }
+ 
+@@ -174,7 +174,7 @@ void dump_ba_list(struct BA_REC_ENTRY *pBAEntry)
+ 			MTWF_PRINT("mpdu:SN = %d, AMSDU type = %d, cnt = %d\n", blk->Sequence, blk->bAMSDU, amsdu_cnt);
+ 			amsdu_cnt = 1;
+ 		}
+-		IDX_INC(idx, pBAEntry->BAWinSize);
++		IDX_INC(idx, CHIP_BA_WINSIZE);
+ 	}
+ }
+ #else
+@@ -341,7 +341,7 @@ static inline void ba_indicate_reordering_mpdus_blk(PRTMP_ADAPTER pAd,
+ 	struct reordering_mpdu *blk = NULL;
+ 	struct reordering_mpdu *next_blk = NULL;
+ 
+-	if (reorder_buf[idx]) {
++	if (reorder_buf && reorder_buf[idx]) {
+ 		do {
+ 			if (next_blk)
+ 				blk = next_blk;
+@@ -349,6 +349,8 @@ static inline void ba_indicate_reordering_mpdus_blk(PRTMP_ADAPTER pAd,
+ 				blk = reorder_buf[idx];
+ 
+ 			next_blk = blk->next;
++			if (pBAEntry->CurMpdu == blk)
++				pBAEntry->CurMpdu = NULL;
+ 
+ 			if (pAd)
+ 				announce_ba_reorder_pkt(pAd, blk);
+@@ -372,7 +374,7 @@ static inline void __ba_refresh_reordering_mpdus(RTMP_ADAPTER *pAd, struct ba_co
+ 	while (pBAEntry->stored_mpdu_num > 0) {
+ 		ba_indicate_reordering_mpdus_blk(pAd, ba_ctl, pBAEntry, i);
+ 		head_sn = SEQ_INC(head_sn, 1, MAXSEQ);
+-		IDX_INC(i, pBAEntry->BAWinSize);
++		IDX_INC(i, CHIP_BA_WINSIZE);
+ 
+ 		/* Traverse one round */
+ 		if (i == pBAEntry->head_index) {
+@@ -1121,45 +1123,54 @@ void ba_clean_reorder_buf(struct BA_REC_ENTRY *pBAEntry, struct ba_control *ba_c
+ }
+ #endif
+ 
++/* Caller holds the recipient lock. Late RRO deletion may retire a
++ * disconnected owner without a normal in-order drain. Drop residual
++ * frames before returning the slot and its buffer to the pool.
++ */
++static void ba_discard_queued(struct ba_control *ctl, struct BA_REC_ENTRY *ba)
++{
++#ifdef CONFIG_BA_REORDER_ARRAY_SUPPORT
++	if (ba->reorder_buf && ba->stored_mpdu_num > 0)
++		ba_clean_reorder_buf(ba, ctl);
++#else
++	struct reordering_mpdu *mpdu, *msdu;
++
++	while ((mpdu = ba_reordering_mpdu_dequeue(&ba->list))) {
++		while ((msdu = ba_reordering_mpdu_dequeue(&mpdu->AmsduList))) {
++			RELEASE_NDIS_PACKET(NULL, msdu->pPacket, NDIS_STATUS_FAILURE);
++			ba_mpdu_blk_free(ctl, msdu);
++		}
++		RELEASE_NDIS_PACKET(NULL, mpdu->pPacket, NDIS_STATUS_FAILURE);
++		ba_mpdu_blk_free(ctl, mpdu);
++	}
++#endif
++	ba->CurMpdu = NULL;
++	clear_bit(ba - ctl->BARecEntry, ctl->flush_pending);
++}
++
+ /* free all resource for reordering mechanism */
+ void ba_reordering_resource_release(struct physical_device *ph_dev)
+ {
+ 	struct ba_control *ba_ctl = PD_GET_BA_CTRL_PTR(ph_dev);
+ 	struct BA_REC_ENTRY *pBAEntry;
+-	int i;
++	int i, timer_state;
+ 	BOOLEAN Cancelled;
+-#ifndef CONFIG_BA_REORDER_ARRAY_SUPPORT
+-	struct reordering_mpdu *mpdu_blk, *msdu_blk;
+-#endif
+ 
+-	if (atomic_read(&ba_ctl->SetFlushTimer) != -1) {
++	/* Close admission before cancel. Never wait for a callback under BATabLock. */
++	NdisAcquireSpinLock(&ba_ctl->BATabLock);
++	timer_state = atomic_xchg(&ba_ctl->SetFlushTimer, -2);
++	NdisReleaseSpinLock(&ba_ctl->BATabLock);
++	if (timer_state >= 0) {
+ 		RTMPCancelTimer(&ba_ctl->FlushTimer, &Cancelled);
+ 		RTMPReleaseTimer(&ba_ctl->FlushTimer, &Cancelled);
+-		atomic_set(&ba_ctl->SetFlushTimer, -1);
+ 	}
+ 
+ 	for (i = 0; i < MAX_LEN_OF_BA_REC_TABLE; i++) {
+ 		pBAEntry = &ba_ctl->BARecEntry[i];
+ 		NdisAcquireSpinLock(&pBAEntry->RxReRingLock);
+ 
+-		if (pBAEntry->REC_BA_Status != Recipient_NONE) {
+-#ifdef CONFIG_BA_REORDER_ARRAY_SUPPORT
+-			ba_clean_reorder_buf(pBAEntry, ba_ctl);
+-#else
+-			while ((mpdu_blk = ba_reordering_mpdu_dequeue(&pBAEntry->list))) {
+-				while ((msdu_blk = ba_reordering_mpdu_dequeue(&mpdu_blk->AmsduList))) {
+-					RELEASE_NDIS_PACKET(
+-						NULL, msdu_blk->pPacket, NDIS_STATUS_FAILURE);
+-					ba_mpdu_blk_free(ba_ctl, msdu_blk);
+-				}
+-
+-				ASSERT(mpdu_blk->pPacket);
+-				RELEASE_NDIS_PACKET(
+-					NULL, mpdu_blk->pPacket, NDIS_STATUS_FAILURE);
+-				ba_mpdu_blk_free(ba_ctl, mpdu_blk);
+-			}
+-#endif
+-		}
++		if (pBAEntry->REC_BA_Status != Recipient_NONE)
++			ba_discard_queued(ba_ctl, pBAEntry);
+ 		NdisReleaseSpinLock(&pBAEntry->RxReRingLock);
+ 	}
+ 
+@@ -1253,7 +1264,9 @@ static USHORT __ba_indicate_reordering_mpdus_in_order(PRTMP_ADAPTER pAd,
+ 	struct reordering_mpdu **reorder_buf = pBAEntry->reorder_buf;
+ 	struct reordering_mpdu *blk = NULL;
+ 
+-	i = (((StartSeq + 1) & MAXSEQ) % pBAEntry->BAWinSize);
++	if (!reorder_buf)
++		return INVALID_RCV_SEQ;
++	i = (((StartSeq + 1) & MAXSEQ) % CHIP_BA_WINSIZE);
+ 
+ 	if ((pBAEntry->stored_mpdu_num == 0) &&	(reorder_buf[i])) {
+ 		blk = reorder_buf[i];
+@@ -1268,26 +1281,13 @@ static USHORT __ba_indicate_reordering_mpdus_in_order(PRTMP_ADAPTER pAd,
+ 		/* pass this frame up */
+ 		ba_indicate_reordering_mpdus_blk(pAd, ba_ctl, pBAEntry, i);
+ 		StartSeq = SEQ_INC(StartSeq, 1, MAXSEQ);
+-		IDX_INC(i, pBAEntry->BAWinSize);
++		IDX_INC(i, CHIP_BA_WINSIZE);
+ 		LastIndSeq = StartSeq;
+ 	}
+ 
+ err_out:
+ 	return LastIndSeq;
+ }
+-static USHORT ba_indicate_reordering_mpdus_in_order(PRTMP_ADAPTER pAd,
+-		struct ba_control *ba_ctl,
+-		struct BA_REC_ENTRY *pBAEntry,
+-		USHORT StartSeq)
+-{
+-	USHORT last_in_seq;
+-
+-	NdisAcquireSpinLock(&pBAEntry->RxReRingLock);
+-	last_in_seq = __ba_indicate_reordering_mpdus_in_order(pAd, ba_ctl, pBAEntry, StartSeq);
+-	NdisReleaseSpinLock(&pBAEntry->RxReRingLock);
+-	return last_in_seq;
+-}
+-
+ 
+ static void __ba_indicate_reordering_mpdus_le_seq(PRTMP_ADAPTER pAd,
+ 		struct ba_control *ba_ctl,
+@@ -1299,26 +1299,14 @@ static void __ba_indicate_reordering_mpdus_le_seq(PRTMP_ADAPTER pAd,
+ 
+ 	while ((pBAEntry->stored_mpdu_num > 0) &&
+ 		((head_sn == Sequence) || SEQ_SMALLER(head_sn, Sequence, MAXSEQ))) {
+-		//i = (head_sn % pBAEntry->BAWinSize);
+ 		ba_indicate_reordering_mpdus_blk(pAd, ba_ctl, pBAEntry, i);
+ 		head_sn = SEQ_INC(head_sn, 1, MAXSEQ);
+-		IDX_INC(i, pBAEntry->BAWinSize);
++		IDX_INC(i, CHIP_BA_WINSIZE);
+ 	}
+ }
+ 
+-static void ba_indicate_reordering_mpdus_le_seq(PRTMP_ADAPTER pAd,
+-		struct ba_control *ba_ctl,
+-		struct BA_REC_ENTRY *pBAEntry,
+-		USHORT Sequence)
+-{
+-	NdisAcquireSpinLock(&pBAEntry->RxReRingLock);
+-	__ba_indicate_reordering_mpdus_le_seq(pAd, ba_ctl, pBAEntry, Sequence);
+-	NdisReleaseSpinLock(&pBAEntry->RxReRingLock);
+-}
+-
+-
+ #else
+-static USHORT ba_indicate_reordering_mpdus_in_order(PRTMP_ADAPTER pAd,
++static USHORT __ba_indicate_reordering_mpdus_in_order(PRTMP_ADAPTER pAd,
+ 		struct ba_control *ba_ctl,
+ 		struct BA_REC_ENTRY *pBAEntry,
+ 		USHORT StartSeq)
+@@ -1326,8 +1314,6 @@ static USHORT ba_indicate_reordering_mpdus_in_order(PRTMP_ADAPTER pAd,
+ 	struct reordering_mpdu *mpdu_blk, *msdu_blk;
+ 	USHORT  LastIndSeq = INVALID_RCV_SEQ;
+ 
+-	NdisAcquireSpinLock(&pBAEntry->RxReRingLock);
+-
+ 	while ((mpdu_blk = ba_reordering_mpdu_probe(&pBAEntry->list))) {
+ 		/* find in-order frame */
+ 		if (!SEQ_STEPONE(mpdu_blk->Sequence, StartSeq, MAXSEQ))
+@@ -1346,24 +1332,22 @@ static USHORT ba_indicate_reordering_mpdus_in_order(PRTMP_ADAPTER pAd,
+ 			ba_mpdu_blk_free(ba_ctl, msdu_blk);
+ 		}
+ 
+-		/* free mpdu_blk */
++		if (pBAEntry->CurMpdu == mpdu_blk)
++			pBAEntry->CurMpdu = NULL;
+ 		ba_mpdu_blk_free(ba_ctl, mpdu_blk);
+ 	}
+ 
+-	NdisReleaseSpinLock(&pBAEntry->RxReRingLock);
+ 	/* update last indicated sequence */
+ 	return LastIndSeq;
+ }
+ 
+-static void ba_indicate_reordering_mpdus_le_seq(PRTMP_ADAPTER pAd,
++static void __ba_indicate_reordering_mpdus_le_seq(PRTMP_ADAPTER pAd,
+ 		struct ba_control *ba_ctl,
+ 		struct BA_REC_ENTRY *pBAEntry,
+ 		USHORT Sequence)
+ {
+ 	struct reordering_mpdu *mpdu_blk, *msdu_blk = NULL;
+ 
+-	NdisAcquireSpinLock(&pBAEntry->RxReRingLock);
+-
+ 	while ((mpdu_blk = ba_reordering_mpdu_probe(&pBAEntry->list))) {
+ 		/* find in-order frame */
+ 		if ((mpdu_blk->Sequence == Sequence) || SEQ_SMALLER(mpdu_blk->Sequence, Sequence, MAXSEQ)) {
+@@ -1377,16 +1361,39 @@ static void ba_indicate_reordering_mpdus_le_seq(PRTMP_ADAPTER pAd,
+ 				ba_mpdu_blk_free(ba_ctl, msdu_blk);
+ 			}
+ 
+-			/* free mpdu_blk */
++			if (pBAEntry->CurMpdu == mpdu_blk)
++				pBAEntry->CurMpdu = NULL;
+ 			ba_mpdu_blk_free(ba_ctl, mpdu_blk);
+ 		} else
+ 			break;
+ 	}
+ 
+-	NdisReleaseSpinLock(&pBAEntry->RxReRingLock);
+ }
+ #endif
+ 
++static USHORT ba_indicate_reordering_mpdus_in_order(PRTMP_ADAPTER pAd,
++		struct ba_control *ba_ctl,
++		struct BA_REC_ENTRY *pBAEntry,
++		USHORT StartSeq)
++{
++	USHORT last_in_seq;
++
++	NdisAcquireSpinLock(&pBAEntry->RxReRingLock);
++	last_in_seq = __ba_indicate_reordering_mpdus_in_order(pAd, ba_ctl, pBAEntry, StartSeq);
++	NdisReleaseSpinLock(&pBAEntry->RxReRingLock);
++	return last_in_seq;
++}
++
++static void ba_indicate_reordering_mpdus_le_seq(PRTMP_ADAPTER pAd,
++		struct ba_control *ba_ctl,
++		struct BA_REC_ENTRY *pBAEntry,
++		USHORT Sequence)
++{
++	NdisAcquireSpinLock(&pBAEntry->RxReRingLock);
++	__ba_indicate_reordering_mpdus_le_seq(pAd, ba_ctl, pBAEntry, Sequence);
++	NdisReleaseSpinLock(&pBAEntry->RxReRingLock);
++}
++
+ #ifdef RRO_CHECK_RX
+ #ifdef RX_RPS_SUPPORT
+ void ba_timeout_flush_by_cpu(PRTMP_ADAPTER pAd)
+@@ -1547,130 +1554,115 @@ void ba_timeout_monitor(PRTMP_ADAPTER pAd)
+ }
+ #endif
+ 
+-#ifdef CONFIG_BA_REORDER_ARRAY_SUPPORT
+-void ba_flush_reordering_timeout_mpdus(PRTMP_ADAPTER pAd, struct BA_REC_ENTRY *pBAEntry)
++/* RX queues share one physical-device timer. Publish work under the
++ * recipient lock. A callback claims a word once, then takes that same
++ * lock. A racing enqueue is either included or schedules the next pass.
++ */
++static void ba_mark_pending(struct ba_control *ctl, struct BA_REC_ENTRY *ba)
+ {
+-	struct ba_control *ba_ctl = PD_GET_BA_CTRL_PTR(pAd->physical_dev);
+-	struct reordering_mpdu *mpdu_blk = NULL;
+-	struct reordering_mpdu **reorder_buf;
+-	INT sn, i;
+-	u16 idx;
+-	ULONG TimeOutTH = 0, TimeDelta = 0;
+-	struct sk_buff *skb = NULL;
+-#ifdef PROPRIETARY_DRIVER_SUPPORT
+-	struct timespec64 kts64 = {0};
+-	ktime_t kts;
+-#endif
++	unsigned long idx = ba - ctl->BARecEntry;
+ 
+-	if ((pBAEntry == NULL) || (pBAEntry->stored_mpdu_num <= 0))
++	if (idx >= MAX_LEN_OF_BA_REC_TABLE ||
++	    test_and_set_bit(idx, ctl->flush_pending))
++		return;
++	if (atomic_read(&ctl->SetFlushTimer) != 0)
+ 		return;
+ 
+-#ifdef IXIA_C50_MODE
+-	TimeOutTH = pAd->ixia_ctl.BA_timeout;
+-#else
+-	TimeOutTH = REORDERING_PACKET_TIMEOUT_IN_MS;
++	/* Serialize the idle -> armed transition with timer release. */
++	NdisAcquireSpinLock(&ctl->BATabLock);
++	if (atomic_cmpxchg(&ctl->SetFlushTimer, 0, 1) == 0)
++		RTMPSetTimer(&ctl->FlushTimer, REORDERING_PACKET_TIMEOUT_IN_MS);
++	NdisReleaseSpinLock(&ctl->BATabLock);
++}
++
++static void ba_flush_pending_entry(struct ba_control *ctl, struct BA_REC_ENTRY *ba)
++{
++	MAC_TABLE_ENTRY *peer;
++	RTMP_ADAPTER *pAd;
++	struct reordering_mpdu *blk;
++	ULONG timeout = msecs_to_jiffies(REORDERING_PACKET_TIMEOUT_IN_MS);
++	u16 now;
++#ifdef CONFIG_BA_REORDER_ARRAY_SUPPORT
++	u16 idx, remaining;
+ #endif
+ 
+-	NdisAcquireSpinLock(&pBAEntry->RxReRingLock);
+-	i = pBAEntry->BAWinSize;
+-	reorder_buf = pBAEntry->reorder_buf;
+-	idx = pBAEntry->head_index;
+-	while (i-- > 0) {
+-		mpdu_blk = reorder_buf[idx];
+-		if (!mpdu_blk) {
+-			IDX_INC(idx, pBAEntry->BAWinSize);
+-			continue;
+-		}
+-		skb = RTPKT_TO_OSPKT(mpdu_blk->pPacket);
+-#ifdef PROPRIETARY_DRIVER_SUPPORT
+-		mt_ktime_get_real_ts64(&kts64);
+-		kts = timespec64_to_ktime(kts64);
+-		TimeDelta = ktime_to_ms(ktime_sub(kts, skb->tstamp));
++	/* A bit identifies a slot, never a cached station or buffer. Resolve
++	 * ownership and inspect the current queue only after taking the lock.
++	 */
++	NdisAcquireSpinLock(&ba->RxReRingLock);
++	if (ba->REC_BA_Status < Recipient_Established)
++		goto out;
++#ifdef CONFIG_BA_REORDER_ARRAY_SUPPORT
++	if (!ba->reorder_buf || !ba->BAWinSize || ba->BAWinSize > CHIP_BA_WINSIZE ||
++	    ba->head_index >= CHIP_BA_WINSIZE || ba->stored_mpdu_num <= 0)
++		goto out;
++	idx = ba->head_index;
++	remaining = ba->BAWinSize;
+ #else
+-		TimeDelta = ktime_to_ms(net_timedelta(skb->tstamp));
++	if (!ba->list.next)
++		goto out;
+ #endif
+-		if (TimeDelta > TimeOutTH) {
+-			sn = SEQ_INC(mpdu_blk->Sequence, 1, MAXSEQ);
+-			__ba_indicate_reordering_mpdus_le_seq(pAd, ba_ctl, pBAEntry, sn);
+-			update_last_in_sn(pBAEntry, sn);
+-			sn = __ba_indicate_reordering_mpdus_in_order(pAd, ba_ctl, pBAEntry, sn);
+-			if (sn != INVALID_RCV_SEQ)
+-				update_last_in_sn(pBAEntry, sn);
+-			idx = pBAEntry->head_index;
+-			pAd->tr_ctl.tr_cnt.ba_flush_one++;
++	peer = READ_ONCE(ba->pEntry);
++	if (!ba_rec_session_matches(ba, peer, ba - ctl->BARecEntry, ba->TID))
++		goto out;
++	pAd = READ_ONCE(peer->pAd);
++	if (!pAd || !pAd->physical_dev || PD_GET_BA_CTRL_PTR(pAd->physical_dev) != ctl ||
++	    RTMP_TEST_FLAG(pAd, fRTMP_ADAPTER_HALT_IN_PROGRESS | fRTMP_ADAPTER_NIC_NOT_EXIST))
++		goto out;
+ #ifdef IXIA_C50_MODE
+-			pAd->rx_cnt.rx_flush_drop[pBAEntry->Wcid]++;
++	timeout = pAd->ixia_ctl.BA_timeout;
+ #endif
+-		} else
+-			break;
+-
+-		if (pBAEntry->stored_mpdu_num == 0)
+-			break;
+-	}
+-	NdisReleaseSpinLock(&pBAEntry->RxReRingLock);
+-
+-	if (pBAEntry->stored_mpdu_num > 0 && atomic_read(&ba_ctl->SetFlushTimer) == 0) {
+-		RTMPSetTimer(&ba_ctl->FlushTimer, REORDERING_PACKET_TIMEOUT_IN_MS);
+-		atomic_set(&ba_ctl->SetFlushTimer, 1);
+-	}
+-}
+-
++	/* The queue lifetime is much shorter than a 16-bit tick wrap.
++	 * Preserve the skb timestamp for the stack, even across clock steps.
++	 */
++	now = (u16)jiffies;
++#ifdef CONFIG_BA_REORDER_ARRAY_SUPPORT
++	while (ba->stored_mpdu_num > 0 && remaining--) {
+ #else
+-void ba_flush_reordering_timeout_mpdus(PRTMP_ADAPTER pAd, struct BA_REC_ENTRY *pBAEntry)
+-{
+-	struct reordering_mpdu *mpdu_blk = NULL;
+-	ULONG TimeOutTH = 0, TimeDelta = 0;
+-	struct sk_buff *skb = NULL;
+-	struct ba_control *ba_ctl = PD_GET_BA_CTRL_PTR(pAd->physical_dev);
+-#ifdef PROPRIETARY_DRIVER_SUPPORT
+-	struct timespec64 kts64 = {0};
+-	ktime_t kts;
++	while ((blk = ba_reordering_mpdu_probe(&ba->list))) {
+ #endif
++		USHORT sn;
+ 
+-	if ((pBAEntry == NULL) || (pBAEntry->list.qlen <= 0))
+-		return;
+-
+-#ifdef IXIA_C50_MODE
+-	TimeOutTH = pAd->ixia_ctl.BA_timeout;
+-#else
+-	TimeOutTH = REORDERING_PACKET_TIMEOUT_IN_MS;
++#ifdef CONFIG_BA_REORDER_ARRAY_SUPPORT
++		blk = ba->reorder_buf[idx];
++		if (!blk) {
++			IDX_INC(idx, CHIP_BA_WINSIZE);
++			continue;
++		}
+ #endif
++		if ((u16)(now - blk->queued_at) < timeout)
++			break;
+ 
+-	NdisAcquireSpinLock(&pBAEntry->RxReRingLock);
+-	while ((mpdu_blk = ba_reordering_mpdu_probe(&pBAEntry->list))) {
+-		INT sn = mpdu_blk->Sequence;
+-
+-		skb = RTPKT_TO_OSPKT(mpdu_blk->pPacket);
+-#ifdef PROPRIETARY_DRIVER_SUPPORT
+-		mt_ktime_get_real_ts64(&kts64);
+-		kts = timespec64_to_ktime(kts64);
+-		TimeDelta = ktime_to_ms(ktime_sub(kts, skb->tstamp));
+-#else
+-		TimeDelta = ktime_to_ms(net_timedelta(skb->tstamp));
++		/* le_seq includes sn. Advance past it only for present successors. */
++		sn = blk->Sequence;
++		__ba_indicate_reordering_mpdus_le_seq(pAd, ctl, ba, sn);
++		update_last_in_sn(ba, sn);
++		sn = __ba_indicate_reordering_mpdus_in_order(pAd, ctl, ba, sn);
++		if (sn != INVALID_RCV_SEQ)
++			update_last_in_sn(ba, sn);
++#ifdef CONFIG_BA_REORDER_ARRAY_SUPPORT
++		idx = ba->head_index;
+ #endif
+-		if (TimeDelta > TimeOutTH) {
+-			NdisReleaseSpinLock(&pBAEntry->RxReRingLock);
+-			ba_indicate_reordering_mpdus_le_seq(pAd, ba_ctl, pBAEntry, sn);
+-			update_last_in_sn(pBAEntry, sn);
+-			sn = ba_indicate_reordering_mpdus_in_order(pAd, ba_ctl, pBAEntry, sn);
+-			if (sn != INVALID_RCV_SEQ)
+-				update_last_in_sn(pBAEntry, sn);
+-			pAd->tr_ctl.tr_cnt.ba_flush_one++;
++		pAd->tr_ctl.tr_cnt.ba_flush_one++;
+ #ifdef IXIA_C50_MODE
+-			pAd->rx_cnt.rx_flush_drop[pBAEntry->pEntry->wcid]++;
++		pAd->rx_cnt.rx_flush_drop[peer->wcid]++;
+ #endif
+-			NdisAcquireSpinLock(&pBAEntry->RxReRingLock);
+-		} else
+-			break;
+ 	}
+-	NdisReleaseSpinLock(&pBAEntry->RxReRingLock);
++#ifdef CONFIG_BA_REORDER_ARRAY_SUPPORT
++	if (ba->stored_mpdu_num > 0)
++#else
++	if (ba->list.next)
++#endif
++		ba_mark_pending(ctl, ba);
++out:
++	NdisReleaseSpinLock(&ba->RxReRingLock);
++}
+ 
+-	if (pBAEntry->list.qlen > 0 && atomic_read(&ba_ctl->SetFlushTimer) == 0) {
+-		RTMPSetTimer(&ba_ctl->FlushTimer, REORDERING_PACKET_TIMEOUT_IN_MS);
+-		atomic_set(&ba_ctl->SetFlushTimer, 1);
+-	}
++void ba_flush_reordering_timeout_mpdus(PRTMP_ADAPTER pAd, struct BA_REC_ENTRY *ba)
++{
++	if (ba)
++		ba_flush_pending_entry(PD_GET_BA_CTRL_PTR(pAd->physical_dev), ba);
+ }
+-#endif
+ 
+ VOID ba_reorder_timeout_Exec(
+ 	IN PVOID SystemSpecific1,
+@@ -1678,39 +1670,28 @@ VOID ba_reorder_timeout_Exec(
+ 	IN PVOID SystemSpecific2,
+ 	IN PVOID SystemSpecific3)
+ {
+-	struct ba_control *ba_ctl = (struct ba_control *)FunctionContext;
+-	struct BA_REC_ENTRY *pBAEntry;
+-	MAC_TABLE_ENTRY *pEntry;
+-	RTMP_ADAPTER *pAd;
+-	INT i;
++	struct ba_control *ctl = FunctionContext;
++	unsigned int word;
+ 
+-	if (!ba_ctl)
++	if (!ctl || atomic_cmpxchg(&ctl->SetFlushTimer, 1, 0) != 1)
+ 		return;
+ 
+-	atomic_set(&ba_ctl->SetFlushTimer, 0);
+-	for (i = 0; i < MAX_LEN_OF_BA_REC_TABLE; i++) {
+-		if (ba_ctl->BARecEntry[i].REC_BA_Status >= Recipient_Established) {
+-			pBAEntry = &ba_ctl->BARecEntry[i];
+-			pEntry = READ_ONCE(pBAEntry->pEntry);
+-			if (!IS_VALID_ENTRY(pEntry)) {
+-				MTWF_DBG(NULL, DBG_CAT_PROTO, CATPROTO_BA,
+-					(IS_BA_WAITING(pBAEntry) ||
+-					 pBAEntry->Postpone_Action == DELBA_POSTPONE)
+-					? DBG_LVL_INFO : DBG_LVL_WARN,
+-					"pEntry is INVALID\n");
+-				continue;
+-			}
++	for (word = 0; word < ARRAY_SIZE(ctl->flush_pending); word++) {
++		unsigned long bits;
+ 
+-			pAd = READ_ONCE(pEntry->pAd);
+-			if (!pAd || RTMP_TEST_FLAG(pAd,
+-					fRTMP_ADAPTER_HALT_IN_PROGRESS |
+-					fRTMP_ADAPTER_NIC_NOT_EXIST))
+-				continue;
++		if (!READ_ONCE(ctl->flush_pending[word]))
++			continue;
++		bits = xchg(&ctl->flush_pending[word], 0UL);
++		while (bits) {
++			unsigned int idx = word * BITS_PER_LONG + __ffs(bits);
+ 
+-			ba_flush_reordering_timeout_mpdus(pAd, pBAEntry);
++			bits &= bits - 1;
++			if (idx < MAX_LEN_OF_BA_REC_TABLE)
++				ba_flush_pending_entry(ctl, &ctl->BARecEntry[idx]);
+ 		}
+ 	}
+ }
++
+ static struct BA_ORI_ENTRY *ba_alloc_ori_entry(RTMP_ADAPTER *pAd, USHORT *Idx)
+ {
+ 	int i;
+@@ -2317,6 +2298,10 @@ static struct BA_REC_ENTRY *ba_alloc_rec_entry(RTMP_ADAPTER *pAd, USHORT *Idx)
+ 
+ 	NdisAcquireSpinLock(&ba_ctl->BATabLock);
+ 
++	if (atomic_read(&ba_ctl->SetFlushTimer) == -2) {
++		NdisReleaseSpinLock(&ba_ctl->BATabLock);
++		goto done;
++	}
+ 	if (ba_ctl->numAsRecipient >= (MAX_LEN_OF_BA_REC_TABLE - 1)) {
+ 		MTWF_DBG(pAd, DBG_CAT_PROTO, CATPROTO_BA, DBG_LVL_ERROR, "BA Recipeint Session (%ld) > %d\n",
+ 				 ba_ctl->numAsRecipient, (MAX_LEN_OF_BA_REC_TABLE - 1));
+@@ -2335,7 +2320,15 @@ static struct BA_REC_ENTRY *ba_alloc_rec_entry(RTMP_ADAPTER *pAd, USHORT *Idx)
+ #endif
+ 
+ 	if (atomic_read(&ba_ctl->SetFlushTimer) == -1) {
++#ifdef RTMP_TIMER_TASK_SUPPORT
+ 		RTMPInitTimer(pAd, &ba_ctl->FlushTimer, GET_TIMER_FUNCTION(ba_reorder_timeout_Exec), ba_ctl, FALSE);
++#else
++		/* Do not tie all links to the adapter that negotiated the first BA.
++		 * Its shutdown would make RTMPSetTimer silently reject other links.
++		 */
++		physical_device_init_timer(NULL, pAd->physical_dev, &ba_ctl->FlushTimer,
++			GET_TIMER_FUNCTION(ba_reorder_timeout_Exec), ba_ctl, FALSE, "BA reorder");
++#endif
+ 		atomic_set(&ba_ctl->SetFlushTimer, 0);
+ 	}
+ 
+@@ -2402,6 +2395,13 @@ BOOLEAN ba_resrc_rec_add(
+ 	uint16_t mld_sta_idx = 0;
+ #endif
+ 
++#ifdef CONFIG_BA_REORDER_ARRAY_SUPPORT
++	/* The negotiated length limits admission and the timer scan.
++	 * Physical indexing uses the power-of-two ring across SN wrap.
++	 */
++	if (!ba_buffer_size || ba_buffer_size > CHIP_BA_WINSIZE)
++		return FALSE;
++#endif
+ 	if (tid >= NUM_OF_TID || !VALID_UCAST_ENTRY_WCID(pAd, wcid))
+ 		return FALSE;
+ 	pEntry = entry_get(pAd, wcid);
+@@ -2664,6 +2664,7 @@ VOID ba_free_rec_entry_locked(RTMP_ADAPTER *pAd, ULONG Idx)
+ 
+ 	if (ba->REC_BA_Status == Recipient_NONE)
+ 		return;
++	ba_discard_queued(ba_ctl, ba);
+ 
+ #ifdef DOT11_EHT_BE
+ 	mt_rcu_read_lock();
+@@ -2690,6 +2691,8 @@ VOID ba_free_rec_entry_locked(RTMP_ADAPTER *pAd, ULONG Idx)
+ 	}
+ #ifdef CONFIG_BA_REORDER_ARRAY_SUPPORT
+ 	release_ba_buf(ba_ctl, &ba_ctl->free_ba_buf[ba->reorder_buf_id]);
++	ba->reorder_buf = NULL;
++	ba->stored_mpdu_num = 0;
+ #endif
+ 	if (ba_ctl->numAsRecipient > 0)
+ 		ba_ctl->numAsRecipient--;
+@@ -3524,10 +3527,53 @@ void convert_reordering_packet_to_preAMSDU_or_802_3_packet(
+ 	}
+ }
+ 
++/* Allocation can race a timeout or an asynchronous DELBA. The caller
++ * holds RxReRingLock and owns the incoming packet and optional block.
++ */
++static bool ba_accept_queued(struct ba_control *ctl, struct BA_REC_ENTRY *ba,
++		MAC_TABLE_ENTRY *peer, UCHAR tid, u16 sn)
++{
++	if (ba->REC_BA_Status != Recipient_Established ||
++	    !ba_rec_session_matches(ba, peer, ba - ctl->BARecEntry, tid))
++		return false;
++#ifdef CONFIG_BA_REORDER_ARRAY_SUPPORT
++	if (!ba->reorder_buf)
++		return false;
++#endif
++	return sn != ba->LastIndSeq && !SEQ_SMALLER(sn, ba->LastIndSeq, MAXSEQ);
++}
++
++/* On pool exhaustion or EAP, indicate the frame outside the recipient
++ * lock. Do not drain a replacement agreement or roll back a newer head.
++ * The caller enters and leaves with RxReRingLock held.
++ */
++static void ba_indicate_unbuffered(RTMP_ADAPTER *ad, struct ba_control *ctl,
++		struct BA_REC_ENTRY *ba, MAC_TABLE_ENTRY *peer,
++		struct _RX_BLK *rx, UCHAR wdev)
++{
++	u16 sn = rx->SN;
++	UCHAR tid = rx->TID;
++	USHORT last;
++
++	__ba_indicate_reordering_mpdus_le_seq(ad, ctl, ba, sn);
++	update_last_in_sn(ba, sn);
++	ba->CurMpdu = NULL;
++	NdisReleaseSpinLock(&ba->RxReRingLock);
++	indicate_rx_pkt(ad, rx, wdev);
++	NdisAcquireSpinLock(&ba->RxReRingLock);
++
++	if (ba->REC_BA_Status != Recipient_Established || ba->LastIndSeq != sn ||
++	    !ba_rec_session_matches(ba, peer, ba - ctl->BARecEntry, tid))
++		return;
++	last = __ba_indicate_reordering_mpdus_in_order(ad, ctl, ba, sn);
++	if (last != INVALID_RCV_SEQ)
++		update_last_in_sn(ba, last);
++}
++
+ #ifdef CONFIG_BA_REORDER_ARRAY_SUPPORT
+ static VOID ba_enqueue_reordering_packet(
+ 	RTMP_ADAPTER *pAd,
+-	struct BA_REC_ENTRY *pBAEntry,
++	struct BA_REC_ENTRY *pBAEntry, MAC_TABLE_ENTRY *peer,
+ 	struct _RX_BLK *pRxBlk,
+ 	UCHAR wdev_idx)
+ {
+@@ -3542,13 +3588,19 @@ static VOID ba_enqueue_reordering_packet(
+ #endif
+ 
+ 	msdu_blk = ba_mpdu_blk_alloc(pAd, pRxBlk);
+-
+ 	NdisAcquireSpinLock(&pBAEntry->RxReRingLock);
++	if (!ba_accept_queued(ba_ctl, pBAEntry, peer, pRxBlk->TID, pRxBlk->SN)) {
++		NdisReleaseSpinLock(&pBAEntry->RxReRingLock);
++		ba_mpdu_blk_free(ba_ctl, msdu_blk);
++		RELEASE_NDIS_PACKET(pAd, pRxBlk->pRxPacket, NDIS_STATUS_FAILURE);
++		return;
++	}
+ 
+ 	if ((msdu_blk != NULL) &&
+ 		(!RX_BLK_TEST_FLAG(pRxBlk, fRX_EAP))) {
+ 		/* Write RxD buffer address & allocated buffer length */
+ 		msdu_blk->Sequence = sn;
++		msdu_blk->queued_at = (u16)jiffies;
+ 		msdu_blk->OpMode = pRxBlk->OpMode;
+ 		msdu_blk->bAMSDU = RX_BLK_TEST_FLAG(pRxBlk, fRX_AMSDU);
+ 		msdu_blk->next = NULL;
+@@ -3577,7 +3629,7 @@ static VOID ba_enqueue_reordering_packet(
+ 
+ 		if (!pBAEntry->CurMpdu) {
+ 			struct reordering_mpdu **reorder_buf = pBAEntry->reorder_buf;
+-			u16 index = (sn % pBAEntry->BAWinSize);
++			u16 index = (sn % CHIP_BA_WINSIZE);
+ 
+ 			if (reorder_buf[index]) {
+ 				tr_cnt->ba_err_dup2++;
+@@ -3600,10 +3652,7 @@ static VOID ba_enqueue_reordering_packet(
+ 			pBAEntry->stored_mpdu_num++;
+ 		}
+ 
+-		if (atomic_read(&ba_ctl->SetFlushTimer) == 0) {
+-			RTMPSetTimer(&ba_ctl->FlushTimer, REORDERING_PACKET_TIMEOUT_IN_MS);
+-			atomic_inc(&ba_ctl->SetFlushTimer);
+-		}
++		ba_mark_pending(ba_ctl, pBAEntry);
+ 	} else {
+ 		if (msdu_blk)
+ 			ba_mpdu_blk_free(ba_ctl, msdu_blk);
+@@ -3617,20 +3666,7 @@ static VOID ba_enqueue_reordering_packet(
+ 				pBAEntry->stored_mpdu_num, list->qlen);
+ 		}
+ 
+-		__ba_indicate_reordering_mpdus_le_seq(pAd, ba_ctl, pBAEntry, sn);
+-		update_last_in_sn(pBAEntry, sn);
+-
+-		NdisReleaseSpinLock(&pBAEntry->RxReRingLock);
+-		indicate_rx_pkt(pAd, pRxBlk, wdev_idx);
+-		NdisAcquireSpinLock(&pBAEntry->RxReRingLock);
+-
+-		sn = __ba_indicate_reordering_mpdus_in_order(pAd, ba_ctl, pBAEntry, pBAEntry->LastIndSeq);
+-
+-		if (sn != INVALID_RCV_SEQ)
+-			update_last_in_sn(pBAEntry, sn);
+-
+-		pBAEntry->CurMpdu = NULL;
+-
++		ba_indicate_unbuffered(pAd, ba_ctl, pBAEntry, peer, pRxBlk, wdev_idx);
+ 	}
+ 
+ 	NdisReleaseSpinLock(&pBAEntry->RxReRingLock);
+@@ -3639,7 +3675,7 @@ static VOID ba_enqueue_reordering_packet(
+ #else
+ static VOID ba_enqueue_reordering_packet(
+ 	RTMP_ADAPTER *pAd,
+-	struct BA_REC_ENTRY *pBAEntry,
++	struct BA_REC_ENTRY *pBAEntry, MAC_TABLE_ENTRY *peer,
+ 	struct _RX_BLK *pRxBlk,
+ 	UCHAR wdev_idx)
+ {
+@@ -3653,12 +3689,19 @@ static VOID ba_enqueue_reordering_packet(
+ #endif
+ 
+ 	msdu_blk = ba_mpdu_blk_alloc(pAd, pRxBlk);
++	NdisAcquireSpinLock(&pBAEntry->RxReRingLock);
++	if (!ba_accept_queued(ba_ctl, pBAEntry, peer, pRxBlk->TID, pRxBlk->SN)) {
++		NdisReleaseSpinLock(&pBAEntry->RxReRingLock);
++		ba_mpdu_blk_free(ba_ctl, msdu_blk);
++		RELEASE_NDIS_PACKET(pAd, pRxBlk->pRxPacket, NDIS_STATUS_FAILURE);
++		return;
++	}
+ 
+ 	if ((msdu_blk != NULL) &&
+ 		(!RX_BLK_TEST_FLAG(pRxBlk, fRX_EAP))) {
+ 		/* Write RxD buffer address & allocated buffer length */
+-		NdisAcquireSpinLock(&pBAEntry->RxReRingLock);
+ 		msdu_blk->Sequence = Sequence;
++		msdu_blk->queued_at = (u16)jiffies;
+ 		msdu_blk->OpMode = pRxBlk->OpMode;
+ 		msdu_blk->bAMSDU = RX_BLK_TEST_FLAG(pRxBlk, fRX_AMSDU);
+ 
+@@ -3706,11 +3749,8 @@ static VOID ba_enqueue_reordering_packet(
+ 				"(qlen:%d, BAWinSize:%d)\n",
+ 				pBAEntry->list.qlen, pBAEntry->BAWinSize);
+ 			dump_ba_list(&pBAEntry->list);
+-		} else if (atomic_read(&ba_ctl->SetFlushTimer) == 0) {
+-			RTMPSetTimer(&ba_ctl->FlushTimer, REORDERING_PACKET_TIMEOUT_IN_MS);
+-			atomic_inc(&ba_ctl->SetFlushTimer);
+ 		}
+-		NdisReleaseSpinLock(&pBAEntry->RxReRingLock);
++		ba_mark_pending(ba_ctl, pBAEntry);
+ 	} else {
+ 		if (msdu_blk)
+ 			ba_mpdu_blk_free(ba_ctl, msdu_blk);
+@@ -3722,21 +3762,9 @@ static VOID ba_enqueue_reordering_packet(
+ 			NdisReleaseSpinLock(&ba_ctl->mpdu_blk_pool[pRxBlk->band].lock);
+ 		}
+ 
+-		ba_indicate_reordering_mpdus_le_seq(pAd, ba_ctl, pBAEntry, Sequence);
+-		update_last_in_sn(pBAEntry, Sequence);
+-
+-		indicate_rx_pkt(pAd, pRxBlk, wdev_idx);
+-
+-		Sequence = ba_indicate_reordering_mpdus_in_order(pAd, ba_ctl, pBAEntry, pBAEntry->LastIndSeq);
+-
+-		if (Sequence != INVALID_RCV_SEQ) {
+-			update_last_in_sn(pBAEntry, Sequence);
+-		}
+-
+-		NdisAcquireSpinLock(&pBAEntry->RxReRingLock);
+-		pBAEntry->CurMpdu = NULL;
+-		NdisReleaseSpinLock(&pBAEntry->RxReRingLock);
++		ba_indicate_unbuffered(pAd, ba_ctl, pBAEntry, peer, pRxBlk, wdev_idx);
+ 	}
++	NdisReleaseSpinLock(&pBAEntry->RxReRingLock);
+ }
+ #endif
+ 
+@@ -3749,11 +3777,11 @@ VOID ba_reorder(RTMP_ADAPTER *pAd, struct _RX_BLK *rx_blk, UCHAR wdev_idx)
+ 	UINT16 seq = rx_blk->SN;
+ 	struct BA_REC_ENTRY *ba_entry = NULL;
+ 
+-	if (VALID_UCAST_ENTRY_WCID(pAd, rx_blk->wcid)) {
++	if (rx_blk->TID < NUM_OF_TID && VALID_UCAST_ENTRY_WCID(pAd, rx_blk->wcid)) {
+ 		UINT16 idx;
+ 
+ 		pEntry = entry_get(pAd, rx_blk->wcid);
+-		idx = pEntry->ba_info.RecWcidArray[rx_blk->TID];
++		idx = READ_ONCE(pEntry->ba_info.RecWcidArray[rx_blk->TID]);
+ 
+ #ifdef DOT11_EHT_BE
+ 		if (IS_ENTRY_MLO(pEntry)) {
+@@ -3763,15 +3791,16 @@ VOID ba_reorder(RTMP_ADAPTER *pAd, struct _RX_BLK *rx_blk, UCHAR wdev_idx)
+ 			mld_entry = rcu_dereference(pEntry->mld_entry);
+ 			if (!mld_entry) {
+ 				mt_rcu_read_unlock();
++				RELEASE_NDIS_PACKET(pAd, rx_blk->pRxPacket, NDIS_STATUS_FAILURE);
+ 				return;
+ 			}
+-			idx = mld_entry->ba_info.RecWcidArray[rx_blk->TID];
++			idx = READ_ONCE(mld_entry->ba_info.RecWcidArray[rx_blk->TID]);
+ 			mt_rcu_read_unlock();
+ 		}
+ #endif /* DOT11_EHT_BE */
+ 
+-		if (idx == 0) {
+-			/* recipient BA session had been torn down */
++		if (!idx || idx >= MAX_LEN_OF_BA_REC_TABLE) {
++			/* No live recipient slot for this frame. */
+ 			indicate_rx_pkt(pAd, rx_blk, wdev_idx);
+ 			tr_cnt->ba_err_tear_down++;
+ 			return;
+@@ -3905,7 +3934,7 @@ ba_reorder_check:
+ 	else if (SEQ_SMALLER(seq, (((ba_entry->LastIndSeq + ba_entry->BAWinSize + 1)) & MAXSEQ), MAXSEQ)) {
+ 		if (ba_ctl->dbg_flag & SN_DUMP_WITHIN)
+ 			ba_resource_dump_all(pAd, SN_HISTORY);
+-		ba_enqueue_reordering_packet(pAd, ba_entry, rx_blk, wdev_idx);
++		ba_enqueue_reordering_packet(pAd, ba_entry, pEntry, rx_blk, wdev_idx);
+ 		ba_entry->PreviousReorderCase = WITHIN;
+ 	}
+ 	/* V. Receive seq surpasses Win(lastseq + nMSDU). So refresh all reorder buffer*/
+@@ -4196,6 +4225,7 @@ VOID ba_ctl_init(struct physical_device *ph_dev)
+ #ifdef RX_RPS_SUPPORT
+ 	os_zero_mem((UCHAR *)&ba_ctl->ba_timeout_bitmap_per_cpu[0][0], sizeof(UINT32) * BA_TIMEOUT_BITMAP_LEN * NR_CPUS);
+ #endif
++	os_zero_mem(ba_ctl->flush_pending, sizeof(ba_ctl->flush_pending));
+ 	atomic_set(&ba_ctl->SetFlushTimer, -1);
+ 	for (i = 0; i < MAX_LEN_OF_BA_REC_TABLE; i++) {
+ 		OS_NdisAllocateSpinLock(&(ba_ctl->BARecEntry[i].RxReRingLock));
