@@ -1,0 +1,7 @@
+config gateway 'main'
+	option enabled '0'
+	option mode 'restricted'
+
+# Isolated point-to-point VXLAN 222 backhaul only. Default Wi-Fi needs neither option.
+	option backhaul '0'
+	option managed '0'
