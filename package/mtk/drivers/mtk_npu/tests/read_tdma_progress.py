@@ -126,16 +126,44 @@ def observe(read, emit, count=3000, delay=0.02):
               'completed-head' if confirmed else 'no-completed-head-observed'))
 
 
+def live_reader(ioctl, fd):
+    # Negotiate once per open file. Never downgrade a real layout or
+    # ownership failure, and never combine data from different snapshots.
+    checked = 0x80605282
+    legacy = 0x80605275
+    cmd = checked
+    stages = {errno.ENODEV: 'NPU runtime unavailable',
+              errno.EOPNOTSUPP: 'firmware lacks the RX observer',
+              errno.ERANGE: 'descriptor mapping too small',
+              errno.EPROTO: 'native TDMA RX layout or cursor unavailable',
+              errno.EIO: 'NETSYS TDMA page read unavailable'}
+
+    def read():
+        nonlocal cmd
+        try:
+            return ioctl(fd, cmd, bytes(96))
+        except OSError as exc:
+            if cmd == checked and exc.errno == errno.ENOTTY:
+                cmd = legacy
+                return read()
+            if cmd == checked and exc.errno in stages:
+                raise ValueError('RX_LIVE: ' + stages[exc.errno]) from exc
+            if cmd == legacy and exc.errno == errno.EOPNOTSUPP:
+                raise ValueError('RX_LIVE: legacy driver, failed prerequisite unknown') from exc
+            raise
+    return read
+
+
 def live():
     import fcntl
     import json
     try:
         with open('/proc/npu/mirror', 'rb', buffering=0) as fd:
-            observe(lambda: fcntl.ioctl(fd.fileno(), 0x80605275, bytes(96)),
+            observe(live_reader(fcntl.ioctl, fd.fileno()),
                     lambda row: print(json.dumps(row), flush=True))
     except OSError as exc:
         if exc.errno in (errno.ENOTTY, errno.EOPNOTSUPP, errno.ENOENT):
-            raise SystemExit('Live view unavailable. Requires NPU r47+ and the ReBB RX observer.')
+            raise SystemExit('Live view unavailable. Check the NPU mirror endpoint and driver version.')
         raise
     except ValueError as exc:
         raise SystemExit(str(exc))

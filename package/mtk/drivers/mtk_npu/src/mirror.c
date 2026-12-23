@@ -1472,6 +1472,8 @@ free:
  * cannot contribute a completion. Never follow a DMA pointer.
  */
 #define RX_LIVE _IOR('R', 0x75, __u32[24])
+/* Same payload on success. Preserve RX_LIVE's original errno contract. */
+#define RX_LIVE_CHECKED _IOR('R', 0x82, __u32[24])
 #define RX_DESC_OFFSET (CLUST_L2SRAM_COM + 0x18000)
 #define RX_DESC_STRIDE 0x3250
 #define RX_DESC_SIZE 32
@@ -1481,7 +1483,7 @@ static bool rx_wifi_port(u32 port)
 	return port == 8 || port == 9 || port == 13;
 }
 
-static long rx_live(void __user *ptr)
+static long rx_live_checked(void __user *ptr)
 {
 	struct mtk_tdma_rx_cursor a, b;
 	u32 v[24] = {};
@@ -1489,11 +1491,28 @@ static long rx_live(void __user *ptr)
 	int ret = -EAGAIN;
 
 	mutex_lock(&mirror_lock);
-	if (!available() || !mtk_npu_fw_rx_capable() ||
-	    npu.size < RX_DESC_OFFSET + (TDMA_RING_NUM - 1) * RX_DESC_STRIDE +
-		       RX_DESC_SLOTS * RX_DESC_SIZE ||
-	    !mtk_npu_tdma_rx_layout(&a) || !mtk_npu_netsys_tdma_pages(&v[2])) {
+	/* Stop at the first failed prerequisite. Never inspect a descriptor
+	 * after an invalid layout, or return a partial snapshot.
+	 */
+	if (!available()) {
+		ret = -ENODEV;
+		goto out;
+	}
+	if (!mtk_npu_fw_rx_capable()) {
 		ret = -EOPNOTSUPP;
+		goto out;
+	}
+	if (npu.size < RX_DESC_OFFSET + (TDMA_RING_NUM - 1) * RX_DESC_STRIDE +
+		       RX_DESC_SLOTS * RX_DESC_SIZE) {
+		ret = -ERANGE;
+		goto out;
+	}
+	if (!mtk_npu_tdma_rx_layout(&a)) {
+		ret = -EPROTO;
+		goto out;
+	}
+	if (!mtk_npu_netsys_tdma_pages(&v[2])) {
+		ret = -EIO;
 		goto out;
 	}
 	v[0] = (u32)started_ns;
@@ -1568,6 +1587,15 @@ out:
 	return copy_to_user(ptr, v, sizeof(v)) ? -EFAULT : 0;
 }
 
+static long rx_live(void __user *ptr)
+{
+	long ret = rx_live_checked(ptr);
+
+	if (ret == -ENODEV || ret == -ERANGE || ret == -EPROTO || ret == -EIO)
+		return -EOPNOTSUPP;
+	return ret;
+}
+
 static long mirror_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
 {
 	void __user *ptr = (void __user *)arg;
@@ -1577,10 +1605,13 @@ static long mirror_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
 
 	if (cmd != DPDK_CLASSIFY && cmd != DPDK_CLASSIFY_VERIFIED &&
 	    cmd != DPDK_FLOW_CLASSIFY && cmd != DPDK_ACCOUNT &&
-	    cmd != DPDK_ACCOUNT_TRACE && cmd != DPDK_ASM_TRACE && cmd != RX_LIVE)
+	    cmd != DPDK_ACCOUNT_TRACE && cmd != DPDK_ASM_TRACE &&
+	    cmd != RX_LIVE && cmd != RX_LIVE_CHECKED)
 		return -ENOTTY;
 	if (!capable(CAP_NET_ADMIN))
 		return -EPERM;
+	if (cmd == RX_LIVE_CHECKED)
+		return rx_live_checked(ptr);
 	if (cmd == RX_LIVE)
 		return rx_live(ptr);
 	if (cmd == DPDK_ASM_TRACE)

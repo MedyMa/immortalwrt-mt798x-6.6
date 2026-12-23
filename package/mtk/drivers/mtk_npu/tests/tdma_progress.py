@@ -66,7 +66,8 @@ typedef uint64_t u64;
 #define writel(v,p) (*(u32 *)(p)=(v))
 #define readl(p) (*(u32 *)(p))
 #define capable(c) admin
-#define mtk_npu_fw_rx_capable() 1
+static int fw_rx=1;
+#define mtk_npu_fw_rx_capable() fw_rx
 #define available() (running && !fault && ready && alive)
 static u64 now=2*NSEC_PER_SEC;
 #define ktime_get_ns() now
@@ -117,10 +118,18 @@ static void test_live(void){
  pages=0xf0005070;
  assert(!rx_live(v) && v[0]==10 && v[1]==1 && v[2]==112 && !v[3] && v[4]==15 &&
         !v[5] && !v[6] && !v[7] && !desc_reads);
- pages=U32_MAX;assert(rx_live(v)==-EOPNOTSUPP); pages=0;
+ assert(RX_LIVE_CHECKED==0x80605282 && _IOC_SIZE(RX_LIVE_CHECKED)==sizeof(v));
+ u32 same[24];assert(!rx_live_checked(same) && !memcmp(v,same,sizeof(v)));
+ pages=U32_MAX;assert(rx_live_checked(v)==-EIO && rx_live(v)==-EOPNOTSUPP);pages=0;
+ fw_rx=0;assert(rx_live_checked(v)==-EOPNOTSUPP && rx_live(v)==-EOPNOTSUPP);fw_rx=1;
+ u32 saved_cfg=regs[TDMA_GLO_CFG0/4];regs[TDMA_GLO_CFG0/4]=0;
+ assert(rx_live_checked(v)==-EPROTO && rx_live(v)==-EOPNOTSUPP);
+ regs[TDMA_GLO_CFG0/4]=saved_cfg;
  npu.size=0x18000+3*0x3250+52*32-1;
- assert(rx_live(v)==-EOPNOTSUPP);npu.size++;
- fault=1;assert(rx_live(v)==-EOPNOTSUPP); fault=0;
+ assert(rx_live_checked(v)==-ERANGE && rx_live(v)==-EOPNOTSUPP);npu.size++;
+ fault=1;assert(rx_live_checked(v)==-ENODEV && rx_live(v)==-EOPNOTSUPP);fault=0;
+ assert(!memcmp(same,v,sizeof(v)) && !desc_reads);
+ puts("PASS checked RX snapshot, five failed prerequisites, unchanged legacy errors, no partial copy");
  for(unsigned slot=0;slot<52;slot++){
   for(unsigned i=0;i<4;i++){
    regs[TDMA_RX_CRX_IDX_X(i)/4]=(slot+51)%52;
@@ -667,3 +676,42 @@ for field, value in [(0, 2), (2, 4096), (3, 13), (4, 14), (5, 1), (6, 8), (9, 52
         continue
     raise AssertionError((field, value))
 print('PASS live reader, gaps, no duplicate sealed windows, idle, reset and 13 malformed reports')
+
+# Only an unknown ioctl authorizes trying the old ABI.
+def negotiate(*events):
+    calls = []
+    stream = iter(events)
+
+    def ioctl(fd, cmd, payload):
+        assert fd == 17 and payload == bytes(96)
+        calls.append(cmd)
+        event = next(stream)
+        if event:
+            raise OSError(event, 'simulated')
+        return payload
+    return reader['live_reader'](ioctl, 17), calls
+
+
+checked, legacy = 0x80605282, 0x80605275
+read, calls = negotiate(errno.ENOTTY, 0, 0)
+assert read() == read() == bytes(96) and calls == [checked, legacy, legacy]
+for failure, text in [(errno.ENODEV, 'runtime'), (errno.EOPNOTSUPP, 'firmware'),
+                      (errno.ERANGE, 'mapping'), (errno.EPROTO, 'layout'), (errno.EIO, 'NETSYS'),
+                      (errno.ENOTTY, 'legacy driver')]:
+    read, calls = negotiate(failure, errno.EOPNOTSUPP)
+    try:
+        read()
+    except ValueError as exc:
+        assert text in str(exc)
+    else:
+        raise AssertionError(failure)
+    assert calls == ([checked, legacy] if failure == errno.ENOTTY else [checked])
+for failure in (errno.EPERM, errno.EAGAIN, errno.EFAULT):
+    read, calls = negotiate(failure)
+    try:
+        read()
+    except OSError as exc:
+        assert exc.errno == failure and calls == [checked]
+    else:
+        raise AssertionError(failure)
+print('PASS checked RX reader, legacy fallback, permission, retry and copy errors')
