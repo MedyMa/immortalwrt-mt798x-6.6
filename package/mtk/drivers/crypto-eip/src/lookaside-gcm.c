@@ -25,6 +25,21 @@ static bool tls_rx_registered;
 static atomic64_t tls_rx_records, tls_rx_bytes, tls_rx_cpu, tls_rx_busy;
 static atomic64_t tls_rx_inline, tls_rx_bad;
 static atomic64_t dma_timeouts, quarantines, rx_queue_full;
+static bool tls_rx_shared;
+module_param(tls_rx_shared, bool, 0444);
+MODULE_PARM_DESC(tls_rx_shared, "One private packet DMA buffer for TLS 1.3 RX (off by default)");
+static atomic64_t shared_records, shared_bytes;
+
+static int show_shared(char *buf, const struct kernel_param *kp)
+{
+	return sysfs_emit(buf, "%lld %lld\n", atomic64_read(&shared_records),
+			  atomic64_read(&shared_bytes));
+}
+
+static const struct kernel_param_ops shared_ops = { .get = show_shared };
+module_param_cb(tls_rx_shared_stats, &shared_ops, NULL, 0444);
+MODULE_PARM_DESC(tls_rx_shared_stats, "Successful shared TLS RX records and payload bytes");
+
 static bool late_rx_drain;
 module_param(late_rx_drain, bool, 0444);
 MODULE_PARM_DESC(late_rx_drain, "Validate and drain an overdue TLS RX completion (off by default)");
@@ -185,20 +200,28 @@ static bool tls_rx(struct aead_request *req)
  */
 static int run_sg(struct mtk_gcm_key *key, const u8 *iv, u8 *buf,
 		  unsigned int aad, unsigned int len, bool decrypt,
-		  struct mtk_gcm_sg *sg, bool nonblock, bool *drain)
+		  struct mtk_gcm_sg *sg, bool tls_reader, bool *drain)
 {
 	struct mtk_gcm_completion done = {
-		.allow_drain = drain_queue && nonblock && drain && decrypt,
+		/* Only the internal TLS reader and the TLS known-answer tests.
+		 * A generic AEAD with a five-byte AAD must stay out of this path.
+		 */
+		.shared_rx = tls_rx_shared && decrypt && aad == 5 && (tls_reader || !sg),
+		.allow_drain = drain_queue && tls_reader && drain && decrypt,
 	};
 	int ret = -EIO;
 
 	/* Avoid queuing TCP readers behind XFRM, TX or another reader. */
-	if (nonblock && !mutex_trylock(&mtk_eip_sa_lock))
+	if (tls_reader && !mutex_trylock(&mtk_eip_sa_lock))
 		return -EAGAIN;
-	if (!nonblock)
+	if (!tls_reader)
 		mutex_lock(&mtk_eip_sa_lock);
 	if (mtk_gcm_ready() || (!sg && atomic_read(&state) == TESTING)) {
 		ret = mtk_gcm_hw(key, iv, buf, aad, len, decrypt, sg, &done);
+		if (!ret && sg && done.shared_rx) {
+			atomic64_inc(&shared_records);
+			atomic64_add(len, &shared_bytes);
+		}
 		/* Concurrent submitters must see quarantine before we unlock.
 		 * Preserve a tag rejection even when retiring the SA also fails.
 		 */
@@ -341,7 +364,8 @@ static bool managed(struct aead_request *req)
 
 /* Never publish unverified plaintext. Hardware only touches private DMA
  * buffers, so a ring failure leaves the original request intact for retry. */
-static int cpu_record(struct aead_request *req, bool decrypt, bool may_sleep)
+static int cpu_record(struct aead_request *req, bool decrypt, bool may_sleep,
+		      u8 **verified)
 {
 	struct managed_ctx *ctx = crypto_aead_ctx(crypto_aead_reqtfm(req));
 	unsigned int aad = req->assoclen, src = aad + req->cryptlen;
@@ -375,6 +399,13 @@ static int cpu_record(struct aead_request *req, bool decrypt, bool may_sleep)
 	if (!ret && sg_pcopy_from_buffer(req->dst, nd, buf + aad, dst - aad,
 					  aad) != dst - aad)
 		ret = -EINVAL;
+	/* Transfer the private authenticated record to the late checker.
+	 * Do not read the caller's SG again or retain a caller page.
+	 */
+	if (!ret && verified) {
+		*verified = buf;
+		buf = NULL;
+	}
 free:
 	kfree_sensitive(buf);
 	aead_request_free(child);
@@ -382,14 +413,14 @@ free:
 }
 
 static int software_record(struct aead_request *req, bool decrypt,
-			   bool wanted, bool may_sleep)
+			   bool wanted, bool may_sleep, u8 **verified)
 {
 	int ret;
 
 	/* The async worker still owns a work_struct in the parent request.
 	 * Do not reuse its storage for a child until the callback.
 	 */
-	ret = cpu_record(req, decrypt, may_sleep);
+	ret = cpu_record(req, decrypt, may_sleep, verified);
 	if (!ret && tls_tx(req))
 		atomic64_inc(&tls_cpu);
 	if (!ret && tls_rx(req))
@@ -411,7 +442,7 @@ static int software_record(struct aead_request *req, bool decrypt,
 struct late_check {
 	struct work_struct work;
 	unsigned int len;
-	u8 plain[];
+	u8 *record;
 };
 
 static int selftest(void);
@@ -437,14 +468,15 @@ static void drain_rx(struct work_struct *work)
 	 */
 	while (mtk_gcm_draining() && ktime_before(ktime_get(), deadline)) {
 		if (mutex_trylock(&mtk_eip_sa_lock)) {
-			ret = mtk_gcm_drain_late(check->plain, check->len);
+			ret = mtk_gcm_drain_late(check->record + 5, check->len);
 			mutex_unlock(&mtk_eip_sa_lock);
 			if (ret != -EAGAIN)
 				break;
 		}
 		usleep_range(1000, 2000);
 	}
-	kfree_sensitive(check);
+	kfree_sensitive(check->record);
+	kfree(check);
 	if (ret == -EBADMSG)
 		atomic64_inc(&late_bad);
 	if (ret == -ETIMEDOUT)
@@ -471,40 +503,34 @@ out:
 		module_put(THIS_MODULE);
 }
 
-/* The caller can free the original request in the very next callback.
- * Retain a private comparison buffer only after software authentication.
- */
-static void queue_late_check(struct aead_request *req, int ret)
+/* Only TLS 1.3 RX with a verified five-byte header reaches drain. */
+static void queue_late_check(u8 *record, unsigned int len, int ret)
 {
-	unsigned int len = req->cryptlen - TAG_SIZE;
 	struct late_check *check;
-	int nd;
 
-	if (ret || !mtk_gcm_draining()) {
-		late_failure(ret ?: -EIO);
-		return;
-	}
-	check = kmalloc(struct_size(check, plain, len), GFP_KERNEL);
+	if (ret || !record || !mtk_gcm_draining())
+		goto fail;
+	check = kmalloc(sizeof(*check), GFP_KERNEL);
 	if (!check) {
-		late_failure(-ENOMEM);
+		ret = -ENOMEM;
+		goto fail;
+	}
+	check->len = len;
+	check->record = record;
+	INIT_WORK(&check->work, drain_rx);
+	if (queue_work(drain_queue, &check->work))
 		return;
-	}
-	nd = sg_nents_for_len(req->dst, req->assoclen + len);
-	if (nd > 0 && sg_pcopy_to_buffer(req->dst, nd, check->plain, len,
-					 req->assoclen) == len) {
-		check->len = len;
-		INIT_WORK(&check->work, drain_rx);
-		if (queue_work(drain_queue, &check->work))
-			return;
-	}
-	kfree_sensitive(check);
-	late_failure(-EIO);
+	kfree(check);
+fail:
+	kfree_sensitive(record);
+	late_failure(ret ?: -EIO);
 }
 
 static int managed_record(struct aead_request *req, bool decrypt)
 {
 	bool wanted = READ_ONCE(prefer_hw);
 	bool drain = false;
+	u8 *verified = NULL;
 	int ret;
 
 	if (wanted && atomic_read(&state) == READY) {
@@ -524,9 +550,9 @@ static int managed_record(struct aead_request *req, bool decrypt)
 		if (!ret || ret == -EBADMSG || ret == -EINVAL)
 			return ret;
 	}
-	ret = software_record(req, decrypt, wanted, true);
+	ret = software_record(req, decrypt, wanted, true, drain ? &verified : NULL);
 	if (drain)
-		queue_late_check(req, ret);
+		queue_late_check(verified, req->cryptlen - TAG_SIZE, ret);
 	return ret;
 }
 
@@ -589,7 +615,7 @@ static int submit(struct aead_request *req, bool decrypt)
 			 * including when the ordered workqueue is saturated.
 			 */
 			atomic64_inc(&rx_queue_full);
-			ret = software_record(req, true, READ_ONCE(prefer_hw), false);
+			ret = software_record(req, true, READ_ONCE(prefer_hw), false, NULL);
 			atomic_dec(&pending);
 			return ret;
 		}
@@ -702,6 +728,48 @@ static int kat_encrypt(struct mtk_gcm_key *key, const u8 *seq, u8 *buf,
 	return 0;
 }
 
+/* Exercise DMA boundaries in both directions before registration and after
+ * a drain. The independent TLS vectors below also cover both key sizes.
+ */
+static int shared_selftest(struct mtk_gcm_key *key)
+{
+	static const unsigned int lengths[] = { 1, 63, 64, 65, 4095, 4096, 4097,
+						MAX_RECORD + 1 };
+	u8 iv[12] = { 0x52, 0x58 };
+	u8 *buf, *p;
+	unsigned int i, j, len;
+	int ret = 0;
+
+	buf = kmalloc(5 + MAX_RECORD + 1 + TAG_SIZE, GFP_KERNEL);
+	if (!buf)
+		return -ENOMEM;
+	p = buf + 5;
+	for (i = 0; i < ARRAY_SIZE(lengths); i++) {
+		len = lengths[i];
+		iv[11] = i;
+		buf[0] = 0x17;
+		buf[1] = buf[2] = 3;
+		buf[3] = (len + TAG_SIZE) >> 8;
+		buf[4] = (len + TAG_SIZE) & 0xff;
+		for (j = 0; j < len; j++)
+			p[j] = (u8)(j ^ (j >> 8) ^ i);
+		ret = run_record(key, iv, buf, 5, len, false);
+		if (!ret)
+			ret = run_record(key, iv, buf, 5, len, true);
+		if (ret)
+			break;
+		for (j = 0; j < len; j++)
+			if (p[j] != (u8)(j ^ (j >> 8) ^ i)) {
+				ret = -EIO;
+				break;
+			}
+		if (ret)
+			break;
+	}
+	kfree_sensitive(buf);
+	return ret ? kat_failed(key, "shared-rx-boundary", ret) : 0;
+}
+
 /* Independent vectors. Key, IV, AAD and plaintext each count from zero. */
 static int selftest(void)
 {
@@ -773,8 +841,19 @@ static int selftest(void)
 		ret = run_record(&key, seq, buf, 5, 17, true);
 		if (ret || memcmp(buf + 5, seq, 16) || buf[21] != 0x17)
 			return kat_failed(&key, "tls-decrypt", ret ?: -EIO);
+		if (tls_rx_shared) {
+			memcpy(buf + 5, tls_expected[i / 2], 33);
+			buf[37] ^= 1;
+			ret = run_record(&key, seq, buf, 5, 17, true);
+			if (ret != -EBADMSG)
+				return kat_failed(&key, "shared-rx-reject", ret);
+			if (memcmp(buf, tls_aad, sizeof(tls_aad)) ||
+			    memcmp(buf + 5, tls_expected[i / 2], 32) ||
+			    buf[37] != (tls_expected[i / 2][32] ^ 1))
+				return kat_failed(&key, "shared-rx-write", -EIO);
+		}
 	}
-	return 0;
+	return tls_rx_shared ? shared_selftest(&key) : 0;
 }
 
 void mtk_gcm_start(void)

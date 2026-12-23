@@ -19,6 +19,7 @@ struct mtk_gcm_sg {
 };
 /* Device ownership is independent of the record's authentication result. */
 struct mtk_gcm_completion {
+	bool shared_rx;
 	bool submitted;
 	bool quarantine;
 	bool timeout;

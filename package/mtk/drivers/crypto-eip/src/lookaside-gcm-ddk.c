@@ -26,6 +26,7 @@ static struct {
 	struct gcm_dma sa, token, input, output;
 	void *cookie;
 	unsigned int expected;
+	bool shared_rx;
 } late;
 
 static int dma_new(struct gcm_dma *buf, unsigned int bank, unsigned int size)
@@ -88,7 +89,7 @@ static bool gcm_auth_error(const u32 *token, unsigned int raw, unsigned int deta
 }
 
 /* PEC returns User_p from a software FIFO. Also compare the independent
- * seven-bit EIP-96 output identifier on a late packet. Use 1..113 to
+ * seven-bit EIP-96 output identifier on shared and late RX. Use 1..113 to
  * avoid both zero and the reserved 0x76 ring race marker. This short
  * identifier supplements the private ring and full authenticated data.
  */
@@ -107,11 +108,11 @@ static int check_result(const PEC_ResultDescriptor_t *result, u32 *output,
 
 	if (IOToken_Parse(output, &out) <= 0) {
 		pr_warn_ratelimited("EIP GCM: %s output token parse failed\n", op);
-		return -EIO;
+		return app_id ? -EUCLEAN : -EIO;
 	}
 	if (app_id && out.AppID != app_id) {
-		pr_err("EIP GCM: late RX output identifier mismatch\n");
-		return -EIO;
+		pr_err("EIP GCM: RX output identifier mismatch\n");
+		return -EUCLEAN;
 	}
 	overflow = (result->Status1 >> 20) & 3;
 	if (overflow || out_ext.CfyErrors || out_ext.ExtErrors || out.ErrorCode) {
@@ -121,6 +122,14 @@ static int check_result(const PEC_ResultDescriptor_t *result, u32 *output,
 		pr_warn_ratelimited("EIP GCM: %s result overflow=%x engine=%x cfy=%x ext=%x\n",
 				    op, overflow, out.ErrorCode,
 				    out_ext.CfyErrors, out_ext.ExtErrors);
+		return -EIO;
+	}
+	/* PEC derives DstPkt_ByteCount from the token too. For a single
+	 * shared RX segment also check the independent EIP-202 RDR word.
+	 * Reject short output before any stale ciphertext can reach the SG.
+	 */
+	if (app_id && (result->Status1 & (BIT(20) - 1)) != expected) {
+		pr_warn_ratelimited("EIP GCM: RX segment length mismatch\n");
 		return -EIO;
 	}
 	if (!invalidate && (result->DstPkt_ByteCount != expected ||
@@ -154,6 +163,7 @@ static int execute(PEC_CommandDescriptor_t *cmd, u32 header, bool invalidate,
 	unsigned int count = 0;
 	ktime_t deadline, spin_until, now, started;
 	bool final_poll = false;
+	int ret;
 	unsigned int polls = 0, busy = 0;
 	static unsigned long sequence;
 	const char *op = invalidate ? "invalidate" : decrypt ? "decrypt" : "encrypt";
@@ -163,7 +173,7 @@ static int execute(PEC_CommandDescriptor_t *cmd, u32 header, bool invalidate,
 	if (unlikely(!++sequence))
 		sequence++;
 	cmd->User_p = (void *)sequence;
-	if (done->allow_drain && !invalidate && decrypt)
+	if ((done->allow_drain || done->shared_rx) && !invalidate && decrypt)
 		in.AppID = rx_app_id(cmd->User_p);
 	if (IOToken_InWordCount_Get() > ARRAY_SIZE(input) ||
 	    IOToken_OutWordCount_Get() > ARRAY_SIZE(output) ||
@@ -236,7 +246,20 @@ static int execute(PEC_CommandDescriptor_t *cmd, u32 header, bool invalidate,
 			       ktime_us_delta(ktime_get(), started));
 		return -ETIMEDOUT;
 	}
-	return check_result(&result, output, op, expected, decrypt, invalidate, 0);
+	/* A FIFO cookie alone does not prove that the shared allocation
+	 * was returned. Never invalidate or free on uncertain ownership.
+	 */
+	if (done->shared_rx && !invalidate &&
+	    (result.NumParticles != 1 ||
+	     !DMABuf_Handle_IsSame(&result.SrcPkt_Handle, &cmd->SrcPkt_Handle) ||
+	     !DMABuf_Handle_IsSame(&result.DstPkt_Handle, &cmd->DstPkt_Handle))) {
+		pr_err("EIP GCM: shared RX buffer identity mismatch\n");
+		return -ETIMEDOUT;
+	}
+	ret = check_result(&result, output, op, expected, decrypt, invalidate,
+			   done->shared_rx ? in.AppID : 0);
+	/* Ownership errors pin the ring without counting a timer expiry. */
+	return ret == -EUCLEAN ? -ETIMEDOUT : ret;
 }
 
 int mtk_gcm_hw(struct mtk_gcm_key *key, const u8 *iv, u8 *buf,
@@ -246,6 +269,11 @@ int mtk_gcm_hw(struct mtk_gcm_key *key, const u8 *iv, u8 *buf,
 	SABuilder_Params_t params = {};
 	SABuilder_Params_Basic_t basic = {};
 	struct gcm_dma sa = {}, token = {}, input = {}, output = {};
+
+	/* Only input owns the shared handle. Output stays empty in this
+	 * mode, including when the objects are moved into late.
+	 */
+	struct gcm_dma *result = done->shared_rx ? &input : &output;
 	u8 counter[16] = { [15] = 1 };
 	TokenBuilder_Params_t tp = { .IV_p = counter, .AdditionalValue = aad };
 	PEC_CommandDescriptor_t cmd = {}, inv = {};
@@ -255,6 +283,8 @@ int mtk_gcm_hw(struct mtk_gcm_key *key, const u8 *iv, u8 *buf,
 	int ret = -EIO, rc;
 	const char *stage = "sa-init";
 
+	if (done->shared_rx && (!decrypt || aad != 5 || !len || dst >= src))
+		return -EINVAL;
 	memcpy(counter, iv, 12);
 	rc = SABuilder_Init_Basic(&params, &basic, decrypt ?
 				  SAB_DIRECTION_INBOUND : SAB_DIRECTION_OUTBOUND);
@@ -300,7 +330,8 @@ int mtk_gcm_hw(struct mtk_gcm_key *key, const u8 *iv, u8 *buf,
 		goto failed;
 	if (dma_new(&token, MTK_EIP197_INLINE_BANK_TOKEN, words * 4) ||
 	    dma_new(&input, MTK_EIP197_INLINE_BANK_PACKET, ALIGN(src, 16)) ||
-	    dma_new(&output, MTK_EIP197_INLINE_BANK_PACKET, ALIGN(dst, 16))) {
+	    (!done->shared_rx &&
+	     dma_new(&output, MTK_EIP197_INLINE_BANK_PACKET, ALIGN(dst, 16)))) {
 		ret = -ENOMEM;
 		goto free;
 	}
@@ -324,7 +355,11 @@ int mtk_gcm_hw(struct mtk_gcm_key *key, const u8 *iv, u8 *buf,
 	cmd.Token_Handle = token.handle;
 	cmd.Token_WordCount = words;
 	cmd.SrcPkt_Handle = input.handle;
-	cmd.DstPkt_Handle = output.handle;
+	/* PEC prepares and finalizes a matching handle exactly once.
+	 * SUPPRESS_HEADER removes AAD and RX consumes the tag, so the
+	 * output starts at zero and never expands into unread input.
+	 */
+	cmd.DstPkt_Handle = result->handle;
 	cmd.SrcPkt_ByteCount = src;
 	cmd.SA_Handle1 = sa.handle;
 	ret = execute(&cmd, header, false, dst, decrypt, done);
@@ -359,6 +394,7 @@ int mtk_gcm_hw(struct mtk_gcm_key *key, const u8 *iv, u8 *buf,
 			late.output = output;
 			late.cookie = cmd.User_p;
 			late.expected = dst;
+			late.shared_rx = done->shared_rx;
 			pr_warn("EIP GCM: isolating ring %d for late RX\n", GCM_RING);
 		} else {
 			pr_err("EIP GCM: ring %d quarantined at %s (%d), reboot required\n",
@@ -375,11 +411,11 @@ int mtk_gcm_hw(struct mtk_gcm_key *key, const u8 *iv, u8 *buf,
 	if (!ret && sg) {
 		if (!mtk_gcm_ready())
 			ret = -EIO;
-		else if (sg_pcopy_from_buffer(sg->dst, sg->nd, output.host.p,
+		else if (sg_pcopy_from_buffer(sg->dst, sg->nd, result->host.p,
 					      dst, aad) != dst)
 			ret = -EINVAL;
 	} else if (!ret) {
-		memcpy(buf + aad, output.host.p, dst);
+		memcpy(buf + aad, result->host.p, dst);
 	}
 	goto free;
 failed:
@@ -406,6 +442,7 @@ int mtk_gcm_drain_late(const u8 *plain, unsigned int len)
 	u32 output[IOTOKEN_OUT_WORD_COUNT_IL] = {};
 	PEC_ResultDescriptor_t result = { .OutputToken_p = output };
 	PEC_CommandDescriptor_t inv = { .SA_Handle1 = late.sa.handle };
+	struct gcm_dma *packet = late.shared_rx ? &late.input : &late.output;
 	struct mtk_gcm_completion done = {};
 	PEC_Status_t status;
 	unsigned int count = 0;
@@ -419,13 +456,13 @@ int mtk_gcm_drain_late(const u8 *plain, unsigned int len)
 	if (status != PEC_STATUS_OK || count != 1 || result.NumParticles != 1 ||
 	    result.User_p != late.cookie ||
 	    !DMABuf_Handle_IsSame(&result.SrcPkt_Handle, &late.input.handle) ||
-	    !DMABuf_Handle_IsSame(&result.DstPkt_Handle, &late.output.handle))
+	    !DMABuf_Handle_IsSame(&result.DstPkt_Handle, &packet->handle))
 		return -EIO;
 	ret = check_result(&result, output, "late RX", late.expected, true, false,
 			   rx_app_id(late.cookie));
 	if (ret)
 		return ret;
-	if (crypto_memneq(plain, late.output.host.p, len))
+	if (crypto_memneq(plain, packet->host.p, len))
 		return -EIO;
 	if (!mtk_gcm_draining())
 		return -EIO;
