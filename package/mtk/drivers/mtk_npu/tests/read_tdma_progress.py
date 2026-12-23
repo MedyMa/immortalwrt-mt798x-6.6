@@ -65,6 +65,7 @@ def observe(read, emit, count=3000, delay=0.02):
     prev = epoch = seal = None
     samples = skipped = pages_max = consumed = produced = active_mask = 0
     confirmed = from_wifi = to_wifi = unstable = 0
+    source_only = destination_only = both = 0
     peak = [0] * 4
     for step in range(count):
         if step:
@@ -87,6 +88,11 @@ def observe(read, emit, count=3000, delay=0.02):
         confirmed |= done
         from_wifi |= src
         to_wifi |= dst
+        # A ring can change direction between reads. Classify the two
+        # endpoints of each stable head before merging any observations.
+        source_only |= src & ~dst
+        destination_only |= dst & ~src
+        both |= src & dst
         if active:
             active_mask |= done
         for i in range(4):
@@ -114,7 +120,9 @@ def observe(read, emit, count=3000, delay=0.02):
     emit(dict(samples=samples, skipped=skipped, max_pse_pages=pages_max, peak_pending=peak,
               unstable_mask=unstable, crx_changed_mask=consumed, drx_changed_mask=produced,
               completed_head_mask=confirmed, from_wdma_mask=from_wifi, to_wdma_mask=to_wifi,
-              during_observer_mask=active_mask, state='wdma-head' if from_wifi | to_wifi else
+              wdma_src_only_mask=source_only, wdma_dst_only_mask=destination_only,
+              wdma_both_mask=both, during_observer_mask=active_mask,
+              state='wdma-head' if from_wifi | to_wifi else
               'completed-head' if confirmed else 'no-completed-head-observed'))
 
 

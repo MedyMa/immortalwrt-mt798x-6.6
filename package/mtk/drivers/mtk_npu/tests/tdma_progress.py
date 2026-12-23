@@ -638,6 +638,21 @@ assert result['samples'] == 5 and not result['crx_changed_mask']
 assert result['from_wdma_mask'] == 3 and result['to_wdma_mask'] == 6
 assert result['completed_head_mask'] == 7 and result['drx_changed_mask'] == 7
 assert result['peak_pending'] == [1, 2, 51, 0]
+assert result['wdma_src_only_mask'] == 1 and result['wdma_dst_only_mask'] == 4
+assert result['wdma_both_mask'] == 2
+# Same ring, distinct descriptors. Combining source/destination over time
+# must not turn separate ingress and egress observations into a peer head.
+up, down = busy.copy(), busy.copy()
+up[5:8] = [1, 1, 0]
+down[5:8] = [1, 0, 1]
+down[8], down[12] = 0, 2
+for rows in ([up, down], [up, None, down], [down, up, up]):
+    win, obs = report(rows)
+    assert obs['from_wdma_mask'] == obs['to_wdma_mask'] == 1
+    assert obs['wdma_src_only_mask'] == obs['wdma_dst_only_mask'] == 1
+    assert obs['wdma_both_mask'] == 0 and win['copies'] == 3
+assert report([empty])[0]['wdma_both_mask'] == 0
+print('PASS WDMA endpoints per stable descriptor, direction changes and sealed totals')
 assert report([empty, None, busy])[-1]['drx_changed_mask'] == 0
 silent = empty.copy()
 silent[16] = 4
