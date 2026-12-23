@@ -48,13 +48,36 @@ mtwifi_notify() {
 	return "$result"
 }
 
+# MT7990 keeps its primary netdev across an in-place AP reconfiguration.
+# The previous netifd hotplug member then survives and wins the bridge
+# claim. Release just the old membership before _wireless_set_up claims
+# the new one. This also runs when rpcd restores the previous UCI file.
+mtwifi_release_previous_bridge() {
+	local port="$1" net="$2" bridge="$3" current old
+
+	case "$port" in ra0|rai0|rax0) ;; *) return 0 ;; esac
+	case "$net:$bridge" in
+		wan:br-wan) old=lan ;;
+		lan:br-lan) old=wan ;;
+		*) return 0 ;;
+	esac
+	current="$(readlink "/sys/class/net/$port/master")" || return 0
+	[ "${current##*/}" = "br-$old" ] || return 0
+	[ -d "/sys/class/net/$bridge/bridge" ] || return 0
+	ubus -t 2 call "network.interface.$old" remove_device \
+		"{\"name\":\"$port\",\"link-ext\":true}" >/dev/null ||
+		logger -t netifd-mtwifi "could not release $port from br-$old"
+}
+
 mtwifi_vif_config() {
 	local name="$1"
 	local ifname=""
-	local disabled=""
+	local disabled="" mode="" networks=""
 
 	json_select config
 	json_get_var disabled disabled
+	json_get_var mode mode
+	[ "$mode" != ap ] || json_get_values networks network
 	json_select ..
 
 	[ "$disabled" = "1" ] && return
@@ -63,7 +86,11 @@ mtwifi_vif_config() {
 
 	if [ -n "$ifname" ]; then
 		logger -t "netifd-mtwifi" "add $ifname to vifidx $name"
-		mtwifi_notify _wireless_add_vif "$name" "$ifname" || MTWIFI_NOTIFY_FAILED=1
+		if ! mtwifi_notify _wireless_add_vif "$name" "$ifname"; then
+			MTWIFI_NOTIFY_FAILED=1
+		elif [ "$mode" = ap ] && [ "$MTWIFI_NOTIFY_FAILED" = 0 ]; then
+			mtwifi_release_previous_bridge "$ifname" "$networks" "$network_bridge"
+		fi
 	fi
 }
 
