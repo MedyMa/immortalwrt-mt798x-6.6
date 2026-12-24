@@ -13,6 +13,7 @@ import signal
 import stat
 import subprocess
 import sys
+import tempfile
 import time
 from pathlib import Path
 
@@ -543,6 +544,20 @@ def serve(folder, ttl=0):
 INIT = "/etc/init.d/be14-gateway"
 
 
+def install_key(path, write):
+    # Do not leave an empty or partial pairing file on a failed write.
+    # Link only a fully written key, without overwriting a restored one.
+    with tempfile.TemporaryDirectory(dir=path.parent) as folder:
+        staged = Path(folder) / path.name
+        with staged.open("x") as out:
+            os.fchmod(out.fileno(), 0o600)
+            write(out)
+            out.flush()
+            os.fsync(out.fileno())
+        read_key(staged, private=True)
+        os.link(staged, path)
+
+
 def server_key():
     CONFIG.mkdir(mode=0o700, exist_ok=True)
     secure_folder(CONFIG)
@@ -550,8 +565,7 @@ def server_key():
     if not key.exists():
         if setting("managed") == "1" or (CONFIG / "peer").exists():
             raise RuntimeError("restore the original server key or unpair first")
-        with key.open("x") as stream:
-            subprocess.run(["wg", "genkey"], stdout=stream, check=True)
+        install_key(key, lambda out: subprocess.run(["wg", "genkey"], stdout=out, check=True, timeout=5))
     return run("wg", "pubkey", data=read_key(key, True) + chr(10))
 
 
@@ -580,10 +594,13 @@ def pairing():
         if run("wg", "show", DEV, "public-key") != run("wg", "pubkey", data=private + chr(10)):
             return dict(data, incomplete=True)
         hs = run("wg", "show", DEV, "latest-handshakes").split()
-        if len(hs) == 2 and hs[0] == peer:
-            data.update(
-                active=True, connected=int(hs[1]) > 0 and 0 <= time.time() - int(hs[1]) < 180
-            )
+        if len(hs) != 2 or hs[0] != peer or not hs[1].isdecimal():
+            return dict(data, incomplete=True)
+        # A recent handshake can outlive an administratively down link.
+        flags = int(Path("/sys/class/net", DEV, "flags").read_text(), 16)
+        if flags & 1:
+            stamp = int(hs[1])
+            data.update(active=True, connected=stamp > 0 and 0 <= time.time() - stamp < 180)
     return data
 
 
@@ -624,8 +641,6 @@ def verify_return():
 
 
 def save_pair(enabled, dual=False):
-    import tempfile
-
     with tempfile.TemporaryDirectory() as delta:
         prefix = ("uci", "-t", delta)
         for name, value in (
@@ -696,8 +711,7 @@ def pair(action, value):
     ):
         raise ValueError("expected new peer public key and unused gateway")
     # Do not persist a peer until it is accepted by the existing policy.
-    with peer.open("x") as out:
-        out.write(value + "\n")
+    install_key(peer, lambda out: out.write(value + "\n"))
     persisted = False
     try:
         dual = action == "pair-dual"
@@ -706,11 +720,7 @@ def pair(action, value):
         persisted = True
         run(INIT, "start")
         for _ in range(20):
-            if (
-                pairing()["active"]
-                and Path("/sys/class/net", DEV, "flags").exists()
-                and int(Path("/sys/class/net", DEV, "flags").read_text(), 16) & 1
-            ):
+            if pairing()["active"]:
                 return {"saved": True}
             time.sleep(0.15)
         raise RuntimeError("service did not start")

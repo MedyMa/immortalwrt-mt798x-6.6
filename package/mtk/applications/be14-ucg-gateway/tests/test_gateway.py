@@ -98,6 +98,29 @@ class GatewayTests(unittest.TestCase):
             self.assertFalse((Path(d) / "gw.key").exists())
             run.assert_not_called()
 
+    def test_failed_key_creation_never_blocks_retry_or_overwrites(self):
+        with tempfile.TemporaryDirectory() as d, patch.object(g, "read_key") as validate:
+            key = Path(d) / "gw.key"
+
+            def fail(out):
+                out.write("partial")
+                raise OSError("write failed")
+
+            with self.assertRaises(OSError):
+                g.install_key(key, fail)
+            self.assertFalse(key.exists())
+            validate.side_effect = ValueError("invalid")
+            with self.assertRaises(ValueError):
+                g.install_key(key, lambda out: out.write("invalid"))
+            self.assertFalse(key.exists())
+            validate.side_effect = None
+            g.install_key(key, lambda out: out.write("first"))
+            with self.assertRaises(FileExistsError):
+                g.install_key(key, lambda out: out.write("second"))
+            self.assertEqual(key.read_text(), "first")
+            self.assertEqual(key.stat().st_mode & 0o777, 0o600)
+            self.assertEqual(list(Path(d).iterdir()), [key])
+
     def test_saved_pair_matches_live_interface(self):
         with (
             patch.object(g, "setting", return_value="1"),
@@ -105,9 +128,18 @@ class GatewayTests(unittest.TestCase):
             patch.object(g, "read_key", side_effect=lambda p, *a: p.name),
             patch.object(g, "run") as run,
             patch.object(g.time, "time", return_value=1000),
+            patch.object(Path, "read_text", return_value="0x1") as flags,
         ):
             run.side_effect = [g.DEV, "old", "new"]
             self.assertTrue(g.pairing()["incomplete"])
+            for invalid in ("other 999", "peer 999 other 999", "", "peer invalid"):
+                run.side_effect = [g.DEV, "public", "public", invalid]
+                self.assertTrue(g.pairing()["incomplete"])
+            flags.return_value = "0x0"
+            run.side_effect = [g.DEV, "public", "public", "peer 999"]
+            down = g.pairing()
+            self.assertFalse(down["active"] or down["connected"])
+            flags.return_value = "0x1"
             for stamp, connected in [(0, False), (820, False), (821, True), (1001, False)]:
                 run.side_effect = [g.DEV, "public", "public", "peer " + str(stamp)]
                 self.assertEqual(g.pairing()["connected"], connected)
