@@ -3,14 +3,16 @@ Subject: [PATCH] net: mediatek: stop PSE enqueue before draining MT7988 MACs
 Adapt MediaTek's v2 sequence for MT7988. Keep the MAC running while
 draining queued traffic. Reopen the PSE port after MAC link up. Serialize
 updates of shared FE port bits with other MACs, WDMA and PPE reset.
-Never hold the register lock while waiting for the queues.
+Never hold the register lock while waiting for the queues. During SER,
+stop polling only when the corresponding MAC has actually been forced
+down. The reset bit can outlive link recovery while waiting for WiFi.
 
 Upstream: https://github.com/mediatek/mtk-openwrt-feeds/commit/983e81b9b63a90dba593e68678663d01ac1a7e14
 Original-author: Bo-Cun Chen <bc-bocun.chen@mediatek.com>
 
 --- a/drivers/net/ethernet/mediatek/mtk_eth_soc.c
 +++ b/drivers/net/ethernet/mediatek/mtk_eth_soc.c
-@@ -1110,6 +1110,47 @@
+@@ -1110,6 +1110,66 @@
  		mac->id, phy_modes(state->interface), err);
  }
  
@@ -31,6 +33,23 @@ Original-author: Bo-Cun Chen <bc-bocun.chen@mediatek.com>
 +}
 +EXPORT_SYMBOL_GPL(mtk_pse_port_enable);
 +
++static bool mtk_mac_reset_stopped(struct mtk_mac *mac, phy_interface_t interface)
++{
++	struct mtk_eth *eth = mac->hw;
++
++	if (!test_bit(MTK_RESETTING, &eth->state))
++		return false;
++
++	/* Mirror the three force-down paths in mtk_prepare_for_reset(). */
++	if (!mtk_interface_mode_is_xgmii(interface))
++		return !(mtk_r32(eth, MTK_MAC_MCR(mac->id)) & MAC_MCR_FORCE_LINK);
++	if (mac->id == MTK_GMAC1_ID)
++		return eth->esw_base &&
++		       !(__raw_readl(eth->esw_base + MT753X_PMCR_P(6)) & PMCR_FORCE_LNK);
++	return (mtk_r32(eth, MTK_XMAC_MCR(mac->id)) & XMAC_MCR_TRX_DISABLE) ==
++	       XMAC_MCR_TRX_DISABLE;
++}
++
 +static void mtk_poll_mac_idle(struct mtk_mac *mac, phy_interface_t interface)
 +{
 +	unsigned long timeout = jiffies + msecs_to_jiffies(1000);
@@ -38,6 +57,8 @@ Original-author: Bo-Cun Chen <bc-bocun.chen@mediatek.com>
 +	u32 gdm_fsm, mac_fsm;
 +
 +	do {
++		if (mtk_mac_reset_stopped(mac, interface))
++			return;
 +		gdm_fsm = mtk_r32(eth, MTK_FE_GDM_FSM(mac->id));
 +		mac_fsm = mtk_r32(eth, MTK_MAC_FSM(mac->id));
 +		if (mtk_interface_mode_is_xgmii(interface)) {
@@ -58,7 +79,7 @@ Original-author: Bo-Cun Chen <bc-bocun.chen@mediatek.com>
  static int mtk_mac_prepare(struct phylink_config *config, unsigned int mode,
  			   phy_interface_t iface)
  {
-@@ -1169,6 +1210,11 @@
+@@ -1169,6 +1229,11 @@
  					   phylink_config);
  	struct mtk_eth *eth = mac->hw;
  
@@ -70,7 +91,7 @@ Original-author: Bo-Cun Chen <bc-bocun.chen@mediatek.com>
  	if (!mtk_interface_mode_is_xgmii(interface)) {
  		mac->tx_lpi_enabled = false;
  		mtk_m32(mac->hw, MAC_MCR_TX_EN | MAC_MCR_RX_EN | MAC_MCR_FORCE_LINK |
-@@ -1515,6 +1561,8 @@
+@@ -1515,6 +1580,8 @@
  		mtk_gdm_mac_link_up(mac, phy, mode, interface, speed, duplex,
  				    tx_pause, rx_pause);
  
@@ -79,7 +100,7 @@ Original-author: Bo-Cun Chen <bc-bocun.chen@mediatek.com>
  }
  
  static const struct phylink_mac_ops mtk_phylink_ops = {
-@@ -6226,14 +6274,10 @@
+@@ -6226,14 +6293,10 @@
  static void mtk_prepare_for_reset(struct mtk_eth *eth)
  {
  	struct mtk_mac *mac;
