@@ -1,0 +1,249 @@
+Subject: [PATCH] net: mediatek: use verified L2 egress for bridged IPv6
+
+Avoid neighbour resolution on the br_netfilter placeholder route. Keep
+real routing, policy and WDMA checks, and expose bridge observation
+and MIB counters separately from routed IPv6 and live BIND counts.
+
+--- a/drivers/net/ethernet/mediatek/mtk_hnat/hnat.h
++++ b/drivers/net/ethernet/mediatek/mtk_hnat/hnat.h
+@@ -1013,4 +1013,7 @@
+ 	u32 passwall_policy, passwall_retired;
+ 	/* Postrouting observations, not packets or bytes. */
+ 	atomic64_t v6_learning[MAX_PPE_NUM], v6_reached[MAX_PPE_NUM];
++	atomic64_t v6_br_learning[MAX_PPE_NUM], v6_br_reached[MAX_PPE_NUM];
++	atomic64_t v6_br_miss[MAX_PPE_NUM], v6_br_path[MAX_PPE_NUM];
++	atomic64_t v6_br_reject[MAX_PPE_NUM];
+  };
+--- a/drivers/net/ethernet/mediatek/mtk_hnat/hnat_account.h
++++ b/drivers/net/ethernet/mediatek/mtk_hnat/hnat_account.h
+@@ -11,5 +11,6 @@
+ struct seq_file;
+ void hnat_passwall_init(struct mtk_hnat *h);
+ bool hnat_passwall_skip(struct mtk_hnat *h, struct sk_buff *skb);
++void hnat_bridge6_rx_show(struct seq_file *m);
+ static inline bool hnat_native_ipv6(const struct foe_entry *e)
+ {
+--- a/drivers/net/ethernet/mediatek/mtk_hnat/hnat_account.c
++++ b/drivers/net/ethernet/mediatek/mtk_hnat/hnat_account.c
+@@ -111,6 +111,7 @@
+ 	u64 stale_owner;
+ 	u64 baseline_rejected, unowned_after_ct, unowned_after_bridge;
+ 	u64 fin_reads, fin_bytes, ipv6_prefills, ipv6_binds, ipv6_confirms, ipv6_ct_bytes;
++	u64 ipv6_bridge_bytes, ipv6_bridge_packets;
+ 	struct hnat_accounting bridge;
+ 	u64 bridge_stale, bridge_nomem;
+ 	u32 bridge_active;
+@@ -554,6 +555,11 @@
+ 	if (s->bridge) {
+ 		p->bridge.bytes += delta->bytes;
+ 		p->bridge.packets += delta->packets;
++		/* Subset of the validated bridge ledger, never another MIB read. */
++		if (s->bridge->tuple.src.l3num == NFPROTO_IPV6) {
++			p->ipv6_bridge_bytes += delta->bytes;
++			p->ipv6_bridge_packets += delta->packets;
++		}
+ 	} else if (!s->owner || s->owner->prefill) {
+ 		record_unattributed(p, s->owner ? &p->prefill : &p->unowned, delta);
+ 		if (!s->owner && s->gap == GAP_CT)
+@@ -2318,5 +2324,6 @@
+ 	seq_printf(m, "poll_interval_ms=%u poll_slot_budget=%u poll_service_budget_ns=%llu\n",
+ 		   account_poll_interval_ms, account_poll_budget,
+ 		   HNAT_ACCOUNT_POLL_TIME_NS);
++	hnat_bridge6_rx_show(m);
+ 	if (ps_runtime_ok(h)) {
+ 		bool busy, blocked;
+@@ -2365,5 +2372,13 @@
+ 			   ppe, snap.fin_reads, snap.fin_bytes, snap.ipv6_prefills,
+ 			   snap.ipv6_binds, snap.ipv6_confirms, snap.ipv6_ct_bytes);
++		seq_printf(m, "ppe=%u ipv6_bridge_learning_events=%lld ipv6_bridge_threshold_events=%lld ipv6_bridge_egress_miss=%lld ipv6_bridge_path=%lld ipv6_bridge_reject=%lld\n",
++			   ppe, atomic64_read(&h->v6_br_learning[ppe]),
++			   atomic64_read(&h->v6_br_reached[ppe]),
++			   atomic64_read(&h->v6_br_miss[ppe]),
++			   atomic64_read(&h->v6_br_path[ppe]),
++			   atomic64_read(&h->v6_br_reject[ppe]));
++		seq_printf(m, "ppe=%u ipv6_bridge_mib_bytes=%llu ipv6_bridge_mib_packets=%llu\n",
++			   ppe, snap.ipv6_bridge_bytes, snap.ipv6_bridge_packets);
+ 		seq_printf(m, "ppe=%u baseline_rejected=%llu unowned_after_ct_bytes=%llu unowned_after_bridge_bytes=%llu\n",
+ 			   ppe, snap.baseline_rejected, snap.unowned_after_ct,
+ 			   snap.unowned_after_bridge);
+--- a/drivers/net/ethernet/mediatek/mtk_hnat/hnat_nf_hook.c
++++ b/drivers/net/ethernet/mediatek/mtk_hnat/hnat_nf_hook.c
+@@ -20,5 +20,7 @@
+ #include <linux/dsa/8021q.h>
+ #include <linux/if_bridge.h>
++#include <linux/percpu.h>
++#include <linux/seq_file.h>
+ #include <net/arp.h>
+ #include <net/hnat_pppoe.h>
+ #include <net/neighbour.h>
+@@ -1085,5 +1087,6 @@
+ struct hnat_frame {
+ 	bool routed;
++	bool bridge6;
+ 	struct flow_offload_vlan_stack vlans;
+ 	__be16 protocol;
+ 	u16 pppoe_sid;
+@@ -1718,10 +1721,41 @@
++/* Count native TCP/UDP observations before the WED/HNAT metadata
++ * checks, including packets that never reach a PPE. No per-flow state.
++ */
++static DEFINE_PER_CPU(u64, hnat_br6_hashed);
++static DEFINE_PER_CPU(u64, hnat_br6_unhashed);
++
++void hnat_bridge6_rx_show(struct seq_file *m)
++{
++	u64 hashed = 0, unhashed = 0;
++	int cpu;
++
++	for_each_possible_cpu(cpu) {
++		hashed += READ_ONCE(per_cpu(hnat_br6_hashed, cpu));
++		unhashed += READ_ONCE(per_cpu(hnat_br6_unhashed, cpu));
++	}
++	seq_printf(m, "ipv6_bridge_rx_hashed=%llu ipv6_bridge_rx_unhashed=%llu\n",
++		   hashed, unhashed);
++}
++
+ static unsigned int
+ mtk_hnat_br_nf_local_in(void *priv, struct sk_buff *skb,
+ 			const struct nf_hook_state *state)
+ {
+ 	struct vlan_ethhdr *veth;
+ 
+ 	if (!skb)
+ 		goto drop;
++	if (state->hook == NF_BR_PRE_ROUTING && skb->protocol == htons(ETH_P_IPV6) &&
++	    skb->pkt_type != PACKET_MULTICAST && skb->pkt_type != PACKET_BROADCAST &&
++	    skb_headlen(skb) >= sizeof(struct ipv6hdr) && (skb->data[0] >> 4) == 6) {
++		u8 proto = skb->data[offsetof(struct ipv6hdr, nexthdr)];
++
++		if (proto == IPPROTO_TCP || proto == IPPROTO_UDP) {
++			if (skb_hnat_is_hashed(skb))
++				this_cpu_inc(hnat_br6_hashed);
++			else
++				this_cpu_inc(hnat_br6_unhashed);
++		}
++	}
+ 	
+ 	if (!IS_WHNAT(state->in) && IS_EXT(state->in)) {
+@@ -3408,7 +3442,19 @@
+ 	}
+ #endif
+ 
++#if IS_ENABLED(CONFIG_BRIDGE_NETFILTER) && defined(CONFIG_MEDIATEK_NETSYS_V3)
++	/* Only publish an unchanged native five-tuple. Tracked bridge
++	 * traffic must also pass the policy recheck at publication.
++	 */
++	if (frame->bridge6 && (!hnat_account_enabled(hnat_priv) || tunnel_prefill ||
++	    !IS_IPV6_5T_ROUTE(&entry) || entry.bfib1.rmt || entry.bfib1.psn ||
++	    entry.bfib1.sta || entry.bfib1.mc ||
++	    !hnat_ipv6_route_match(skb, frame, &entry, ct, ctinfo))) {
++		atomic64_inc(&hnat_priv->v6_br_reject[skb_hnat_ppe(skb)]);
++		return hnat_diag_skip(skb, HNAT_DIAG_ACCOUNT_OWNER);
++	}
++#endif
+ 	if (hnat_account_enabled(hnat_priv) && frame->routed && !tunnel_prefill &&
+ 	    !is_multicast_ether_addr(eth->h_dest) &&
+ 	    !hnat_ipv6_route_match(skb, frame, &entry, ct, ctinfo))
+ 		return hnat_diag_skip(skb, HNAT_DIAG_ACCOUNT_OWNER);
+@@ -3440,5 +3486,6 @@
+ 			hnat_account_commit_vif(hnat_priv, skb_hnat_ppe(skb),
+ 					    skb_hnat_entry(skb), skb, &entry,
+-					    false, &accepted, vif, hw_path->pppoe_cookie, frame->routed && !tunnel_prefill, false);
++					    false, &accepted, vif, hw_path->pppoe_cookie,
++					    (frame->routed || (frame->bridge6 && ct)) && !tunnel_prefill, false);
+ 		}
+ 		return 0;
+@@ -3451,5 +3498,7 @@
+ 		account_handled = hnat_account_commit_vif(hnat_priv, skb_hnat_ppe(skb),
+ 						      skb_hnat_entry(skb), skb,
+-						      &entry, true, &accepted, vif, hw_path->pppoe_cookie, frame->routed && !tunnel_prefill, !tunnel_prefill);
++						      &entry, true, &accepted, vif, hw_path->pppoe_cookie,
++						      (frame->routed || (frame->bridge6 && ct)) && !tunnel_prefill,
++						      !tunnel_prefill);
+ 		if ((account_handled && !accepted) ||
+ 		    (!account_handled && hnat_priv->data->per_flow_accounting))
+@@ -3480,5 +3529,6 @@
+ 	account_handled = hnat_account_commit_vif(hnat_priv, skb_hnat_ppe(skb),
+ 						      skb_hnat_entry(skb), skb,
+-						      &entry, false, &accepted, vif, hw_path->pppoe_cookie, frame->routed && !tunnel_prefill, true);
++						      &entry, false, &accepted, vif, hw_path->pppoe_cookie,
++						      (frame->routed || (frame->bridge6 && ct)) && !tunnel_prefill, true);
+ 	if (!account_handled) {
+ 		hnat_diag_note(skb, HNAT_DIAG_ACCOUNT_UNAVAILABLE, 0, 0, -1, 0, -1);
+@@ -4881,5 +4931,17 @@
+ 	if (!hnat_parse_frame(skb, &frame))
+ 		return hnat_diag_skip(skb, HNAT_DIAG_VLAN_POLICY);
++	/* Bridge and IP postrouting can both observe the same skb. These
++	 * events measure eligibility, not traffic volume or unique flows.
++	 */
++	if (!frame.routed && frame.protocol == htons(ETH_P_IPV6) &&
++	    is_unicast_ether_addr(eth_hdr(skb)->h_dest)) {
++		u32 ppe = skb_hnat_ppe(skb);
++
++		if (skb_hnat_reason(skb) == HIT_UNBIND)
++			atomic64_inc(&hnat_priv->v6_br_learning[ppe]);
++		else if (skb_hnat_reason(skb) == HIT_UNBIND_RATE_REACH)
++			atomic64_inc(&hnat_priv->v6_br_reached[ppe]);
++	}
+ 	/* A flooded unicast copy is not proof of the egress port, even
+ 	 * without a VLAN tag or PPPoE header. With br_netfilter the IP hook
+ 	 * can see the bridge master instead of the physical output port.
+@@ -4894,8 +4956,48 @@
+ 		if (!port || !netif_is_bridge_port(port) ||
+ 		    !hnat_bridge_egress(port, eth_hdr(skb)->h_dest, &frame.vlans)) {
++			if (!frame.routed && frame.protocol == htons(ETH_P_IPV6))
++				atomic64_inc(&hnat_priv->v6_br_miss[skb_hnat_ppe(skb)]);
+ 			hnat_mark_unbindable(skb);
+ 			return hnat_diag_skip(skb, HNAT_DIAG_VLAN_POLICY);
+ 		}
++#if IS_ENABLED(CONFIG_BRIDGE_NETFILTER) && defined(CONFIG_MEDIATEK_NETSYS_V3)
++		/* br_netfilter attaches the bridge's fake IPv4 rtable even
++		 * to IPv6. It has no neighbour and must not rewrite L2.
++		 * Use only the FDB-confirmed port, as in bridge postrouting.
++		 */
++		if (fn == hnat_ipv6_get_nexthop && !frame.routed &&
++		    frame.protocol == htons(ETH_P_IPV6) && skb_dst(skb) &&
++		    (skb_dst(skb)->flags & DST_FAKE_RTABLE)) {
++			enum ip_conntrack_info info;
++			struct nf_conn *ct = nf_ct_get(skb, &info);
++
++			/* An earlier bridge hook may already own a Wi-Fi prefill. */
++			if (is_hnat_info_filled(skb))
++				return 0;
++			if (port != skb->dev || !netif_is_bridge_master(out) ||
++			    skb_dst(skb)->dev != out ||
++			    netdev_master_upper_dev_get_rcu(skb->dev) != out ||
++			    frame.vlans.count || frame.pppoe_sid || is_vlan_dev(port) ||
++			    skb->sk || skb->encapsulation || skb_hnat_tops(skb) ||
++			    skb_hnat_cdrt(skb) || skb_hnat_is_pppoe(skb) ||
++			    mtk_npu_rx_meta_find(skb) ||
++			    !is_valid_ether_addr(eth_hdr(skb)->h_dest) ||
++			    !is_valid_ether_addr(eth_hdr(skb)->h_source) ||
++			    (ct && (nf_ct_is_template(ct) || nf_ct_is_dying(ct) ||
++				    (READ_ONCE(ct->status) & IPS_NAT_MASK))) ||
++			    hnat_passwall_skip(hnat_priv, skb)) {
++				atomic64_inc(&hnat_priv->v6_br_reject[skb_hnat_ppe(skb)]);
++				hnat_mark_unbindable(skb);
++				return hnat_diag_skip(skb, HNAT_DIAG_REJECTED);
++			}
++			frame.bridge6 = true;
++			out = route_out = skb->dev;
++			hw_path.dev = hw_path.virt_dev = skb->dev;
++			ether_addr_copy(hw_path.eth_dest, eth_hdr(skb)->h_dest);
++			hw_path.flags |= BIT(DEV_PATH_ETHERNET);
++			atomic64_inc(&hnat_priv->v6_br_path[skb_hnat_ppe(skb)]);
++		}
++#endif
+ 	}
+ 	hw_path.vlans = frame.vlans;
+ 	if (out->netdev_ops->ndo_flow_offload_check) {
+@@ -5095,7 +5197,8 @@
+ 			break;
+ 		}
+ 
+-		if (fn && !(hw_path.flags & BIT(DEV_PATH_TNL)) && fn(skb, arp_dev, &hw_path)) {
++		if (fn && !frame.bridge6 && !(hw_path.flags & BIT(DEV_PATH_TNL)) &&
++		    fn(skb, arp_dev, &hw_path)) {
+ 			hnat_diag_note(skb, HNAT_DIAG_NO_ROUTE, 0, 0, -1, 0, -1);
+ 			break;
+ 		}
