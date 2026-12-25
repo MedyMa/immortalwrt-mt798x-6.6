@@ -363,11 +363,18 @@ def status():
     if setting("ipv6") == "1":
         chains.append("clients6")
     for chain in chains:
+        # A managed IPv4 peer can stay online while IPv6 is waiting for a
+        # usable uplink. Only that optional chain may be absent.
+        optional = chain == "clients6" and setting("managed") == "1"
+        rules = run("nft", "list", "chain", "inet", TABLE, chain, optional=optional)
+        if optional and not rules:
+            print(chain, "unavailable")
+            continue
         print(
             chain,
             re.findall(
                 r"counter packets (\d+) bytes (\d+)",
-                run("nft", "list", "chain", "inet", TABLE, chain),
+                rules,
             ),
         )
     for line in run("nft", "list", "chain", "inet", "fw4", "input").splitlines():
