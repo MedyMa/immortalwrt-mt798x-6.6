@@ -6,7 +6,7 @@ import subprocess
 import sys
 
 sys.path.insert(0, "/usr/lib/be14-ucg")
-from agent import (AgentBusy, FACTORY_KEY, MODEL, local, local_report_candidates, locked,
+from agent import (AgentBusy, FACTORY_KEY, MODEL, linked_local_reports, local, locked,
                    pin_local_reports, report_info, save, state_for)
 from telemetry import wireless_report
 from mlo_identity import runtime_abi
@@ -49,8 +49,7 @@ def main():
         return
     snapshot = local("snapshot")
     state = state_for(snapshot["url"])
-    pins = state.get("local_reports") or []
-    candidates = local_report_candidates(snapshot, state) if pins else {}
+    candidates = linked_local_reports(snapshot, state)
     learned = state.get("report_wlans", {})
     report = wireless_report(snapshot, learned)
     paired = state["key"] != FACTORY_KEY
@@ -86,7 +85,7 @@ def main():
                 match = "matched"
             elif bindings.get(ap["name"]) == "local":
                 pin = candidates.get((band, ssid))
-                match = "local (statistics only)" if pin and pin in pins else "local (no WLAN ID)"
+                match = "local (statistics only)" if pin else "local (no WLAN ID)"
             elif not received:
                 match = "awaiting controller WLAN settings"
             elif not bindings.get(ap["name"]):

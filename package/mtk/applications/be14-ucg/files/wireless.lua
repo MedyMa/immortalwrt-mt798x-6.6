@@ -699,6 +699,16 @@ local function snapshot()
                             elseif not bound and not c.be14_ucg_managed and not c.be14_ucg_mlo
                                 and not c.be14_ucg_scheduled and not previous_networks[section] then
                                 ap.inform_binding = "local"
+                                -- LuCI removes the trial flag from UCI on confirmation
+                                -- without reloading netifd. Only the applied network
+                                -- (checked independently above) comes from both sources.
+                                if not automatic and iface == dev.main_ifname and not c.be14_direct
+                                    and n == "wan" and c.be14_native == "lan" and not c.be14_native_trial then
+                                    ap.native_default = true
+                                    if not ap.channel and main.bssid == info.bssid and main.ssid == observed then
+                                        ap.channel = main.channel
+                                    end
+                                end
                                 if grouped then ap.inform_mlo = c.encryption end
                                 -- Only an independently running standalone local AP can
                                 -- opt in to statistical association with a WLAN.

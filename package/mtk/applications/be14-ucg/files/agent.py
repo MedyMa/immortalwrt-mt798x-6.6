@@ -335,7 +335,7 @@ def binding_signature(snapshot):
 
 
 def local_report_candidates(snapshot, state):
-    """No provisioning authority. Match only the exact BSS on the observed LAN."""
+    """No provisioning authority. Match only the exact BSS on its live network."""
     if (snapshot.get("vap_inventory_incomplete") or snapshot.get("missing_selection")
             or state.get("wlan_model") != MODEL or state.get("key") in (None, FACTORY_KEY)
             or not unicast(state.get("adopted_mac")) or state.get("url") != snapshot.get("url")
@@ -380,27 +380,79 @@ def pin_local_reports(snapshot, state, requested):
     return [candidates[key] for key in requested]
 
 
+def native_default_ports(snapshot):
+    # A confirmed switch moves all primary BSSes together. A radio explicitly
+    # down contributes no BSS, but an unknown radio cannot prove a clean switch.
+    if (snapshot.get("management_network") != "wan" or snapshot.get("management_device") != "br-wan"
+            or snapshot.get("vap_inventory_incomplete") or snapshot.get("missing_selection")):
+        return set()
+    radios = snapshot.get("radios", {})
+    expected = set()
+    for band in BANDS.values():
+        row = radios.get(band, {})
+        if row.get("up") is False:
+            continue
+        if row.get("up") is not True or row.get("ifname") not in ("ra0", "rai0", "rax0"):
+            return set()
+        expected.add((band, row["ifname"]))
+    native = [a for a in snapshot.get("aps", ()) if a.get("native_default") is True]
+    if (len(native) != len(expected) or {(a["radio"], a["name"]) for a in native} != expected
+            or len({a["name"] for a in native}) != len(native)
+            or any(a.get("inform_binding") != "local" or a.get("address_network") != "wan"
+                   or a.get("address_device") != "br-wan" for a in native)):
+        return set()
+    return {(a["name"], a["bssid"]) for a in native}
+
+
+def linked_local_reports(snapshot, state):
+    """Resolve existing statistical pins without changing their saved network."""
+    pins = state.get("local_reports")
+    if not isinstance(pins, list) or not pins:
+        return {}
+    native = native_default_ports(snapshot)
+    linked = {}
+    for key, current in local_report_candidates(snapshot, state).items():
+        matches = pins.count(current)
+        # Only compare against the old LAN for pin matching. Driver verification,
+        # lease lookup and per-association rate baselines use the live bridge.
+        if (current["name"], current["bssid"]) in native:
+            matches += pins.count(dict(current, address_network="lan", address_device="br-lan"))
+        if matches == 1:
+            linked[key] = current
+    return linked
+
+
 def attach_local_reports(snapshot, state, payload, identity, candidates):
     # Assign the statistical ID only AFTER normalization. Never use this ID as
     # ownership proof for a station, an MLD, another bridge or a configuration.
-    pins = state.get("local_reports")
-    if not isinstance(pins, list) or not pins or state.get("adopted_mac") != payload.get("mac"):
+    if state.get("adopted_mac") != payload.get("mac"):
+        return
+    native = native_default_ports(snapshot)
+    if not candidates and not native:
         return
     idle = {a["name"]: a["local_idle"] for a in snapshot["aps"] if isinstance(a.get("local_idle"), dict)}
     verified = getattr(identity, "local_ports", ())
     for v in payload.get("vap_table", ()):
         pin = candidates.get((v["radio"], v["essid"]))
-        if (not pin or (v["name"], v["bssid"]) not in verified or pins.count(pin) != 1
+        port = (v["name"], v["bssid"])
+        if (port not in verified or (not pin and port not in native)
                 or "id" in v or "num_sta" not in v
                 or not isinstance(v.get("sta_table"), list) or len(v["sta_table"]) != v["num_sta"]
-                or pin["bssid"] != v["bssid"] or pin["name"] != v["name"]):
+                or (pin and (pin["name"], pin["bssid"]) != port)):
             continue
-        v["id"] = pin["id"]
+        if pin:
+            v["id"] = pin["id"]
         for sta in v["sta_table"]:
+            # A verified association has a radio even without an IP or WLAN ID.
+            sta.update(essid=v["essid"], bssid=v["bssid"], ap_mac=payload["mac"])
+            if v.get("radio_name") and BANDS.get(v["radio_name"]) == v["radio"]:
+                sta["radio_name"] = v["radio_name"]
+            if not pin:
+                continue
             # A copied snapshot cannot supply a rate for this ACK interval.
             for field in ("throughput", "rx_bytes-r", "tx_bytes-r"):
                 sta.pop(field, None)
-            sta.update(essid=v["essid"], bssid=v["bssid"], active=True, ap_mac=payload["mac"])
+            sta["active"] = True
             seconds = idle.get(v["name"], {}).get(sta["mac"])
             if type(seconds) is int and type(sta.get("uptime")) is int and 0 <= seconds <= sta["uptime"]:
                 sta["idletime"] = seconds
@@ -446,9 +498,8 @@ def report(snapshot, state):
         static_networks = {(a["name"], a["bssid"]): a["identity_network"] for a in snapshot.get("aps", ())
                            if a.get("identity_network")}
         wireless = wireless_report(snapshot, state.get("report_wlans", {}), RADIO_SURVEYS)
-        pins = state.get("local_reports")
-        candidates = local_report_candidates(snapshot, state) if isinstance(pins, list) and pins else {}
-        wireless.local_pins = {(p["name"], p["bssid"]) for p in candidates.values() if pins.count(p) == 1}
+        candidates = linked_local_reports(snapshot, state)
+        wireless.local_pins = {(p["name"], p["bssid"]) for p in candidates.values()}
         msg.update(INFORM_IDENTITY.finish(wireless, snapshot.get("_be14_before", {}), static_networks))
         if snapshot.get("vap_inventory_incomplete"):
             # A partial (or empty-on-error) VAP list is not an inventory.
@@ -888,15 +939,14 @@ def wireless_breakdown(payload, snapshot, state=None):
     matched = unique(aps) & unique(vaps)
     bindings = {port(ap): ap.get("inform_binding") for ap in aps if port(ap) in matched}
     groups = {"local": [], "managed": [], "unconfirmed": []}
-    candidates = local_report_candidates(snapshot, state) if state and state.get("local_reports") else {}
+    candidates = linked_local_reports(snapshot, state) if state else {}
     for v in vaps:
         owner = bindings.get(port(v))
         pin = candidates.get((v.get("radio"), v.get("essid")))
         group = "unconfirmed"
         if owner == "local" and "id" not in v:
             group = "local"
-        elif (owner == "local" and pin and v.get("id") == pin["id"]
-              and pin in state["local_reports"]):
+        elif owner == "local" and pin and v.get("id") == pin["id"]:
             group = "local"
         elif valid_wlan_id(owner) and v.get("id") == owner:
             group = "managed"
@@ -922,6 +972,17 @@ def observe_report(msg, payload, state, domains, snapshot=None):
         local = {a["name"] for a in snapshot.get("aps", ()) if a.get("inform_binding") == "local"}
         mapped = [v for v in vaps if v["name"] in local and valid_wlan_id(v.get("id"))]
         data["local_mapped"] = wireless_counts(mapped) if "vap_table" in payload else None
+        # Report what actually left the AP even when no WLAN ID was assigned.
+        # Never retain client identifiers or infer the PHY from AP capabilities.
+        for v in vaps:
+            rows = v.get("sta_table")
+            if v["name"] not in local or not rows:
+                continue
+            data.setdefault("local_radio", []).append(dict(
+                radio=v.get("radio"), channel=v.get("channel"), mapped=valid_wlan_id(v.get("id")),
+                links=len(rows), radio_links=sum(bool(s.get("radio_name") and s.get("radio")) for s in rows),
+                channel_links=sum(bool(s.get("channel")) for s in rows),
+                phy_links=sum(any(s.get(k) for k in ("is_11be", "is_11ax", "is_11ac", "is_11n")) for s in rows)))
         stations = [s for v in mapped for s in v.get("sta_table", ())]
         if stations:
             data["local_activity"] = dict(ipv4_links=sum(bool(s.get("ip")) for s in stations),
