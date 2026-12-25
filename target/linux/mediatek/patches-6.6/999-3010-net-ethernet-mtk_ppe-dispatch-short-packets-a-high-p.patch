@@ -73,6 +73,11 @@ Signed-off-by: Bo-Cun Chen <bc-bocun.chen@mediatek.com>
  
 --- a/drivers/net/ethernet/mediatek/mtk_ppe_offload.c
 +++ b/drivers/net/ethernet/mediatek/mtk_ppe_offload.c
+@@ -6,3 +6,4 @@
+ #include <linux/if_ether.h>
++#include <linux/math64.h>
+ #include <linux/rhashtable.h>
+ #include <linux/ip.h>
 @@ -188,6 +188,89 @@ mtk_flow_get_dsa_port(struct net_device
  }
  
@@ -152,8 +157,8 @@ Signed-off-by: Bo-Cun Chen <bc-bocun.chen@mediatek.com>
 +	if (!packets[dir] || !packets[!dir])
 +		return false;
 +
-+	avg[dir] = bytes[dir] / packets[dir];
-+	avg[!dir] = bytes[!dir] / packets[!dir];
++	avg[dir] = div64_u64(bytes[dir], packets[dir]);
++	avg[!dir] = div64_u64(bytes[!dir], packets[!dir]);
 +
 +	/* TCP ACKs are small packets (<= 64 bytes) compared to data packets */
 +	return (avg[dir] <= 64 && avg[dir] < avg[!dir]);

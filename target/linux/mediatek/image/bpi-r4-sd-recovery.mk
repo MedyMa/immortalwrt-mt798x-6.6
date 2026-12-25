@@ -6,7 +6,7 @@ r4_recovery_dir := $(KERNEL_BUILD_DIR)/bpi-r4-sd-recovery
 r4_recovery_root := $(r4_recovery_dir)/root
 r4_recovery_packages := base-files blkid fitblk uci logd uclient-fetch dropbear \
 	firewall4 $(if $(CONFIG_PACKAGE_dnsmasq-full),dnsmasq-full,dnsmasq) \
-	kmod-mt798x-2p5g-phy kmod-sfp kmod-phy-aquantia
+	kmod-mt798x-2p5g-phy kmod-i2c-mux-pca954x kmod-sfp kmod-phy-aquantia
 
 CONFIG_EXTERNAL_CPIO := $(r4_recovery_dir)/root.cpio
 

@@ -1,0 +1,93 @@
+Subject: [PATCH] net: mediatek: reuse short linear RX buffers on MT7988
+
+Add an independent, disabled by default copy threshold. Failed small
+skb allocation takes the original path before touching the payload.
+Bypass XDP, LRO, QDMA, jumbo, tunnel, inline crypto and PPD frames.
+Keep the full original mapping with matched DMA syncs and continue
+through the same checksum, HNAT and GRO processing.
+
+---
+--- a/drivers/net/ethernet/mediatek/mtk_eth_soc.c
++++ b/drivers/net/ethernet/mediatek/mtk_eth_soc.c
+@@ -2778,6 +2778,28 @@
+ 	       ring->buf_size <= MTK_MAX_RX_LENGTH_2K;
+ }
+ 
++static unsigned int mtk_rx_copybreak;
++module_param_named(rx_copybreak, mtk_rx_copybreak, uint, 0444);
++MODULE_PARM_DESC(rx_copybreak, "MT7988 RX copy threshold in bytes (0 disables)");
++
++static struct sk_buff *mtk_rx_copy(struct napi_struct *napi, struct mtk_eth *eth,
++				   const u8 *data, dma_addr_t addr, unsigned int len)
++{
++	struct sk_buff *skb = napi_alloc_skb(napi, len);
++
++	if (!skb)
++		return NULL;
++
++	/* The original mapping stays at this slot. Pair both ownership
++	 * transitions even on platforms with coherent DMA.
++	 */
++	dma_sync_single_range_for_cpu(eth->dma_dev, addr, 0, len, DMA_FROM_DEVICE);
++	skb_put_data(skb, data + NET_SKB_PAD, len);
++	dma_sync_single_range_for_device(eth->dma_dev, addr, 0, len, DMA_FROM_DEVICE);
++
++	return skb;
++}
++
+ static int mtk_poll_rx(struct napi_struct *napi, int budget,
+ 		       struct mtk_eth *eth)
+ {
+@@ -2790,7 +2812,7 @@
+ 	u8 *data, *new_data;
+ 	struct mtk_rx_dma_v2 *rxd, trxd;
+ 	int done = 0, bytes = 0, published = 0;
+-	unsigned int window = 0;
++	unsigned int window = 0, copybreak = 0;
+ 	int ppe_idx = 0;
+ 
+ 	if (unlikely(!ring))
+@@ -2799,6 +2821,9 @@
+ 	if (mtk_rx_window && mtk_rx_window < MTK_NAPI_WEIGHT &&
+ 	    mtk_rx_window < ring->dma_size && mtk_rx_linear_ring(eth, ring))
+ 		window = mtk_rx_window;
++	if (mtk_rx_copybreak && mtk_rx_copybreak <= MTK_MAX_RX_LENGTH_2K &&
++	    !NET_IP_ALIGN && !eth->ip_align && mtk_rx_linear_ring(eth, ring))
++		copybreak = mtk_rx_copybreak;
+ 
+ 	while (done < budget) {
+ 		unsigned int pktlen, *rxdcsum;
+@@ -2869,6 +2894,16 @@
+ 			goto release_desc;
+ 		}
+ 
++		if (pktlen <= copybreak && !(trxd.rxd7 & GENMASK(15, 8)) &&
++		    !(trxd.rxd6 >> 24) && !sent_ppd) {
++			dma_addr = trxd.rxd1 | ((u64)addr64 << 32);
++			skb = mtk_rx_copy(napi, eth, data, dma_addr, pktlen);
++			if (skb) {
++				new_data = NULL;
++				goto have_skb;
++			}
++		}
++
+ 		/* alloc new buffer */
+ 		if (ring->page_pool) {
+ 			struct page *page = virt_to_head_page(data);
+@@ -2947,6 +2982,7 @@
+ 			skb_put(skb, pktlen);
+ 		}
+ 
++have_skb:
+ 		/* Preserve the physical RX buffer/XDP handling; select the tunnel only
+ 		 * once a valid skb exists. Unknown/deleted tunnel IDs must not deliver
+ 		 * an already decapsulated frame to an unrelated physical interface.
+@@ -3083,6 +3119,8 @@
+ 		}
+ 
+ skip_rx:
++		if (!new_data)
++			goto release_desc;
+ 		ring->data[idx] = new_data;
+ 		rxd->rxd1 = lower_32_bits(dma_addr);
+ 		if (MTK_HAS_CAPS(eth->soc->caps, MTK_36BIT_DMA))

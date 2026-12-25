@@ -1,0 +1,20 @@
+net: phylink: log only the PCS result before merging PHY state
+
+Port the log-only portion of MediaTek 73cec6695fab17032a668a0b12fe536d83dfcaa2.
+A copper link down with a healthy system interface is not a PCS fault.
+
+--- a/drivers/net/phy/phylink.c
++++ b/drivers/net/phy/phylink.c
+@@ -1746,11 +1746,7 @@
+ 								  &link_state);
+ 			}
+ 
+-			if (pl->phydev && !(link_state.link & pl->phy_state.link))
+-				phylink_printk(KERN_DEBUG, pl,
+-					       "resolve link status: system iface=%d, line iface=%d\n",
+-					       link_state.link, pl->phy_state.link);
+-			else if (!link_state.link)
++			if (!link_state.link)
+ 				phylink_printk(KERN_DEBUG, pl,
+ 					       "resolve link status: system iface=%d\n",
+ 					       link_state.link);

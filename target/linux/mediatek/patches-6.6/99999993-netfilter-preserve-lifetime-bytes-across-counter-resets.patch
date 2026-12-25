@@ -13,7 +13,7 @@
  };
  
 +#ifdef CONFIG_NF_HNAT_PACKET_ACCOUNTING
-+/* Keep lifetime metadata outside the u8-sized conntrack extension area. */
++/* Keep lifetime metadata outside the conntrack extension area. */
 +struct nf_ct_acct_totals {
 +	seqlock_t lock;
 +	u64 reset_bytes[IP_CT_DIR_MAX];
@@ -150,8 +150,8 @@
  }
  EXPORT_SYMBOL(nf_ct_destroy);
 @@ -1665,6 +1667,7 @@
- 		rcu_read_unlock();
- 	}
+ 	nf_ct_timeout_put(ct);
+ 	rcu_read_unlock();
  
 +	nf_ct_acct_free_totals(ct);
  	kfree(ct->ext);

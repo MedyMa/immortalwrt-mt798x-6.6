@@ -403,7 +403,7 @@ Signed-off-by: SkyLake.Huang <skylake.huang@mediatek.com>
  }
 --- /dev/null
 +++ b/drivers/net/phy/mediatek/mtk-phy-lib.c
-@@ -0,0 +1,245 @@
+@@ -0,0 +1,244 @@
 +// SPDX-License-Identifier: GPL-2.0
 +#include <linux/phy.h>
 +#include <linux/module.h>
@@ -466,20 +466,19 @@ Signed-off-by: SkyLake.Huang <skylake.huang@mediatek.com>
 +	if (!rules)
 +		return 0;
 +
-+	if (on & on_set)
++	/* The netdev trigger rejects generic and per-speed link rules together. */
++	if (on_set && (on & on_set) == on_set) {
 +		*rules |= BIT(TRIGGER_NETDEV_LINK);
-+
-+	if (on & MTK_PHY_LED_ON_LINK10)
-+		*rules |= BIT(TRIGGER_NETDEV_LINK_10);
-+
-+	if (on & MTK_PHY_LED_ON_LINK100)
-+		*rules |= BIT(TRIGGER_NETDEV_LINK_100);
-+
-+	if (on & MTK_PHY_LED_ON_LINK1000)
-+		*rules |= BIT(TRIGGER_NETDEV_LINK_1000);
-+
-+	if (on & MTK_PHY_LED_ON_LINK2500)
-+		*rules |= BIT(TRIGGER_NETDEV_LINK_2500);
++	} else {
++		if (on & MTK_PHY_LED_ON_LINK10)
++			*rules |= BIT(TRIGGER_NETDEV_LINK_10);
++		if (on & MTK_PHY_LED_ON_LINK100)
++			*rules |= BIT(TRIGGER_NETDEV_LINK_100);
++		if (on & MTK_PHY_LED_ON_LINK1000)
++			*rules |= BIT(TRIGGER_NETDEV_LINK_1000);
++		if (on & MTK_PHY_LED_ON_LINK2500)
++			*rules |= BIT(TRIGGER_NETDEV_LINK_2500);
++	}
 +
 +	if (on & MTK_PHY_LED_ON_FDX)
 +		*rules |= BIT(TRIGGER_NETDEV_FULL_DUPLEX);

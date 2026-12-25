@@ -3,8 +3,13 @@
 NPROCS="$(grep -c "^processor.*:" /proc/cpuinfo)"
 [ "$NPROCS" -gt 1 ] || exit
 
+# On the R4 eth2 is a built-in GMAC. Leave its RPS map to mtk-smp.
+board="$(board_name)"
 for IFACE in /sys/class/net/*; do
     INTERFACE=$(basename "$IFACE")
+    case "$board:$INTERFACE" in
+        bananapi,bpi-r4:eth2) continue ;;
+    esac
     IFNAME_PREFIX="${INTERFACE%%[0-9]*}"
 
     if [ "$INTERFACE" != "eth0" ] && [ "$INTERFACE" != "eth1" ] && \

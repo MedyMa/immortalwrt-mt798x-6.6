@@ -79,9 +79,9 @@ Upstream: https://github.com/mediatek/mtk-openwrt-feeds/commit/4da8f23cdf716cd33
 +	for (i = 0; i < ARRAY_SIZE(eth->ppe); i++)
 +		mtk_ppe_stop(eth->ppe[i]);
 +#endif
- 	mtk_napi_del(eth);
- 	free_netdev(eth->dummy_dev);
  err_deinit_ppe:
+ 	/* A netdev opened while probe was still registering can have queued
+ 	 * the frame-engine reset worker, which takes rtnl and drives the
 @@ -7225,6 +7236,10 @@
  	 * NAPI, phylink and PCS dependencies are still alive.
  	 */

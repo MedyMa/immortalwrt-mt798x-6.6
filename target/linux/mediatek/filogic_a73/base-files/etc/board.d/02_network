@@ -52,13 +52,15 @@ mediatek_get_switch_type()
     local dts_is_dsa=0
     local dts_is_gsw=0
 
-    # Function to check compatible and status files
+    local compatible status
+
+    # Return both values in the local variables of mediatek_get_switch_type.
     check_compatible_status() {
         local dir=$1
         local compatible_file="${dir}compatible"
         local status_file="${dir}status"
-        local compatible=""
-        local status="disabled"
+        compatible=""
+        status="disabled"
 
         if [ -f "$compatible_file" ]; then
             compatible=$(strings "$compatible_file" | head -1)
@@ -67,14 +69,12 @@ mediatek_get_switch_type()
         if [ -f "$status_file" ]; then
             status=$(tr -d '\0' < "$status_file")
         fi
-
-        echo "$compatible" "$status"
     }
 
     # Iterate over each compatible property for external dsa switch
     for dir in $dsa_base_path; do
         if [ -d "$dir" ]; then
-            read compatible status < <(check_compatible_status "$dir")
+            check_compatible_status "$dir"
 
             if [ "$compatible" = "airoha,an8855-mfd" ] && [ "$status" = "okay" ]; then
                 dts_is_dsa=1
@@ -89,7 +89,7 @@ mediatek_get_switch_type()
     # Iterate over each compatible property for built-in mt7531-dsa
     for dir in $mt7531_dsa_base_path; do
         if [ -d "$dir" ]; then
-            read compatible status < <(check_compatible_status "$dir")
+            check_compatible_status "$dir"
 
             if [ "$compatible" = "mediatek,mt7988-switch" ] && [ "$status" = "okay" ]; then
                 dts_is_dsa=1
@@ -100,7 +100,7 @@ mediatek_get_switch_type()
     # Iterate over each compatible property for an8855-gsw and mt7531-gsw
     for dir in $gsw_base_path; do
         if [ -d "$dir" ]; then
-            read compatible status < <(check_compatible_status "$dir")
+            check_compatible_status "$dir"
 
             case $compatible in
                 airoha,an8855|\

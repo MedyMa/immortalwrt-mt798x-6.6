@@ -1,0 +1,24 @@
+Subject: [PATCH] net: dsa: keep stacked MTK PVIDs with the same TPID
+
+After moving an inline outer tag to hwaccel, skb->protocol identifies
+the encapsulated protocol. Removing the outer PVID would let the next
+receive pass classify the frame by the inner VID instead. Keep the
+outer tag for equal TPIDs on MTK. Leave mixed TPIDs, single-tagged
+frames, other taggers and VLAN-unaware bridges unchanged.
+
+--- a/net/dsa/tag.h
++++ b/net/dsa/tag.h
+@@ -93,6 +93,13 @@
+ 
+ 	/* The bridge can classify an untagged frame by its ingress PVID. */
+ 	if (vlan_aware) {
++		/* Do not expose an inner VID as the bridge classification.
++		 * skb_vlan_untag() has already advanced skb->protocol.
++		 */
++		if (skb->protocol == skb->vlan_proto &&
++		    dp->ds->dst->default_proto == DSA_TAG_PROTO_MTK)
++			return skb;
++
+ 		if (skb->vlan_proto == htons(proto))
+ 			__vlan_hwaccel_clear_tag(skb);
+ 		return skb;
