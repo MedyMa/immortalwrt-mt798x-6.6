@@ -2,6 +2,7 @@
 /* Bounded final CT snapshots for a passive traffic collector in init_net.
  * No packet hook, counter reset or hardware register access is added here.
  */
+#include <linux/atomic.h>
 #include <linux/fs.h>
 #include <linux/jiffies.h>
 #include <linux/ktime.h>
@@ -37,6 +38,10 @@ struct ct_closed_snapshot {
 
 static DEFINE_SPINLOCK(ct_closed_lock);
 static struct ct_closed_snapshot ct_closed;
+/* One reusable buffer, never shared by live readers. Its sequence tracks
+ * the copied slots only. Each collector still owns its own commit cursor.
+ */
+static struct ct_closed_snapshot *ct_closed_spare;
 static unsigned long ct_closed_watch_until;
 
 void nf_ct_acct_record_destroy(const struct nf_conn *ct)
@@ -159,19 +164,47 @@ static const struct seq_operations ct_closed_seq_ops = {
 	.show = ct_closed_show,
 };
 
+/* Each close replaces exactly one slot. A previously returned snapshot
+ * already has all unchanged slots, even if the last reader stopped early.
+ * A cold reader or a full wrap can still require the whole ring.
+ */
+static void ct_closed_refresh(struct ct_closed_snapshot *snap)
+{
+	unsigned int changed, start, first;
+
+	lockdep_assert_held(&ct_closed_lock);
+	changed = min_t(u64, ct_closed.sequence - snap->sequence, CT_CLOSED_CAPACITY);
+	if (changed) {
+		start = changed == CT_CLOSED_CAPACITY ? 0 :
+			snap->sequence % CT_CLOSED_CAPACITY;
+		first = min(changed, CT_CLOSED_CAPACITY - start);
+		memcpy(&snap->entries[start], &ct_closed.entries[start],
+		       first * sizeof(snap->entries[0]));
+		if (changed > first)
+			memcpy(snap->entries, ct_closed.entries,
+			       (changed - first) * sizeof(snap->entries[0]));
+	}
+	snap->sequence = ct_closed.sequence;
+	snap->gaps = ct_closed.gaps;
+}
+
 static int ct_closed_open(struct inode *inode, struct file *file)
 {
 	struct ct_closed_snapshot *snap;
 	int err;
 
-	snap = kvmalloc(sizeof(*snap), GFP_KERNEL);
-	if (!snap)
-		return -ENOMEM;
+	snap = xchg(&ct_closed_spare, NULL);
+	if (!snap) {
+		snap = kvmalloc(sizeof(*snap), GFP_KERNEL);
+		if (!snap)
+			return -ENOMEM;
+		snap->sequence = 0;
+	}
 	spin_lock_bh(&ct_closed_lock);
 	if (ct_closed_watch_until && time_after(jiffies, ct_closed_watch_until))
 		ct_closed.gaps++;
 	WRITE_ONCE(ct_closed_watch_until, jiffies + CT_CLOSED_WATCH);
-	memcpy(snap, &ct_closed, sizeof(*snap));
+	ct_closed_refresh(snap);
 	spin_unlock_bh(&ct_closed_lock);
 	err = seq_open(file, &ct_closed_seq_ops);
 	if (err)
@@ -184,8 +217,13 @@ static int ct_closed_open(struct inode *inode, struct file *file)
 static int ct_closed_release(struct inode *inode, struct file *file)
 {
 	struct seq_file *seq = file->private_data;
+	struct ct_closed_snapshot *snap = seq->private;
 
-	kvfree(seq->private);
+	/* Only a completed read handle can return its private copy. A second
+	 * reader may finish out of order, so always refresh by sequence.
+	 */
+	seq->private = NULL;
+	kvfree(xchg(&ct_closed_spare, snap));
 	return seq_release(inode, file);
 }
 
@@ -214,6 +252,7 @@ void nf_ct_acct_closed_fini(struct net *net)
 		WRITE_ONCE(ct_closed_watch_until, 0);
 		remove_proc_entry("nf_conntrack_closed_recent", net->proc_net);
 		remove_proc_entry("nf_conntrack_closed", net->proc_net);
+		kvfree(xchg(&ct_closed_spare, NULL));
 	}
 }
 #endif
