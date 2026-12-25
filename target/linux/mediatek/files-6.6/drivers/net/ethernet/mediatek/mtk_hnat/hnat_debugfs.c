@@ -2360,32 +2360,30 @@ static ssize_t hnat_hook_toggle_write(struct file *file, const char __user *buff
 				      size_t count, loff_t *data)
 {
 	char buf[8] = {0};
-	int len = count;
+	bool enable;
 	u32 id;
 
-	if ((len > 8) || copy_from_user(buf, buffer, len))
+	if (count > sizeof(buf) || copy_from_user(buf, buffer, count))
 		return -EFAULT;
 
-	if (buf[0] == '1' && !READ_ONCE(hook_toggle)) {
-		pr_info("hook is going to be enabled !\n");
-		if (hnat_enable_hook())
-			return -EIO;
+	if (buf[0] != '0' && buf[0] != '1')
+		return count;
+	enable = buf[0] == '1';
 
-		if (IS_PPPQ_MODE) {
-			for (id = 0; id < MAX_PPPQ_PORT_NUM; id++)
-				hnat_qos_shaper_ebl(id, 1);
-		}
-	} else if (buf[0] == '0' && READ_ONCE(hook_toggle)) {
-		pr_info("hook is going to be disabled !\n");
-		hnat_disable_hook();
+	/* A warm reset temporarily clears the gate. Let the serialized
+	 * operation decide whether the requested state is already active.
+	 */
+	if (enable ? hnat_enable_hook() : hnat_disable_hook())
+		return -EIO;
 
-		if (IS_PPPQ_MODE) {
-			for (id = 0; id < MAX_PPPQ_PORT_NUM; id++)
-				hnat_qos_shaper_ebl(id, 0);
-		}
+	/* A newer write may already have superseded this request. */
+	hnat_account_admin_lock();
+	if (IS_PPPQ_MODE && READ_ONCE(hook_toggle) == enable) {
+		for (id = 0; id < MAX_PPPQ_PORT_NUM; id++)
+			hnat_qos_shaper_ebl(id, enable);
 	}
-
-	return len;
+	hnat_account_admin_unlock();
+	return count;
 }
 
 static const struct file_operations hnat_hook_toggle_fops = {
