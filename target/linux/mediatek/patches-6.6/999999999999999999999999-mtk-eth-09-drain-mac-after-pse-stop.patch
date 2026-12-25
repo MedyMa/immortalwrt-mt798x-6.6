@@ -1,0 +1,122 @@
+Subject: [PATCH] net: mediatek: stop PSE enqueue before draining MT7988 MACs
+
+Adapt MediaTek's v2 sequence for MT7988. Keep the MAC running while
+draining queued traffic. Reopen the PSE port after MAC link up. Serialize
+updates of shared FE port bits with other MACs, WDMA and PPE reset.
+Never hold the register lock while waiting for the queues.
+
+Upstream: https://github.com/mediatek/mtk-openwrt-feeds/commit/983e81b9b63a90dba593e68678663d01ac1a7e14
+Original-author: Bo-Cun Chen <bc-bocun.chen@mediatek.com>
+
+--- a/drivers/net/ethernet/mediatek/mtk_eth_soc.c
++++ b/drivers/net/ethernet/mediatek/mtk_eth_soc.c
+@@ -1110,6 +1110,47 @@
+ 		mac->id, phy_modes(state->interface), err);
+ }
+ 
++/* HNAT and Ethernet map the same FE registers separately. Protect the
++ * shared link bits even when the writers have different virtual bases.
++ */
++static DEFINE_SPINLOCK(mtk_pse_port_lock);
++
++void mtk_pse_port_enable(void __iomem *base, u32 port, bool enable)
++{
++	void __iomem *reg = base + MTK_FE_GLO_CFG(port);
++	u32 mask = MTK_FE_LINK_DOWN_P(port);
++	unsigned long flags;
++
++	spin_lock_irqsave(&mtk_pse_port_lock, flags);
++	writel((readl(reg) & ~mask) | (enable ? 0 : mask), reg);
++	spin_unlock_irqrestore(&mtk_pse_port_lock, flags);
++}
++EXPORT_SYMBOL_GPL(mtk_pse_port_enable);
++
++static void mtk_poll_mac_idle(struct mtk_mac *mac, phy_interface_t interface)
++{
++	unsigned long timeout = jiffies + msecs_to_jiffies(1000);
++	struct mtk_eth *eth = mac->hw;
++	u32 gdm_fsm, mac_fsm;
++
++	do {
++		gdm_fsm = mtk_r32(eth, MTK_FE_GDM_FSM(mac->id));
++		mac_fsm = mtk_r32(eth, MTK_MAC_FSM(mac->id));
++		if (mtk_interface_mode_is_xgmii(interface)) {
++			if (!(gdm_fsm & 0x00ffffff))
++				return;
++		} else if (!gdm_fsm && (mac_fsm == 0x01010000 ||
++					mac_fsm == 0x01010100)) {
++			return;
++		}
++
++		msleep(10);
++	} while (time_before(jiffies, timeout));
++
++	dev_warn(eth->dev, "MAC%d drain timeout: GDM_FSM=%#x MAC_FSM=%#x\n",
++		 mac->id + 1, gdm_fsm, mac_fsm);
++}
++
+ static int mtk_mac_prepare(struct phylink_config *config, unsigned int mode,
+ 			   phy_interface_t iface)
+ {
+@@ -1169,6 +1210,11 @@
+ 					   phylink_config);
+ 	struct mtk_eth *eth = mac->hw;
+ 
++	if (eth->soc->caps == MT7988_CAPS) {
++		mtk_pse_port_enable(eth->base, PSE_GDM_PORT(mac->id), false);
++		mtk_poll_mac_idle(mac, interface);
++	}
++
+ 	if (!mtk_interface_mode_is_xgmii(interface)) {
+ 		mac->tx_lpi_enabled = false;
+ 		mtk_m32(mac->hw, MAC_MCR_TX_EN | MAC_MCR_RX_EN | MAC_MCR_FORCE_LINK |
+@@ -1515,6 +1561,8 @@
+ 		mtk_gdm_mac_link_up(mac, phy, mode, interface, speed, duplex,
+ 				    tx_pause, rx_pause);
+ 
++	if (mac->hw->soc->caps == MT7988_CAPS)
++		mtk_pse_port_enable(mac->hw->base, PSE_GDM_PORT(mac->id), true);
+ }
+ 
+ static const struct phylink_mac_ops mtk_phylink_ops = {
+@@ -6226,14 +6274,10 @@
+ static void mtk_prepare_for_reset(struct mtk_eth *eth)
+ {
+ 	struct mtk_mac *mac;
+-	u32 val;
+ 	int i;
+ 
+ 	/* set FE PPE ports link down */
+-	for (i = 0; i < ARRAY_SIZE(eth->ppe); i++) {
+-		val = mtk_r32(eth, MTK_FE_GLO_CFG(PSE_PPE_PORT(i)));
+-		val |= MTK_FE_LINK_DOWN_P(PSE_PPE_PORT(i));
+-		mtk_w32(eth, val, MTK_FE_GLO_CFG(PSE_PPE_PORT(i)));
+-	}
++	for (i = 0; i < ARRAY_SIZE(eth->ppe); i++)
++		mtk_pse_port_enable(eth->base, PSE_PPE_PORT(i), false);
+ 
+ 	/* adjust PPE configurations to prepare for reset */
+--- a/drivers/net/ethernet/mediatek/mtk_eth_soc.h
++++ b/drivers/net/ethernet/mediatek/mtk_eth_soc.h
+@@ -2050,16 +2050,11 @@
+ 		mtk_w32(eth, config, PSE_PPE_DROP(2));
+ }
+ 
+-static inline void mtk_pse_wdma_enable(struct mtk_eth *eth, int id, bool enable)
+-{
+-	u32 val;
+-
+-	val = mtk_r32(eth, MTK_FE_GLO_CFG(PSE_WDMA_PORT(id)));
+-	if (enable)
+-		val &= ~MTK_FE_LINK_DOWN_P(PSE_WDMA_PORT(id));
+-	else
+-		val |= MTK_FE_LINK_DOWN_P(PSE_WDMA_PORT(id));
+-	mtk_w32(eth, val, MTK_FE_GLO_CFG(PSE_WDMA_PORT(id)));
++void mtk_pse_port_enable(void __iomem *base, u32 port, bool enable);
++
++static inline void mtk_pse_wdma_enable(struct mtk_eth *eth, int id, bool enable)
++{
++	mtk_pse_port_enable(eth->base, PSE_WDMA_PORT(id), enable);
+ }
+ 
+ int mtk_gmac_sgmii_path_setup(struct mtk_eth *eth, int mac_id);

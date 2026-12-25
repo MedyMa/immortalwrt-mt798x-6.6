@@ -371,13 +371,12 @@ static int mtk_get_wdma_rx_port(u32 wdma_idx)
 
 static int mtk_set_wdma_pse_port_state_body(u32 wdma_idx, bool up)
 {
-        int port;
-        port = mtk_get_wdma_rx_port(wdma_idx);
-        if (port < 0)
-                return -EINVAL;
-        cr_set_field(hnat_priv->fe_base + MTK_FE_GLO_CFG(port),
-                     MTK_FE_LINK_DOWN1((u32)port), !up);
-        return 0;
+	int port = mtk_get_wdma_rx_port(wdma_idx);
+
+	if (port < 0)
+		return -EINVAL;
+	mtk_pse_port_enable(hnat_priv->fe_base, port, up);
+	return 0;
 }
 
 static int mtk_set_wdma_pse_port_state(u32 wdma_idx, bool up)
