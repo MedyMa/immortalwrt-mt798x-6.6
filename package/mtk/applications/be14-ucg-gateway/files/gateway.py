@@ -5,6 +5,7 @@
 import base64
 import contextlib
 import fcntl
+import hashlib
 import ipaddress
 import json
 import os
@@ -51,6 +52,8 @@ LABELS = {
     FORWARD: ("out", "back", "out6", "back6"),
 }
 CONFIG = Path("/etc/be14-gateway")
+RECHECK = Path("/var/run/be14-ucg-gateway.recheck")
+LAST_ENDPOINT = Path("/var/run/be14-ucg-gateway.endpoint")
 
 
 def run(*args, data=None, optional=False):
@@ -529,13 +532,36 @@ def enable_managed_v6(peer, source, initial):
     return source, initial, True
 
 
+def remember_endpoint(peer):
+    # A firewall reload tears down the WireGuard device. Keep only the
+    # authenticated UCG endpoint in RAM for the duration of a Wi-Fi trial.
+    with contextlib.suppress(OSError, RuntimeError, ValueError, subprocess.SubprocessError):
+        owner, endpoint = run("wg", "show", DEV, "endpoints").split()
+        host, port = endpoint.rsplit(":", 1)
+        if owner != peer or host != ROUTER or not 0 < int(port) <= 65535:
+            return
+        state = pairing()
+        if state.get("connected"):
+            LAST_ENDPOINT.write_text(json.dumps([state["pair_id"], int(port), time.monotonic()]))
+
+
+def restore_endpoint(peer):
+    with contextlib.suppress(OSError, RuntimeError, TypeError, ValueError, subprocess.SubprocessError):
+        identity, port, saved = json.loads(LAST_ENDPOINT.read_text())
+        LAST_ENDPOINT.unlink(missing_ok=True)
+        server = run("wg", "show", DEV, "public-key")
+        if (identity == hashlib.sha256((server + peer).encode()).hexdigest()
+                and type(port) is int and 0 < port <= 65535 and 0 <= time.monotonic() - saved < 100):
+            run("wg", "set", DEV, "peer", peer, "endpoint", f"{ROUTER}:{port}")
+
+
 def serve(folder, ttl=0):
     # A managed dual-stack pairing can start with IPv4 alone. Add IPv6 to
     # the same peer only after its separate guard, TPROXY and SNAT are ready.
-    managed_dual = (folder == CONFIG and setting("managed") == "1"
-                    and setting("mode") == "shared" and setting("ipv6") == "1")
+    managed = folder == CONFIG and setting("managed") == "1" and setting("mode") == "shared"
+    managed_dual = managed and setting("ipv6") == "1"
     key, peer, dest, shared, source6 = check(folder, dual=False if managed_dual else None)
-    if managed_dual and not shared:
+    if managed and not shared:
         raise RuntimeError("shared policy changed")
     stopping = False
 
@@ -569,7 +595,13 @@ def serve(folder, ttl=0):
             peer,
             "allowed-ips",
             peer_networks(source6),
+            # Both families share the endpoint learned from the UCG. Keep an
+            # idle pairing alive without counting it as a proxied connection.
+            *(("persistent-keepalive", "25") if managed else ()),
         )
+        if managed:
+            restore_endpoint(peer)
+            stack.callback(remember_endpoint, peer)
         ip("address", "add", WG + "/30", "dev", DEV)
         if source6:
             ip("-6", "address", "add", WG6 + "/126", "dev", DEV, "nodad")
@@ -578,6 +610,10 @@ def serve(folder, ttl=0):
         retry6 = 0
         print("active", DEV, "peer", PEER, "allowed", dest or "shared", flush=True)
         while not stopping and (not deadline or time.monotonic() < deadline):
+            if managed and RECHECK.exists():
+                RECHECK.unlink(missing_ok=True)
+                managed_dual = setting("ipv6") == "1"
+                retry6 = 0
             if managed_dual and not active6 and time.monotonic() >= retry6:
                 retry6 = time.monotonic() + 15
                 source6, initial, active6 = enable_managed_v6(peer, source6, initial)
@@ -655,7 +691,8 @@ def pairing():
         # Keep Disconnect available for an incomplete restore. Never generate keys here.
         return dict(data, incomplete=True)
     if DEV in run("wg", "show", "interfaces").split():
-        if run("wg", "show", DEV, "public-key") != run("wg", "pubkey", data=private + chr(10)):
+        server = run("wg", "show", DEV, "public-key")
+        if server != run("wg", "pubkey", data=private + chr(10)):
             return dict(data, incomplete=True)
         hs = run("wg", "show", DEV, "latest-handshakes").split()
         if len(hs) != 2 or hs[0] != peer or not hs[1].isdecimal():
@@ -664,6 +701,7 @@ def pairing():
         flags = int(Path("/sys/class/net", DEV, "flags").read_text(), 16)
         if flags & 1:
             stamp = int(hs[1])
+            data["pair_id"] = hashlib.sha256((server + peer).encode()).hexdigest()
             data.update(active=True, connected=stamp > 0 and 0 <= time.time() - stamp < 180)
             if data["ipv6"]:
                 # Optional telemetry must not discard a validated IPv4 handshake.
@@ -704,13 +742,45 @@ def return_counters(ipv6):
     return result
 
 
+def resume_return(enable_dual=False):
+    """Wake the managed return after a radio rejoin without replacing a live peer."""
+    if (setting("enabled") != "1" or setting("mode") != "shared"
+            or setting("backhaul") != "0" or (CONFIG / "stop").exists()
+            or run("uci", "-q", "changes", "be14_gateway")):
+        raise RuntimeError("managed return unavailable")
+    state = pairing()
+    if not state["paired"] or state.get("incomplete"):
+        raise RuntimeError("missing managed pairing")
+    if enable_dual:
+        # Only upgrade the peer the user just confirmed. Leave all other
+        # settings and the running IPv4 peer intact.
+        expected = sys.stdin.read(65).strip()
+        if not expected or state.get("pair_id") != expected:
+            raise RuntimeError("pairing changed")
+        if not state["ipv6"]:
+            with tempfile.TemporaryDirectory() as delta:
+                prefix = ("uci", "-q", "-t", delta)
+                run(*prefix, "set", "be14_gateway.main.ipv6=1")
+                run(*prefix, "commit", "be14_gateway")
+            if setting("ipv6") != "1":
+                raise RuntimeError("could not enable IPv6")
+            state["ipv6"] = True
+    if not state["active"] and DEV not in run("wg", "show", "interfaces").split():
+        run(INIT, "start")
+    if state["ipv6"] and not state.get("ipv6_active"):
+        RECHECK.touch()
+
+
 def verify_return():
     state = pairing()
     if not state["paired"] or not state["active"] or setting("mode") != "shared":
         return {"error": "inactive"}
     preflight()
     ipv6 = state.get("ipv6_active", state["ipv6"]) and managed_v6_source(installed=True) is not None
-    return {"connected": state["connected"], "sample": return_counters(ipv6)}
+    # Bind a Wi-Fi trial to the same configured peer even if procd recreates
+    # the interface during a firewall reload. Never export key material.
+    return {"connected": state["connected"], "sample": return_counters(ipv6),
+            "pair_id": state["pair_id"]}
 
 
 def save_pair(enabled, dual=False):
@@ -771,6 +841,8 @@ def pair(action, value):
         stop_gateway()
         save_pair(False)
         peer.unlink(missing_ok=True)
+        LAST_ENDPOINT.unlink(missing_ok=True)
+        RECHECK.unlink(missing_ok=True)
         return {"saved": True}
     if (
         action not in ("pair", "pair-dual")
@@ -813,6 +885,10 @@ def main():
         status()
     elif sys.argv[1:] == ["verify-return"]:
         print(json.dumps(verify_return()))
+    elif sys.argv[1:] in (["resume-return"], ["enable-dual"]):
+        with Path("/var/run/be14-pair.lock").open("a") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            resume_return(sys.argv[1] == "enable-dual")
     elif sys.argv[1:] == ["check"]:
         check(CONFIG)
         print("preflight OK")
