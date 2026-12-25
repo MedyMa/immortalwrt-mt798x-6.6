@@ -16,6 +16,7 @@
 */
 
 #include <warp.h>
+#include <linux/rcupdate.h>
 #ifdef CONFIG_WARP_DBG_SUPPORT
 #include <net/ip.h>
 #include <linux/tcp.h>
@@ -139,20 +140,27 @@ int
 wifi_tx_tuple_add(struct wifi_entry *wifi, u8 idx, u8 *tx_info, u32 wdma_rx_port)
 {
 	struct wlan_tx_info t, *info =  &t;
+	int (*tx_hook)(struct sk_buff *, int);
+	int ret = 0;
 
 	memset(info, 0, sizeof(*info));
 	wifi->ops->txinfo_wrapper(tx_info, info);
 
-	if (ra_sw_nat_hook_tx) {
+	/* HNAT withdraws the pointer and waits in synchronize_net(). */
+	rcu_read_lock();
+	tx_hook = smp_load_acquire(&ra_sw_nat_hook_tx);
+	if (tx_hook) {
 		struct sk_buff *skb = (struct sk_buff *)info->pkt;
 
 		if (!info->pkt) {
 			warp_dbg(WARP_DBG_INF, "%s():info->pkt is NULL!!!!\n", __func__);
-			return -EFAULT;
+			ret = -EFAULT;
+			goto out;
 		}
 		if (!skb->head) {
 			warp_dbg(WARP_DBG_INF, "%s():skb->head is NULL!!!!\n", __func__);
-			return -EFAULT;
+			ret = -EFAULT;
+			goto out;
 		}
 		if ((FOE_AI(skb) == HIT_UNBIND_RATE_REACH) ||
 		    (FOE_AI_TAIL(skb) == HIT_UNBIND_RATE_REACH)) {
@@ -205,7 +213,7 @@ wifi_tx_tuple_add(struct wifi_entry *wifi, u8 idx, u8 *tx_info, u32 wdma_rx_port
 				FOE_WDMA_ID(skb), FOE_RX_ID(skb), FOE_WC_ID(skb), FOE_BSS_ID(skb));
 		}
 		/*use port for specify which hw_nat architecture*/
-		if (ra_sw_nat_hook_tx(skb, wdma_rx_port) != 1)
+		if (tx_hook(skb, wdma_rx_port) != 1)
 			wifi->ops->txinfo_set_drop(tx_info);
 
 #ifdef CONFIG_WARP_DBG_SUPPORT
@@ -215,7 +223,9 @@ wifi_tx_tuple_add(struct wifi_entry *wifi, u8 idx, u8 *tx_info, u32 wdma_rx_port
 	} else {
 		warp_dbg(WARP_DBG_INF, "%s(): ra_sw_nat_hook_tx is null!\n", __func__);
 	}
-	return 0;
+out:
+	rcu_read_unlock();
+	return ret;
 }
 
 int

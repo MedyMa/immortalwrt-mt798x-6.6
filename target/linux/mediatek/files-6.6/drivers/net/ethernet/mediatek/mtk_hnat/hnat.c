@@ -997,7 +997,7 @@ static int __hnat_enable_hook(void)
 	if (hnat_register_nf_hooks()) {
 		hnat_external_callbacks_stop();
 		ra_sw_nat_hook_rx = NULL;
-		ra_sw_nat_hook_tx = NULL;
+		WRITE_ONCE(ra_sw_nat_hook_tx, NULL);
 		synchronize_net();
 		for (i = 0; i < CFG_PPE_NUM; i++)
 			hnat_account_pause(hnat_priv, i);
@@ -1010,7 +1010,7 @@ static int __hnat_enable_hook(void)
 			(hnat_priv->data->version == MTK_HNAT_V2 ||
 			 hnat_priv->data->version == MTK_HNAT_V3) ?
 			 mtk_sw_nat_hook_rx : NULL;
-		ra_sw_nat_hook_tx = mtk_sw_nat_hook_tx;
+		smp_store_release(&ra_sw_nat_hook_tx, &mtk_sw_nat_hook_tx);
 		ppe_dev_register_hook = mtk_ppe_dev_register_hook;
 		ppe_dev_unregister_hook = mtk_ppe_dev_unregister_hook;
 		ra_sw_nat_clear_bind_entries = foe_clear_all_bind_entries;
@@ -1049,11 +1049,13 @@ static void hnat_unpublish_hooks(void)
 
 	WRITE_ONCE(hook_toggle, 0);
 	hnat_external_callbacks_stop();
-	ra_sw_nat_hook_tx = NULL;
+	WRITE_ONCE(ra_sw_nat_hook_tx, NULL);
 	ra_sw_nat_hook_rx = NULL;
 	if (registered)
 		hnat_unregister_nf_hooks();
 	synchronize_net();
+	/* XLAT candidates refer to the old FOE table. Both NF users have drained. */
+	memset(headroom, 0, sizeof(headroom));
 }
 
 static int __hnat_disable_hook(void)
@@ -1099,6 +1101,26 @@ int hnat_disable_hook(void)
 	int err;
 	hnat_account_admin_lock();
 	err = __hnat_disable_hook();
+	hnat_account_admin_unlock();
+	return err;
+}
+
+/* Wait out warm reset. A repeated request must not touch the PPPQ shapers. */
+int hnat_toggle_hook(bool enable)
+{
+	int err = 0;
+	u32 id;
+
+	hnat_account_admin_lock();
+	if (READ_ONCE(hook_toggle) == enable)
+		goto out;
+
+	err = enable ? __hnat_enable_hook() : __hnat_disable_hook();
+	if (!err && IS_PPPQ_MODE) {
+		for (id = 0; id < MAX_PPPQ_PORT_NUM; id++)
+			hnat_qos_shaper_ebl(id, enable);
+	}
+out:
 	hnat_account_admin_unlock();
 	return err;
 }

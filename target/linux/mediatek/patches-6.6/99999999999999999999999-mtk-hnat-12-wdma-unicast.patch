@@ -31,17 +31,17 @@
  void hnat_passwall_init(struct mtk_hnat *h);
 --- a/drivers/net/ethernet/mediatek/mtk_hnat/hnat.c
 +++ b/drivers/net/ethernet/mediatek/mtk_hnat/hnat.c
-@@ -1114,6 +1114,9 @@
- {
- 	int err;
- 	hnat_account_admin_lock();
+@@ -1092,6 +1092,9 @@ static int __hnat_disable_hook(void)
+ 	int i, hash_index;
+ 	struct foe_entry *entry;
+ 
 +#ifdef CONFIG_MTK_HNAT_WDMA_COPY
 +	hnat_unicast_disable(hnat_priv);
 +#endif
- 	err = __hnat_disable_hook();
- 	hnat_account_admin_unlock();
- 	return err;
-@@ -1187,6 +1190,9 @@
+ 	if (!READ_ONCE(hook_toggle))
+ 		return 0;
+ 	hnat_unpublish_hooks();
+@@ -1218,6 +1221,9 @@
  {
  	int err;
  	hnat_account_admin_lock();

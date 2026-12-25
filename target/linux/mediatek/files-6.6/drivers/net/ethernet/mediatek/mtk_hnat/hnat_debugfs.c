@@ -2360,29 +2360,12 @@ static ssize_t hnat_hook_toggle_write(struct file *file, const char __user *buff
 				      size_t count, loff_t *data)
 {
 	char buf[8] = {0};
-	bool enable;
-	u32 id;
 
 	if (count > sizeof(buf) || copy_from_user(buf, buffer, count))
 		return -EFAULT;
 
-	if (buf[0] != '0' && buf[0] != '1')
-		return count;
-	enable = buf[0] == '1';
-
-	/* A warm reset temporarily clears the gate. Let the serialized
-	 * operation decide whether the requested state is already active.
-	 */
-	if (enable ? hnat_enable_hook() : hnat_disable_hook())
+	if ((buf[0] == '0' || buf[0] == '1') && hnat_toggle_hook(buf[0] == '1'))
 		return -EIO;
-
-	/* A newer write may already have superseded this request. */
-	hnat_account_admin_lock();
-	if (IS_PPPQ_MODE && READ_ONCE(hook_toggle) == enable) {
-		for (id = 0; id < MAX_PPPQ_PORT_NUM; id++)
-			hnat_qos_shaper_ebl(id, enable);
-	}
-	hnat_account_admin_unlock();
 	return count;
 }
 

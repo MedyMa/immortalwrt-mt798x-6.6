@@ -991,7 +991,8 @@ void mtk_464xlat_pre_process(struct sk_buff *skb)
 {
 	struct foe_entry *foe;
 
-	if (skb_hnat_entry(skb) >= hnat_priv->foe_etry_num ||
+	if (!READ_ONCE(hook_toggle) ||
+	    skb_hnat_entry(skb) >= hnat_priv->foe_etry_num ||
 	    skb_hnat_ppe(skb) >= CFG_PPE_NUM)
 		return;
 
@@ -3082,6 +3083,9 @@ int mtk_sw_nat_hook_tx(struct sk_buff *skb, int gmac_no)
 	    !is_magic_tag_valid(skb) || !IS_SPACE_AVAILABLE_HEAD(skb))
 		return NF_ACCEPT;
 
+	if (!READ_ONCE(hook_toggle))
+		return NF_ACCEPT;
+
 	pr_debug_ratelimited(
 		"[%s]entry=%x reason=%x gmac_no=%x wdmaid=%x rxid=%x wcid=%x bssid=%x\n",
 		__func__, skb_hnat_entry(skb), skb_hnat_reason(skb), gmac_no,
@@ -3913,6 +3917,12 @@ int mtk_464xlat_post_process(struct sk_buff *skb, const struct net_device *out)
 	u32 hash;
 	bool l2w;
 
+	/* XLAT can publish from saved metadata before the ordinary bind gate.
+	 * Fall through to normal replica handling while hooks are changing.
+	 */
+	if (!READ_ONCE(hook_toggle))
+		return -1;
+
 	if (skb->protocol == htons(ETH_P_IPV6))
 		l2w = true;
 	else if (skb->protocol == htons(ETH_P_IP))
@@ -4413,10 +4423,6 @@ static unsigned int mtk_hnat_nf_post_routing(
 	bool tunnel_outer = false;
 #endif
 
-	/* During hook transitions leave forwarding to the normal stack. */
-	if (!READ_ONCE(hook_toggle))
-		return 0;
-
 #if defined(CONFIG_MEDIATEK_NETSYS_V3)
 	if (hnat_mcast_unshare(skb))
 		return hnat_diag_skip(skb, HNAT_DIAG_REJECTED);
@@ -4442,6 +4448,14 @@ static unsigned int mtk_hnat_nf_post_routing(
 	/* Check before is_hashed(), which itself filters invalid FOE indices. */
 	if (unlikely(hnat_invalid_index_fallback(skb)))
 		return hnat_diag_skip(skb, HNAT_DIAG_NO_FLOW_HASH);
+
+	/* Gate TOPS outer confirmation and ordinary binds, but keep handling
+	 * keepalives and multicast copies already forwarded by the PPE.
+	 */
+	if (skb_hnat_reason(skb) == HIT_UNBIND_RATE_REACH && !READ_ONCE(hook_toggle)) {
+		hnat_mark_unbindable(skb);
+		return 0;
+	}
 
 	if (unlikely(!skb_mac_header_was_set(skb)))
 		return hnat_diag_skip(skb, HNAT_DIAG_NO_MAC_HEADER);
