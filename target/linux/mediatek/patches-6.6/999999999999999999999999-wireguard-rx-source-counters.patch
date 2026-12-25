@@ -1,0 +1,81 @@
+Subject: [PATCH] wireguard: report per-interface source rejects by address family
+
+An authenticated inner packet rejected by AllowedIPs never reaches the
+gateway firewall. Count this failure only, without logging addresses,
+changing the lookup or adding any work to accepted packets.
+
+--- a/drivers/net/wireguard/device.h
++++ b/drivers/net/wireguard/device.h
+@@ -54,6 +54,7 @@
+ 	unsigned int num_peers, device_update_gen;
+ 	u32 fwmark;
+ 	u16 incoming_port;
++	atomic64_t rx_src_reject4, rx_src_reject6;
+ };
+ 
+ int wg_device_init(void);
+--- a/drivers/net/wireguard/device.c
++++ b/drivers/net/wireguard/device.c
+@@ -272,7 +272,46 @@
+ }
+ 
+-static const struct device_type device_type = { .name = KBUILD_MODNAME };
++static ssize_t wg_rx_src_reject4_show(struct device *dev,
++				      struct device_attribute *attr, char *buf)
++{
++	struct wg_device *wg = netdev_priv(to_net_dev(dev));
++
++	return sysfs_emit(buf, "%lld\n", atomic64_read(&wg->rx_src_reject4));
++}
++static DEVICE_ATTR_RO(wg_rx_src_reject4);
++
++static ssize_t wg_rx_src_reject6_show(struct device *dev,
++				      struct device_attribute *attr, char *buf)
++{
++	struct wg_device *wg = netdev_priv(to_net_dev(dev));
++
++	return sysfs_emit(buf, "%lld\n", atomic64_read(&wg->rx_src_reject6));
++}
++static DEVICE_ATTR_RO(wg_rx_src_reject6);
++
++/* An AllowedIPs change can leave the same ifindex and peer in place. */
++static ssize_t wg_config_generation_show(struct device *dev,
++					 struct device_attribute *attr, char *buf)
++{
++	struct wg_device *wg = netdev_priv(to_net_dev(dev));
++
++	return sysfs_emit(buf, "%u\n", READ_ONCE(wg->device_update_gen));
++}
++static DEVICE_ATTR_RO(wg_config_generation);
++
++static struct attribute *wg_rx_attrs[] = {
++	&dev_attr_wg_config_generation.attr,
++	&dev_attr_wg_rx_src_reject4.attr,
++	&dev_attr_wg_rx_src_reject6.attr,
++	NULL,
++};
++ATTRIBUTE_GROUPS(wg_rx);
++
++static const struct device_type device_type = {
++	.name = KBUILD_MODNAME,
++	.groups = wg_rx_groups,
++};
+ 
+ static void wg_setup(struct net_device *dev)
+ {
+ 	struct wg_device *wg = netdev_priv(dev);
+--- a/drivers/net/wireguard/receive.c
++++ b/drivers/net/wireguard/receive.c
+@@ -406,6 +406,11 @@
+ 	wg_peer_put(routed_peer); /* We don't need the extra reference. */
+ 
+-	if (unlikely(routed_peer != peer))
++	if (unlikely(routed_peer != peer)) {
++		if (skb->protocol == htons(ETH_P_IPV6))
++			atomic64_inc(&peer->device->rx_src_reject6);
++		else
++			atomic64_inc(&peer->device->rx_src_reject4);
+ 		goto dishonest_packet_peer;
++	}
+ 
+ 	napi_gro_receive(&peer->napi, skb);
