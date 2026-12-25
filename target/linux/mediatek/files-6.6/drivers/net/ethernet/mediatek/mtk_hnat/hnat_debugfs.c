@@ -703,7 +703,7 @@ static int __entry_delete(u32 ppe_id, int index)
 		/* Bulk reset and enable/disable share the admin mutex, so this is the
 		 * pre-reset active state. A disabled PPE must remain paused.
 		 */
-		if (hook_toggle)
+		if (READ_ONCE(hook_toggle))
 			hnat_account_resume(h, ppe_id);
 		pr_info("clear all foe entry\n");
 	} else {
@@ -2346,7 +2346,7 @@ static const struct file_operations hnat_mape_toggle_fops = {
 
 static int hnat_hook_toggle_read(struct seq_file *m, void *private)
 {
-	seq_printf(m, "%s\n", (hook_toggle) ? "enabled" : "disabled");
+	seq_printf(m, "%s\n", READ_ONCE(hook_toggle) ? "enabled" : "disabled");
 
 	return 0;
 }
@@ -2366,15 +2366,16 @@ static ssize_t hnat_hook_toggle_write(struct file *file, const char __user *buff
 	if ((len > 8) || copy_from_user(buf, buffer, len))
 		return -EFAULT;
 
-	if (buf[0] == '1' && !hook_toggle) {
+	if (buf[0] == '1' && !READ_ONCE(hook_toggle)) {
 		pr_info("hook is going to be enabled !\n");
-		hnat_enable_hook();
+		if (hnat_enable_hook())
+			return -EIO;
 
 		if (IS_PPPQ_MODE) {
 			for (id = 0; id < MAX_PPPQ_PORT_NUM; id++)
 				hnat_qos_shaper_ebl(id, 1);
 		}
-	} else if (buf[0] == '0' && hook_toggle) {
+	} else if (buf[0] == '0' && READ_ONCE(hook_toggle)) {
 		pr_info("hook is going to be disabled !\n");
 		hnat_disable_hook();
 
@@ -2686,7 +2687,7 @@ static void hnat_qos_pppq_enable(void)
 	u32 id, cfg;
 
 	for (id = 0; id < MAX_PPPQ_PORT_NUM; id++) {
-		if (hook_toggle)
+		if (READ_ONCE(hook_toggle))
 			hnat_qos_shaper_ebl(id, 1);
 		else
 			hnat_qos_shaper_ebl(id, 0);

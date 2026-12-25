@@ -160,9 +160,9 @@ Keep the normal Ethernet path until a return device is available.
  	if (hnat_netdevice_registered) {
  		unregister_netdevice_notifier(&nf_hnat_netdevice_nb);
 @@ -1455,16 +1473,12 @@
- 		hnat_unregister_nf_hooks();
- 	synchronize_net();
- 	hook_toggle = 0;
+ 		hnat_netevent_registered = false;
+ 	}
+ 	hnat_unpublish_hooks();
 +	timer_shutdown_sync(&hnat_priv->hnat_sma_build_entry_timer);
  	hnat_account_cleanup(hnat_priv);
  	for (i = 0; i < CFG_PPE_NUM; i++)

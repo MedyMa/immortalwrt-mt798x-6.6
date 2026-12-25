@@ -703,18 +703,18 @@
  			hnat_account_commit_vif(hnat_priv, skb_hnat_ppe(skb),
 --- a/drivers/net/ethernet/mediatek/mtk_hnat/hnat.c
 +++ b/drivers/net/ethernet/mediatek/mtk_hnat/hnat.c
-@@ -1079,6 +1079,7 @@
- 	if (hook_toggle)
- 		hnat_unregister_nf_hooks();
- 	synchronize_net(); /* wait networking users of the cleared raw hooks */
+@@ -1090,6 +1090,7 @@
+ 	if (!READ_ONCE(hook_toggle))
+ 		return 0;
+ 	hnat_unpublish_hooks();
 +	hnat_npu_mcast_abort();
  	for (i = 0; i < CFG_PPE_NUM; i++)
  		hnat_account_pause(hnat_priv, i);
  
-@@ -1136,6 +1137,7 @@
- 		hnat_unregister_nf_hooks();
- 	synchronize_net();
- 	hook_toggle = 0;
+@@ -1140,6 +1141,7 @@
+ 	 * and NF producers before the table-wide reset outside PPE locks.
+ 	 */
+ 	hnat_unpublish_hooks();
 +	hnat_npu_mcast_abort();
  
  	if (had_netevent) {

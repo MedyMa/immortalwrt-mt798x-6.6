@@ -4413,6 +4413,10 @@ static unsigned int mtk_hnat_nf_post_routing(
 	bool tunnel_outer = false;
 #endif
 
+	/* During hook transitions leave forwarding to the normal stack. */
+	if (!READ_ONCE(hook_toggle))
+		return 0;
+
 #if defined(CONFIG_MEDIATEK_NETSYS_V3)
 	if (hnat_mcast_unshare(skb))
 		return hnat_diag_skip(skb, HNAT_DIAG_REJECTED);
