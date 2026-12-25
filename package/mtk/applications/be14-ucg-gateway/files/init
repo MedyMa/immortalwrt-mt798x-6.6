@@ -38,7 +38,12 @@ start_service() {
 	# Re-validate managed returns after a transient firewall or PassWall reload.
 	# Bound retries. Never restart the test backhaul or a manually stopped service.
 	config_get_bool managed main managed 0
-	[ "$managed" = 1 ] && procd_set_param respawn 120 5 12
+	if [ "$managed" = 1 ]; then
+		# apk post-upgrade can start an already registered instance. Have
+		# procd compare the installed worker even when argv is unchanged.
+		procd_set_param file /usr/sbin/be14-gateway /usr/sbin/be14_guard.py
+		procd_set_param respawn 120 5 12
+	fi
 	procd_set_param term_timeout 30
 	procd_set_param stderr 1
 	procd_set_param stdout 1

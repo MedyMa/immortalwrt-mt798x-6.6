@@ -169,6 +169,128 @@ class GatewayTests(unittest.TestCase):
                 g.remove_rules()
             self.assertEqual(delete.call_count, 6)
 
+    def test_default_wifi_dns_scope(self):
+        from io import StringIO
+
+        source = "2001:db8:1:2::6"
+        address = g.ipaddress.IPv6Address(source).packed.hex()
+        records = {
+            "if_inet6": f"{address} 14 40 00 80 br-wan\n",
+            "arp": "192.168.1.1 0x1 0x2 02:00:00:00:00:01 * br-wan\n",
+        }
+
+        def sockets(family):
+            state = "07" if family == "udp6" else "0A"
+            yield f"0: {'0' * 32}:0035 remote {state} rest\n"
+
+        with (
+            patch.object(Path, "exists", return_value=True),
+            patch.object(Path, "open", lambda path: StringIO(records[path.name])),
+            patch.object(Path, "read_text", return_value="02:00:00:00:00:06"),
+            patch.object(g, "proc_sockets", side_effect=sockets),
+        ):
+            rules = g.wifi_dns_bridge(source)
+            for term in ('ibrname "br-wan"', '"ra0", "rai0", "rax0"', "ip6 saddr 2001:db8:1:2::/64",
+                         "ip6 daddr 2001:db8:1:2::1 ", "ether daddr 02:00:00:00:00:01",
+                         "ether daddr set 02:00:00:00:00:06", "th dport 53", g.WIFI_DNS6):
+                self.assertIn(term, rules)
+            self.assertIsNone(g.wifi_dns_bridge("2001:db8:1:3::6"))
+            with patch.object(g, "proc_sockets", side_effect=lambda _: (row for row in ())):
+                self.assertIsNone(g.wifi_dns_bridge(source))
+            records["arp"] = records["arp"].replace("br-wan", "br-lan")
+            self.assertIsNone(g.wifi_dns_bridge(source))
+        with patch.object(g, "policy_rules", return_value=""):
+            self.assertNotIn(g.WIFI_DNS6, g.rules_v6(source))
+        self.assertIn("wifiresolver6", g.wifi_dns_rules())
+        self.assertIn("wifidns6", g.wifi_dns_rules())
+        for line in g.wifi_dns_rules().splitlines():
+            self.assertIn(g.WIFI_DNS6, line)
+            self.assertIn('iifname "br-wan"', line)
+            self.assertIn("th dport 53", line)
+            if "accept" in line:
+                self.assertIn("ct status dnat", line)
+                self.assertIn("ip6 daddr " + g.WG6, line)
+
+    def test_wifi_dns_optional_and_withdrawn(self):
+        from types import SimpleNamespace
+
+        guard = SimpleNamespace(wifi_dns=None, wifi_status="inactive", wifi_retry=0, rounds=1)
+        with (
+            patch.object(g, "wifi_dns_bridge", return_value="create rules"),
+            patch.object(g, "run", return_value=g.WIFI_OWNER),
+            patch.object(g, "nft") as nft,
+        ):
+            nft.side_effect = RuntimeError("unsupported family")
+            g.sync_wifi_dns(guard, "2001:db8::6", True)
+            self.assertEqual(guard.wifi_status, "unavailable")
+            nft.side_effect = None
+            g.sync_wifi_dns(guard, "2001:db8::6", True)
+            self.assertEqual(guard.wifi_status, "installed")
+            g.sync_wifi_dns(guard, "2001:db8::6", False)
+            self.assertEqual(nft.call_count, 2)
+            g.sync_wifi_dns(guard, None, False)
+            nft.assert_called_with("delete table bridge " + g.TABLE)
+            self.assertIsNone(guard.wifi_dns)
+
+    def test_dns_failure_keeps_unmodified_dual_stack(self):
+        initial = ("ipv4", [], [])
+        dual = ("ipv4 + ipv6", [], [])
+        with (
+            patch.object(g, "rules_v6", return_value="core ipv6"),
+            patch.object(g, "run", side_effect=[RuntimeError("DNS unsupported"), ""]),
+            patch.object(g, "nft") as nft,
+            patch.object(g, "fingerprint", side_effect=[initial, dual]) as check,
+        ):
+            self.assertEqual(g.install_managed_v6("2001:db8::6", initial), dual)
+            self.assertEqual(check.call_args_list[0].kwargs, {"previous": initial})
+            self.assertFalse(check.call_args_list[1].kwargs["wifi_dns"])
+            nft.assert_called_once_with("core ipv6")
+            self.assertFalse(g.has_wifi_dns(dual))
+            self.assertTrue(g.has_wifi_dns(("dual", [f'comment "{g.TAG}wifidns6"'], [])))
+
+    def test_dns_fallback_cannot_hide_firewall_changes(self):
+        with (
+            patch.object(g, "rules_v6", return_value="core ipv6"),
+            patch.object(g, "run", return_value=""),
+            patch.object(g, "nft", side_effect=RuntimeError("rejected")) as nft,
+            patch.object(g, "fingerprint", side_effect=RuntimeError("firewall changed")),
+        ):
+            with self.assertRaisesRegex(RuntimeError, "firewall changed"):
+                g.install_managed_v6("2001:db8::6", ("ipv4", [], []))
+            self.assertEqual(nft.call_count, 1)
+
+    def test_bridge_dns_update_and_ownership(self):
+        from types import SimpleNamespace
+
+        guard = SimpleNamespace(wifi_dns=("old rule", g.WIFI_OWNER))
+        with patch.object(g, "run", return_value=g.WIFI_OWNER) as read, patch.object(g, "nft") as nft:
+            g.apply_wifi_dns(guard, "new rule")
+            nft.assert_called_once_with(f"flush chain bridge {g.TABLE} wifi_dns\nnew rule")
+            self.assertEqual(guard.wifi_dns, ("new rule", g.WIFI_OWNER))
+            read.return_value = "user table"
+            with self.assertRaisesRegex(RuntimeError, "ownership"):
+                g.apply_wifi_dns(guard, None)
+            self.assertEqual(nft.call_count, 1)
+            read.side_effect = [f"table bridge {g.TABLE}", "user table"]
+            self.assertFalse(g.gateway_tables())
+
+    def test_bridge_events_are_not_tunnel_or_ipv6_bytes(self):
+        def sample(t, count):
+            return (t, {0: {"mib_read_bytes": count, "bridge_bytes": count}},
+                    {"bridge_post_rate4": count}, (1, 2, 3, 1, 100), True)
+
+        result = g.ppe6_report(sample(1, 100), sample(21, 115))
+        self.assertEqual(result["ppe_bridge"]["bridge_post_rate4"], 15)
+        self.assertEqual(result["ppe_bridge"]["bridge_bytes"], 15)
+        self.assertIsNone(result["ppe_bridge"]["bridge_post_rate6"])
+        self.assertIsNone(result["ppe_ipv6"]["bridge_mib_bytes"])
+        self.assertNotIn("ppe_bridge", g.ppe6_report(sample(1, 100), sample(21, 10)))
+        degraded = sample(21, 115)[:-1] + (False,)
+        report = g.ppe6_report(sample(1, 100), degraded)
+        self.assertIsNone(report["ppe_bridge"]["bridge_bytes"])
+        self.assertIsNone(report["ppe_bridge"]["mib_read_bytes"])
+        self.assertEqual(report["ppe_bridge"]["bridge_post_rate4"], 15)
+
     def test_scoped_cleanup(self):
         data = 'counter accept comment "be14-ucg-gw-proxy" # handle 17\naccept comment "user" # handle 3\n'
         with patch.object(g, "run", return_value=data):
