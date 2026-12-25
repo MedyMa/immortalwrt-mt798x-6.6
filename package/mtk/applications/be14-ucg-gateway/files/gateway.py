@@ -484,8 +484,59 @@ def fingerprint(shared, source6=None):
     return table, tagged, baseline
 
 
+def managed_v6_source(installed=False):
+    # Only the optional family can be deferred. Always validate IPv4,
+    # the shared policy and the existing firewall independently.
+    try:
+        if not installed:
+            check_v6_subnet()
+        return check_v6()
+    except (RuntimeError, OSError, ValueError, subprocess.SubprocessError):
+        return None
+
+
+def peer_networks(ipv6):
+    return PEER + "/32" + ("," + PEER6 + "/128" if ipv6 else "")
+
+
+def enable_managed_v6(peer, source, initial):
+    candidate = managed_v6_source(installed=bool(source))
+    if not candidate:
+        return source, initial, False
+    if source and candidate != source:
+        # The installed SNAT rule belongs to the old prefix. Rebuild via procd.
+        raise RuntimeError("IPv6 uplink changed")
+    if fingerprint(True, source) != initial:
+        raise RuntimeError("firewall changed; stopping")
+    if not source:
+        try:
+            extra = rules_v6(candidate)
+            run("nft", "-c", "-f", "-", data=extra + chr(10))
+        except (RuntimeError, OSError, ValueError, subprocess.SubprocessError):
+            return source, initial, False
+        # A failed live firewall update must still trigger normal cleanup.
+        nft(extra)
+        source = candidate
+        initial = fingerprint(True, source)
+    try:
+        ip("-6", "address", "replace", WG6 + "/126", "dev", DEV, "nodad")
+    except (RuntimeError, OSError, subprocess.SubprocessError):
+        return source, initial, False
+    if managed_v6_source(installed=True) != source:
+        return source, initial, False
+    run("wg", "set", DEV, "peer", peer, "allowed-ips", peer_networks(True))
+    print("IPv6 return active", flush=True)
+    return source, initial, True
+
+
 def serve(folder, ttl=0):
-    key, peer, dest, shared, source6 = check(folder)
+    # A managed dual-stack pairing can start with IPv4 alone. Add IPv6 to
+    # the same peer only after its separate guard, TPROXY and SNAT are ready.
+    managed_dual = (folder == CONFIG and setting("managed") == "1"
+                    and setting("mode") == "shared" and setting("ipv6") == "1")
+    key, peer, dest, shared, source6 = check(folder, dual=False if managed_dual else None)
+    if managed_dual and not shared:
+        raise RuntimeError("shared policy changed")
     stopping = False
 
     def finish(*_):
@@ -517,14 +568,19 @@ def serve(folder, ttl=0):
             "peer",
             peer,
             "allowed-ips",
-            PEER + "/32" + ("," + PEER6 + "/128" if source6 else ""),
+            peer_networks(source6),
         )
         ip("address", "add", WG + "/30", "dev", DEV)
         if source6:
             ip("-6", "address", "add", WG6 + "/126", "dev", DEV, "nodad")
         ip("link", "set", DEV, "mtu", "1420", "up")
+        active6 = bool(source6)
+        retry6 = 0
         print("active", DEV, "peer", PEER, "allowed", dest or "shared", flush=True)
         while not stopping and (not deadline or time.monotonic() < deadline):
+            if managed_dual and not active6 and time.monotonic() >= retry6:
+                retry6 = time.monotonic() + 15
+                source6, initial, active6 = enable_managed_v6(peer, source6, initial)
             for _ in range(30):
                 if stopping:
                     break
@@ -534,8 +590,16 @@ def serve(folder, ttl=0):
             if int(Path("/sys/class/net", DEV, "ifindex").read_text()) != index:
                 raise RuntimeError("interface replaced")
             preflight()
-            if source6 and check_v6() != source6:
-                raise RuntimeError("IPv6 uplink changed")
+            if active6:
+                current6 = managed_v6_source(installed=True) if managed_dual else check_v6()
+                if not current6:
+                    # Stop the IPv6 peer path, never open a direct forwarding
+                    # exception. Preserve the interface and all IPv4 counters.
+                    run("wg", "set", DEV, "peer", peer, "allowed-ips", peer_networks(False))
+                    active6 = False
+                    print("IPv6 return pending; IPv4 remains active", flush=True)
+                elif current6 != source6:
+                    raise RuntimeError("IPv6 uplink changed")
             if fingerprint(shared, source6) != initial:
                 raise RuntimeError("firewall changed; stopping")
     print("stopped", flush=True)
@@ -601,6 +665,12 @@ def pairing():
         if flags & 1:
             stamp = int(hs[1])
             data.update(active=True, connected=stamp > 0 and 0 <= time.time() - stamp < 180)
+            if data["ipv6"]:
+                # Optional telemetry must not discard a validated IPv4 handshake.
+                data["ipv6_active"] = False
+                with contextlib.suppress(OSError, RuntimeError, subprocess.SubprocessError):
+                    allowed = run("wg", "show", DEV, "allowed-ips").replace(",", " ").split()
+                    data["ipv6_active"] = allowed[:1] == [peer] and PEER6 + "/128" in allowed
     return data
 
 
@@ -623,6 +693,10 @@ def return_counters(ipv6):
                 if ident in line and (match := re.search(r"counter packets (\d+) bytes ", line))
             ]
             if len(found) != 1:
+                if family == "v6":
+                    # Publish an optional family only as a complete pair.
+                    result.pop("v6_proxy", None)
+                    break
                 raise RuntimeError("missing proxy counters")
             result[family + "_" + direction] = found[0]
     if int(Path("/sys/class/net", DEV, "ifindex").read_text()) != index:
@@ -635,9 +709,8 @@ def verify_return():
     if not state["paired"] or not state["active"] or setting("mode") != "shared":
         return {"error": "inactive"}
     preflight()
-    if state["ipv6"]:
-        check_v6()
-    return {"connected": state["connected"], "sample": return_counters(state["ipv6"])}
+    ipv6 = state.get("ipv6_active", state["ipv6"]) and managed_v6_source(installed=True) is not None
+    return {"connected": state["connected"], "sample": return_counters(ipv6)}
 
 
 def save_pair(enabled, dual=False):
@@ -715,7 +788,9 @@ def pair(action, value):
     persisted = False
     try:
         dual = action == "pair-dual"
-        check(CONFIG, force_shared=True, dual=dual)
+        # Persist the IPv6 preference even when the upstream is temporarily down.
+        # The managed service validates that family before admitting its traffic.
+        check(CONFIG, force_shared=True, dual=False)
         save_pair(True, dual)
         persisted = True
         run(INIT, "start")
