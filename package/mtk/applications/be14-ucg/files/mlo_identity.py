@@ -168,6 +168,7 @@ _MPDU_PEER = struct.Struct(_STATS_PEER.format + "Q")
 _UPLINK_PATH = _ABI_PATH.with_name("be14_uplink_abi")
 _UPLINK_PEER = struct.Struct(_STATS_PEER.format + "4sBII")
 _DUAL_PATH = _ABI_PATH.with_name("be14_dual_abi")
+_INFORM6_PATH = _ABI_PATH.with_name("be14_inform6_abi")
 _DUAL_PEER = struct.Struct(_UPLINK_PEER.format + "16sBII")
 _COUNTERS = ("rx_bytes", "tx_bytes", "rx_packets", "tx_packets", "tx_retries")
 
@@ -213,23 +214,42 @@ def _port(v):
         return n, b, s, r
 
 
+def _dual_roles(sock, iface, bssid, mlo=True):
+    # BML8 has the BML7 layout but also admits secured single-link GUAs.
+    # Never send an unknown private ioctl to a module during a staged upgrade.
+    for path, single in ((_INFORM6_PATH, True), (_DUAL_PATH, False)):
+        if not single and not mlo:
+            break
+        try:
+            if path.read_bytes() not in (b"1", b"1\n"):
+                continue
+            result = _live_roles(sock, iface, bssid, uplink=True, dual=True, inform6=single)
+            if result is not None:
+                return result
+        except OSError:
+            continue
+
+
 def _controller_roles(sock, iface, bssid):
     result = _counter_roles(sock, iface, bssid)
-    if not result or not any(row[0] == 2 for row in result[1].values()):
-        return result
-    # BML4 and BML6 share the cookie and peer identities, not the counters.
-    # An optional observation must never replace MPDU data or hide a VAP.
-    try:
-        if _UPLINK_PATH.read_bytes() not in (b"1", b"1\n"):
-            return result
-        extra = _live_roles(sock, iface, bssid, uplink=True)
-    except OSError:
+    if not result or not result[1]:
         return result
     records = result[1]
-    if (extra == result and extra[1].setup == records.setup
+    mlo = any(row[0] == 2 for row in records.values())
+    extra = _dual_roles(sock, iface, bssid, mlo)
+    # An optional observation must never replace MPDU data or hide a VAP.
+    if extra is None and mlo:
+        try:
+            if _UPLINK_PATH.read_bytes() in (b"1", b"1\n"):
+                extra = _live_roles(sock, iface, bssid, uplink=True)
+        except OSError:
+            return result
+    if (extra is not None and extra == result and extra[1].setup == records.setup
             and extra[1].link_counts == records.link_counts):
-        records.uplink = extra[1].uplink
-        records.has_uplink = True
+        records.uplink6 = extra[1].uplink6
+        if mlo:
+            records.uplink = extra[1].uplink
+            records.has_uplink = True
     return result
 
 
@@ -243,15 +263,19 @@ def _counter_roles(sock, iface, bssid):
     return _live_roles(sock, iface, bssid)
 
 
-def _live_roles(sock, iface, bssid, uplink=False, mpdu=False, dual=False):
+def _live_roles(sock, iface, bssid, uplink=False, mpdu=False, dual=False, inform6=False):
     from array import array
     extended = has_link_stats()
     record = _STATS_PEER if extended else _PEER
     flag, expected = (0x4d33, b"BML3") if extended else (0x4d32, b"BML2")
+    if inform6 and not dual:
+        return None
     if dual:
         if not extended or not uplink:
             return None
         record, flag, expected = _DUAL_PEER, 0x4d39, b"BML7"
+        if inform6:
+            flag, expected = 0x4d3b, b"BML8"
     elif uplink:
         if not extended:
             return None
@@ -285,7 +309,8 @@ def _live_roles(sock, iface, bssid, uplink=False, mpdu=False, dual=False):
                 *extra, raw, age, port, bridge = extra
                 if any(raw) or age or port or bridge:
                     addr = ipaddress.IPv6Address(raw)
-                    if (role != 2 or age >= 120 or not port or not bridge or port == bridge
+                    single = inform6 and role == 1 and raw[0] >> 5 == 1
+                    if ((role != 2 and not single) or age >= 120 or not port or not bridge or port == bridge
                             or not (raw[0] >> 5 == 1 or raw[0] & 0xfe == 0xfc or addr.is_link_local)):
                         return None
                     out.uplink6[link] = str(addr), port, bridge, age
@@ -342,14 +367,14 @@ def _census(ports, query=_controller_roles, scopes=network_scope):
     return out
 
 
-def _json_rows(args, kind):
+def _json_rows(args, kind, *, required=False):
     try:
         result = json.loads(subprocess.check_output(args, timeout=1, stderr=subprocess.DEVNULL))
         if isinstance(result, kind):
             return result
     except (OSError, ValueError, subprocess.SubprocessError):
         pass
-    return kind()
+    return None if required else kind()
 
 
 def _l3_device(scope, device, vlan_cache):
@@ -628,7 +653,7 @@ def _cache_hint(candidate, ports, scope, owner, iface, uptime):
         return ip
 
 
-def _display_roles(sock, iface, bssid):
+def _ipv4_roles(sock, iface, bssid):
     # BML4 is optional. Never lose the station list if the extension is
     # unavailable, permission is denied, or an older module just took over.
     try:
@@ -641,17 +666,14 @@ def _display_roles(sock, iface, bssid):
     return _live_roles(sock, iface, bssid)
 
 
+def _display_roles(sock, iface, bssid):
+    result = _dual_roles(sock, iface, bssid, mlo=False)
+    return result if result is not None else _ipv4_roles(sock, iface, bssid)
+
+
 def _station_roles(sock, iface, bssid):
-    # Only the LuCI station tables need IPv6 observations. A staged upgrade
-    # or refused extension must not suppress the existing IPv4 census.
-    try:
-        if _DUAL_PATH.read_bytes() in (b"1", b"1\n"):
-            result = _live_roles(sock, iface, bssid, uplink=True, dual=True)
-            if result is not None:
-                return result
-    except OSError:
-        pass
-    return _display_roles(sock, iface, bssid)
+    result = _dual_roles(sock, iface, bssid)
+    return result if result is not None else _ipv4_roles(sock, iface, bssid)
 
 
 def _display_census(ports):
@@ -811,9 +833,11 @@ def _observed_hints(keys, vaps, bad, before, after, domains, devices, learned, c
     return hints
 
 
-def _observed_ipv6(keys, vaps, bad, before, after, domains, devices, learned, claims, ingress):
-    # A bridge may forward an entire IPv6 session without creating an NDP
-    # entry on the AP. Keep these observations out of identity and inform.
+def _observed_ipv6(keys, vaps, bad, before, after, domains, devices, learned, claims, ingress,
+                   local_ports=None):
+    # A bridged AP may never exchange L3 traffic with a station. An RX
+    # observation can decorate a verified owner, never establish one.
+    controller = local_ports is not None
     for census in ({p: row[1] for p, row in before.items()}, after):
         for _, scope, _, records in census.values():
             if scope and scope[1] is None:
@@ -821,8 +845,16 @@ def _observed_ipv6(keys, vaps, bad, before, after, domains, devices, learned, cl
                     claims[scope[0], sample[0]].add(records[link][1])
     pending = []
     for owner, group in keys.items():
-        if (group[0][4] != 2 or any(row[0] in bad for row in group)
-                or _setup_link(group, vaps, before, after) is None):
+        if any(row[0] in bad for row in group):
+            continue
+        if group[0][4] == 2:
+            if _setup_link(group, vaps, before, after) is None:
+                continue
+        elif group[0][4] == 1 and len(group) == 1:
+            p = _port(vaps[group[0][0]])
+            if controller and p[:2] not in local_ports and not group[0][5][1]:
+                continue
+        else:
             continue
         dev = domains.get(_port(vaps[group[0][0]]))
         if not dev or len(devices[dev]) != 1 or any(
@@ -846,6 +878,10 @@ def _observed_ipv6(keys, vaps, bad, before, after, domains, devices, learned, cl
             if type(prior_uptime) is not int or first[3] + 1 >= prior_uptime:
                 continue
             addr, port, bridge, age = last
+            # Link-local and ULA observations remain available in the MLO
+            # station view. Only global unicast can supplement an inform.
+            if controller and ipaddress.IPv6Address(addr).packed[0] >> 5 != 1:
+                continue
             iface, uptime = ports.get(port, (None, None))
             if (claims[dev, addr] != {owner} or type(sta.get("uptime")) is not int or
                     max(age, first[3]) + 1 >= sta["uptime"] or
@@ -855,7 +891,7 @@ def _observed_ipv6(keys, vaps, bad, before, after, domains, devices, learned, cl
             pending.append((dev, bridge, owner, addr, iface, age))
     result = defaultdict(set)
     if pending:
-        links, local = set(), set()
+        links, local, prefixes = set(), set(), set()
         for row in _json_rows(["ip", "-j", "address", "show"], list):
             if (not isinstance(row, dict) or type(row.get("ifindex")) is not int or
                     not isinstance(row.get("ifname"), str) or not isinstance(row.get("addr_info"), list)):
@@ -864,10 +900,43 @@ def _observed_ipv6(keys, vaps, bad, before, after, domains, devices, learned, cl
             for info in row["addr_info"]:
                 if isinstance(info, dict) and isinstance(info.get("local"), str):
                     try:
-                        local.add(str(ipaddress.IPv6Address(info["local"])))
+                        ip = ipaddress.IPv6Address(info["local"])
                     except ValueError:
                         continue
+                    local.add(str(ip))
+                    if (info.get("family") == "inet6" and info.get("scope") == "global"
+                            and info.get("prefixlen") == 64 and ip.packed[0] >> 5 == 1
+                            and "peer" not in info and not any(info.get(k) for k in
+                                ("tentative", "deprecated", "dadfailed", "optimistic"))
+                            and info.get("preferred_life_time") != 0 and info.get("valid_life_time") != 0):
+                        prefixes.add((row["ifname"], row["ifindex"], ip.packed[:8]))
+        if controller or any(keys[owner][0][4] == 1 for _, _, owner, *_ in pending):
+            # Include stale and permanent NDP in the veto only. A failed
+            # lookup isn't an empty table. Leave live neighbors untouched.
+            rows = _json_rows(["ip", "-j", "-6", "neigh", "show"], list, required=True)
+            if rows is None:
+                prefixes.clear()
+            for row in rows or ():
+                if (not isinstance(row, dict) or not isinstance(row.get("dev"), str)
+                        or not isinstance(row.get("dst"), str)):
+                    prefixes.clear()
+                    break
+                try:
+                    addr = str(ipaddress.IPv6Address(row["dst"]))
+                except ValueError:
+                    prefixes.clear()
+                    break
+                flags = row.get("flags", [])
+                veto = (row.get("proxy") or row.get("router") or row.get("extern_learn")
+                        or not isinstance(flags, list)
+                        or any(flag in flags for flag in ("proxy", "router", "extern_learn")))
+                claims[row["dev"], addr].add("" if veto else str(row.get("lladdr", "")).lower())
         for dev, bridge, owner, addr, iface, age in pending:
+            if controller or keys[owner][0][4] == 1:
+                raw = ipaddress.IPv6Address(addr).packed
+                if ((dev, bridge, raw[:8]) not in prefixes or int.from_bytes(raw[8:], "big") <= 1
+                        or claims[dev, addr] != {owner}):
+                    continue
             if (dev, bridge) in links and addr not in local:
                 result[dev, owner].add(addr)
                 key = dev, bridge, owner
@@ -1071,7 +1140,8 @@ class InformIdentity:
                     bridge_domains[p] = bridge
         cache, ip_claims = {}, defaultdict(set)
         display_v6 = defaultdict(list) if self.station_view and not self.controller else None
-        claims6 = defaultdict(set) if display_v6 is not None else None
+        has_v6 = any(getattr(item[3], "uplink6", None) for _, item in before.values())
+        claims6 = defaultdict(set) if has_v6 else None
         recent = None if self.controller else self.display_sources
         observe = bool(recent) or any(
             getattr(records, "uplink", None) and (not self.controller or getattr(records, "has_uplink", False))
@@ -1080,8 +1150,6 @@ class InformIdentity:
         local_leases = {} if any(p[:2] in pins for p in l3_domains) else None
         neighbors, hostnames = _l3_evidence(devices, cache if observe or not self.controller else None,
                                             ip_claims, self.controller, display_v6, claims6, local_leases)
-        has_v6 = display_v6 is not None and any(
-            getattr(item[3], "uplink6", None) for _, item in before.values())
         learned = _learned_ports() if cache or observe or display_v6 or has_v6 or local_leases else {}
         after = self._snapshot(ports)
         proof = getattr(report, "bindings", {}) if self.controller else {}
@@ -1255,8 +1323,10 @@ class InformIdentity:
                                 bad.add(item[0])
                                 pending.append(item[0])
         ingress6 = {}
-        observed6 = (_observed_ipv6(keys, vaps, bad | uncertain, before, after, l3_domains,
-                                    devices, learned, claims6, ingress6) if claims6 is not None else {})
+        observed6 = {}
+        if has_v6 and not self.controller:
+            observed6 = _observed_ipv6(keys, vaps, bad | uncertain, before, after, l3_domains,
+                                       devices, learned, claims6, ingress6)
         hints = (_observed_hints(keys, vaps, bad | uncertain, before, after,
                                  l3_domains, devices, learned, ip_claims, cache, recent,
                                  station_view=display_v6 is not None, ingress6=ingress6) if observe else {})
@@ -1302,6 +1372,9 @@ class InformIdentity:
                             self.local_ipv4[p[0], link] = ip
                             if lease[2]:
                                 self.local_hostnames[p[0], link, ip] = lease[2]
+            if has_v6:
+                observed6 = _observed_ipv6(keys, vaps, bad | uncertain, before, after, l3_domains,
+                                           devices, learned, claims6, {}, self.local_ports)
         configured = {h["mac"]: h["custom"]["product_model"]
                       for h in report.get("fingerprints", {}).get("hosts", ())
                       if h.get("custom", {}).get("product_model")}

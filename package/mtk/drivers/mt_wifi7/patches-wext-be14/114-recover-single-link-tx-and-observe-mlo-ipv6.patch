@@ -87,8 +87,9 @@
 +#endif
 --- a/mt_wifi/common/cmm_data.c
 +++ b/mt_wifi/common/cmm_data.c
-@@ -6478,0 +6479,78 @@
-+/* One recent IPv6 source per MLO link. Keep IPv4 independent so
+@@ -6505,1 +6505,81 @@
+-static void be14_note_ipv4(MAC_TABLE_ENTRY *peer, struct _RX_BLK *rx,
++/* One recent IPv6 source per secured link. Keep IPv4 independent so
 + * alternating families cannot reset each other's confirmation.
 + */
 +static struct be14_v6_sample {
@@ -103,6 +104,7 @@
 +			 struct sk_buff *skb, u64 stamp, const u8 *ta, u64 now)
 +{
 +	struct be14_v6_sample *v = &be14_v6[rx->link_wcid];
++	const u8 *owner = (stamp & 3) == 2 ? peer->be14_assoc_owner : peer->Addr;
 +	const u8 *ip = skb->data + 14, *src = ip + 8;
 +	struct net_device *br;
 +	u32 port, master;
@@ -111,7 +113,8 @@
 +	    !ip[7] || !(ip[4] | ip[5]) || ((ip[4] << 8) | ip[5]) > skb->len - 54 ||
 +	    !((src[0] & 0xe0) == 0x20 || (src[0] & 0xfe) == 0xfc ||
 +	      (src[0] == 0xfe && (src[1] & 0xc0) == 0x80)) ||
-+	    memcmp(skb->data + 6, peer->be14_assoc_owner, MAC_ADDR_LEN) ||
++	    ((stamp & 3) == 1 && (src[0] & 0xe0) != 0x20) ||
++	    memcmp(skb->data + 6, owner, MAC_ADDR_LEN) ||
 +	    (memcmp(ta, peer->Addr, MAC_ADDR_LEN) && memcmp(ta, skb->data + 6, MAC_ADDR_LEN)))
 +		return;
 +	mt_rcu_read_lock();
@@ -166,53 +169,73 @@
 +	atomic_set_release(&v->busy, 0);
 +}
 +
-@@ -6518,0 +6597,5 @@
-+	if ((stamp & 3) == 2 && skb_headlen(skb) >= 14 &&
++static void be14_note_ipv4(MAC_TABLE_ENTRY *peer, struct _RX_BLK *rx,
+@@ -6519,1 +6599,6 @@
+-	addr = be14_sender(skb->data, skb->len, skb_headlen(skb));
++	if (skb_headlen(skb) >= 54 &&
 +	    skb->data[12] == 0x86 && skb->data[13] == 0xdd) {
 +		be14_note_v6(peer, rx, skb, stamp, ta, now);
 +		return;
 +	}
++	addr = be14_sender(skb->data, skb->len, skb_headlen(skb));
 --- a/mt_wifi/include/eht.h
 +++ b/mt_wifi/include/eht.h
-@@ -229,0 +230,2 @@
+@@ -229 +229,3 @@
+-u32 be14_recent_rx(struct _MAC_TABLE_ENTRY *peer, u64 stamp, u16 id);
++u32 be14_recent_rx(struct _MAC_TABLE_ENTRY *peer, u64 stamp, u16 id);
 +void be14_read_ipv6(struct _MAC_TABLE_ENTRY *e, u64 stamp, u16 id,
 +	const u8 *owner, u8 *out);
 --- a/mt_wifi/ap/ap_cfg.c
 +++ b/mt_wifi/ap/ap_cfg.c
-@@ -24832,2 +24832,6 @@
- #define BE14_UPLINK_SIZE 13
+@@ -24832,2 +24832,7 @@
+-#define BE14_UPLINK_SIZE 13
++#define BE14_UPLINK_SIZE 13
 +/* BML7 extends BML4 with IPv6, age and LE32 ingress/bridge indices.
 + * 12 + 544 * 116 fits within the 16-bit WEXT response length. */
 +#define BE14_DUAL_FLAG 0x4d39
++#define BE14_INFORM6_FLAG 0x4d3b
 +#define BE14_V6_SIZE 25
  /* BML5 = BML3 + LE16 secured MLO AID + primary channel, or three
-@@ -24885 +24889 @@
+@@ -24885 +24890 @@
 -	bool stats, uplink, air, mpdu;
-+	bool stats, uplink, air, mpdu, dual;
-@@ -24897 +24901,2 @@
++	bool stats, uplink, air, mpdu, dual, inform6;
+@@ -24897 +24902,3 @@
 -	uplink = wrq->u.data.flags == BE14_UPLINK_FLAG;
-+	dual = wrq->u.data.flags == BE14_DUAL_FLAG;
++	inform6 = wrq->u.data.flags == BE14_INFORM6_FLAG;
++	dual = inform6 || wrq->u.data.flags == BE14_DUAL_FLAG;
 +	uplink = dual || wrq->u.data.flags == BE14_UPLINK_FLAG;
-@@ -24907,0 +24913,2 @@
+@@ -24907 +24914,3 @@
+-		stride += BE14_UPLINK_SIZE;
++		stride += BE14_UPLINK_SIZE;
 +	if (dual)
 +		stride += BE14_V6_SIZE;
-@@ -24919 +24926 @@
+@@ -24919 +24928,2 @@
 -	memcpy(buf, mpdu ? "BML6" : air ? "BML5" : uplink ? "BML4" : stats ? "BML3" : "BML2", 4);
-+	memcpy(buf, dual ? "BML7" : mpdu ? "BML6" : air ? "BML5" : uplink ? "BML4" : stats ? "BML3" : "BML2", 4);
-@@ -25008,0 +25016,2 @@
-+		if (dual && role == 2 && IS_MT7990(ad) && be14_native_peer(ap, e))
++	memcpy(buf, inform6 ? "BML8" : dual ? "BML7" : mpdu ? "BML6" : air ? "BML5" :
++	       uplink ? "BML4" : stats ? "BML3" : "BML2", 4);
+@@ -25008 +25018,4 @@
+-			be14_read_ipv4(e, stamp, i, row + 12, row + BE14_STATS_ROW);
++			be14_read_ipv4(e, stamp, i, row + 12, row + BE14_STATS_ROW);
++		if (dual && (role == 2 || (inform6 && role == 1)) &&
++		    IS_MT7990(ad) && be14_native_peer(ap, e))
 +			be14_read_ipv6(e, stamp, i, row + 12, row + BE14_STATS_ROW + BE14_UPLINK_SIZE);
-@@ -25173,0 +25183 @@
+@@ -25174 +25187,3 @@
+-                            wrq->u.data.flags == BE14_UPLINK_FLAG ||
++                            wrq->u.data.flags == BE14_INFORM6_FLAG ||
 +                            wrq->u.data.flags == BE14_DUAL_FLAG ||
++                            wrq->u.data.flags == BE14_UPLINK_FLAG ||
 --- a/mt_wifi/os/linux/rt_main_dev.c
 +++ b/mt_wifi/os/linux/rt_main_dev.c
-@@ -69,6 +69,9 @@
+@@ -69,6 +69,12 @@
  module_param_cb(be14_link_stats_abi, &be14_identity_abi_ops, &be14_link_stats_abi, 0444);
  MODULE_PARM_DESC(be14_link_stats_abi, "Read-only counters scoped to an accepted peer");
  #if defined(MT7990) && defined(HWIFI_SUPPORT)
 +static unsigned int be14_dual_abi = 1;
 +module_param_cb(be14_dual_abi, &be14_identity_abi_ops, &be14_dual_abi, 0444);
 +MODULE_PARM_DESC(be14_dual_abi, "Read-only dual-stack station observations");
++static unsigned int be14_inform6_abi = 1;
++module_param_cb(be14_inform6_abi, &be14_identity_abi_ops, &be14_inform6_abi, 0444);
++MODULE_PARM_DESC(be14_inform6_abi, "Read-only BML8 including single-link IPv6 sources");
  static unsigned int be14_uplink_abi = 1;
  module_param_cb(be14_uplink_abi, &be14_identity_abi_ops, &be14_uplink_abi, 0444);
  MODULE_PARM_DESC(be14_uplink_abi, "Read-only recent station IPv4 observations");
