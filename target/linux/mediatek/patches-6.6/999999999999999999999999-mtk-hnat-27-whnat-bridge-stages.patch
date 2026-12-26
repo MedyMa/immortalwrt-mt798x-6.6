@@ -1,0 +1,590 @@
+Subject: [PATCH] net: mediatek: isolate WHNAT learning notifications and trace WHNAT publication
+
+Preserve the original rate-reach descriptor before GRO can coalesce
+it into a different skb. Keep normal NAPI order and bound flush work.
+Inspect the first software segment without copying any private bytes.
+The RX and GSO observer is built only alongside the built-in NETSYSv3
+Ethernet driver. It never calls a removable driver.
+
+Report bridge and TX decisions separately from FOE occupancy and MIB
+accounting. Require a valid descriptor before reading TX metadata.
+Keep policy, tuple, generation and final owner checks authoritative.
+
+--- a/include/linux/netdevice.h
++++ b/include/linux/netdevice.h
+@@ -5340,2 +5340,6 @@
+ extern int (*mtk_skb_headroom_copy)(struct sk_buff *new, struct sk_buff *old);
++#if defined(CONFIG_MEDIATEK_NETSYS_V3) && IS_ENABLED(CONFIG_NET_MEDIATEK_HNAT) && IS_BUILTIN(CONFIG_NET_MEDIATEK_SOC)
++void mtk_whnat_gso_observe(const struct sk_buff *parent,
++			   const struct sk_buff *first);
++#endif
+ #endif	/* _LINUX_NETDEVICE_H */
+--- a/net/core/dev.c
++++ b/net/core/dev.c
+@@ -3732,5 +3732,9 @@
+ 			if (mtk_skb_headroom_copy)
+ 				mtk_skb_headroom_copy(segs, skb);
++#if defined(CONFIG_MEDIATEK_NETSYS_V3) && IS_ENABLED(CONFIG_NET_MEDIATEK_HNAT) && IS_BUILTIN(CONFIG_NET_MEDIATEK_SOC)
++			if (netif_is_bridge_port(dev))
++				mtk_whnat_gso_observe(skb, segs);
++#endif
+ 
+ 			consume_skb(skb);
+ 			skb = segs;
+--- a/drivers/net/ethernet/mediatek/mtk_eth_soc.c
++++ b/drivers/net/ethernet/mediatek/mtk_eth_soc.c
+@@ -43,3 +43,6 @@
+ #if defined(CONFIG_NET_MEDIATEK_HNAT) || defined(CONFIG_NET_MEDIATEK_HNAT_MODULE)
+ #include "mtk_hnat/nf_hnat_mtk.h"
++#if defined(CONFIG_MEDIATEK_NETSYS_V3) && IS_BUILTIN(CONFIG_NET_MEDIATEK_SOC)
++#include "mtk_hnat/mtk_whnat_rx.h"
++#endif
+ #endif
+@@ -2668,5 +2671,11 @@
+ 			netif_receive_skb(skb);
+ 			dev_put(tnl_dev);
++#if defined(CONFIG_MEDIATEK_NETSYS_V3) && IS_ENABLED(CONFIG_NET_MEDIATEK_HNAT) && IS_BUILTIN(CONFIG_NET_MEDIATEK_SOC)
++		} else if (unlikely(mtk_whnat_isolate(skb))) {
++			skb_mark_napi_id(skb, napi);
++			napi_gro_flush(napi, false);
++			gro_normal_one(napi, skb, 1);
++#endif
+ 		} else {
+ 			napi_gro_receive(napi, skb);
+ 		}
+--- a/drivers/net/ethernet/mediatek/mtk_hnat/hnat.h
++++ b/drivers/net/ethernet/mediatek/mtk_hnat/hnat.h
+@@ -865,8 +865,18 @@
++/* Logical bridge output only. The Wi-Fi driver selects the MLO link,
++ * WCID and WDMA at TX. Never retain an unreferenced device pointer.
++ */
++struct hnat_whnat_pin {
++	int bridge, port;
++	__be16 protocol;
++	u8 dmac[ETH_ALEN];
++};
++
+ struct hnat_flow_entry {
+ 	struct hlist_node list;
+ 	struct rcu_head rcu;
+ 	struct foe_entry data;
+ 	struct net_device *tunnel_dev;
+ 	struct nf_conn *tunnel_ct;
+ 	u8 tunnel_ctinfo;
++	struct hnat_whnat_pin pin;
+ 	unsigned long last_update;
+--- a/drivers/net/ethernet/mediatek/mtk_hnat/hnat_account.c
++++ b/drivers/net/ethernet/mediatek/mtk_hnat/hnat_account.c
+@@ -114,3 +114,4 @@
+-	u64 ipv6_bridge_bytes, ipv6_bridge_packets;
++	u64 ipv6_bridge_bytes, ipv6_bridge_packets;
++	u64 bridge_first4, bridge_first6;
+ 	struct hnat_accounting bridge;
+ 	u64 bridge_stale, bridge_nomem;
+@@ -557,3 +558,13 @@
+-	if (s->bridge) {
++	if (s->bridge) {
++		/* Count an observed binding once, only after validated MIB credit.
++		 * Never drain another counter or manufacture conntrack traffic.
++		 */
++		if (!s->bridge->observed && (delta->bytes || delta->packets)) {
++			s->bridge->observed = true;
++			if (s->bridge->tuple.src.l3num == NFPROTO_IPV6)
++				p->bridge_first6++;
++			else
++				p->bridge_first4++;
++		}
+ 		p->bridge.bytes += delta->bytes;
+ 		p->bridge.packets += delta->packets;
+@@ -2469,2 +2480,4 @@
+-		seq_printf(m, "ppe=%u ipv6_bridge_mib_bytes=%llu ipv6_bridge_mib_packets=%llu\n",
+-			   ppe, snap.ipv6_bridge_bytes, snap.ipv6_bridge_packets);
++		seq_printf(m, "ppe=%u ipv6_bridge_mib_bytes=%llu ipv6_bridge_mib_packets=%llu\n"
++			      "ppe=%u bridge_first_mib4=%llu bridge_first_mib6=%llu\n",
++			   ppe, snap.ipv6_bridge_bytes, snap.ipv6_bridge_packets,
++			   ppe, snap.bridge_first4, snap.bridge_first6);
+--- a/drivers/net/ethernet/mediatek/mtk_hnat/hnat_nf_hook.c
++++ b/drivers/net/ethernet/mediatek/mtk_hnat/hnat_nf_hook.c
+@@ -925,7 +925,14 @@
+ 	struct sk_buff *segs = skb_shinfo(head_skb)->frag_list;
+ 
+-	fn(state, head_skb, val);
++	if (IS_SPACE_AVAILABLE_HEAD(head_skb) &&
++	    (!skb_mac_header_was_set(head_skb) ||
++	     skb_mac_header(head_skb) >= head_skb->head + FOE_INFO_LEN))
++		fn(state, head_skb, val);
+ 	while (segs) {
+-		fn(state, segs, val);
++		/* GRO fragments need not have a private HNAT area. */
++		if (is_magic_tag_valid(segs) &&
++		    (!skb_mac_header_was_set(segs) ||
++		     skb_mac_header(segs) >= segs->head + FOE_INFO_LEN))
++			fn(state, segs, val);
+ 		segs = segs->next;
+ 	}
+@@ -1224,3 +1231,6 @@
+ 	if (!skb_mac_header_was_set(skb) || !IS_SPACE_AVAILABLE_HEAD(skb) ||
++	    skb_mac_header(skb) < skb->head + FOE_INFO_LEN ||
++	    skb_mac_header(skb) > skb_tail_pointer(skb) ||
++	    skb_tail_pointer(skb) - skb_mac_header(skb) < ETH_HLEN ||
+ 	    !is_magic_tag_valid(skb) || is_broadcast_ether_addr(eth_hdr(skb)->h_dest) ||
+ 	    !hnat_parse_frame(skb, &frame))
+@@ -1734,2 +1744,65 @@
++#include "hnat_whnat_diag.h"
++
++static bool hnat_bridge_egress(const struct net_device *out, const u8 *dest,
++			       const struct flow_offload_vlan_stack *vlans);
++
++/* Native unicast only. Retain the original logical port, not a guessed
++ * radio name, link ID or station WCID. Routed and tunnel paths use their
++ * existing owner and route checks. Called from the hook under RCU.
++ */
++static bool hnat_pin_whnat(struct hnat_whnat_pin *pin,
++			   const struct sk_buff *skb, const struct net_device *dev,
++			   const struct ethhdr *eth)
++{
++	struct net_device *br;
++
++#if defined(CONFIG_MEDIATEK_NETSYS_V3)
++	if (skb_hnat_tops(skb) || skb_hnat_cdrt(skb) || skb_hnat_is_pppoe(skb) ||
++	    skb_hnat_is_decap(skb) || skb_hnat_is_decrypt(skb))
++		return true;
++#endif
++	if (!netif_is_bridge_port(dev) || skb_vlan_tag_present(skb) ||
++	    skb->encapsulation || is_multicast_ether_addr(eth->h_dest) ||
++	    (eth->h_proto != htons(ETH_P_IP) && eth->h_proto != htons(ETH_P_IPV6)))
++		return true;
++	br = netdev_master_upper_dev_get_rcu((struct net_device *)dev);
++	if (!br || dev_net(dev) != &init_net || !netif_is_bridge_master(br))
++		return false;
++	if (br_vlan_enabled(br))
++		return true;
++	pin->protocol = eth->h_proto;
++	pin->port = dev->ifindex;
++	pin->bridge = br->ifindex;
++	ether_addr_copy(pin->dmac, eth->h_dest);
++	return true;
++}
++
++/* No HNAT locks across the bridge lookup. The sequence/generation fence
++ * below still rejects a shadow replaced while the FDB was being checked.
++ */
++static bool hnat_whnat_current(const struct hnat_whnat_pin *pin,
++			       const struct sk_buff *skb)
++{
++	const struct flow_offload_vlan_stack vlans = {};
++	struct net_device *port, *br;
++	bool valid;
++
++	if (!pin->port)
++		return true;
++	if (pin->protocol != eth_hdr(skb)->h_proto ||
++	    !ether_addr_equal(pin->dmac, eth_hdr(skb)->h_dest) ||
++	    skb_vlan_tag_present(skb) || skb->encapsulation)
++		return false;
++	rcu_read_lock();
++	port = dev_get_by_index_rcu(&init_net, pin->port);
++	br = port ? netdev_master_upper_dev_get_rcu(port) : NULL;
++	valid = br && port == skb->dev && br->ifindex == pin->bridge &&
++		netif_is_bridge_master(br) &&
++		!br_vlan_enabled(br) && netif_running(port) && netif_is_bridge_port(port) &&
++		IS_WHNAT(port) && hnat_bridge_egress(port, pin->dmac, &vlans);
++	rcu_read_unlock();
++	return valid;
++}
++
+-struct hnat_bridge_events {
+-	u64 rx4, rx6, learn4, learn6, rate4, rate6;
++struct hnat_bridge_events {
++	u64 rx4, rx6, learn4, learn6, rate4, rate6;
+@@ -1777,3 +1850,4 @@
+ 		   total.cloned, total.copied, total.failed, total.miss4,
+ 		   total.rx4, total.rx6);
++	whnat_stage_show(m);
+ }
+@@ -1784,3 +1858,13 @@
+ 	if (!skb)
+ 		goto drop;
++	if (state->hook == NF_BR_PRE_ROUTING && skb->pkt_type == PACKET_OTHERHOST) {
++		if (!skb_hnat_is_hashed(skb))
++			whnat_event(skb, pre_no_hash);
++		else if (skb_hnat_reason(skb) == HIT_UNBIND)
++			whnat_event(skb, pre_learn);
++		else if (skb_hnat_reason(skb) == HIT_UNBIND_RATE_REACH)
++			whnat_event(skb, pre_rate);
++		else
++			whnat_event(skb, pre_other);
++	}
+ 	/* An RX threshold alone is not evidence of bridge forwarding:
+@@ -1844,6 +1928,14 @@
+ 	if (!HAS_HQOS_MAGIC_TAG(skb) && !is_ppe_support_type(skb)) {
++		if (state->hook == NF_BR_PRE_ROUTING && skb->pkt_type == PACKET_OTHERHOST)
++			whnat_event(skb, pre_filtered);
+ 		hnat_set_head_frags(state, skb, 1, hnat_set_alg);
+ 		return NF_ACCEPT;
+ 	}
+ 
+ 	hnat_set_head_frags(state, skb, -1, hnat_set_iif);
++	if (state->hook == NF_BR_PRE_ROUTING && skb->pkt_type == PACKET_OTHERHOST) {
++		if (!is_magic_tag_valid(skb))
++			whnat_event(skb, pre_iface_lost);
++		else if (skb_hnat_reason(skb) == HIT_UNBIND_RATE_REACH)
++			whnat_event(skb, pre_ready);
++	}
+@@ -2282,3 +2374,4 @@
+ static bool hnat_flow_entry_store(const struct foe_entry *entry, u32 ppe,
+ 				  u32 slot, u64 generation, struct net_device *tunnel_dev,
++				  const struct hnat_whnat_pin *pin,
+ 				  struct nf_conn *ct, enum ip_conntrack_info ctinfo)
+@@ -2310,3 +2403,4 @@
+ 	memcpy(&new_flow->data, entry, sizeof(*entry));
++	new_flow->pin = *pin;
+ 	new_flow->ppe_index = ppe;
+ 	new_flow->hash = slot;
+@@ -2346,4 +2440,5 @@
+ 	if (found) {
+ 		memcpy(&found->data, entry, sizeof(*entry));
++		found->pin = *pin;
+ 		found->generation = generation;
+ 		found->last_update = jiffies;
+@@ -2960,6 +3055,9 @@
+ 				if (empty_key) {
+ 					const struct nf_conntrack_tuple *key;
+ 
+-					if (!ct || !nf_ct_is_confirmed(ct) || nf_ct_is_template(ct) || nf_ct_is_dying(ct))
++					whnat_event(skb, empty_key);
++					if (!ct || !nf_ct_is_confirmed(ct) || nf_ct_is_template(ct) || nf_ct_is_dying(ct)) {
++						whnat_event(skb, empty_unverified);
+ 						return hnat_diag_skip(skb, HNAT_DIAG_ACCOUNT_OWNER);
++					}
+ 					key = nf_ct_tuple(ct, CTINFO2DIR(ctinfo));
+@@ -3488,4 +3586,6 @@
+ 	if ((empty_key || FROM_WED(skb)) && skb->protocol == htons(ETH_P_IP) &&
+ 	    !skb->encapsulation &&
+-	    !hnat_flow_ipv4_ct_match(skb, &entry, ct, ctinfo))
++	    !hnat_flow_ipv4_ct_match(skb, &entry, ct, ctinfo)) {
++		whnat_event(skb, key_reject);
+ 		return hnat_diag_skip(skb, HNAT_DIAG_ACCOUNT_OWNER);
++	}
+@@ -3512,4 +3612,14 @@
+ 	if (whnat || tunnel_prefill) {
++		struct hnat_whnat_pin pin = {};
++
++		whnat_event(skb, prefill_try);
++		if (whnat && !tunnel_prefill && !frame->routed &&
++		    !hnat_pin_whnat(&pin, skb, dev, eth)) {
++			whnat_event(skb, prefill_egress);
++			return hnat_diag_skip(skb, HNAT_DIAG_VLAN_POLICY);
++		}
+ 		if (!hnat_flow_entry_unbind_match(&entry, foe) ||
+-		    !hnat_flow_ipv4_ct_match(skb, &entry, ct, ctinfo))
++		    !hnat_flow_ipv4_ct_match(skb, &entry, ct, ctinfo)) {
++			whnat_event(skb, prefill_tuple);
+ 			return hnat_diag_skip(skb, HNAT_DIAG_ACCOUNT_OWNER);
++		}
+@@ -3519,4 +3629,6 @@
+ 		if ((account_handled && !accepted) ||
+-		    (!account_handled && hnat_priv->data->per_flow_accounting))
++		    (!account_handled && hnat_priv->data->per_flow_accounting)) {
++			whnat_event(skb, prefill_owner);
+ 			return hnat_diag_skip(skb, account_handled ? HNAT_DIAG_ACCOUNT_OWNER : HNAT_DIAG_ACCOUNT_UNAVAILABLE);
++		}
+ 		if (account_handled &&
+@@ -3525,3 +3637,4 @@
+ 						     &account_generation)) {
++			whnat_event(skb, prefill_epoch);
+ 			/* Pause/bulk retirement owns this epoch; no token was obtained. */
+ 			return hnat_diag_skip(skb, HNAT_DIAG_ACCOUNT_OWNER);
+@@ -3529,4 +3642,5 @@
+ 		if (!hnat_flow_entry_store(&entry, skb_hnat_ppe(skb),
+ 					   skb_hnat_entry(skb), account_generation,
+ 					   tunnel_prefill ? (struct net_device *)dev : NULL,
++					   &pin,
+ 					   ct, ctinfo)) {
+@@ -3533,5 +3647,14 @@
+ 							   skb_hnat_entry(skb), account_generation);
++			whnat_event(skb, prefill_store);
+ 			return hnat_diag_skip(skb, HNAT_DIAG_REJECTED);
+ 		}
+ 		skb_hnat_filled(skb) = HNAT_INFO_FILLED;
++		whnat_event(skb, prefill_ok);
++		if (whnat && !tunnel_prefill) {
++			whnat_event(skb, prefill_whnat);
++			if (!ct)
++				whnat_event(skb, prefill_no_ct);
++			if (skb_is_gso(skb))
++				whnat_event(skb, prefill_gso);
++		}
+ 		return 0;
+@@ -3599,3 +3722,4 @@
+ 	u64 account_generation = 0, shadow_sequence;
++	struct hnat_whnat_pin pin;
+ 	bool account_handled, accepted = false, notify_bind = false;
+ 	struct ethhdr *eth;
+@@ -3605,9 +3729,26 @@
+-	if (skb_sec_path(skb))
+-                return NF_ACCEPT;
++	if (skb_sec_path(skb)) {
++		whnat_event(skb, tx_guard);
++		return NF_ACCEPT;
++	}
+ 
+-	if (skb_hnat_alg(skb) || !is_hnat_info_filled(skb) ||
+-	    !is_magic_tag_valid(skb) || !IS_SPACE_AVAILABLE_HEAD(skb))
++	if (!IS_SPACE_AVAILABLE_HEAD(skb)) {
++		whnat_event(skb, tx_short);
++		return NF_ACCEPT;
++	}
++	if (!is_magic_tag_valid(skb)) {
++		whnat_event(skb, tx_tag);
++		return NF_ACCEPT;
++	}
++	if (skb_hnat_alg(skb)) {
++		whnat_event(skb, tx_alg);
++		return NF_ACCEPT;
++	}
++	if (!is_hnat_info_filled(skb)) {
++		whnat_event(skb, tx_unfilled);
+ 		return NF_ACCEPT;
++	}
+ 
+-	if (!READ_ONCE(hook_toggle))
++	if (!READ_ONCE(hook_toggle)) {
++		whnat_event(skb, tx_guard);
+ 		return NF_ACCEPT;
++	}
+@@ -3619,10 +3760,23 @@
+ 	if ((gmac_no != NR_WDMA0_PORT) && (gmac_no != NR_WDMA1_PORT) &&
+-	    (gmac_no != NR_WDMA2_PORT) && (gmac_no != NR_WHNAT_WDMA_PORT))
++	    (gmac_no != NR_WDMA2_PORT) && (gmac_no != NR_WHNAT_WDMA_PORT)) {
++		whnat_event(skb, tx_port);
+ 		return NF_ACCEPT;
+-	if (unlikely(!skb_mac_header_was_set(skb)) ||
+-	    !skb_hnat_is_hashed(skb) ||
+-	    skb_hnat_entry(skb) >= hnat_priv->foe_etry_num ||
+-	    skb_hnat_ppe(skb) >= CFG_PPE_NUM ||
+-	    skb_hnat_reason(skb) != HIT_UNBIND_RATE_REACH)
++	}
++	if (unlikely(!skb_mac_header_was_set(skb) ||
++		     skb_mac_header(skb) < skb->head + FOE_INFO_LEN ||
++		     skb_mac_header(skb) > skb_tail_pointer(skb) ||
++		     skb_tail_pointer(skb) - skb_mac_header(skb) < ETH_HLEN)) {
++		whnat_event(skb, tx_header);
++		return NF_ACCEPT;
++	}
++	if (!skb_hnat_is_hashed(skb) ||
++	    skb_hnat_entry(skb) >= hnat_priv->foe_etry_num ||
++	    skb_hnat_ppe(skb) >= CFG_PPE_NUM) {
++		whnat_event(skb, tx_hash);
+ 		return NF_ACCEPT;
++	}
++	if (skb_hnat_reason(skb) != HIT_UNBIND_RATE_REACH) {
++		whnat_event(skb, tx_reason);
++		return NF_ACCEPT;
++	}
+ 
+@@ -3630,8 +3784,10 @@
+ 	if (hnat_priv->data->per_flow_accounting &&
+ 	    !hnat_account_generation_snapshot(hnat_priv, skb_hnat_ppe(skb),
+ 					      skb_hnat_entry(skb),
+-					      &account_generation))
++					      &account_generation)) {
++		whnat_event(skb, tx_epoch);
+ 		return NF_ACCEPT;
++	}
+ 
+ 	/* Follow the official flow-key chain. Only the skb marked by the
+ 	 * matching software prefill may consume the saved full entry.
+@@ -3644,4 +3800,14 @@
+ 	    flow->generation != account_generation ||
+ 	    !hnat_flow_entry_unbind_match(&flow->data, hw_entry)) {
++		if (!flow)
++			whnat_event(skb, tx_shadow_missing);
++		else if (flow->tunnel_dev)
++			whnat_event(skb, tx_shadow_tunnel);
++		else if (time_after_eq(jiffies, flow->last_update + 3 * HZ))
++			whnat_event(skb, tx_expired);
++		else if (flow->generation != account_generation)
++			whnat_event(skb, tx_generation);
++		else
++			whnat_event(skb, tx_key);
+ 		if (flow && time_after_eq(jiffies, flow->last_update + 3 * HZ))
+ 			hnat_flow_entry_delete(flow);
+@@ -3651,4 +3817,9 @@
+ 	memcpy(&entry, &flow->data, sizeof(entry));
++	pin = flow->pin;
+ 	shadow_sequence = flow->sequence;
+ 	spin_unlock_bh(&hnat_priv->flow_entry_lock);
++	if (!hnat_whnat_current(&pin, skb)) {
++		whnat_event(skb, tx_egress);
++		return NF_ACCEPT;
++	}
+ 
+@@ -3655,6 +3826,8 @@
+ 	ct = nf_ct_get(skb, &ctinfo);
+ 	if (ct ? !hnat_flow_ipv4_ct_match(skb, &entry, ct, ctinfo) :
+-		 !hnat_flow_ipv4_tuple_match(skb, &entry))
++		 !hnat_flow_ipv4_tuple_match(skb, &entry)) {
++		whnat_event(skb, tx_tuple);
+ 		return NF_ACCEPT;
++	}
+ 
+ 	eth = eth_hdr(skb);
+@@ -3663,4 +3836,6 @@
+ 	if (!hnat_priv->data->mcast) {
+-		if (is_multicast_ether_addr(eth->h_dest))
++		if (is_multicast_ether_addr(eth->h_dest)) {
++			whnat_event(skb, tx_multicast);
+ 			return NF_ACCEPT;
++		}
+ 
+@@ -3701,3 +3876,4 @@
+ 	    !hnat_fill_vlans(&entry, &frame.vlans)) {
++		whnat_event(skb, tx_frame);
+ 		if (IS_IPV6_5T_ROUTE(&entry))
+ 			atomic64_inc(&hnat_priv->v6_wdma_reject[skb_hnat_ppe(skb)]);
+@@ -3706,6 +3882,8 @@
+ 	if (!!frame.pppoe_sid != !!entry.bfib1.psn ||
+ 	    (frame.pppoe_sid && frame.pppoe_sid != (IS_IPV4_GRP(&entry) ?
+-	     entry.ipv4_hnapt.pppoe_id : entry.ipv6_5t_route.pppoe_id)))
++	     entry.ipv4_hnapt.pppoe_id : entry.ipv6_5t_route.pppoe_id))) {
++		whnat_event(skb, tx_pppoe);
+ 		return NF_ACCEPT;
++	}
+ 
+ 	/* MT7622 wifi hw_nat not support QoS */
+@@ -3910,12 +4088,17 @@
+ 			 entry.ipv6_5t_route.tops_entry) != rx->entry ||
+-		    !hnat_tunnel_rx_bind_lock(rx, &rx_token))
++		    !hnat_tunnel_rx_bind_lock(rx, &rx_token)) {
++			whnat_event(skb, tx_tunnel);
+ 			return NF_ACCEPT;
++		}
+ 	} else if ((IS_IPV4_GRP(&entry) ? entry.ipv4_hnapt.tops_entry :
+ 		    entry.ipv6_5t_route.tops_entry) >= 32) {
++		whnat_event(skb, tx_tunnel);
+ 		return NF_ACCEPT;
+ 	}
+ #else
+-	if (rx)
++	if (rx) {
++		whnat_event(skb, tx_tunnel);
+ 		return NF_ACCEPT;
++	}
+ #endif
+ 	spin_lock_bh(&hnat_priv->entry_lock);
+@@ -3926,9 +4109,11 @@
+ 					  account_generation, shadow_sequence,
+ 					  &flow)) {
++		whnat_event(skb, tx_stale);
+ 		spin_unlock_bh(&hnat_priv->entry_lock);
+ 		goto rx_unlock;
+ 	}
+ 	if (!hnat_flow_entry_unbind_match(&flow->data, hw_entry) ||
+ 	    !hnat_flow_entry_unbind_match(&entry, hw_entry)) {
++		whnat_event(skb, tx_reused);
+ 		hnat_flow_entry_delete(flow);
+ 		spin_unlock_bh(&hnat_priv->flow_entry_lock);
+@@ -3945,3 +4130,4 @@
+ 	if (account_handled && !accepted) {
++		whnat_event(skb, tx_owner);
+ 		if (IS_IPV6_5T_ROUTE(&entry))
+ 			atomic64_inc(&hnat_priv->v6_wdma_reject[skb_hnat_ppe(skb)]);
+@@ -3956,4 +4142,5 @@
+ 		if (hnat_priv->data->per_flow_accounting ||
+ 		    !hnat_flow_entry_unbind_match(&entry, hw_entry)) {
++			whnat_event(skb, tx_unavailable);
+ 			hnat_flow_entry_delete(flow);
+ 			spin_unlock_bh(&hnat_priv->flow_entry_lock);
+@@ -4023,3 +4210,14 @@
+ 	spin_unlock_bh(&hnat_priv->entry_lock);
++	whnat_event(skb, tx_publish);
++	if (gmac_no == NR_WDMA0_PORT)
++		whnat_event(skb, tx_wdma0);
++	else if (gmac_no == NR_WDMA1_PORT)
++		whnat_event(skb, tx_wdma1);
++	else if (gmac_no == NR_WDMA2_PORT)
++		whnat_event(skb, tx_wdma2);
++	if (!ct)
++		whnat_event(skb, tx_publish_no_ct);
++	if (account_handled && accepted)
++		whnat_event(skb, tx_account_accepted);
+ 	notify_bind = true;
+ rx_unlock:
+@@ -4954,5 +5152,7 @@
+ 	bool v6 = skb->protocol == htons(ETH_P_IPV6);
+ 
++	if (out && netif_is_bridge_port(out) && !skb_hnat_is_hashed(skb))
++		whnat_event(skb, post_no_hash);
+ 	if ((!v6 && skb->protocol != htons(ETH_P_IP)) || !skb->skb_iif ||
+ 	    !out || !netif_is_bridge_port(out) || !skb_hnat_is_hashed(skb) ||
+ 	    !skb_mac_header_was_set(skb) ||
+@@ -4963,3 +5163,4 @@
+ 	if (skb_hnat_reason(skb) == HIT_UNBIND) {
++		whnat_event(skb, post_learn);
+ 		if (v6)
+ 			this_cpu_inc(hnat_br_events.learn6);
+@@ -4970,4 +5171,9 @@
+-	if (skb_hnat_reason(skb) != HIT_UNBIND_RATE_REACH)
++	if (skb_hnat_reason(skb) != HIT_UNBIND_RATE_REACH) {
++		whnat_event(skb, post_other);
+ 		return 0;
++	}
++	whnat_event(skb, post_rate);
++	if (skb_is_gso(skb))
++		whnat_event(skb, post_gso);
+ 	if (v6)
+ 		this_cpu_inc(hnat_br_events.rate6);
+@@ -5032,5 +5238,6 @@
+ 						.virt_dev = (struct net_device*)out,
+ 						.priority = skb->priority,
+-						.skb_hash = skb_hnat_entry(skb) };
++						.skb_hash = is_magic_tag_valid(skb) ?
++							skb_hnat_entry(skb) : 0 };
+ 	const struct net_device *arp_dev = out;
+ 	const struct net_device *route_out = out;
+@@ -5042,10 +5249,13 @@
+ 	if (!fn && hnat_bridge_unicast_prepare(skb, out))
+ 		return hnat_diag_skip(skb, HNAT_DIAG_REJECTED);
+ 	if (skb_header_cloned(skb) &&
+ 	    (hnat_tunnel_available() ||
+-	     (IS_SPACE_AVAILABLE_HEAD(skb) && is_magic_tag_valid(skb) && skb_hnat_tops(skb))))
++	     (IS_SPACE_AVAILABLE_HEAD(skb) && is_magic_tag_valid(skb) && skb_hnat_tops(skb)))) {
++		if (!fn && skb_hnat_is_hashed(skb) && skb_hnat_reason(skb) == HIT_UNBIND_RATE_REACH)
++			whnat_event(skb, clone_skip);
+ 		return hnat_diag_skip(skb, HNAT_DIAG_REJECTED);
++	}
+ 	if (is_magic_tag_valid(skb) && IS_SPACE_AVAILABLE_HEAD(skb) &&
+ 	    skb_hnat_tops(skb) && skb_hnat_is_decap(skb)) {
+ 		skb_hnat_alg(skb) = 1;
+ 		return hnat_diag_skip(skb, HNAT_DIAG_REJECTED);
+@@ -5179,7 +5389,14 @@
+ 			else if (!frame.routed && frame.protocol == htons(ETH_P_IP))
+ 				this_cpu_inc(hnat_br_events.miss4);
++			if (!frame.routed)
++				whnat_event(skb, fdb_miss);
+ 			hnat_mark_unbindable(skb);
+ 			return hnat_diag_skip(skb, HNAT_DIAG_VLAN_POLICY);
+ 		}
++		if (!frame.routed && skb_hnat_reason(skb) == HIT_UNBIND_RATE_REACH) {
++			whnat_event(skb, fdb_ok);
++			if (IS_WHNAT(port))
++				whnat_event(skb, fdb_wifi);
++		}
+ #if defined(CONFIG_MEDIATEK_NETSYS_V3)
+ 		/* Keep VLAN, PPPoE, TOPS and translated traffic on their existing
+@@ -5707,8 +5924,14 @@
+ 	if (!strncmp(state->out->name, "ra", 2) && !is_from_extge(skb) &&
+ 	    !(is_magic_tag_valid(skb) &&
+ 	      (FROM_GE_PPD(skb) || FROM_GE_LAN_GRP(skb) || FROM_GE_WAN(skb) ||
+ 	       FROM_WED(skb) || FROM_EXT(skb) || FROM_GE_VIRTUAL(skb)))) {
++		if (skb->skb_iif && state->hook == NF_BR_POST_ROUTING) {
++			if (!is_magic_tag_valid(skb))
++				whnat_event(skb, post_no_tag);
++			else
++				whnat_event(skb, post_unknown_input);
++		}
+ 		if (!hnat_wifi_cpu_path(skb, state->out))
+ 			return NF_ACCEPT;
+ 		if (!do_hnat_cpu_to_ge(skb))
+ 			return NF_STOLEN;

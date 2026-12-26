@@ -19,6 +19,7 @@
 #include <linux/init.h>
 #include <linux/module.h>
 #include "warp.h"
+#include "warp_tx_diag.h"
 #include "warp_proc.h"
 #include "warp_hw.h"
 #include "wed.h"
@@ -1403,9 +1404,34 @@ end:
 }
 EXPORT_SYMBOL(warp_ring_exit);
 
-/*
-*
-*/
+DEFINE_PER_CPU(struct warp_tx_events, warp_tx_stats);
+
+static int warp_tx_stats_get(char *buf, const struct kernel_param *kp)
+{
+	struct warp_tx_events total = {};
+	int cpu, len = 0;
+
+	for_each_possible_cpu(cpu) {
+		const struct warp_tx_events *e = &per_cpu(warp_tx_stats, cpu);
+
+#define WARP_TX_SUM(name) total.name += READ_ONCE(e->name);
+		WARP_TX_EVENTS(WARP_TX_SUM)
+#undef WARP_TX_SUM
+	}
+#define WARP_TX_SHOW(name) \
+	len += scnprintf(buf + len, PAGE_SIZE - len, #name "=%llu\n", \
+			 (unsigned long long)total.name);
+	WARP_TX_EVENTS(WARP_TX_SHOW)
+#undef WARP_TX_SHOW
+	return len;
+}
+
+static const struct kernel_param_ops warp_tx_stats_ops = {
+	.get = warp_tx_stats_get,
+};
+module_param_cb(tx_events, &warp_tx_stats_ops, NULL, 0400);
+MODULE_PARM_DESC(tx_events, "Cumulative WARP TX decisions across all radios");
+
 int
 warp_wlan_tx(void *priv_data, unsigned char *tx_info)
 {
@@ -1414,19 +1440,29 @@ warp_wlan_tx(void *priv_data, unsigned char *tx_info)
 
 	warp = warp_entry_get_by_privdata(priv_data);
 
-	if (!warp)
+	if (!warp) {
+		warp_tx_count(no_device);
 		return 0;
+	}
 
-	if (wifi_hw_tx_allow(&warp->wifi, tx_info) == false)
+	if (wifi_hw_tx_allow(&warp->wifi, tx_info) == false) {
+		warp_tx_count(hw_disallowed);
 		return 0;
+	}
 
 #ifdef WED_HW_TX_SUPPORT
 	{
 		u32 wdma_rx_port = warp->wdma.wdma_rx_port;
 
-		if (warp->cfg.hw_tx_en)
+		if (warp->cfg.hw_tx_en) {
+			warp_tx_count(submitted);
 			ret = wifi_tx_tuple_add(&warp->wifi, warp->idx, tx_info, wdma_rx_port);
+		} else {
+			warp_tx_count(tx_disabled);
+		}
 	}
+#else
+	warp_tx_count(tx_unbuilt);
 #endif /*WED_HW_TX_SUPPORT*/
 
 	return ret;

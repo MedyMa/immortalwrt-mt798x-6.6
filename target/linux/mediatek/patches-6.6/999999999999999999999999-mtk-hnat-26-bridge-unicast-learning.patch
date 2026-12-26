@@ -1,0 +1,173 @@
+Subject: [PATCH] net: mediatek: keep eligible cloned bridge unicast candidates
+
+The presence of tunnel operations alone can cause a cloned bridge skb to
+miss the ordinary learning path. Give only native Ethernet threshold
+notifications on a verified Wi-Fi bridge a private header before the
+existing tunnel guard. Reject tracked, marked and encrypted copies. Keep
+the original egress/FDB, policy, crypto and WDMA checks authoritative.
+No flow, counter owner or packet verdict is created by this helper.
+
+Distinguish notifications reaching the bridge output hook from actual
+bindings in the existing accounting file. These event counters do not
+contribute to FOE occupancy, conntrack bytes or the bridge ledger.
+
+--- a/drivers/net/ethernet/mediatek/mtk_hnat/hnat_nf_hook.c
++++ b/drivers/net/ethernet/mediatek/mtk_hnat/hnat_nf_hook.c
+@@ -1734,2 +1734,9 @@
++struct hnat_bridge_events {
++	u64 rx4, rx6, learn4, learn6, rate4, rate6;
++	u64 cloned, copied, failed, miss4;
++};
++
++static DEFINE_PER_CPU(struct hnat_bridge_events, hnat_br_events);
++
+ static DEFINE_PER_CPU(u64, hnat_br6_hashed);
+ static DEFINE_PER_CPU(u64, hnat_br6_unhashed);
+@@ -1737,4 +1744,5 @@
+ void hnat_bridge6_rx_show(struct seq_file *m)
+ {
++	struct hnat_bridge_events total = {};
+ 	u64 hashed = 0, unhashed = 0;
+ 	int cpu;
+@@ -1742,7 +1750,27 @@
+ 	for_each_possible_cpu(cpu) {
++		const struct hnat_bridge_events *e = &per_cpu(hnat_br_events, cpu);
++
++		total.rx4 += READ_ONCE(e->rx4);
++		total.rx6 += READ_ONCE(e->rx6);
++		total.miss4 += READ_ONCE(e->miss4);
++		total.learn4 += READ_ONCE(e->learn4);
++		total.learn6 += READ_ONCE(e->learn6);
++		total.rate4 += READ_ONCE(e->rate4);
++		total.rate6 += READ_ONCE(e->rate6);
++		total.cloned += READ_ONCE(e->cloned);
++		total.copied += READ_ONCE(e->copied);
++		total.failed += READ_ONCE(e->failed);
+ 		hashed += READ_ONCE(per_cpu(hnat_br6_hashed, cpu));
+ 		unhashed += READ_ONCE(per_cpu(hnat_br6_unhashed, cpu));
+ 	}
+ 	seq_printf(m, "ipv6_bridge_rx_hashed=%llu ipv6_bridge_rx_unhashed=%llu\n",
+ 		   hashed, unhashed);
++	seq_printf(m, "bridge_post_learn4=%llu bridge_post_learn6=%llu "
++		   "bridge_post_rate4=%llu bridge_post_rate6=%llu "
++		   "bridge_post_cloned=%llu bridge_post_copied=%llu "
++		   "bridge_post_copy_failed=%llu bridge_egress_miss4=%llu "
++		   "bridge_rx_rate4=%llu bridge_rx_rate6=%llu\n",
++		   total.learn4, total.learn6, total.rate4, total.rate6,
++		   total.cloned, total.copied, total.failed, total.miss4,
++		   total.rx4, total.rx6);
+ }
+@@ -1756,5 +1784,17 @@
+ 	if (!skb)
+ 		goto drop;
++	/* An RX threshold alone is not evidence of bridge forwarding:
++	 * traffic for the local host also enters this hook.
++	 */
++	if (state->hook == NF_BR_PRE_ROUTING && skb_hnat_is_hashed(skb) &&
++	    skb_hnat_reason(skb) == HIT_UNBIND_RATE_REACH &&
++	    skb->pkt_type != PACKET_MULTICAST &&
++	    skb->pkt_type != PACKET_BROADCAST) {
++		if (skb->protocol == htons(ETH_P_IP))
++			this_cpu_inc(hnat_br_events.rx4);
++		else if (skb->protocol == htons(ETH_P_IPV6))
++			this_cpu_inc(hnat_br_events.rx6);
++	}
+ 	if (state->hook == NF_BR_PRE_ROUTING && skb->protocol == htons(ETH_P_IPV6) &&
+ 	    skb->pkt_type != PACKET_MULTICAST && skb->pkt_type != PACKET_BROADCAST &&
+ 	    skb_headlen(skb) >= sizeof(struct ipv6hdr) && (skb->data[0] >> 4) == 6) {
+@@ -4907,3 +4947,76 @@
++#if defined(CONFIG_MEDIATEK_NETSYS_V3)
++static int hnat_bridge_unicast_prepare(struct sk_buff *skb,
++				       const struct net_device *out)
++{
++	const struct flow_offload_vlan_stack vlans = {};
++	struct net_device *br, *in;
++	enum ip_conntrack_info info;
++	bool v6 = skb->protocol == htons(ETH_P_IPV6);
++
++	if ((!v6 && skb->protocol != htons(ETH_P_IP)) || !skb->skb_iif ||
++	    !out || !netif_is_bridge_port(out) || !skb_hnat_is_hashed(skb) ||
++	    !skb_mac_header_was_set(skb) ||
++	    skb_mac_header(skb) < skb->head + FOE_INFO_LEN ||
++	    skb_mac_header(skb) + ETH_HLEN > skb_tail_pointer(skb) ||
++	    !is_unicast_ether_addr(eth_hdr(skb)->h_dest))
++		return 0;
++
++	if (skb_hnat_reason(skb) == HIT_UNBIND) {
++		if (v6)
++			this_cpu_inc(hnat_br_events.learn6);
++		else
++			this_cpu_inc(hnat_br_events.learn4);
++		return 0;
++	}
++	if (skb_hnat_reason(skb) != HIT_UNBIND_RATE_REACH)
++		return 0;
++	if (v6)
++		this_cpu_inc(hnat_br_events.rate6);
++	else
++		this_cpu_inc(hnat_br_events.rate4);
++
++	if (!skb_header_cloned(skb) || !hnat_tunnel_available())
++		return 0;
++	this_cpu_inc(hnat_br_events.cloned);
++	if (skb_shared(skb) || skb->sk || skb_dst(skb) || skb_sec_path(skb) ||
++	    skb->encapsulation || skb->mark || !READ_ONCE(hook_toggle) ||
++	    skb_vlan_tag_present(skb) || eth_hdr(skb)->h_proto != skb->protocol ||
++	    skb_hnat_tops(skb) || skb_hnat_alg(skb) || skb_hnat_cdrt(skb) ||
++	    skb_hnat_is_pppoe(skb) || mtk_npu_rx_meta_find(skb))
++		return 0;
++
++	/* Only relax the cloned-header guard on a native, untracked L2
++	 * transfer. Do not promote NOTRACK, policy-routed, or NAT copies.
++	 * The existing postrouting checks still have the final decision.
++	 */
++	if (skb->dev != out || dev_net(out) != &init_net ||
++	    nf_ct_get(skb, &info) || info == IP_CT_UNTRACKED ||
++	    READ_ONCE(hnat_priv->passwall_policy) == U32_MAX ||
++	    !is_valid_ether_addr(eth_hdr(skb)->h_source) ||
++	    !is_valid_ether_addr(eth_hdr(skb)->h_dest))
++		return 0;
++	br = netdev_master_upper_dev_get_rcu(skb->dev);
++	in = dev_get_by_index_rcu(&init_net, skb->skb_iif);
++	if (!br || !netif_is_bridge_master(br) || br_vlan_enabled(br) ||
++	    !in || in == out || !netif_is_bridge_port(in) ||
++	    netdev_master_upper_dev_get_rcu(in) != br ||
++	    (!IS_WHNAT(in) && !IS_WHNAT(out)) ||
++	    !hnat_bridge_egress(in, eth_hdr(skb)->h_source, &vlans) ||
++	    !hnat_bridge_egress(out, eth_hdr(skb)->h_dest, &vlans))
++		return 0;
++
++	/* Like hnat_mcast_unshare(), preserve descriptor offsets at skb->head.
++	 * No pointers into the old header may be retained across this call.
++	 */
++	if (skb_cow_head(skb, 0)) {
++		this_cpu_inc(hnat_br_events.failed);
++		return -ENOMEM;
++	}
++	this_cpu_inc(hnat_br_events.copied);
++	return 0;
++}
++#endif
++
+ static unsigned int mtk_hnat_nf_post_routing(
+ 	struct sk_buff *skb, const struct net_device *out,
+ 	unsigned int (*fn)(struct sk_buff *, const struct net_device *,
+@@ -4926,6 +5039,8 @@
+ #if defined(CONFIG_MEDIATEK_NETSYS_V3)
+ 	if (hnat_mcast_unshare(skb))
+ 		return hnat_diag_skip(skb, HNAT_DIAG_REJECTED);
++	if (!fn && hnat_bridge_unicast_prepare(skb, out))
++		return hnat_diag_skip(skb, HNAT_DIAG_REJECTED);
+ 	if (skb_header_cloned(skb) &&
+ 	    (hnat_tunnel_available() ||
+ 	     (IS_SPACE_AVAILABLE_HEAD(skb) && is_magic_tag_valid(skb) && skb_hnat_tops(skb))))
+@@ -5060,7 +5175,9 @@
+ 		if (!port || !netif_is_bridge_port(port) ||
+ 		    !hnat_bridge_egress(port, eth_hdr(skb)->h_dest, &frame.vlans)) {
+ 			if (!frame.routed && frame.protocol == htons(ETH_P_IPV6))
+ 				atomic64_inc(&hnat_priv->v6_br_miss[skb_hnat_ppe(skb)]);
++			else if (!frame.routed && frame.protocol == htons(ETH_P_IP))
++				this_cpu_inc(hnat_br_events.miss4);
+ 			hnat_mark_unbindable(skb);
+ 			return hnat_diag_skip(skb, HNAT_DIAG_VLAN_POLICY);
+ 		}

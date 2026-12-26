@@ -7,6 +7,7 @@ struct bridge_sample {
 	struct foe_entry identity;
 	struct nf_conntrack_tuple tuple;
 	u64 generation;
+	bool observed;
 };
 
 static void bridge_forget(struct hnat_account_ppe *p, struct hnat_slot *s)
