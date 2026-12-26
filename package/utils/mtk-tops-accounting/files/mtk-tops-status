@@ -129,6 +129,25 @@ EOF
 	fi
 fi
 
+validate_cores() {
+	local cores_type keys core core_type core_value sum=0 mean
+	json_get_type cores_type cores || return 0
+	[ "$cores_type" = object ] && json_select cores || return 1
+	json_get_keys keys
+	set -- $keys
+	[ "$#" -eq 5 ] || return 1
+	for core in Core0 Core1 Core2 Core3 CoreM; do
+		json_get_type core_type "$core"
+		json_get_var core_value "$core"
+		[ "$core_type" = int ] && valid_uint "$core_value" 100000 || return 1
+		core_values="$core_values $core:$core_value"
+		sum=$((sum + core_value))
+	done
+	mean=$((sum / 5))
+	if [ "$sum" -gt 0 ] && [ "$mean" -eq 0 ]; then mean=1; fi
+	[ "$mean" = "$usage_milli" ]
+}
+
 core_values=
 usage_available=0
 usage_coverage=driver_not_ready
@@ -155,22 +174,11 @@ if [ "$npu_ready:$npu_alive:$npu_coverage" = 1:1:complete ]; then
 			     1:mean_core_busy_percent:boolean:1:complete ] &&
 			   [ "$usage_schema_type:$usage_milli_type:$usage_cores_type:$usage_cores" = int:int:int:5 ] &&
 			   valid_uint "$usage_milli" 100000; then
-				usage_available=1
-				usage_coverage=complete
-				if json_select cores 2>/dev/null; then
-					core_ok=1
-					core_values=
-					for core in Core0 Core1 Core2 Core3 CoreM; do
-						json_get_var core_value "$core"
-						json_get_type core_type "$core"
-						if [ "$core_type" != int ] || ! valid_uint "$core_value" 100000; then
-							core_ok=0
-							break
-						fi
-						core_values="$core_values $core:$core_value"
-					done
-					[ "$core_ok" = 1 ] || core_values=
-					json_select ..
+				# Older providers report only a mean. If a breakdown is
+				# present, validate the entire sample before publishing it.
+				if validate_cores; then
+					usage_available=1
+					usage_coverage=complete
 				fi
 			fi
 		fi

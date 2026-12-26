@@ -127,12 +127,14 @@ package.loaded.uci = { cursor = function()
     return {
         get = function(_, _, _, key)
             if key == "whnat" then return desired end
+            if key == "htmode" and faults.peer then return "EHT80" end
             if key == "type" then return "mtwifi" end
         end,
         close = success,
         load = function() return not faults.unreadable_uci end,
         foreach = function(_, _, type, cb)
             if type == "wifi-iface" then
+                if faults.peer then cb(faults.peer) end
                 for _, name in ipairs(faults.radios or {"MT7990_1_1", "MT7990_1_2", "MT7990_2"}) do
                     if name ~= faults.removed then
                         local radio = faults.aliases and faults.aliases[name] or name
@@ -215,6 +217,9 @@ local function setup(count, radius)
         country = "CN", channel = 36}, interfaces = {}}
     for i = 0, count - 1 do
         local ap = {mode = "ap", ssid = "test" .. i, encryption = "none", mlo = false}
+        if faults.peer and i == 0 then
+            ap.mldgroup, ap.mlo, ap.network = 2, true, {"wan"}
+        end
         if radius and i == 0 then
             ap.encryption, ap.auth_server, ap.ownip, ap.auth_secret =
                 "wpa2", "192.0.2.1", "192.0.2.2", "test-radius"
@@ -232,6 +237,18 @@ local function test(name, fn)
     fn()
     print("ok - " .. name)
 end
+
+test("split MLD keeps APs independent, then rejoins a coherent network", function()
+    faults.peer = {device = "MT7990_1_1", mode = "ap", ssid = "test0",
+        encryption = "none", mldgroup = "2", network = "lan"}
+    assert(setup(2))
+    assert(fields(target).MldGroup:match("^0;"))
+    faults.peer.network = "wan"
+    assert(setup(2))
+    assert(fields(target).MldGroup:match("^2;"))
+    faults.peer.ssid = "unrelated"
+    assert(not setup(2))
+end)
 
 test("a Lua exception requires checked unwind even when the shell survives", function()
     local read, exit, decode = io.read, os.exit, package.loaded.cjson.decode

@@ -905,17 +905,35 @@ local function mld_writer_signature(iface)
     return signature
 end
 
-local function add_mld_member(groups, group, signature, legacy_boolean)
+-- netifd reports a list, while UCI can store a space-separated string.
+-- Missing network data from an older driver is not proof of a split.
+local function mld_network(value)
+    local list, seen = {}, {}
+    for _, v in ipairs(type(value) == "table" and value or {value}) do
+        if type(v) == "string" then
+            for name in v:gmatch("%S+") do
+                if not seen[name] then
+                    list[#list + 1], seen[name] = name, true
+                end
+            end
+        end
+    end
+    table.sort(list)
+    if #list > 0 then return table.concat(list, " ") end
+end
+
+local function add_mld_member(groups, group, signature, legacy_boolean, network)
     if group and group > 0 and signature then
         local members = groups[group] or {}
-        members[#members + 1] = { signature = signature, legacy_boolean = legacy_boolean }
+        members[#members + 1] = { signature = signature, legacy_boolean = legacy_boolean,
+            network = mld_network(network) }
         groups[group] = members
     end
 end
 
 local function validate_mld_groups(cfg)
     local groups, affected, other_aps = {}, {}, {}
-    local disabled_legacy_groups = {}
+    local standalone = {}
     local cursor = uci.cursor()
     local current_device = cfg.device
     local current_device_type = cursor:get("wireless", current_device, "type")
@@ -950,7 +968,11 @@ local function validate_mld_groups(cfg)
             local active = not radio_disabled and not mld_disabled(iface.disabled) and mld_eht_mode(htmode)
             if active and group and group > 0 then
                 affected[group] = true
-                add_mld_member(groups, group, mld_writer_signature(iface), mld_legacy_boolean(iface))
+                local network = iface.network
+                if network == nil and type(item.section) == "string" then
+                    network = cursor:get("wireless", item.section, "network")
+                end
+                add_mld_member(groups, group, mld_writer_signature(iface), mld_legacy_boolean(iface), network)
             end
         end
     end
@@ -980,7 +1002,7 @@ local function validate_mld_groups(cfg)
                 if not mld_disabled(iface.disabled) then
                     local group, valid = mld_group_with_profile(iface, profile, slot)
                     if valid and group and affected[group] then
-                        add_mld_member(groups, group, mld_writer_signature(iface), mld_legacy_boolean(iface))
+                        add_mld_member(groups, group, mld_writer_signature(iface), mld_legacy_boolean(iface), iface.network)
                     end
                 end
             end
@@ -997,25 +1019,34 @@ local function validate_mld_groups(cfg)
                     mismatch = true
                 end
             end
+            local network, split = nil, false
             for _, member in ipairs(members) do
                 if not member.legacy_boolean then legacy_only = false end
+                if member.network then
+                    if network and network ~= member.network then split = true end
+                    network = member.network
+                end
             end
             if mismatch and legacy_only then
                 -- Keep independent AP names/security, but never advertise an
                 -- inconsistent legacy group as one MLD. Explicit managed
                 -- numeric groups retain the strict validation below.
-                disabled_legacy_groups[group] = true
+                standalone[group] = true
             elseif mismatch then
                 return false
+            elseif split then
+                -- A partial native bridge migration must not couple LAN and
+                -- WAN. Leave the UCI group intact for the next coherent setup.
+                standalone[group] = true
             end
         end
     end
 
-    if next(disabled_legacy_groups) then
-        nixio.syslog("warning", "mtwifi-cfg: disabling inconsistent legacy MLO groups; independent AP settings are preserved")
+    if next(standalone) then
+        nixio.syslog("warning", "mtwifi-cfg: using independent APs for inconsistent MLO groups")
     end
 
-    return true, disabled_legacy_groups
+    return true, standalone
 end
 
 local function valid_eht_restricted_twt(value)
@@ -1164,7 +1195,7 @@ function mtwifi_cfg_setup(argv)
         return false
     end
 
-    local valid_mld, disabled_legacy_groups = validate_mld_groups(cfg)
+    local valid_mld, standalone = validate_mld_groups(cfg)
     if not valid_mld then
         nixio.syslog("err", "mtwifi-cfg: MLO group requires matching SSID and security settings")
         return false
@@ -1438,7 +1469,7 @@ function mtwifi_cfg_setup(argv)
                 set_dat(dats, apidx, "EHT_ApRestrictedTwt", cfg.config.eht_restricted_twt)
             end
             local group = mld_group(v.config)
-            if group and disabled_legacy_groups and disabled_legacy_groups[group] and mld_legacy_boolean(v.config) then
+            if group and standalone and standalone[group] then
                 group = 0
             end
             if group ~= nil then

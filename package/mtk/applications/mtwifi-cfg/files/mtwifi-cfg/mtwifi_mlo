@@ -111,30 +111,76 @@ local function network_signature(c, iface)
 	return cjson.encode(rows)
 end
 
+-- Never take over a controller profile or an unconfirmed gateway migration.
+local function reserved(iface)
+	return iface.be14_ucg_managed or iface.be14_ucg_mlo or iface.be14_ucg_scheduled
+		or iface.be14_direct or iface.be14_native_trial
+end
+
+local function pending_changes(c)
+	local changes = c:changes("wireless")
+	return type(changes) == "table" and next(changes) ~= nil
+end
+
+-- Only a confirmed native AP move may change the bridge of a saved group.
+-- Match the gateway's primary sections and require the original bridge to
+-- still exist. Never take ownership of a trial or a controller-managed AP.
+local function gateway_peer(c, section, iface)
+	if iface.mode ~= "ap" or not (section:match("^default_MT799%d_%d+$") or
+		section:match("^default_MT799%d_%d+_%d+$")) then return nil end
+	local peer
+	if iface.network == "lan" and not iface.be14_native then peer = "wan"
+	elseif iface.network == "wan" and iface.be14_native == "lan" then peer = "lan"
+	else return nil end
+	for _, name in ipairs({ "lan", "wan" }) do
+		local row = c:get_all("network", name)
+		if not row or row.device ~= "br-" .. name then return nil end
+	end
+	return network_signature(c, { network = peer })
+end
+
 local function interface_identity(c, section)
 	local iface = c:get_all("wireless", section)
-	if not iface or iface[".type"] ~= "wifi-iface" or type(iface.device) ~= "string" or iface.device == "" then return nil end
+	if not iface or reserved(iface) or iface[".type"] ~= "wifi-iface" or type(iface.device) ~= "string" or iface.device == "" then return nil end
 	local device = c:get_all("wireless", iface.device)
 	local network = network_signature(c, iface)
 	if not device or not network then return nil end
 	return { section_type = iface[".type"], mode = scalar(iface.mode) or "", device = iface.device,
 		device_type = scalar(device.type) or "", htmode = scalar(device.htmode) or "",
-		band = scalar(device.band) or "", network = network }
+		band = scalar(device.band) or "", network = network,
+		gateway_peer = gateway_peer(c, section, iface) }
 end
 
 local function same_identity(c, member)
 	local expected = member and member.identity
 	local actual = member and interface_identity(c, member.section)
 	if type(expected) ~= "table" or not actual then return false end
-	for _, key in ipairs({ "section_type", "mode", "device", "device_type", "htmode", "band", "network" }) do
+	for _, key in ipairs({ "section_type", "mode", "device", "device_type", "htmode", "band" }) do
 		if actual[key] ~= expected[key] then return false end
 	end
-	return true
+	if actual.network ~= expected.network then
+		if not actual.gateway_peer or actual.gateway_peer ~= expected.network then return false end
+		if expected.gateway_peer then
+			if actual.network ~= expected.gateway_peer then return false end
+		else
+			-- Legacy records only pin one side. Require a live ownership
+			-- marker on the destination, never infer ownership of a WAN AP.
+			if c:get("wireless", member.section, "be14_native") ~= "lan" then return false end
+		end
+	elseif expected.gateway_peer and not actual.gateway_peer then
+		return false
+	end
+	return true, actual.network
 end
 
 local function all_identities_match(c, members)
-	for _, member in ipairs(members or {}) do if not same_identity(c, member) then return false end end
-	return #(members or {}) > 0
+	local network
+	for _, member in ipairs(members or {}) do
+		local ok, current = same_identity(c, member)
+		if not ok or (network and current ~= network) then return false end
+		network = current
+	end
+	return network ~= nil, network
 end
 
 local function load_state()
@@ -206,6 +252,7 @@ local function revision_token(c, members, ssid, group_id)
 		if not identity or not iface or not enc then return nil end
 		rows[#rows + 1] = { member.section, identity.section_type, identity.mode, identity.device,
 			identity.device_type, identity.htmode, identity.band, identity.network,
+			identity.gateway_peer or "",
 			fields.ssid.present and "1" or "0", fields.ssid.value or "",
 			fields.mldgroup.present and "1" or "0", fields.mldgroup.value or "",
 			fields.mlo.present and "1" or "0", fields.mlo.value or "",
@@ -356,7 +403,8 @@ local function runtime_field_matches(config, expected, name)
 	return actual == nil or actual == ""
 end
 
-local function wireless_runtime_matches(status, members, expected)
+local function wireless_runtime_matches(status, members, expected, current)
+	current = current or cursor()
 	local cfg80211 = fs.stat("/usr/share/ucode/mtwifi/cfg.uc")
 	local links, mld_addr = {}, nil
 	for _, member in ipairs(members or {}) do
@@ -367,7 +415,9 @@ local function wireless_runtime_matches(status, members, expected)
 		for _, iface in ipairs(device.interfaces or {}) do
 			if iface.section == member.section and type(iface.config) == "table" then
 				local fields = expected and expected[member.section]
-				local matches = true
+				local matches = iface.config.network == nil or
+					table.concat(normalize_names(iface.config.network), " ") ==
+					table.concat(normalize_names(current:get("wireless", member.section, "network")), " ")
 				for _, name in ipairs(MANAGED) do
 					if not runtime_field_matches(iface.config, fields, name) then matches = false; break end
 				end
@@ -381,10 +431,13 @@ local function wireless_runtime_matches(status, members, expected)
 						(ap.beacon_ready ~= true and ap.beacon_ready ~= 1) or (tonumber(ap.freq) or 0) <= 0 then return false end
 					local active_group = tonumber(scalar(iface.config.mldgroup) or "0") or 0
 					if active_group > 0 or scalar(iface.config.mlo) == "1" then
-						if type(ap.mld_addr) ~= "string" or ap.mld_addr == "00:00:00:00:00:00" or
-							type(ap.link_id) ~= "number" or ap.link_id < 0 or ap.link_id > 15 or
-							(mld_addr and ap.mld_addr ~= mld_addr) or links[ap.link_id] then return false end
-						mld_addr = ap.mld_addr
+						local addr = type(ap.mld_addr) == "string" and ap.mld_addr:lower()
+						if not addr or not addr:match("^%x%x:%x%x:%x%x:%x%x:%x%x:%x%x$") or
+							addr == "00:00:00:00:00:00" or tonumber(addr:sub(1, 2), 16) % 2 ~= 0 or
+							type(ap.link_id) ~= "number" or ap.link_id % 1 ~= 0 or
+							ap.link_id < 0 or ap.link_id > 15 or (mld_addr and addr ~= mld_addr) or
+							links[ap.link_id] then return false end
+						mld_addr = addr
 						links[ap.link_id] = true
 					end
 				end
@@ -508,12 +561,14 @@ local function build_status()
 	local c, _, owned = current_groups(state)
 	local groups = {}
 	for _, record in ipairs(state.groups) do
-		local members, conflict = {}, false
+		local intact, network = all_identities_match(c, record.members)
+		local members, conflict = {}, not intact
 		for _, member in ipairs(record.members or {}) do
-			local current = capture_fields(c, member.section)
-			local consistent = same_identity(c, member) and (same_fields(c, member.section, record.expected[member.section]) or
-				(record.previous and same_fields(c, member.section, record.previous[member.section])) or
-				same_fields(c, member.section, record.original[member.section]))
+			local consistent = same_fields(c, member.section, record.expected[member.section])
+			if not consistent and record.phase ~= "applied" then
+				consistent = (record.previous and same_fields(c, member.section, record.previous[member.section])) or
+					same_fields(c, member.section, record.original[member.section])
+			end
 			if not consistent then
 				conflict = true
 			end
@@ -529,8 +584,9 @@ local function build_status()
 			(phase == "applied" and "saved" or phase))
 		groups[#groups + 1] = {
 			id = record.id, state = state_name,
-			runtime = phase == "applied" and
-				(record.links_confirmed and "links_confirmed" or
+			runtime = not conflict and phase == "applied" and
+				(network ~= (record.runtime_network or record.members[1].identity.network) and "unverified" or
+				 record.links_confirmed and "links_confirmed" or
 				 (record.runtime_confirmed and "config_applied" or "unverified")) or "not_ready",
 			members = members
 		}
@@ -552,7 +608,7 @@ local function build_status()
 			band = band_name(c, device, htmode), ssid = scalar(iface.ssid) or "",
 			grouped = not valid or (group or 0) > 0,
 			managed = rec ~= nil,
-			eligible = supported and not disabled(iface.wds) and not disabled(iface.mwds),
+			eligible = supported and not reserved(iface) and not disabled(iface.wds) and not disabled(iface.mwds),
 			legacy = legacy,
 			disabled = disabled(iface.disabled) or disabled(c:get("wireless", device, "disabled"))
 		}
@@ -608,10 +664,11 @@ end
 
 local function persist_and_reload(state, record)
 	record.phase, record.action = "applying", "apply"
-	record.started_at = record.started_at or os.time()
-	record.reload_attempts = record.reload_attempts or 0
+	-- Each edit gets its own deadline and retry budget, even for an old group.
+	record.started_at, record.last_reload_at, record.reload_attempts = os.time(), nil, 0
 	if not save_state(state) then return false, "state_write_failed" end
 	local c = cursor()
+	if pending_changes(c) then return false, "pending_changes" end
 	if not all_identities_match(c, record.members) or not all_match(c, record.members, record.precondition) or
 		not group_security_matches(c, record) then return false, "conflict" end
 	for _, member in ipairs(record.members) do
@@ -636,6 +693,7 @@ local function restore_snapshots(state, record, snapshots, allowed_current, relo
 	record.last_reload_at, record.reload_attempts = nil, 0
 	if not save_state(state) then return false, "state_write_failed" end
 	local c = cursor()
+	if pending_changes(c) then return false, "pending_changes" end
 	local candidates = { snapshots }
 	for _, candidate in ipairs(allowed_current or {}) do candidates[#candidates + 1] = candidate end
 	if not all_identities_match(c, record.members) or not all_members_match_any(c, record.members, candidates) then
@@ -738,13 +796,15 @@ local function poll_operation(state, id)
 		if not save_state(state) then return { ok = false, code = "state_write_failed", message = "state_write_failed" } end
 	end
 	local current = cursor()
-	if not target or not all_identities_match(current, record.members) or not all_match(current, record.members, target) or
+	local intact, network = all_identities_match(current, record.members)
+	if not target or not intact or not all_match(current, record.members, target) or
 		(not restoring and not group_security_matches(current, record)) then
 		record.phase = "recovery_conflict"; save_state(state)
 		return { ok = false, code = "conflict", message = "external_change_detected", pending = true, id = id }
 	end
 	local runtime = wireless_runtime_status()
-	if runtime and target and wireless_runtime_matches(runtime, record.members, target) then
+	if runtime and target and wireless_runtime_matches(runtime, record.members, target, current) then
+		record.runtime_network = network
 		return finish_operation(state, record, entry.index, restoring)
 	end
 	local deadline = fs.stat("/usr/share/ucode/mtwifi/cfg.uc") and CFG80211_OPERATION_TIMEOUT or OPERATION_TIMEOUT
@@ -781,6 +841,9 @@ local function control(action, payload)
 	local ok, result = pcall(function()
 		local state, err = load_state()
 		if not state then return { ok = false, code = err, message = err } end
+		if (action ~= "recover-startup" or #pending_records(state) > 0) and pending_changes(cursor()) then
+			return { ok = false, code = "pending_changes", message = "pending_changes" }
+		end
 		if action == "recover-startup" then return recover_pending(state, false) end
 		if action == "poll" then return poll_operation(state, payload.id) end
 		if action == "recover" then return recover_pending(state, true) end
@@ -792,8 +855,6 @@ local function control(action, payload)
 			return { ok = false, code = "pending_recovery", message = "pending_recovery" }
 		end
 		local c, used, owned = current_groups(state)
-		local changes = c:changes("wireless")
-		if type(changes) == "table" and next(changes) then return { ok = false, code = "pending_changes", message = "pending_changes" } end
 		if action == "create" then
 			local plan = preview(payload, c, state)
 			if not plan.ok then return plan end
