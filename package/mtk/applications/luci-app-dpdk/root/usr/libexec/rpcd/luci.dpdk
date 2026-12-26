@@ -64,7 +64,10 @@ def ports(isolated=False, *, counters=True):
     args = [IP, '-n', 'dpdklab'] if isolated else [IP]
     result = {}
     options = ['-j', '-s'] if counters else ['-j']
-    for row in json.loads(run(*args, *options, 'link', 'show')):
+    links = run(*args, *options, 'link', 'show')
+    # Timestamp the actual dump, before any netifd or namespace lookups.
+    sampled = time.monotonic_ns() // 1000000 if counters else None
+    for row in json.loads(links):
         name = row.get('ifname')
         if not valid_device(name) or (isolated and name not in (*LAB, MIRROR)):
             continue
@@ -81,6 +84,8 @@ def ports(isolated=False, *, counters=True):
             value = stats.get(direction, {}).get('bytes')
             if type(value) is int and 0 <= value < 2**53:
                 port[direction] = value
+        if counters:
+            port['sampled'] = sampled
         result[name] = port
     if isolated:
         # Never infer L3 isolation from link flags. Match by both name and
@@ -99,6 +104,43 @@ def ports(isolated=False, *, counters=True):
     return result
 
 
+def wan_counter(wan, devices):
+    """Pick one counter on the WAN side without changing the mirror target."""
+    if not wan or not wan['up']:
+        return None
+    parent = wan['name']
+    bridge = '/sys/class/net/' + parent + '/brif'
+    if not os.path.isdir(bridge):
+        if (parent.startswith('br-') or os.path.isdir('/sys/class/net/' + parent + '/bridge')
+                or 'rx' not in wan or 'tx' not in wan):
+            return None
+        return dict(wan, parent=parent, parent_index=wan['index'])
+    # With UCG Default the same bridge can also contain AP/MLO ports.
+    # Like Traffic, rank by cumulative bytes, never by the latest burst.
+    try:
+        members = sorted(os.listdir(bridge))
+    except OSError:
+        return None
+    candidates = []
+    for name in members:
+        p = devices.get(name)
+        if (not p or not p['up'] or not p['sample'] or
+                not re.fullmatch(r'(?:eth|lan|wan|sfp)[0-9]*(?:[.][0-9]+)?', name) or
+                'rx' not in p or 'tx' not in p):
+            continue
+        try:
+            with open(bridge + '/' + name + '/state', encoding='ascii') as state:
+                if state.read(8).strip() != '3':  # BR_STATE_FORWARDING
+                    continue
+        except (OSError, UnicodeError):
+            continue
+        candidates.append(p)
+    if not candidates:
+        return None
+    link = max(candidates, key=lambda p: p['rx'] + p['tx'])
+    return dict(link, parent=parent, parent_index=wan['index'])
+
+
 def interfaces(*, counters=True):
     # Only devices actually bound to netifd LAN/WAN. Never add the two
     # counters together: forwarded frames may be visible on both sides.
@@ -114,6 +156,8 @@ def interfaces(*, counters=True):
         for name in (row.get('device'), row.get('l3_device')):
             if name in devices:
                 result[key] = dict(devices[name], sample=devices[name]['sample'] and row.get('up') is True)
+                if counters and key == 'wan' and row.get('up') is True:
+                    result['uplink'] = wan_counter(result[key], devices)
                 break
     return result
 
@@ -179,6 +223,15 @@ def validate_sample(stats):
             'socket_drops' not in stats or
             not stats['frames'] + stats['socket_drops'] <= stats['socket_packets'] < 2**32):
         raise ValueError
+    if 'captured_bytes' in stats:
+        captured = stats['captured_bytes']
+        total = stats['bytes']
+        if (type(captured) is not int or 'truncated' not in stats or
+                not 0 <= captured <= total <= stats['frames'] * (2**32 - 1) or
+                bool(captured) != bool(stats['frames']) or
+                total - captured < stats['truncated'] or
+                (total != captured and not stats['truncated'])):
+            raise ValueError
     if (stats['frames'] > 65536 or stats['tagged'] > stats['frames'] or
             stats.get('limited') is not (stats['frames'] == 65536) or
             sum(stats[k] for k in ('ipv4','ipv6','arp')) > stats['frames']):
@@ -1631,6 +1684,7 @@ def monitor_loop(key):
     session = os.urandom(16).hex() if key in ('lan', 'wan') else None
     guard = LoadGuard()
     joint = JointRX(guard)
+    previous_pressure = False
     load = load_at = None
     tmp = SAMPLE + '.' + str(os.getpid())
     row = get_source(key)
@@ -1778,10 +1832,25 @@ def monitor_loop(key):
                 break
             # Leave more headroom when TOPS is busy or a burst filled the ring budget.
             load_ok = guard.observe(load)
-            slow = not load_ok or stats['limited'] or bool(stats.get('socket_drops'))
+            received = stats.get('socket_packets', 0)
+            pending_frames = max(0, received - stats['frames'] - stats.get('socket_drops', 0))
+            if 'socket_packets' in stats:
+                stats['pending_frames'] = pending_frames
+            backlog = pending_frames >= 64 and pending_frames * 100 >= received
+            slow = not load_ok or stats['limited'] or backlog or bool(stats.get('socket_drops'))
+            # Keep all optional work gated for a lossy window. Only shorten
+            # the idle interval on isolated, light loss with ample headroom.
+            pause = 30 if slow else 10
+            if (slow and not previous_pressure and load_ok and load < 90000 and
+                    key != MIRROR and not stats['limited'] and stats.get('socket_drops') and
+                    stats.get('socket_packets') and
+                    (stats['socket_packets'] - stats['frames']) * 100 < stats['socket_packets']):
+                pause = 20
+            previous_pressure = slow
             if slow:
                 stats['reduced_reason'] = ('load_unknown' if load is None else
-                                           'cooling' if not load_ok else 'rx_pressure')
+                                           'cooling' if not load_ok else
+                                           'rx_backlog' if backlog else 'rx_pressure')
             if slow and load is not None and load < 95000:
                 # Suppress optional windows on pressure. Preserve known high load for TDMA status.
                 load = None
@@ -1846,7 +1915,6 @@ def monitor_loop(key):
                       file=sys.stderr)
             else:
                 os.replace(tmp, SAMPLE)
-            pause = 30 if slow else 10
             for _ in range(pause):
                 if stopping:
                     break
@@ -1884,16 +1952,48 @@ def current_sample(pid, sources=None, *, local=False):
     return None
 
 
-def ppe_snapshot():
+def ppe_meter(raw, node, sampled, rows):
+    # The same ledger serves IPv4, IPv6 and bridge traffic. Its generation
+    # is a u64 timestamp: keep it as text through JSON and JavaScript.
+    def one(key, pattern):
+        fields = re.findall(r'(?:^|\s)' + key + r'=(\S+)', raw)
+        if len(fields) == 1 and re.fullmatch(pattern, fields[0]):
+            return fields[0]
+        return None
+
+    epoch = one('ipv6_account_epoch', r'[1-9][0-9]{0,19}')
+    engines = one('ipv6_account_engines', r'[1-3]')
+    interval = one('poll_interval_ms', r'[1-9][0-9]{0,9}')
+    if (not epoch or not engines or not interval or
+            one('ipv6_account_polling', r'[01]') != '1' or
+            one('poll_enabled', r'[01]') != '1' or
+            set(rows) != {f'ppe={i}' for i in range(int(engines))} or
+            any(r['paused'] or r['quarantine'] for r in rows.values())):
+        return None
+    ordered = [rows[k] for k in sorted(rows)]
+    return dict(sampled=sampled, generation=f'{node.st_dev}/{node.st_ino}/{epoch}/{interval}',
+                # Per-engine rollbacks must not be hidden by another busy PPE.
+                engines=[r['mib_read_bytes'] for r in ordered],
+                reads=[r['reads'] for r in ordered],
+                active=[bool(r['poll_active_owned_slots'] or r.get('bridge_active')) for r in ordered])
+
+
+def ppe_snapshot(*, meter=False):
     # The kernel owns read-clear MIBs. This file exposes cumulative ledger
     # counters only. Never consume a flow entry or add these to sampled bytes.
     keys = ('mib_read_bytes', 'ct_written_bytes', 'poll_active_owned_slots',
             'read_error', 'unknown_loss_events', 'unowned_bytes', 'paused', 'quarantine')
     extra = ('bridge_bytes', 'bridge_active', 'bridge_stale', 'bridge_nomem')
+    if meter:
+        keys += ('reads',)
     try:
         with open('/sys/kernel/debug/hnat/accounting', encoding='ascii') as f:
-            raw = f.read(16385)
-        if len(raw) > 16384 or not raw.startswith('experimental_enabled=1\n') or not raw.endswith('\n'):
+            if meter:
+                node = os.fstat(f.fileno())
+            raw = f.read(32769)
+            if meter:
+                sampled = time.monotonic_ns() // 1000000
+        if len(raw) > 32768 or not raw.startswith('experimental_enabled=1\n') or not raw.endswith('\n'):
             return None
         rows = {}
         for line in raw.splitlines():
@@ -1913,12 +2013,21 @@ def ppe_snapshot():
             keys += extra
         if not rows or any(row.keys() != set(keys) for row in rows.values()):
             return None
+        if meter and 'ipv6_account_engines=' in raw:
+            # A truncated snapshot can end with a valid newline and a full
+            # row for the penultimate engine. Do not publish a partial sum.
+            count = re.findall(r'^ipv6_account_engines=([1-3])$', raw, re.M)
+            if (count != [str(len(rows))] or set(rows) != {f'ppe={i}' for i in range(len(rows))}
+                    or not re.search(r'\bpoll_enabled=[01]\b', raw)):
+                return None
         if any(row['ct_written_bytes'] + row.get('bridge_bytes', 0) + row['unowned_bytes'] >
                row['mib_read_bytes'] for row in rows.values()):
             return None
         totals = {k: sum(row[k] for row in rows.values()) for k in keys}
         if max(totals.values()) >= 2**53:
             return None
+        if meter:
+            totals['meter'] = ppe_meter(raw, node, sampled, rows)
         ps = re.findall(r'^ps_runtime=1 busy=([01]) blocked=([01])$', raw, re.M)
         if len(ps) == 1:
             totals.update(ps_runtime=1, ps_busy=int(ps[0][0]), ps_blocked=int(ps[0][1]))
@@ -2219,9 +2328,11 @@ def status():
     isolated = os.path.exists(NS)
     try:
         devices = sources()
+        uplink = devices.pop('uplink', None)
         sampled = time.monotonic_ns() // 1000000
     except (OSError, subprocess.SubprocessError, ValueError):
         devices = None
+        uplink = None
         sampled = time.monotonic_ns() // 1000000
     blocks = conflicts()
     reserved = dma_reserved()
@@ -2233,8 +2344,18 @@ def status():
     if active and mode != 'isolated':
         blocks.append('UIO')
         mode = 'conflict'
-    hw = ppe_snapshot() if record else None
+    # The system ledger is independent of the optional AF_PACKET sample.
+    system = mode in ('monitor', 'normal')
+    # The original interface chart uses one clock for the whole dump.
+    # Match the selected namespace rather than the end of netifd queries.
+    if devices:
+        key = record['source'] if record else ('dpdklab0' if mode == 'isolated' else 'lan')
+        port = devices.get(key) or devices.get('wan')
+        if port:
+            sampled = port.get('sampled', sampled)
+    hw = ppe_snapshot(meter=True) if system else None
     return dict(mode=mode, saved_source=saved_source(), monitor=record, ppe=hw,
+                uplink=uplink if system else None,
                 probing=mode == 'monitor' and probing(pid),
                 probe=probe_status(record, hw), pair_active=active,
                 passwall=passwall_status(), eip=eip_status(),
@@ -2255,7 +2376,16 @@ def call(action, data):
             sys.path.insert(0, '/usr/libexec')
             try:
                 from mtk_history import history
-                result['history'] = history(result)
+                # The wire counter is display-only. Never expose it in the
+                # list of permitted mirror sources or change the saved role.
+                ports_view = dict(result.get('ports') or {})
+                if result.get('uplink'):
+                    ports_view['uplink'] = result['uplink']
+                rings = history(dict(result, ports=ports_view))
+                result['history'] = {
+                    k: [row for row in rows if row[0] <= ports_view[k].get('sampled', result['sampled'])]
+                    for k, rows in rings.items() if k in ports_view
+                }
             except ImportError:
                 pass
         return result

@@ -88,7 +88,11 @@ int main(int argc, char **argv)
         if (setrlimit(RLIMIT_CORE,&limit) || prctl(PR_SET_PDEATHSIG,SIGTERM) || getppid()==1)
             return 1;
         if (setpriority(PRIO_PROCESS,0,10)) return 1;
-        snprintf(source,sizeof(source),"--vdev=net_af_packet0,iface=%s",iface);
+        /* Absorb short scheduler and verification stalls on the passive
+         * socket. Keep the PMD's 2048-byte frames and the lab rings intact. */
+        int len = snprintf(source, sizeof(source),
+                           "--vdev=net_af_packet0,iface=%s,framecnt=2048", iface);
+        if (len < 0 || (size_t)len >= sizeof(source)) return 2;
         names[0]="net_af_packet0";
     } else if (argc!=2 || strcmp(argv[1],"forward-lab") || conflict()) {
         return 2;
@@ -112,7 +116,10 @@ int main(int argc, char **argv)
     if (quit || rte_eal_init(RTE_DIM(args)-1-mirror,args)<0) return 1;
     int result=1;
     unsigned started=0;
-    struct rte_mempool *pool=rte_pktmbuf_pool_create("dpdk_pool",1023,0,0,RTE_MBUF_DEFAULT_BUF_SIZE,SOCKET_ID_ANY);
+    /* AF_PACKET allocates one mbuf per frame. Recycle two bursts on the
+     * monitor's sole EAL lcore, leaving the forwarding pool unchanged. */
+    struct rte_mempool *pool = rte_pktmbuf_pool_create("dpdk_pool",
+        mirror ? 1024 : 1023, mirror ? 128 : 0, 0, RTE_MBUF_DEFAULT_BUF_SIZE, SOCKET_ID_ANY);
     if (!pool) goto out;
     for (unsigned i=0;i<(mirror?1u:2u);i++) {
         struct rte_eth_conf conf={0};

@@ -132,11 +132,13 @@ with tempfile.TemporaryDirectory() as tmp:
     main = (app / 'main.c').read_text()
     queues = main[main.index('static int queues_ready'):main.index('static int forward')]
     (path / 'rte_cycles.h').touch()
+    (path / 'rte_mbuf.h').touch()
     (path / 'rte_ethdev.h').write_text(r'''
 #include <stdint.h>
 #include <stdlib.h>
 #include "dpdk_uio.h"
 #define RTE_MIN(a,b) ((a)<(b)?(a):(b))
+#define RTE_DIM(a) (sizeof(a) / sizeof((a)[0]))
 struct rte_mbuf { unsigned len; unsigned char frame[64]; };
 struct rte_eth_stats { uint64_t imissed, ierrors, ipackets, ibytes, rx_nombuf; };
 static int scenario, read_once;
@@ -150,7 +152,10 @@ static unsigned rte_eth_rx_burst(unsigned port, unsigned q, struct rte_mbuf **pk
 }
 #define rte_pktmbuf_pkt_len(m) ((m)->len)
 #define rte_pktmbuf_read(m,o,c,s) ((m)->frame)
-#define rte_pktmbuf_free(m) ((void)0)
+static void rte_pktmbuf_free_bulk(struct rte_mbuf **pkts, unsigned n) {
+    if (n != 1 || !pkts[0]) abort();
+    pkts[0] = NULL;
+}
 #define if_nametoindex(n) 7
 static int rte_eth_stats_get(unsigned port, struct rte_eth_stats *s) {
     s->ipackets=scenario==1 || scenario==4;

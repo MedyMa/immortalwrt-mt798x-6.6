@@ -1,19 +1,45 @@
 --- a/drivers/net/af_packet/rte_eth_af_packet.c
 +++ b/drivers/net/af_packet/rte_eth_af_packet.c
-@@ -67 +67,2 @@
+@@ -67 +67,4 @@
 -	uint64_t no_buffer;
 +	uint64_t no_buffer;
 +	uint64_t socket_packets;
-@@ -205,5 +206,26 @@
++	uint64_t omitted_bytes;
++	uint16_t sample_prefix;
+@@ -150 +153 @@
+-		if ((ppd->tp_status & TP_STATUS_USER) == 0)
++		if ((__atomic_load_n(&ppd->tp_status, __ATOMIC_ACQUIRE) & TP_STATUS_USER) == 0)
+@@ -160,2 +163,13 @@
+-		/* packet will fit in the mbuf, go ahead and receive it */
+-		rte_pktmbuf_pkt_len(mbuf) = rte_pktmbuf_data_len(mbuf) = ppd->tp_snaplen;
++		/* Only the static monitor requests a prefix. Keep mbuf lengths
++		 * equal to accessible data. The user tag carries the remainder
++		 * of this skb, not a license to read beyond the copied bytes.
++		 * VLAN insertion below adds its four bytes exactly once. */
++		uint32_t copy = ppd->tp_snaplen;
++		if (pkt_q->sample_prefix) {
++			if (copy > pkt_q->sample_prefix)
++				copy = pkt_q->sample_prefix;
++			mbuf->hash.usr = ppd->tp_len - copy;
++			num_rx_bytes += ppd->tp_snaplen - copy;
++			pkt_q->omitted_bytes += ppd->tp_len - ppd->tp_snaplen;
++		}
++		rte_pktmbuf_pkt_len(mbuf) = rte_pktmbuf_data_len(mbuf) = copy;
+@@ -189 +203 @@
+-		ppd->tp_status = TP_STATUS_KERNEL;
++		__atomic_store_n(&ppd->tp_status, TP_STATUS_KERNEL, __ATOMIC_RELEASE);
+@@ -205,5 +219,35 @@
 +/* The static monitor borrows queue zero only while the port is started.
 + * Waiting never consumes a frame or resets PACKET_STATISTICS. */
-+int mtk_af_packet_rx_info(uint16_t port_id, uint64_t *packets);
++int mtk_af_packet_rx_info(uint16_t port_id, uint64_t *packets, uint64_t *omitted,
++		      uint16_t prefix);
 +
 +int
-+mtk_af_packet_rx_info(uint16_t port_id, uint64_t *packets)
++mtk_af_packet_rx_info(uint16_t port_id, uint64_t *packets, uint64_t *omitted,
++		      uint16_t prefix)
 +{
 +	const struct rte_eth_dev *dev;
-+	const struct pkt_rx_queue *q;
++	struct pkt_rx_queue *q;
 +
 +	if (!rte_eth_dev_is_valid_port(port_id))
 +		return -1;
@@ -22,8 +48,15 @@
 +	    dev->data->nb_rx_queues != 1 || !dev->data->rx_queues)
 +		return -1;
 +	q = dev->data->rx_queues[0];
-+	if (q && packets) *packets = q->socket_packets;
-+	return q ? q->sockfd : -1;
++	if (!q || q->sockfd < 0)
++		return -1;
++	if (prefix)
++		q->sample_prefix = prefix;
++	if (packets)
++		*packets = q->socket_packets;
++	if (omitted)
++		*omitted = q->omitted_bytes;
++	return q->sockfd;
 +}
 +
  /*
@@ -31,12 +64,13 @@
   */
  static inline bool
  tx_ring_status_available(uint32_t tp_status)
-@@ -437 +459,3 @@
+@@ -437 +481,3 @@
 -		q->drops += stats.tp_drops;
 +		/* One read-clear interval. Linux tp_packets already includes drops. */
 +		q->drops = stats.tp_drops;
 +		q->socket_packets = stats.tp_packets;
-@@ -475 +499,2 @@
+@@ -475 +521,3 @@
 -		internal->rx_queue[i].no_buffer = 0;
 +		internal->rx_queue[i].no_buffer = 0;
 +		internal->rx_queue[i].socket_packets = 0;
++		internal->rx_queue[i].omitted_bytes = 0;

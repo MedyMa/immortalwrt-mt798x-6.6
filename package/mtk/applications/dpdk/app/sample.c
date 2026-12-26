@@ -3,6 +3,7 @@
 #define _GNU_SOURCE
 #endif
 #include <poll.h>
+#include <stdint.h>
 #include <stdlib.h>
 #include <sys/file.h>
 #include <time.h>
@@ -15,13 +16,15 @@
 #include <unistd.h>
 #include <net/if.h>
 #include <rte_ethdev.h>
+#include <rte_mbuf.h>
 #include <rte_cycles.h>
 #include "mirror.h"
 #include "flow.h"
 #include "lab.h"
 
 #ifdef MTK_AF_PACKET_RX_FD
-int mtk_af_packet_rx_info(uint16_t port_id, uint64_t *packets);
+int mtk_af_packet_rx_info(uint16_t port_id, uint64_t *packets,
+                          uint64_t *omitted, uint16_t prefix);
 #endif
 
 struct counters {
@@ -159,9 +162,10 @@ static void classify(int *fd, struct dpdk_batch *b, struct counters *s)
             return;
         }
         if (rc < 0 && errno == EAGAIN) {
-            /* A competing lock can clear immediately. Only a successful
-             * submission establishes a known four-millisecond interval. */
+            /* Don't hammer the shared mailbox on every full batch. This
+             * short backoff never sleeps in RX or retries a traffic batch. */
             s->busy += n;
+            s->next_l2 = now + rte_get_timer_hz() / 4000;
         } else {
             s->reason = "batch_failed";
             close(*fd);
@@ -196,14 +200,17 @@ static void wait_rx(struct pollfd *rx, unsigned idle)
 
 int monitor(const char *iface, unsigned index, uint16_t port, volatile sig_atomic_t *quit)
 {
-    struct rte_mbuf *pkts[32];
+    struct rte_mbuf *pkts[64];
+    unsigned char scratch[160];
     struct dpdk_batch batch = {0};
     struct counters s = { .reason = prepared_reason };
     unsigned count = 0, idle = 0;
     unsigned long long bytes = 0;
+    uint64_t omitted = 0;
     struct pollfd rx = { .fd = -1, .events = POLLIN };
 #ifdef MTK_AF_PACKET_RX_FD
-    rx.fd = mtk_af_packet_rx_info(port, NULL);
+    rx.fd = mtk_af_packet_rx_info(port, NULL, NULL, sizeof(scratch));
+    const int prefix_mode = rx.fd >= 0;
 #endif
     int fd = prepared_fd;
     prepared_fd = -1;
@@ -215,7 +222,8 @@ int monitor(const char *iface, unsigned index, uint16_t port, volatile sig_atomi
     int verified = fd >= 0;
     uint64_t start = rte_get_timer_cycles(), hz = rte_get_timer_hz();
     while (!*quit && count < 65536 && rte_get_timer_cycles() - start < 2*hz) {
-        uint16_t n = rte_eth_rx_burst(port, 0, pkts, RTE_MIN(65536u-count, 32u));
+        uint16_t n = rte_eth_rx_burst(port, 0, pkts,
+                                      RTE_MIN(65536u-count, (unsigned)RTE_DIM(pkts)));
         if (!n) {
             /* Only the empty-queue timeout grows. Packet arrival wakes us. */
             if (idle < 24) idle++;
@@ -225,12 +233,23 @@ int monitor(const char *iface, unsigned index, uint16_t port, volatile sig_atomi
         idle = 0;
         for (unsigned i = 0; i < n; i++) {
             unsigned len = rte_pktmbuf_pkt_len(pkts[i]);
-            unsigned char scratch[160];
             unsigned cap = RTE_MIN((unsigned)sizeof(scratch), len);
+#ifdef MTK_AF_PACKET_RX_FD
+            /* The parser may validate IP lengths against the original skb,
+             * but it may read only the bytes actually present in the mbuf. */
+            if (prefix_mode) {
+                if (pkts[i]->hash.usr > UINT32_MAX - len) {
+                    rte_pktmbuf_free_bulk(pkts, n);
+                    if (fd >= 0) close(fd);
+                    return 1;
+                }
+                len += pkts[i]->hash.usr;
+            }
+#endif
             const unsigned char *src = rte_pktmbuf_read(pkts[i], 0, cap, scratch);
             if (!src) {
                 /* Do not publish an unreadable frame as unclassified traffic. */
-                for (; i < n; i++) rte_pktmbuf_free(pkts[i]);
+                rte_pktmbuf_free_bulk(pkts, n);
                 if (fd >= 0) close(fd);
                 return 1;
             }
@@ -248,10 +267,12 @@ int monitor(const char *iface, unsigned index, uint16_t port, volatile sig_atomi
                 if (l2 < sizeof(h->data)) memset(h->data + l2, 0, sizeof(h->data) - l2);
                 if (batch.count == DPDK_BATCH) classify(&fd, &batch, &s);
             }
-            rte_pktmbuf_free(pkts[i]);
             bytes += len;
             count++;
         }
+        /* Both classifiers retain only copies. Recycle the whole burst
+         * together, including the last partial burst. */
+        rte_pktmbuf_free_bulk(pkts, n);
     }
     /* Seal duration and socket drops at the end of RX, before any final
      * CX0 round trip or the delay between L2 and tuple submissions. */
@@ -260,8 +281,9 @@ int monitor(const char *iface, unsigned index, uint16_t port, volatile sig_atomi
     int measured = !*quit && !rte_eth_stats_get(port, &quality);
 #ifdef MTK_AF_PACKET_RX_FD
     uint64_t socket_packets = 0;
-    int have_packets = measured && mtk_af_packet_rx_info(port, &socket_packets) >= 0;
-    if (have_packets && socket_packets < count + quality.imissed) measured = 0;
+    int have_packets = measured && mtk_af_packet_rx_info(port, &socket_packets, &omitted, 0) >= 0;
+    if ((prefix_mode && !have_packets) ||
+        (have_packets && socket_packets < count + quality.imissed)) measured = 0;
 #endif
     if (!*quit) {
         classify(&fd, &batch, &s);
@@ -275,13 +297,14 @@ int monitor(const char *iface, unsigned index, uint16_t port, volatile sig_atomi
     /* A starved or inconsistent queue cannot establish an idle sample. */
     if (!measured || quality.rx_nombuf || quality.ipackets != count ||
         s.cpu + s.tops != count || s.busy + s.deferred > s.cpu ||
-        quality.ibytes != bytes || quality.ierrors > count ||
+        omitted > bytes || quality.ibytes != bytes - omitted || quality.ierrors > count ||
         (!count && quality.imissed))
         return 1;
     printf("{\"classifier\":\"%s\",", classifier);
     printf("\"cpu_frames\":%u,\"rx_wait\":\"%s\",", s.cpu, rx.fd >= 0 ? "socket" : "timer");
 #ifdef MTK_AF_PACKET_RX_FD
     if (have_packets) printf("\"socket_packets\":%llu,", (unsigned long long)socket_packets);
+    if (prefix_mode) printf("\"captured_bytes\":%llu,", (unsigned long long)quality.ibytes);
 #endif
     if (s.reason || (verified && fd < 0))
         printf("\"classifier_reason\":\"%s\",", s.reason ? s.reason : "flow_failed");
@@ -292,6 +315,7 @@ int monitor(const char *iface, unsigned index, uint16_t port, volatile sig_atomi
     printf("\"duration_ms\":%llu,\"limited\":%s,\"frames\":%u,\"bytes\":%llu,\"ipv4\":%u,"
            "\"ipv6\":%u,\"arp\":%u,\"tagged\":%u,\"npu_frames\":%u}\n",
            (unsigned long long)((elapsed * 1000 + hz - 1) / hz),
-           count == 65536 ? "true" : "false", count, bytes, s.ipv4, s.ipv6, s.arp, s.tagged, s.tops);
+           count == 65536 ? "true" : "false", count, bytes,
+           s.ipv4, s.ipv6, s.arp, s.tagged, s.tops);
     return 0;
 }

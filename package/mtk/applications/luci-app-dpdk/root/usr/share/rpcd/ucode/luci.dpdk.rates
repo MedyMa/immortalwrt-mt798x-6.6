@@ -1,19 +1,12 @@
 // SPDX-License-Identifier: GPL-2.0-only
 'use strict';
 
-import { readfile } from 'fs';
+import { readfile, lsdir } from 'fs';
 import { connect } from 'ubus';
 
-function sample(source) {
-	// Only the two public netifd roles already exposed by luci.dpdk.
-	// Do not accept interface names, paths or namespaces from clients.
-	if (source != 'lan' && source != 'wan')
-		return {};
-	let conn = connect();
-	let iface = conn?.call('network.interface.' + source, 'status');
-	conn?.disconnect();
+function device(iface) {
 	if (!iface?.up)
-		return {};
+		return null;
 	for (let name in [iface.device, iface.l3_device]) {
 		if (name == 'lo' || !match(name || '', /^[a-zA-Z0-9_][a-zA-Z0-9_.-]{0,14}$/))
 			continue;
@@ -25,26 +18,71 @@ function sample(source) {
 		// Leave ambiguous devices to the full link poll, never report a fake zero.
 		let state = trim(readfile(base + 'operstate', 32) || '');
 		if (!(int(readfile(base + 'flags', 32), 16) & 1) || (state != 'up' && state != 'unknown'))
-			return {};
-		let counters = readfile('/proc/net/dev', 65536);
-		let t = clock(true);
-		if (!counters || int(readfile(base + 'ifindex', 32)) != index)
-			return {};
-		for (let line in split(counters, '\n')) {
-			let parts = split(line, ':');
-			if (length(parts) != 2 || trim(parts[0]) != name)
-				continue;
-			let v = split(trim(parts[1]), /\s+/);
-			if (length(v) == 16 && match(v[0], /^\d+$/) && match(v[8], /^\d+$/))
-				return { name, index, sampled: t[0]*1000 + int(t[1]/1000000), rx: int(v[0]), tx: int(v[8]) };
-		}
+			return null;
+		return { name, index };
+	}
+	return null;
+}
+
+// An index is only a hint from the last status, never a device lookup
+// supplied by the browser. Resolve names exclusively through netifd/sysfs.
+function member(wan, index) {
+	if (!wan || !(index > 0))
+		return null;
+	if (wan.index == index)
+		return wan;
+	for (let name in (lsdir('/sys/class/net/' + wan.name + '/brif') || [])) {
+		if (!match(name, /^(eth|lan|wan|sfp)[0-9]*([.][0-9]+)?$/))
+			continue;
+		let link = device({ up: true, device: name });
+		if (link?.index == index)
+			return link;
+	}
+	return null;
+}
+
+function reading(link, counters, sampled) {
+	if (!link || int(readfile('/sys/class/net/' + link.name + '/ifindex', 32)) != link.index)
 		return {};
+	for (let line in counters) {
+		let parts = split(line, ':');
+		if (length(parts) != 2 || trim(parts[0]) != link.name)
+			continue;
+		let v = split(trim(parts[1]), /\s+/);
+		if (length(v) == 16 && match(v[0], /^\d+$/) && match(v[8], /^\d+$/))
+			return { name: link.name, index: link.index, sampled, rx: int(v[0]), tx: int(v[8]) };
 	}
 	return {};
 }
 
+function sample(source, uplink) {
+	if (source != 'lan' && source != 'wan')
+		return {};
+	let conn = connect();
+	let port = device(conn?.call('network.interface.' + source, 'status'));
+	let wan = source == 'wan' ? port : (uplink > 0 ? device(conn?.call('network.interface.wan', 'status')) : null);
+	conn?.disconnect();
+	let wire = member(wan, uplink);
+	let raw = readfile('/proc/net/dev', 65536);
+	let t = clock(true);
+	if (!raw)
+		return {};
+	let sampled = t[0]*1000 + int(t[1]/1000000);
+	let counters = split(raw, '\n');
+	let result = reading(port, counters, sampled);
+	if (wire && int(readfile('/sys/class/net/' + wan.name + '/ifindex', 32)) == wan.index &&
+	    (wire.index == wan.index ||
+	     trim(readfile('/sys/class/net/' + wan.name + '/brif/' + wire.name + '/state', 32) || '') == '3')) {
+		let row = reading(wire, counters, sampled);
+		row.parent = wan.name;
+		row.parent_index = wan.index;
+		result.uplink = row;
+	}
+	return result;
+}
+
 return {
 	'luci.dpdk.rates': {
-		read: { args: { source: '' }, call: function(req) { return sample(req.args.source); } }
+		read: { args: { source: '', uplink: 0 }, call: function(req) { return sample(req.args.source, req.args.uplink); } }
 	}
 };
