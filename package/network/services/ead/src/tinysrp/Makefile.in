@@ -80,17 +80,13 @@ CFLAGS = -O2 @signed@
 libtinysrp_a_SOURCES =    tinysrp.c t_client.c t_getconf.c t_conv.c t_getpass.c t_sha.c t_math.c   t_misc.c t_pw.c t_read.c t_server.c t_truerand.c   bn_add.c bn_ctx.c bn_div.c bn_exp.c bn_mul.c bn_word.c bn_asm.c bn_lib.c   bn_shift.c bn_sqr.c
 
 
-noinst_PROGRAMS = srvtest clitest
-srvtest_SOURCES = srvtest.c
-clitest_SOURCES = clitest.c
-
 bin_PROGRAMS = tconf tphrase
 tconf_SOURCES = tconf.c t_conf.c
 tphrase_SOURCES = tphrase.c
 
 LDADD = libtinysrp.a
 
-EXTRA_DIST = tpasswd Notes
+EXTRA_DIST = Notes
 ACLOCAL_M4 = $(top_srcdir)/aclocal.m4
 mkinstalldirs = $(SHELL) $(top_srcdir)/mkinstalldirs
 CONFIG_HEADER = config.h
@@ -108,7 +104,7 @@ t_getpass.o t_sha.o t_math.o t_misc.o t_pw.o t_read.o t_server.o \
 t_truerand.o bn_add.o bn_ctx.o bn_div.o bn_exp.o bn_mul.o bn_word.o \
 bn_asm.o bn_lib.o bn_shift.o bn_sqr.o
 AR = ar
-PROGRAMS =  $(bin_PROGRAMS) $(noinst_PROGRAMS)
+PROGRAMS =  $(bin_PROGRAMS)
 
 tconf_OBJECTS =  tconf.o t_conf.o
 tconf_LDADD = $(LDADD)
@@ -118,14 +114,6 @@ tphrase_OBJECTS =  tphrase.o
 tphrase_LDADD = $(LDADD)
 tphrase_DEPENDENCIES =  libtinysrp.a
 tphrase_LDFLAGS = 
-srvtest_OBJECTS =  srvtest.o
-srvtest_LDADD = $(LDADD)
-srvtest_DEPENDENCIES =  libtinysrp.a
-srvtest_LDFLAGS = 
-clitest_OBJECTS =  clitest.o
-clitest_LDADD = $(LDADD)
-clitest_DEPENDENCIES =  libtinysrp.a
-clitest_LDFLAGS = 
 COMPILE = $(CC) $(DEFS) $(INCLUDES) $(AM_CPPFLAGS) $(CPPFLAGS) $(AM_CFLAGS) $(CFLAGS)
 CCLD = $(CC)
 LINK = $(CCLD) $(AM_CFLAGS) $(CFLAGS) $(LDFLAGS) -o $@
@@ -140,8 +128,8 @@ DISTFILES = $(DIST_COMMON) $(SOURCES) $(HEADERS) $(TEXINFOS) $(EXTRA_DIST)
 
 TAR = gtar
 GZIP_ENV = --best
-SOURCES = $(libtinysrp_a_SOURCES) $(tconf_SOURCES) $(tphrase_SOURCES) $(srvtest_SOURCES) $(clitest_SOURCES)
-OBJECTS = $(libtinysrp_a_OBJECTS) $(tconf_OBJECTS) $(tphrase_OBJECTS) $(srvtest_OBJECTS) $(clitest_OBJECTS)
+SOURCES = $(libtinysrp_a_SOURCES) $(tconf_SOURCES) $(tphrase_SOURCES)
+OBJECTS = $(libtinysrp_a_OBJECTS) $(tconf_OBJECTS) $(tphrase_OBJECTS)
 
 all: all-redirect
 .SUFFIXES:
@@ -266,15 +254,6 @@ uninstall-binPROGRAMS:
 	  rm -f $(DESTDIR)$(bindir)/`echo $$p|sed 's/$(EXEEXT)$$//'|sed '$(transform)'|sed 's/$$/$(EXEEXT)/'`; \
 	done
 
-mostlyclean-noinstPROGRAMS:
-
-clean-noinstPROGRAMS:
-	-test -z "$(noinst_PROGRAMS)" || rm -f $(noinst_PROGRAMS)
-
-distclean-noinstPROGRAMS:
-
-maintainer-clean-noinstPROGRAMS:
-
 tconf: $(tconf_OBJECTS) $(tconf_DEPENDENCIES)
 	@rm -f tconf
 	$(LINK) $(tconf_LDFLAGS) $(tconf_OBJECTS) $(tconf_LDADD) $(LIBS)
@@ -282,14 +261,6 @@ tconf: $(tconf_OBJECTS) $(tconf_DEPENDENCIES)
 tphrase: $(tphrase_OBJECTS) $(tphrase_DEPENDENCIES)
 	@rm -f tphrase
 	$(LINK) $(tphrase_LDFLAGS) $(tphrase_OBJECTS) $(tphrase_LDADD) $(LIBS)
-
-srvtest: $(srvtest_OBJECTS) $(srvtest_DEPENDENCIES)
-	@rm -f srvtest
-	$(LINK) $(srvtest_LDFLAGS) $(srvtest_OBJECTS) $(srvtest_LDADD) $(LIBS)
-
-clitest: $(clitest_OBJECTS) $(clitest_DEPENDENCIES)
-	@rm -f clitest
-	$(LINK) $(clitest_LDFLAGS) $(clitest_OBJECTS) $(clitest_LDADD) $(LIBS)
 
 install-includeHEADERS: $(include_HEADERS)
 	@$(NORMAL_INSTALL)
@@ -426,19 +397,19 @@ distclean-generic:
 maintainer-clean-generic:
 mostlyclean-am:  mostlyclean-hdr mostlyclean-libLIBRARIES \
 		mostlyclean-compile mostlyclean-binPROGRAMS \
-		mostlyclean-noinstPROGRAMS mostlyclean-tags \
+		mostlyclean-tags \
 		mostlyclean-generic
 
 mostlyclean: mostlyclean-am
 
 clean-am:  clean-hdr clean-libLIBRARIES clean-compile clean-binPROGRAMS \
-		clean-noinstPROGRAMS clean-tags clean-generic \
+		clean-tags clean-generic \
 		mostlyclean-am
 
 clean: clean-am
 
 distclean-am:  distclean-hdr distclean-libLIBRARIES distclean-compile \
-		distclean-binPROGRAMS distclean-noinstPROGRAMS \
+		distclean-binPROGRAMS \
 		distclean-tags distclean-generic clean-am
 
 distclean: distclean-am
@@ -446,7 +417,7 @@ distclean: distclean-am
 
 maintainer-clean-am:  maintainer-clean-hdr maintainer-clean-libLIBRARIES \
 		maintainer-clean-compile maintainer-clean-binPROGRAMS \
-		maintainer-clean-noinstPROGRAMS maintainer-clean-tags \
+		maintainer-clean-tags \
 		maintainer-clean-generic distclean-am
 	@echo "This command is intended for maintainers to use;"
 	@echo "it deletes files that may require special tools to rebuild."
@@ -460,9 +431,8 @@ maintainer-clean-libLIBRARIES uninstall-libLIBRARIES \
 install-libLIBRARIES mostlyclean-compile distclean-compile \
 clean-compile maintainer-clean-compile mostlyclean-binPROGRAMS \
 distclean-binPROGRAMS clean-binPROGRAMS maintainer-clean-binPROGRAMS \
-uninstall-binPROGRAMS install-binPROGRAMS mostlyclean-noinstPROGRAMS \
-distclean-noinstPROGRAMS clean-noinstPROGRAMS \
-maintainer-clean-noinstPROGRAMS uninstall-includeHEADERS \
+uninstall-binPROGRAMS install-binPROGRAMS \
+uninstall-includeHEADERS \
 install-includeHEADERS tags mostlyclean-tags distclean-tags clean-tags \
 maintainer-clean-tags distdir info-am info dvi-am dvi check check-am \
 installcheck-am installcheck all-recursive-am install-exec-am \

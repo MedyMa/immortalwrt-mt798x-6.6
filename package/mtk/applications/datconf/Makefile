@@ -10,7 +10,7 @@ include $(TOPDIR)/rules.mk
 PKG_NAME:=datconf
 PKG_REVISION:=19d67f
 PKG_SOURCE:=$(PKG_NAME)-$(PKG_REVISION).tar.bz2
-PKG_SOURCE_URL:=https://raw.githubusercontent.com/MedyMa/immortalwrt-mt798x-25.12/main/dl
+PKG_SOURCE_URL:=https://raw.githubusercontent.com/MedyMa/immortalwrt-mt798x-6.6/mt798x-mt799x-6.6-mtwifi/dl
 PKG_HASH:=9578a7020222551b2c7abe6b9705ed4c86fb05d84a743c43f0b2b6647196fbba
 PKG_RELEASE:=5
 PKG_USE_NINJA:=0

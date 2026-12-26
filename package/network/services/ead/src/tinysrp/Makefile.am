@@ -15,14 +15,10 @@ libtinysrp_a_SOURCES = \
   bn_add.c bn_ctx.c bn_div.c bn_exp.c bn_mul.c bn_word.c bn_asm.c bn_lib.c \
   bn_shift.c bn_sqr.c
 
-noinst_PROGRAMS = srvtest clitest
-srvtest_SOURCES = srvtest.c
-clitest_SOURCES = clitest.c
-
 bin_PROGRAMS = tconf tphrase
 tconf_SOURCES = tconf.c t_conf.c
 tphrase_SOURCES = tphrase.c
 
 LDADD = libtinysrp.a
 
-EXTRA_DIST = tpasswd Notes
+EXTRA_DIST = Notes

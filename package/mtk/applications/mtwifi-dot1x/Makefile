@@ -5,7 +5,7 @@ PKG_VERSION:=1.0
 PKG_RELEASE:=1
 # 8021xd/src tree in hanwckf/immortalwrt-mt798x at 19e5d9d6.
 PKG_SOURCE:=$(PKG_NAME)-c6d5459f.tar.xz
-PKG_SOURCE_URL:=https://raw.githubusercontent.com/MedyMa/immortalwrt-mt798x-25.12/main/dl/
+PKG_SOURCE_URL:=https://raw.githubusercontent.com/MedyMa/immortalwrt-mt798x-6.6/mt798x-mt799x-6.6-mtwifi/dl/
 PKG_HASH:=d20d4865c7d60de658de2190c960e1246c726ae3f503ff0a9e6c98783b68b8ca
 PKG_LICENSE:=GPL-2.0-only BSD-3-Clause
 PKG_LICENSE_FILES:=COPYING NOTICE
