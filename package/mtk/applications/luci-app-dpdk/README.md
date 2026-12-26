@@ -312,83 +312,10 @@ policy_review 只在窗口两端的分流保护状态相同且启用、CX0 复�
 
 ### 单次 TDMA 序号核验
 
-配套 NPU r38。仅在 LAN 或 WAN 旁路已运行、TDMA 接收窗口可用且步长为 1 时，
-本机管理员可运行 `/usr/libexec/rpcd/luci.dpdk verify-tdma`。它借用下一轮接收窗口，
-不启动 PPE 探针，不配置复制源。首次和实时负载都须低于 95%。等待 JSON 中出现
-`armed` 后立即在测试端发送带同一 token 的 UDP 测试序列。旧驱动拒绝请求。
-
-Mac 端请配套使用源码目录 `tools/s07` 内的 `mac-tdma.py` 和 `sequence.py`。
-它们不安装到路由器。仅在授权的隔离测试网使用。Mac、上游接收端与 R4 需要 Python 3，
-两端 SSH 主机指纹需已核实。UCG 须能看到 Mac 的原始源地址，UDP 47988 可达。
-在该目录执行 `python3 mac-tdma.py "$MAC_WIFI_IP" "$R4_LAN_IP" "$UCG_LAN_IP" --r4-ssh`。
-工具通过同一条 R4 SSH 连接取得请求确认、独立的 RX 进度和训练回执。
-进度编号来自本次封存的 RX 文件，不使用全局状态或上一次采样编号推算。
-只在请求、启用标识、token 和窗口一致时判定副本。旧版两行输出及手工粘贴
-只能核对原包，缺少独立证据时 tdma_matches 为 null，train_matches 为 false。
-这项核对不能区分在当前窗口重放的相同 token 和相同内容的旧报文，也不能证明原生硬件分叉。
-
-r49 配合 NPU r45 在同一核验窗口内处理到达原厂 TDMA 的普通无线单播与测试序列。
-每帧只做一次分块复制，序列核验复用同一份数据。命令行的 window.unicast_copy
-给出完成复制的帧数和字节，包含已核验的测试帧，不能相加。配套 Mac 工具只在完整、
-同代的窗口里给出 unicast_copy，other_frames 是扣除测试帧（含重复）后的其余帧数。
-旧驱动、空闲、超限或证据不全时该汇总可为空。原包送达仍需独立接收端确认。
-这项功能不配置 WDMA 分叉，不改变队列所有权，也不加载第二套接管固件。
-隔离组播工具另用带来源的请求和独立回执。仅处理无 VLAN 的 WDMA 入站
-IPv4 UDP 47987 到 239.255.79.88 端口 47988，按来源及组播 MAC 匹配。
-该模式只统计合格序列，结果放在 window.asm_copy，不能用于单播验收。
-
-### 单接收端核对原厂 TDMA
-
-当前验收工具需要 DPDK r55、NPU r52 和 HNAT 组播绑定回读。在隔离的标准 BPI-R4 上，使用现有
-LAN/WAN 旁路、1:1 RX、HNAT 记账和 TOPS 组播后端。无线发送端和有线接收端需要
-在同一无标签网桥，启用组播侦听，只有一个 DSA 或直连 SFP 接收端加入该组。
-保留独立管理通道。将 multicast.py 放到备机 /tmp，两端将 sequence.py 放在脚本旁。
-示例中有线端先启动接收。加入组后接收端在标准错误输出本次的角色、地址与随机编号，
-经独立管理通道交给 Wi-Fi 发送端保存为 WIRED。每个接收端使用私有目录中尚不存在的
-arm.json。发端启动管道后，独立观察者须在监听结束前通过已认证的管理通道，将本轮
-stock.jsonl 首行 armed 记录原样交付到接收端，先写临时文件再同目录原子改名为 arm.json。
-只交付这行，保留至监听结束，缺失或过时则整轮无效。收齐日志后执行最后一条。
-
-    python3 multicast.py receive wired 192.168.4.5 192.168.4.3 --arm-file arm.json > wired.jsonl
-    ssh -T test-router python3 -B /tmp/multicast.py router --stock 192.168.4.3 --listeners "$WIRED" | python3 multicast.py send --stock 192.168.4.3 stock.jsonl > sent.jsonl
-    python3 multicast.py compare-stock sent.jsonl wired.jsonl stock.jsonl
-
-该命令只读取 wdma_tdma_mcast，通过现有监测进程申请一次接收窗口。测试流量会触发
-正常的 MDB 学习和硬件建流。开始和结束均须命中同一 WDMA 来源、单订阅者、
-PPE 槽位、绑定代次和 TDMA 目标端口 10。超时先查后端、网桥 MDB 及 HNAT 资格。
-三份日志核对本次请求、32 个序号、原包载荷哈希、接收环和分块处理回执。
-结果只针对该组播序列。不能据此认定独立分叉、普通单播覆盖或长期无丢包。
-
-### 双接收端分流验证
-
-tools/s07/multicast.py 仅用于隔离的标准 BPI-R4 备机，不安装到固件。
-需要 NPU r52、DPDK r55、启用 HNAT 记账和组播后端、无 VLAN 的同一网桥、
-独立管理通道及两个实际订阅者。示例中 Wi-Fi 端为 192.168.4.3，
-SFP 和 LAN 端分别为 192.168.4.4、192.168.4.5。按实际地址替换。
-先在两个接收端各运行对应命令，再从 Wi-Fi 端通过已认证 SSH 启动路由端。
-将 multicast.py 放到备机 /tmp，端点保留同目录的 sequence.py。
-按上面的监听流程独立记录 SFP 和 LAN 两个新编号，依次传入。每个监听者均需在窗口内
-从独立管理面取得 router.jsonl 第一行并原子发布。禁止复用旧文件或向旧日志补写标识。
-仅在已获额外批准的可恢复隔离板且确认端口无其它使用者时使用双出口。
-
-    python3 multicast.py receive sfp 192.168.4.4 192.168.4.3 --arm-file arm.json > sfp.jsonl
-    python3 multicast.py receive lan 192.168.4.5 192.168.4.3 --arm-file arm.json > lan.jsonl
-    ssh -T test-router python3 -B /tmp/multicast.py router 192.168.4.3 --listeners "$SFP" "$LAN" | python3 multicast.py send 192.168.4.3 router.jsonl > sent.jsonl
-    python3 multicast.py compare sent.jsonl sfp.jsonl lan.jsonl router.jsonl
-
-路由端临时启用已有的 wdma_tdma_mcast 双出口，结束后撤销。异常断线时
-内核会话期限为 30 秒，检查 /sys/module/mtkhnat/parameters/wdma_tdma_mcast
-的 armed、owned、split、restore、fault 均为零后再继续。两端监听 50 秒，
-完成后汇集四份记录执行最后一条命令。
-
-测试目的端口 47988。UDP 载荷为 ASCII TD，随后依次是小端 uint32 的非零 token、
-序号 0..31、载荷字节数 L。序号从 0 起，L 依次循环取 50、126、510、1402。
-剩余每个小端 uint32 为
-`((token ^ (序号 * 0x01010101)) + i * 0x9e3779b9) mod 2^32`，i 从 1 开始。
-只识别普通 IPv4 或无扩展头的 IPv6，最多两层 VLAN，禁止分片。NPU 核对载荷，
-不保存正文。up、down、peer 分别为仅来源、仅去向、两端均为 WDMA 的序号位图。
-重复帧跨队列合计。unobserved 表示未触发接收，不能按零覆盖率解读。
-序号相符只能证明本次候选帧被观察到。还需独立核验原包送达和硬件副本来源。
+本机管理员可通过 `/usr/libexec/rpcd/luci.dpdk verify-tdma` 借用下一轮接收窗口。
+该命令要求 LAN 或 WAN 旁路监测已运行、TDMA 接收窗口可用、步长为 1 且负载低于 95%。
+核验不会启动 PPE 探针或配置复制源。`window.unicast_copy` 包含已核验的测试帧，
+统计时不能再次累加。序号吻合也无法证明硬件独立复制或原包已送达。
 
 ## TOPS 单播直收（仅本机命令行）
 
@@ -525,11 +452,7 @@ DPDK r55 与 NPU r52 在同一个已封存的 RX 文件上读取四环回执。�
 上行、下行和双无线序号位图、拒收数和不完整次数。序号位图按位或，计数按环相加。
 导出后再读旧文件不能证明窗口仍有效。
 
-`sequence_matches` 只核对两端及同一窗口的序列。`train_matches` 还要求
-`ring_status=correlated`。四环均须检查，允许某环检查后无帧。未检查的环、
-达到每环 512 次上限、缺口、重复、损坏、汇总不符、导出时已满 5 秒或旧驱动缺少回执
-均不能通过。标记位图只列实际命中环。单次序列通过也无法证明单播独立硬件分叉，
-`hardware_fork_verified` 保持 false。组播还需核对来源、订阅和前后绑定。
+四环均须检查，允许某环检查后无帧。单次序列通过也无法证明单播独立硬件分叉。组播还需核对来源、订阅和前后绑定。
 
 ## 接口速率历史
 
@@ -542,23 +465,3 @@ r53 在前台每秒请求一次当前接口的计数。LAN 和 WAN 通过只读�
 普通完整诊断保持每 5 秒一次。页面隐藏后暂停轮询，返回时重新读取历史。
 按设备单调时间计算增量，旧请求不能覆盖较新的速率。接口更换或计数回退时重新建立基线。
 前台最多保留 310 个点，后台历史仍为 5 秒间隔。设备负载和网络会影响实际到达时间。
-
-## 独立单播实验的离线核对
-
-`tools/s07/check_delivery.py` 只读专用实验载荷记录。仅用于独立且可恢复的实验板，不装入运行包。组播脚本的 TD 序列沿用现有固件协议，不可用下面的格式替代。单播实验开始前独立确定计划，每个阶段使用全新挑战值。保留仪器导出的原文件，禁止预排序、补包或去重。
-
-* 计划 JSON 含 phase、challenge、count、size。phase 可为 control、dual、blocked。challenge 为非零的 32 位小写十六进制串，count 为 32 至 65536，size 为 32 至 1400 个字节。每个专用 UDP 载荷依次包含 ASCII 的 R4U1、16 字节挑战、网络序的 64 位序号和 16 位载荷长度，其余填零。序号从零开始。
-* 每台独立仪器输出 JSONL，每行以换行符结束，最长 4096 字节。首行含 role、phase、challenge、capture_id 和 start_ns。每个 capture_id 为不同的非零 32 位小写十六进制串。数据行含 mono_ns 与 payload_hex，后者是完整实验载荷的小写十六进制。末行含 end_ns、capture_drops、closed 和 count，依次表示结束时间、仪器丢包、已关闭和实收行数。时间均为本机单调纳秒，不允许跨机直接相减。
-* 执行 `python3 tools/s07/check_delivery.py plan.json source.jsonl primary.jsonl secondary.jsonl`。角色按顺序为 source、primary、secondary。control 只传前两个仪器文件。dual 要求全部有序无缺口。blocked 仅允许副端有缺口并单列数量。每端都要求仪器未丢包。另行保留关闭副本时的副端静默证据，验证前后两轮基线、负载、时延、暂停帧、拥塞、复位、释放和原厂隧道连续性。
-
-输出摘要仅标识本次输入。即使全部序号和载荷匹配，也无法证明不同仪器身份、硬件分叉或原包无等待。须另查厂商实施依据、实际出口和硬件计数。有线 DSA 对照仅限同交换机的端口。无线 TDMA 单播独立分叉尚未验证。
-
-### 四阶段离线核对
-
-`python3 tools/s07/check_series.py DIR` 只读已封存的独立接收端记录。与 NPU 专用固件的 32 包回显格式分开使用。提前固定 DIR/plan.json，包含上述 count 和 size、challenges、instruments 和 limits。challenges 为 control、dual、blocked、recovery 四个不同的非零 32 字符十六进制串。instruments 的 source、primary、secondary 也各有一个固定、不同的同格式标识。
-
-每阶段一个同名子目录。control 使用 source.jsonl 与 primary.jsonl，其余三组另有 secondary.jsonl。每个文件沿用上节格式。recovery 文件头的 phase 用 dual，但挑战使用 recovery 的独立值。blocked 只允许副端缺包且须确实有缺口。记录仪自身丢包、时钟回退或原端缺包均不能通过。
-
-limits 中的 offered_span_ppm 和 primary_span_ppm 分别约束源、原端在各阶段相对 control 的首尾时长偏差绝对值，单位为百万分之一。primary_max_gap_ns 和 primary_p99_gap_ns 单位为纳秒，约束各阶段原端相邻包的最大间隔和第 99 百分位数。阈值由独立基线预定，禁止事后放宽。不要直接比较不同记录仪的时钟。
-
-control 未记录副端，不能判定副端静默。须另行保留控制组副端零副本证据、会话登记、物理接线、独立硬件路径与暂停证据。全套历史文件一起重放仍可自洽。此工具不认证来源、时间新鲜性、硬件分叉、DMA 独立性、时延或原包不受影响。
