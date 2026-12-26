@@ -34,6 +34,52 @@ def configure(args):
         print("Local reporting associations:", len(pins))
 
 
+def ipv6_status():
+    """Compare live netifd state with the last accepted LAN census, without probing any host."""
+    import ipaddress
+
+    info = report_info(state_for(local("settings")["url"]))
+    lan = info.get("lan", {})
+    result = dict(report_at=info.get("at"), lan_evidence=lan.get("ipv6_evidence"),
+                  reported_global_clients=lan.get("ipv6_global_clients"),
+                  reported_ula_clients=lan.get("ipv6_ula_clients"), netifd=None)
+
+    def entries(row, field):
+        values = set()
+        for entry in row.get(field, []):
+            if entry.get("valid") == 0 or entry.get("preferred") == 0:
+                continue
+            address = ipaddress.IPv6Address(entry["address"])
+            if address.packed[0] >> 5 == 1:
+                values.add((address, entry["mask"]))
+        return values
+
+    try:
+        raw = subprocess.check_output(["ubus", "-t", "2", "call", "network.interface", "dump"],
+                                      stderr=subprocess.DEVNULL, timeout=3)
+        rows = json.loads(raw)["interface"]
+        if not isinstance(rows, list) or not rows:
+            return result
+        other, prefixes, assignments, addresses = set(), set(), set(), set()
+        lan_up = False
+        for row in rows:
+            if row.get("up") is not True:
+                continue
+            if row["interface"] == "lan" and row.get("l3_device") == "br-lan":
+                lan_up = True
+                assignments.update(entries(row, "ipv6-prefix-assignment"))
+                addresses.update(entries(row, "ipv6-address"))
+            elif row.get("l3_device") != "br-lan":
+                other.update(entries(row, "ipv6-address"))
+                prefixes.update(entries(row, "ipv6-prefix"))
+        result["netifd"] = dict(lan_up=lan_up, lan_global_assignments=len(assignments),
+                                 lan_global_addresses=len(addresses), other_global_addresses=len(other),
+                                 other_global_prefixes=len(prefixes))
+    except (OSError, subprocess.SubprocessError, ValueError, KeyError, TypeError, AttributeError, RecursionError):
+        pass
+    return result
+
+
 def main():
     if len(sys.argv) > 1 and sys.argv[1] in ("--link-local", "--unlink-local"):
         try:
@@ -50,6 +96,9 @@ def main():
         except (OSError, ValueError, KeyError, TypeError, AttributeError, RuntimeError, subprocess.SubprocessError):
             data = dict(coverage="unavailable", reason="invalid_or_missing_sample", sent_to_ucg=False)
         print(json.dumps(data, separators=(",", ":")))
+        return
+    if sys.argv[1:] == ["--ipv6"]:
+        print(json.dumps(ipv6_status(), separators=(",", ":")))
         return
     if sys.argv[1:] == ["--report"]:
         cfg = local("settings")

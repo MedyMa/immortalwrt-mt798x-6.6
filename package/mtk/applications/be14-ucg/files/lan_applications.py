@@ -10,6 +10,7 @@ import time
 
 from agent import (LocalActivity, inform_mac, lan_clients, local, report_info,
                    session_tag, state_for, station_report)
+from lan_catalogue import catalogue as read_catalogue
 
 
 SOURCES = ("software", "ppe_written", "unknown")
@@ -53,8 +54,39 @@ SERVICES = {
     "icloud-content.com": "iCloud",
     "mask-h2.apple-dns.net": "iCloud Private Relay", "windowsupdate.com": "Windows Update",
     "windowsupdate.microsoft.com": "Windows Update", "update.microsoft.com": "Microsoft Update",
+    "music.youtube.com": "YouTube Music", "youtube-nocookie.com": "YouTube",
+    "itunes.apple.com": "iTunes/App Store", "appsto.re": "App Store",
+    "wechatpay.com": "WeChat Pay",
+    "weixin.com": "WeChat", "weixinbridge.com": "WeChat",
+    "qqmusic.qq.com": "QQ Music", "b23.tv": "Bilibili",
+    "bilibili.tv": "Bilibili",
+    "xiaohongshu.net": "Xiaohongshu", "rednote.com": "Xiaohongshu",
+    "weibo.cn": "Weibo", "dingtalk.com": "DingTalk", "1688.com": "1688",
+    "wikipedia.org": "Wikipedia", "wikimedia.org": "Wikimedia",
+    "web.telegram.org": "Telegram Web", "zoom.us": "Zoom",
+    "dropbox.com": "Dropbox", "officecdn.microsoft.com": "Microsoft 365",
+    "steamgames.com": "Steam", "douban.com": "Douban", "kugou.com": "Kugou",
+    "playstation.com": "PlayStation", "xbox.com": "Xbox",
+    "instagram.com": "Instagram", "tiktok.com": "TikTok", "spotify.com": "Spotify",
 }
 SERVICE_DEPTH = max(name.count(".") + 1 for name in SERVICES)
+
+# Equivalent labels only. Do not turn generic Apple, Tencent, CDN or
+# transport traffic into use of a specific application.
+SERVICE_ALIASES = {
+    "ookla speedtest": "speedtest.net", "xiaohongshu": "rednote",
+    "app store": "itunes/app store", "steam": "valve steam",
+    "league of legends": "lol", "alipay": "alipay.com", "youku": "youku.com",
+    "douyu": "douyutv", "dnf": "dnf game", "microsoft 365": "microsoft office 365",
+    "outlook": "outlook.com", "apple tvplus": "apple tv+", "playstation": "sony playstation",
+}
+
+
+def service_id(names, label):
+    key = " ".join(label.split()).casefold()
+    if key in names:
+        return names[key]
+    return names.get(SERVICE_ALIASES.get(key))
 
 
 def service_name(row):
@@ -154,13 +186,17 @@ def application_key(row, catalogue):
     return label, ident, method
 
 
-def join(window, clients):
+def join(window, clients, names=None):
     age = checked_window(window)
     duration = window["interval_ms"]
     sources = source_coverage(window)
     catalogue = window.get("dpi_catalogue")
     if catalogue not in ("ready", "invalid", "missing"):
         catalogue = "unavailable"
+    if catalogue != "ready":
+        names = {}
+    elif names is None:
+        names, _ = read_catalogue()
     eligible = {mac for mac, links in clients.items() if links and all(
         count(s.get("uptime")) and s["uptime"] * 1000 > age + 1000 for s in links)}
     grouped = {}
@@ -190,10 +226,15 @@ def join(window, clients):
         service = service_name(row)
         if key:
             origin = "traffic"
+            if not key[1] and row["evidence"] in ("flow_hint", "client_dns"):
+                ident = service_id(names, key[0])
+                if ident and (not service or service_id(names, service) == ident):
+                    key = key[0], ident, "service"
         elif service and (row.get("application") is None or
                           str(row["application"]).strip().casefold() in ("", "unknown")):
             origin = "service_domain"
-            key = service, None, None
+            ident = service_id(names, service)
+            key = service, ident, "service" if ident else None
         else:
             origin = "unclassified"
         breakdown(attribution, origin, row)
@@ -274,15 +315,32 @@ def acknowledged_rates(payload, snapshot, state):
             continue
         item = recent["rates"].get(session_tag(key))
         if (not isinstance(item, dict) or not all(count(item.get(k)) for k in ("up", "down", "interval_ms"))
-                or not 250 <= item["interval_ms"] <= 75000 or age > max(5000, 2 * item["interval_ms"])):
+                or not 250 <= item["interval_ms"] <= 75000):
+            continue
+        period = item.get("counter_ms", item["interval_ms"])
+        if not count(period) or not 250 <= period <= item["interval_ms"] or age > max(5000, 2 * period):
             continue
         observed = dict(at=info["at"], sample_age_ms=age, interval_ms=item["interval_ms"],
                         up_bps=item["up"] * 8, down_bps=item["down"] * 8)
+        if all(count(item.get(k)) for k in ("counter_ms", "raw_up", "raw_down")):
+            observed.update(counter_interval_ms=item["counter_ms"],
+                            counter_up_bps=item["raw_up"] * 8, counter_down_bps=item["raw_down"] * 8)
+        if count(recent.get("inform_at")) and all(
+                count(item.get(k)) for k in ("up_bytes", "down_bytes", "delta_up", "delta_down")):
+            observed.update(inform_at=recent["inform_at"],
+                            wlan_bytes=dict(up=item["up_bytes"], down=item["down_bytes"]),
+                            delta_bytes=dict(up=item["delta_up"], down=item["delta_down"]))
         scores = item.get("scores")
         if (isinstance(scores, list) and len(scores) == len(links)
                 and all(s is None or type(s) is int and 60 <= s <= 100 for s in scores)):
             observed["experience"] = [dict(radio=link.vap["radio"], satisfaction=score)
                                       for link, score in zip(links, scores) if score is not None]
+            ages = item.get("score_age_ms")
+            if (isinstance(ages, list) and len(ages) == len(scores)
+                    and all(n is None or count(n) and n <= 5000 for n in ages)):
+                for entry, ms in zip(observed["experience"], (n for n, s in zip(ages, scores) if s is not None)):
+                    if ms is not None:
+                        entry["measurement_age_ms"] = age + ms
         result[key[1]] = observed
     return result
 
@@ -322,5 +380,6 @@ def applications():
               "is_11be", "is_11ax", "is_11ac", "is_11n")
     data["wireless"] = [
         dict(mac=owner, links=[{k: s[k] for k in fields if k in s} for s in links],
+             verified_lan_lease=owner in snapshot.get("_be14_lease_ips", {}),
              last_inform_wlan=ack.get(owner)) for owner, links in sorted(clients.items())]
     return data

@@ -10,14 +10,15 @@ import time
 sys.path.insert(0, "/usr/lib/be14-ucg")
 import agent
 import app_usage as usage
-from lan_applications import join, traffic_window
+from lan_applications import join, service_id, traffic_window
+from lan_catalogue import catalogue, gateway_ids
 
 
 def fail(message):
     raise SystemExit(message)
 
 
-def sample(owner):
+def sample(owner, top):
     if not agent.unicast(owner):
         fail("Expected one unicast MAC")
     window, reason = traffic_window()
@@ -38,7 +39,16 @@ def sample(owner):
     if (len(tags) != 1 or tags[0] not in ack.get("rates", {})
             or not 0 <= snap["_be14_sampled"] - ack["sampled"] <= 75):
         fail("No recent authenticated rate sample for this association")
-    data = join(window, {owner: [row]})
+    ip = usage.verified_ip(snap, row)
+    if top and not ip:
+        fail("Top-level reporting requires one verified station IP with a matching current LAN lease")
+    names, stamp = catalogue()
+    if top and (not stamp or window.get("dpi_catalogue") != "ready"):
+        fail("Top-level reporting requires the current Traffic catalogue and an indexed window")
+    pairs = gateway_ids(names) if top else {}
+    if top and not pairs:
+        fail("No verified gateway category in this catalogue")
+    data = join(window, {owner: [row]}, names)
     if data["association_coverage"][owner] != "observed":
         fail("No verified Traffic window covering this station")
     # Take only this app's flow/DNS-supported bytes. Names, aliases,
@@ -48,13 +58,17 @@ def sample(owner):
         ident = entry["dpi_id"]
         if not ident:
             continue
+        if top and (ident not in pairs or service_id(names, entry["application"]) != ident
+                    or any(service_id(names, label) not in (None, ident) for label in entry.get("services", ()))):
+            continue
         for kind in ("flow_hint", "client_dns"):
             part = entry["evidence"].get(kind)
             if part and part["up"] + part["down"]:
                 values = apps.setdefault(ident, dict(app=ident, up=0, down=0))
                 for direction in ("up", "down"):
                     values[direction] += part[direction]
-    return data, window, tags[0], apps
+    extra = dict(binding=agent.session_tag((tags[0], ip)), catalogue=stamp) if top else {}
+    return data, window, tags[0], apps, pairs, extra
 
 
 def control(action):
@@ -77,13 +91,21 @@ def main(args):
         fail("Unknown application report layout")
     if len(args) == 1 and args[0] in ("status", "cancel"):
         return control(args[0])
-    if not ((len(args) == 2 and args[0] == "preview") or (len(args) in (3, 4) and args[0] == "once")):
-        fail("Usage: " + name + " preview MAC | once MAC APP_ID [WINDOW_ID] | status | cancel")
-    data, window, tag, apps = sample(args[1].lower())
-    if args[0] == "preview":
+    top = mode == "stats" and ((len(args) == 2 and args[0] == "preview-top")
+                               or (len(args) == 4 and args[0] == "once-top"))
+    if top:
+        mode = "top"
+    elif not ((len(args) == 2 and args[0] == "preview") or (len(args) in (3, 4) and args[0] == "once")):
+        extra = " | preview-top MAC | once-top MAC APP_ID WINDOW_ID" if mode == "stats" else ""
+        fail("Usage: " + name + " preview MAC | once MAC APP_ID [WINDOW_ID] | status | cancel" + extra)
+    data, window, tag, apps, pairs, extra = sample(args[1].lower(), top)
+    if args[0] in ("preview", "preview-top"):
+        candidates = list(apps.values())
+        if top:
+            candidates = [dict(v, cat=pairs[k][0], code=pairs[k][1]) for k, v in apps.items()]
         return dict(mode=mode, id=data["id"], start=data["start"], end=data["end"],
                     coverage=data["coverage"], catalogue=data["dpi_catalogue"],
-                    candidates=list(apps.values()))
+                    candidates=candidates)
     if data["dpi_catalogue"] != "ready":
         fail("Import this controller's complete DPI catalogue into Traffic first")
     if len(args) == 4 and args[3] != data["id"]:
@@ -93,7 +115,7 @@ def main(args):
     item = dict(apps[int(args[2])], mode=mode, session=tag, phase="queued", coverage=data["coverage"],
                 id=data["id"], start=data["start"], end=data["end"], expires=window["expires"],
                 tick=window["sample_mono_ms"], duration=data["interval_ms"],
-                queued=time.clock_gettime_ns(time.CLOCK_BOOTTIME) // 1000000)
+                queued=time.clock_gettime_ns(time.CLOCK_BOOTTIME) // 1000000, **extra)
     with agent.locked():
         agent.private_state_dir(usage.DIRECTORY)
         pending = usage.read(usage.REQUEST)

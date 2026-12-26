@@ -23,7 +23,7 @@ from radio_stats import RadioSurveys
 from system_stats import SystemStats
 from telemetry import parse_htmode, wireless_report
 from mlo_identity import InformIdentity
-from lan_radio import MODES, radio_sample, radio_summary
+from lan_radio import MODES, display_rate, radio_sample, radio_summary
 from lan_recovery import LanRecovery
 from wired import NET, controller_bridge, management_addresses, read, unicast, uplink_report
 from wired_host import host_mac, status as wired_host_status
@@ -509,6 +509,7 @@ def station_report(snapshot, state, mac, surveys=None):
     msg = dict(mac=mac)
     msg.update(INFORM_IDENTITY.finish(wireless, snapshot.get("_be14_before", {}), static_networks))
     snapshot["_be14_lan"] = INFORM_IDENTITY.lan_ports
+    snapshot["_be14_lan_ipv6"] = INFORM_IDENTITY.lan_ipv6_status
     snapshot["_be14_sampled"] = INFORM_IDENTITY.sampled
     snapshot["_be14_misplaced"] = {mac: candidate for mac, candidate in INFORM_IDENTITY.misplaced.items()
                                     if mac in INFORM_IDENTITY.lan_owners}
@@ -523,6 +524,21 @@ def station_report(snapshot, state, mac, surveys=None):
             and all(s.get("active") is True and s.get("ap_mac") == mac
                     for v in msg.get("vap_table", ()) if (v["name"], v["bssid"]) in wireless.lan_candidates
                     for s in v.get("sta_table", ())))
+    snapshot["_be14_lease_ips"] = {}
+    if (snapshot.get("_be14_lan_complete") and not snapshot.get("automatic")
+            and not snapshot["_be14_misplaced"] and state.get("gcm") is True):
+        # Reuse only IPv4 bindings already present in a verified station
+        # row. A stale upstream DHCP lease can otherwise outlive a LAN move.
+        clients = lan_clients(msg, snapshot)
+        rows = [s for v in msg.get("vap_table", ()) for s in v.get("sta_table", ())]
+        addresses = Counter(s.get("ip") for s in rows)
+        owners = Counter(s.get("mld_mac", s["mac"]) for s in rows)
+        for owner, links in clients.items():
+            row = links[0]
+            ip = row.get("ip")
+            if (len(links) == owners[owner] == 1 and not row.get("is_mlo") and not row.get("mld_mac")
+                    and ip and addresses[ip] == 1 and INFORM_IDENTITY.lan_leases.get(owner) == ip):
+                snapshot["_be14_lease_ips"][owner] = ip
     return msg
 
 
@@ -1004,15 +1020,20 @@ class LocalActivity:
                 continue
             dt, deltas, history = window
             radio = []
+            interval_ms = round(dt * 1000)
             # Network combines affiliated rows. Emit each physical delta
             # only once. AP RX is client upload, AP TX is client download.
             for i, (sta, (up, down)) in enumerate(zip(stations, deltas)):
-                sta["rx_bytes-r"] = int(up / dt)
-                sta["tx_bytes-r"] = int(down / dt)
-                sta["throughput"] = sta["rx_bytes-r"] + sta["tx_bytes-r"]
+                rx, tx = int(up / dt), int(down / dt)
                 if on_lan:
-                    radio.append(radio_sample(links[i], now, history[i], down))
+                    single = len(links) == 1 and not sta.get("is_mlo") and not sta.get("mld_mac")
+                    radio.append(radio_sample(links[i], now, history[i], down, up if single else 0))
                     samples[id(sta)] = radio[-1]
+                    if single:
+                        rx, tx, interval_ms = display_rate(radio[-1], history[i], dt, up, down)
+                sta["rx_bytes-r"] = rx
+                sta["tx_bytes-r"] = tx
+                sta["throughput"] = rx + tx
             pending[key] = now, values, radio
             if on_lan:
                 snapshot["_be14_rate_ms"] = round(dt * 1000)
@@ -1022,7 +1043,15 @@ class LocalActivity:
                         s.pop("wifi_tx_attempts_mov", None)
                 snapshot.setdefault("_be14_sessions", {})[key] = dict(
                     up=sum(s["rx_bytes-r"] for s in stations), down=sum(s["tx_bytes-r"] for s in stations),
-                    interval_ms=snapshot["_be14_rate_ms"],
+                    interval_ms=interval_ms, counter_ms=snapshot["_be14_rate_ms"],
+                    raw_up=sum(int(up / dt) for up, _ in deltas),
+                    raw_down=sum(int(down / dt) for _, down in deltas),
+                    # Keep byte evidence for clock comparisons in the local
+                    # ACK index only. This is not an extra Inform counter.
+                    up_bytes=sum(rx for rx, _ in values), down_bytes=sum(tx for _, tx in values),
+                    delta_up=sum(up for up, _ in deltas), delta_down=sum(down for _, down in deltas),
+                    score_age_ms=[sample.get("held_ms", 0) if "quality" in sample else None
+                                  for sample in radio],
                     scores=[s.get("satisfaction") for s in stations])
         complete_lan = bool(lan and snapshot.get("_be14_lan_complete"))
         if complete_lan:
@@ -1054,7 +1083,7 @@ def activity_interval(msg, payload, snapshot, state, elapsed, trial):
             and not state.get("pending") and not state.get("schedule")
             and len(sessions) == payload.get("num_sta")
             and all((v["name"], v["bssid"]) in snapshot["_be14_lan"] for v in payload["vap_table"])):
-        rate = sum(s["up"] + s["down"] for s in sessions.values())
+        rate = sum(s["raw_up"] + s["raw_down"] for s in sessions.values())
         if rate >= 16 * 1024:
             target = 3 if rate >= 128 * 1024 else 5
     return target
@@ -1141,8 +1170,18 @@ def lan_summary(payload, snapshot):
                   ipv6_ula_clients=sum(any(b & 0xfe == 0xfc for b in first) for first in families),
                   old_subnet_clients=len(snapshot.get("_be14_misplaced", {})),
                   ipv6_addresses=sum(len(s.get("ipv6_addresses", ())) for s in rows))
-    if rated and snapshot.get("_be14_rate_ms"):
-        result["rate_window_ms"] = snapshot["_be14_rate_ms"]
+    if snapshot.get("_be14_lan_ipv6") is not None:
+        result["ipv6_evidence"] = snapshot["_be14_lan_ipv6"]
+    result["verified_lease_clients"] = len(snapshot.get("_be14_lease_ips", {}))
+    sessions = list(snapshot.get("_be14_sessions", {}).values())
+    if rated and sessions:
+        result["counter_window_ms"] = snapshot["_be14_rate_ms"]
+        spans = {s["interval_ms"] for s in sessions}
+        if len(spans) == 1:
+            result["rate_window_ms"] = next(iter(spans))
+        else:
+            result["rate_window_range_ms"] = [min(spans), max(spans)]
+        result["held_scores"] = sum(bool(age) for s in sessions for age in s["score_age_ms"])
     complete = snapshot.get("_be14_lan_complete")
     result["inventory_complete"] = bool(complete)
     if complete and rows and measured == len(groups):
@@ -1150,6 +1189,9 @@ def lan_summary(payload, snapshot):
     if complete and rows and rated == len(groups):
         result["wlan_bytes_per_second"] = dict(up=sum(s["rx_bytes-r"] for s in rows),
                                                down=sum(s["tx_bytes-r"] for s in rows))
+        if len(sessions) == rated:
+            result["counter_bytes_per_second"] = dict(up=sum(s["raw_up"] for s in sessions),
+                                                      down=sum(s["raw_down"] for s in sessions))
     return result
 
 
@@ -1172,7 +1214,7 @@ def observe_report(msg, payload, state, domains, snapshot=None):
             data["lan"] = lan_summary(payload, snapshot)
             sessions = snapshot.get("_be14_sessions", {})
             if snapshot.get("_be14_lan_complete") and 0 < len(sessions) <= 512:
-                data["lan_sessions"] = dict(sampled=snapshot["_be14_sampled"],
+                data["lan_sessions"] = dict(sampled=snapshot["_be14_sampled"], inform_at=payload.get("time"),
                                             rates={session_tag(k): v for k, v in sessions.items()})
             if typ == "noop" and type(msg.get("interval")) is int:
                 data["lan"]["requested_seconds"] = msg["interval"]
@@ -1189,6 +1231,8 @@ def observe_report(msg, payload, state, domains, snapshot=None):
                 fields = ("name", "radio", "up", "channel", "bw", "tx_power", "num_sta",
                           "cu_total", "cu_self_tx", "cu_self_rx", "tx_packets", "tx_retries", "tx_retries_pct")
                 info = {k: stats[k] for k in fields if k in stats}
+                if "satisfaction" in stats:
+                    info["operating_satisfaction"] = stats["satisfaction"]
                 info.update(table.get("athstats", {}))
                 for field in ("spectrum_table", "spectrum_table_time"):
                     if field in table:

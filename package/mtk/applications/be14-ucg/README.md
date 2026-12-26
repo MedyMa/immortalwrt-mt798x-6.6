@@ -31,6 +31,13 @@ r80 支持在 R4 继续负责 DHCP、网关和 PassWall 分流时独立上报。
 * `requested_seconds` 是控制器请求的间隔，`rate_window_ms` 是实际计算速率的采样间隔。普通 LAN 终端无需绑定 WLAN 编号也会纳入 `local_activity` 和 `local_rates`。采集或应答过慢时自动降低频率。
 * `be14-ucg-status --applications` 按需读取可选的 Traffic `getWindow`，只匹配覆盖整个窗口的同一无线终端。结果留在本机，不发往 UCG。窗口编号 `id` 相同的读数只算一次。`classified_pct` 按该终端本窗口的上下行字节计算。`attribution` 区分 Traffic 标签、专用服务域名补充和未识别流量。`services` 和 `evidence` 是同一应用的细分，可选的 `dpi_id` 只表示名称或别名匹配。`unclassified_breakdown` 细分未识别字节，未匹配的终端及溢出行纳入 `outside_selection`。可核对的 `ct_sources` 是原字节的来源拆分，已包含 PPE 回写，不能再与无线、网口或全局硬件计数相加。
 
+r84 在 R4 LAN 模式下改进短时速率、体验评分和终端归属核对。
+
+* 单链路终端的两个连续计数窗口都不超过 2 秒、合计不超过 3.5 秒时，用两次原始增量之和除以实际总时长，减少驱动更新与轮询错开造成的瞬时归零。只合并同一关联、信道和频宽下的窗口，不把上次均值带入下一次。持续空闲仍显示零。累计字节、心跳调度和 MLO 各链路保持原口径。
+* `--report` 的 `lan.counter_window_ms` 和 `counter_bytes_per_second` 是单次计数窗口和原始速率。各终端显示窗口不一致时用 `rate_window_range_ms` 取代 `rate_window_ms`。`--applications` 的 `wireless[].last_inform_wlan` 包含上报时间 `inform_at`、回执时间 `at`、关联累计 `wlan_bytes` 和单次增量 `delta_bytes`。核对页面时，下载看 `tx_bytes-r`，上传看 `rx_bytes-r`，两者单位均为 B/s。控制器的 AP 汇总 `bytes-r` 和终端速率可能采用不同采样时钟。
+* 单链路终端有上传或下载时，可用最多 45 秒内连续、不重叠的低流量样本积累 30 个 MPDU 计算重试分，射频计数仍只取当轮增量。短暂空闲时若重试计数连续且无线环境未切换，最多保留上次评分 5 秒，不刷新评分时间或生成新观测。`held_scores` 为沿用的链路数，`experience[].measurement_age_ms` 为观测年龄。射频内普通链路齐全且都有评分时，附上 `radio_table_stats[].satisfaction`，本地可核对 `operating_satisfaction`。不向缺少证据的射频填入满分。
+* `--report` 的 `lan.verified_lease_clients` 统计经核对的单链路终端数。`--applications` 中的 `verified_lan_lease` 可核对现有 IPv4 是否与唯一有效租约相符。`be14-ucg-status --ipv6` 只读比较最近一次报告和当前 netifd 状态，分别列出其他接口的全球地址和前缀、LAN 获分配的全球前缀、可用的 /64 及邻居证据。`null` 表示缺少数据。其他接口存在全球地址不能证明 LAN 获得了前缀。不会触发探测、修改 DHCP 或发布链路本地地址。
+
 r83 补充本地射频统计和活跃终端刷新。
 
 * `be14-ucg-status --report` 的 `radio_stats` 按频段列出最近一次收到受保护应答的运行数据，包括没有终端的射频。信道、频宽和功率沿用 R4 实际运行值。控制器的期望配置可能不同。
@@ -39,20 +46,36 @@ r83 补充本地射频统计和活跃终端刷新。
 * 在关联、频宽、信道和终端清单稳定的连续两个回执之间，按射频汇总发送包数 `tx_packets`（MSDU）和重试帧数 `tx_retries`。重试率 `tx_retries_pct` 按重试 MPDU 数除以总 MPDU 数计算。没有可用分母时省略百分比。MLO 各链路可单独计算重试，但共享的整机包数不会复制给各频段。
 * 本地 LAN 的 10 秒常规心跳在采样完整且响应及时的情况下，按无线收发总速率调整。达到 16 KiB/s 时目标间隔为 5 秒，达到 128 KiB/s 时为 3 秒。空闲时恢复常规间隔。保留控制器的 1～2 秒实时请求及更长的退让间隔。`lan.target_seconds` 是下一轮目标，`lan.rate_window_ms` 是实际计量窗口。终端的 `throughput` 等于两方向整数速率之和，单位为 B/s。回执不代表控制器展示了所有字段。
 
-* 普通报告带有频谱或新增射频窗口字段并收到 HTTP 400 或 422 时，当前配对暂停这两组字段 30 分钟。下一轮重新采集，不重发原报文。兼容模式下的回执会显示 `radio_extensions_paused`。单终端 DPI 实验仍按原有独立规则处理。
+* 普通报告带有频谱、射频窗口字段或 r84 的射频运行评分并收到 HTTP 400 或 422 时，当前配对暂停这些可选字段 30 分钟。下一轮重新采集，不重发原报文。兼容模式下的回执会显示 `radio_extensions_paused`。单终端 DPI 实验仍按原有独立规则处理。
 
 r81 在本地管理射频时补充以下数据。
 
 * `--report` 的 `local_radio` 按有终端的 BSS 列出实测频宽、信道占用、平均信号和双向无线速率等可用项。`retry_delta_links` 表示可核对重试增量的链路数，`experience_links` 表示带体验分的链路数。短暂只收到旧制式控制帧时，同一关联、信道和频宽下已观测的无线制式最多保留 60 秒。速率、信号、空间流数不沿用旧值。
-* `satisfaction` 是 R4 的无线体验估算。参考 [UAP 上报字段与评分说明](https://github.com/antoniocosta/unifi-openwrt/blob/main/docs/internals.md)，只在有下行增量时使用可核对的指标。重试分要求窗口内至少 30 个 MPDU。5 GHz 与 6 GHz 的 PHY 分要求有发送速率、总忙时及本机收发占用。各指标最多平滑 5 次，取较低分，按 60 至 100 的范围发送。缺少有效指标就省略。该分数不衡量互联网时延、DNS 或应用质量。
+* `satisfaction` 是 R4 的无线体验估算。参考 [UAP 上报字段与评分说明](https://github.com/antoniocosta/unifi-openwrt/blob/main/docs/internals.md)，重试分要求窗口内至少 30 个 MPDU。5 GHz 与 6 GHz 的 PHY 分要求有下行增量、发送速率、总忙时及本机收发占用。各指标最多平滑 5 次，取较低分，按 60 至 100 的范围发送。该分数不衡量互联网时延、DNS 或应用质量。
 * `--applications` 的 `clients` 展示 Traffic 窗口内的应用和上下行速率，`wireless` 按同一终端列出实时链路及 `last_inform_wlan`。后者来自最近收到受保护应答的无线采样。`up_bps`、`down_bps` 单位是 bit/s，方向以终端为准。两组窗口各有 `interval_ms`，不可相加或相互补差。无线链路的 `rx_rate`、`tx_rate` 是 AP 视角的 PHY 速率，单位为 kbit/s。
 * `association_coverage` 区分有匹配记录、没有匹配行和无法确认终端全程在线。`excluded` 解释 `outside_selection` 中的字节去向。缺少 Traffic 窗口或某台终端的回执速率时，相应结果标记为不可用或为空。回执文件仅保留最新一轮的关联摘要、无线速率和分链路体验分，不写入应用明细。只有同一配对、网桥和关联代次才能匹配 `last_inform_wlan`，其中的 `experience` 只列出实际发送了分数的链路。
 
 AP 报告的回执只能证明控制器应答。保留 NAT 时，UCG 看到的出口连接可能只属于 R4。没有已确认的原生应用用量导入通道，代理不会伪造 Flows 或分摊共享代理连接。
 
-## 可选的单终端应用上报实验（r82）
+## 可选的单终端应用上报实验（r84）
 
-默认不发送应用统计。两个子包独立选择，可以共存，安装后都不自动发送。使用同一分支的 `be14-ucg` 1.0-r82 及以上版本和带 `getWindow` 的 Traffic。无需切换 Default，无需修改 UCG，也不启动另一套 Inform 进程。
+默认不发送应用统计。两个子包独立选择，可以共存，安装后都不自动发送。使用同一分支的 `be14-ucg` 1.0-r84 及以上版本和带 `getWindow` 的 Traffic。无需切换 Default，无需修改 UCG，也不启动另一套 Inform 进程。
+
+### 网关格式的单次实验
+
+配套安装 `be14-ucg-dpi-stats` 后，用以下第一行只读预览。第二行才会排队发送。`APP_ID` 用候选的完整 `app` 值，`WINDOW_ID` 必须用刚才的 `id`。没有候选、窗口变化或已占用时不发送。
+
+```sh
+be14-ucg-dpi-stats preview-top MAC
+be14-ucg-dpi-stats once-top MAC APP_ID WINDOW_ID
+be14-ucg-dpi-stats status
+```
+
+此模式仅在原有加密 Inform 的顶层添加一项 `dpi_stats`。单台终端沿用已核对的 IPv4 和 MAC，`stats` 只有一个应用。`cat` 和类内编号 `app` 分开填写，预览时类内编号显示为 `code`。`rxBytes` 为终端下载，`txBytes` 为终端上传。两层的 `initialized` 和 `updated` 都使用 Traffic 窗口起止秒数。无域名、目的地址、包内容、推测包数或地区。同一次不附加下方两种终端行实验字段。
+
+本地目录须匹配已在网关样本中核实的分类与应用编号，完整 ID 按 `cat × 65536 + code` 解析。跳过未知分类、重名和冲突映射。排队和发送前都核对终端归属、当前地址及目录。`address_changed`、`catalogue_changed` 或 `invalid_window` 均表示已跳过。网关本身可能已按 IP 计量，手动实验仍有在 UCG 重复入账的风险。AP 身份上报能否被接收和展示，需要独立核对。
+
+### 终端行格式的单次实验
 
 | 可选包和命令 | 在现有终端记录上增加的字段 |
 | --- | --- |

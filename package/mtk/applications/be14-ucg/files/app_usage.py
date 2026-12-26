@@ -1,4 +1,5 @@
 """One-use, opt-in station counters. No collector, timer, network client or configuration."""
+import ipaddress
 import json
 import os
 from pathlib import Path
@@ -49,7 +50,7 @@ def fresh(item):
 
 
 def unused(item, last):
-    # One common high-water mark for both layouts. Never resubmit an
+    # One common high-water mark for all layouts. Never resubmit an
     # uncertain delivery, including after a process restart or clock step.
     return not last or (last["id"] != item["id"] and item["tick"] - item["duration"] >= last["tick"])
 
@@ -66,6 +67,20 @@ def station(payload, snapshot, owner):
             or "by_app" in row or "dpi_stats" in row):
         return None
     return row
+
+
+def verified_ip(snapshot, row):
+    owner = row["mac"]
+    ip = row.get("ip")
+    if not ip or snapshot.get("_be14_lease_ips", {}).get(owner) != ip:
+        return None
+    try:
+        addr = ipaddress.IPv4Address(ip)
+    except ValueError:
+        return None
+    if not (addr.is_loopback or addr.is_multicast or addr.is_link_local or addr.is_reserved
+            or addr.is_unspecified or not addr.packed[0]):
+        return str(addr)
 
 
 def claim(api, payload, snapshot, state):
@@ -89,7 +104,7 @@ def claim(api, payload, snapshot, state):
     if (not allowed(state, snapshot)
             or payload.get("default") is not False or state["key"] == api.FACTORY_KEY
             or state["adopted_mac"] != payload.get("mac") or state != api.state_for(snapshot["url"])
-            or not os.access("/usr/bin/" + PROGRAMS[item["mode"]], os.X_OK)):
+            or not os.access("/usr/bin/" + PROGRAMS["stats" if item["mode"] == "top" else item["mode"]], os.X_OK)):
         return skip("ineligible")
     owners = [key[1] for key in snapshot.get("_be14_sessions", {})
               if api.session_tag(key) == item["session"]]
@@ -100,6 +115,28 @@ def claim(api, payload, snapshot, state):
     if (any(type(v) is not int or v < 0 for v in (app, up, down))
             or not 0 < app <= 0x7fffffff or not 0 < up + down < 2**53):
         return skip("invalid_counters")
+    if item["mode"] == "top":
+        from lan_catalogue import catalogue, gateway_ids
+        ip = verified_ip(snapshot, row)
+        if not ip or api.session_tag((item["session"], ip)) != item.get("binding"):
+            return skip("address_changed")
+        names, stamp = catalogue()
+        pair = gateway_ids(names).get(app)
+        if not stamp or stamp != item.get("catalogue") or not pair:
+            return skip("catalogue_changed")
+        start, end = item["start"], item["end"]
+        if (type(start) is not int or type(end) is not int or not 0 < start < end
+                or abs((end - start) * 1000 - item["duration"]) > 2000
+                or "dpi_stats" in payload or not fresh(item)):
+            return skip("invalid_window")
+        # One real window, never the cumulative WLAN/CT totals. No invented
+        # country, packet counts, DNS names, destinations or second STA copy.
+        stat = dict(cat=pair[0], app=pair[1], rxBytes=down, txBytes=up,
+                    initialized=start, updated=end)
+        host = dict(ip=ip, mac=owners[0], initialized=start, updated=end, stats=[stat])
+        result["phase"] = "attempted"
+        api.save(result, LAST)
+        return dict(payload, dpi_stats=[host]), result
     # These are hypotheses about client DPI statistics, not WLAN counters.
     # Client RX = download. Never modify AP rx_bytes / tx_bytes, or include
     # the request, the Traffic row, an extra identifier or any endpoint.

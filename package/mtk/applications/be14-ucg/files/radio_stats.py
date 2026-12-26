@@ -74,7 +74,7 @@ class RadioSurveys:
         self.rejected = None
 
     def optional_fields(self, scope, payload):
-        """An older Network version may reject a spectrum or interval row."""
+        """An older Network version may reject spectrum, interval or radio score fields."""
         held = bool(self.rejected and self.rejected[0] == scope and time.monotonic() < self.rejected[1])
         present = False
         for radio in payload.get("radio_table", ()):
@@ -84,6 +84,10 @@ class RadioSurveys:
                     radio.pop("spectrum_table")
                     radio.pop("spectrum_table_time", None)
         for stats in payload.get("radio_table_stats", ()):
+            if "satisfaction" in stats:
+                present = True
+                if held:
+                    stats.pop("satisfaction")
             # TR-181 supplies cumulative packets together with bytes. Never
             # suppress those alongside the new LAN-only interval fields.
             if "tx_bytes" not in stats and ("tx_packets" in stats or "tx_retries_pct" in stats):

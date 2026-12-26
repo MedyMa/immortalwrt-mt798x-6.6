@@ -2,6 +2,8 @@
 
 MODES = ("is_11n", "is_11ac", "is_11ax", "is_11be")
 RETRIES = ("wifi_tx_attempts", "tx_retries")
+# Three quiet heartbeat windows can each contain fewer than 30 MPDUs.
+RETRY_WINDOW = 45
 
 
 def retry_pair(sta):
@@ -30,7 +32,25 @@ def phy_score(rate, vap):
     return 100
 
 
-def radio_sample(link, now, prior=None, downloaded=0):
+def display_rate(sample, prior, seconds, up, down):
+    """Combine at most two consecutive ACK deltas for a single LAN peer.
+
+    A firmware byte update can land on either side of a one-second poll.
+    Store only the raw interval, never feed an average into the next one.
+    """
+    if (seconds <= 2 and sample.get("context") and sample["context"][1] and prior
+            and sample["context"] == prior.get("context")):
+        sample["delta"] = seconds, up, down
+        if "delta" in prior:
+            span, rx, tx = prior["delta"]
+            if seconds + span <= 3.5:
+                seconds += span
+                up += rx
+                down += tx
+    return int(up / seconds), int(down / seconds), round(seconds * 1000)
+
+
+def radio_sample(link, now, prior=None, downloaded=0, uploaded=0):
     """Called only inside a verified link generation. Return pending ACK state."""
     sta, vap = link.sta, link.vap
     channel = vap.get("channel")
@@ -40,7 +60,7 @@ def radio_sample(link, now, prior=None, downloaded=0):
     context = (channel, vap.get("bw"), vap.get("freq"))
     if not prior or prior.get("context") != context:
         prior = {}
-    state = dict(context=context, retry=retry_pair(sta))
+    state = dict(context=context, retry=retry_pair(sta), sampled=now)
     # MTK reports MSDUs for ordinary peers only. An MLD-wide packet
     # counter cannot be attributed to a physical radio.
     packets, first = sta.get("tx_packets"), link.first.get("tx_packets")
@@ -62,37 +82,66 @@ def radio_sample(link, now, prior=None, downloaded=0):
     if not prior:
         return state
 
-    # A zero byte delta, a missing counter or too few frames is not evidence
-    # of excellent service. Never manufacture loss, DHCP or latency scores.
+    # The MPDU delta used for radio totals is always exactly one interval.
+    # For the score only, pool disjoint low-volume intervals. Keep enough
+    # history for quiet 10-15 s heartbeats as well as one-second polls.
     scores = {}
+    single = not sta.get("is_mlo") and not sta.get("mld_mac")
+    pool = single and type(vap.get("bw")) is int and vap["bw"] > 0
+    continuous = False
     if (state["retry"] and prior.get("retry") and link.first_mpdu
             and all(old <= first <= last for old, first, last in
                     zip(prior["retry"], link.first_mpdu, state["retry"]))):
         clean, retried = (n - o for n, o in zip(state["retry"], prior["retry"]))
         total = clean + retried
         if total <= 0x7fffffff:
+            continuous = True
             sta.update(wifi_tx_attempts_mov=clean, tx_retries_mov=retried)
-            if total >= 30 and downloaded:
+            if pool and (downloaded or uploaded) and total:
+                start = prior.get("sampled", now)
+                if "partial" in prior:
+                    since, frames, retries = prior["partial"]
+                    if 0 < now - since <= RETRY_WINDOW and frames + total <= 0x7fffffff:
+                        start = since
+                        total += frames
+                        retried += retries
+                if total < 30 and 0 < now - start < RETRY_WINDOW:
+                    state["partial"] = start, total, retried
+            elif pool and not total and "partial" in prior and 0 < now - prior["partial"][0] < RETRY_WINDOW:
+                state["partial"] = prior["partial"]
+            if total >= 30 and (downloaded or (single and uploaded)):
                 pct = 100 * retried // total
                 scores[16] = 100 - 51 * max(0, pct - 25) // 100
     if downloaded and modes:
         score = phy_score(sta.get("tx_rate"), vap)
         if score is not None:
             scores[2] = score
+    # Only a real, recent measurement can bridge a short idle gap. Keep
+    # its original timestamp and never count it as another observation.
+    stable = pool and continuous and 0 < now - prior.get("scored_at", -10) <= 5
     if not scores:
+        if stable and "quality" in prior and not downloaded and not uploaded:
+            for field in ("samples", "quality", "scored_at"):
+                state[field] = prior[field]
+            sta.update(state["quality"])
+            state["held_ms"] = round((now - state["scored_at"]) * 1000)
         return state
     # Radio-only estimate, using the UAP five-observation smoothing and scale.
     # A missing component cannot silently contribute a historic or perfect score.
-    samples = prior.get("samples", ())[-4:] + (scores,)
+    keep = not single or (continuous and (stable or "held_ms" not in prior))
+    history = prior.get("samples", ()) if keep else ()
+    samples = history[-4:] + (scores,)
     state["samples"] = samples
     means = {}
     for reason in scores:
         values = [s[reason] for s in samples if reason in s]
         means[reason] = sum(values) // len(values)
     real = min(means.values())
-    sta.update(satisfaction=max(60, real), satisfaction_real=real, satisfaction_now=min(scores.values()),
-               satisfaction_reason=min(means, key=means.get) if real < 100 else 0,
-               anomalies=sum(reason for reason, score in means.items() if score < 80))
+    state["scored_at"] = now
+    state["quality"] = dict(satisfaction=max(60, real), satisfaction_real=real,
+                            satisfaction_reason=min(means, key=means.get) if real < 100 else 0,
+                            anomalies=sum(reason for reason, score in means.items() if score < 80))
+    sta.update(state["quality"], satisfaction_now=min(scores.values()))
     return state
 
 
@@ -157,6 +206,13 @@ def radio_summary(payload, lan, samples):
         if band in stats and stats[band].get("num_sta") == radio.get("num_sta"):
             radio_window(stats[band], rows, samples)
         score = average(rows, radio.get("num_sta"))
+        # Network keeps the operational score separately from the configured
+        # radio. Only supply it for a complete, aligned single-link census.
+        current = stats.get(band)
+        if (score is not None and current and current.get("up") and len(rows) == current.get("num_sta")
+                and all(s.get("channel") == current.get("channel") and not s.get("is_mlo")
+                        and not s.get("mld_mac") for s in rows)):
+            current["satisfaction"] = score
         # A new, partial athstats object would imply zero channel utilization.
         if score is not None and "athstats" in radio:
             radio["athstats"]["satisfaction"] = score
