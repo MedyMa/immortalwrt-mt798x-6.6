@@ -2,7 +2,7 @@ include $(TOPDIR)/rules.mk
 
 PKG_NAME:=be14-ucg
 PKG_VERSION:=1.0
-PKG_RELEASE:=81
+PKG_RELEASE:=82
 PKG_LICENSE:=GPL-2.0-or-later
 
 include $(INCLUDE_DIR)/package.mk
@@ -40,4 +40,35 @@ define Package/be14-ucg/install
 	$(INSTALL_DATA) ./files/keep $(1)/lib/upgrade/keep.d/be14-ucg
 endef
 
+# Opt-in front ends. Neither package is selected by the AP agent or a profile.
+define Package/be14-ucg-dpi-app
+  SECTION:=net
+  CATEGORY:=Network
+  TITLE:=BE14 one-shot station by_app reporting (experimental)
+  DEPENDS:=+be14-ucg
+  EXTRA_DEPENDS:=be14-ucg (>=1.0-r82)
+  PKGARCH:=all
+endef
+
+define Package/be14-ucg-dpi-stats
+  SECTION:=net
+  CATEGORY:=Network
+  TITLE:=BE14 one-shot station dpi_stats reporting (experimental)
+  DEPENDS:=+be14-ucg
+  EXTRA_DEPENDS:=be14-ucg (>=1.0-r82)
+  PKGARCH:=all
+endef
+
+define Package/be14-ucg-dpi-app/install
+	$(INSTALL_DIR) $(1)/usr/bin
+	$(INSTALL_BIN) ./files/be14-ucg-dpi $(1)/usr/bin/be14-ucg-dpi-app
+endef
+
+define Package/be14-ucg-dpi-stats/install
+	$(INSTALL_DIR) $(1)/usr/bin
+	$(INSTALL_BIN) ./files/be14-ucg-dpi $(1)/usr/bin/be14-ucg-dpi-stats
+endef
+
 $(eval $(call BuildPackage,be14-ucg))
+$(eval $(call BuildPackage,be14-ucg-dpi-app))
+$(eval $(call BuildPackage,be14-ucg-dpi-stats))

@@ -40,6 +40,35 @@ r81 在本地管理射频时补充以下数据。
 
 AP 报告的回执只能证明控制器应答。保留 NAT 时，UCG 看到的出口连接可能只属于 R4。没有已确认的原生应用用量导入通道，代理不会伪造 Flows 或分摊共享代理连接。
 
+## 可选的单终端应用上报实验（r82）
+
+默认不发送应用统计。两个子包独立选择，可以共存，安装后都不自动发送。使用同一分支的 `be14-ucg` 1.0-r82 及以上版本和带 `getWindow` 的 Traffic。无需切换 Default，无需修改 UCG，也不启动另一套 Inform 进程。
+
+| 可选包和命令 | 在现有终端记录上增加的字段 |
+| --- | --- |
+| `be14-ucg-dpi-app` | `vap_table[].sta_table[].by_app` |
+| `be14-ucg-dpi-stats` | `vap_table[].sta_table[].dpi_stats.by_app` |
+
+两种写法只改变同一数组的位置。数组仅有一项，字段为 `app`（应用 ID）、`rx_bytes`（终端下载）、`tx_bytes`（终端上传）。不附加域名、目的地址、包内容、终端标识或时间戳。原 AP 信息和无线计数沿用原有格式。两种写法参考了[统计读取结构](https://github.com/unpoller/unifi/blob/master/dpi.go)，都是未经证实的 AP 上报方式。[官方应用目录](https://developer.ui.com/network/v11.0.97/getdpiapplications)可查询应用 ID，[Flows](https://help.ui.com/hc/en-us/articles/32201256219799-Traffic-Flows-and-Traffic-Logging-in-UniFi-Network)记录经过网关的会话。即便应用用量能保存，也不能据此断定会产生 Flows 记录。
+
+1. 仅选择由 R4 本地管理、接入 `br-lan` 的单链路无线终端。须已有 GCM 配对和本次关联的近期速率回执。MLO、关联不唯一、无线清单不完整或正在重新配对时跳过。
+2. Traffic 需要当前控制器的完整 DPI 目录。已导入的可直接预览。换控制器后，先在 R4 用 `python3 -B /usr/share/traffic/unifi.py < pages.json` 导入按 offset 排列的全部应用目录响应构成的 JSON 数组。只导入目录，无需在 R4 保存 API 密钥。等 Traffic 生成新窗口后再看 `catalogue`。
+3. `preview` 只读，列出本机实际观测的应用 ID 和字节。只采用目录匹配且有流量线索或终端 DNS 依据的部分，过滤只有标签的记录。名称或别名匹配有误差，`coverage=limited` 时只有部分用量。PPE 回写已计入连接字节，不叠加无线或硬件计数。
+4. `once` 仅排队一次。用预览中的 `app` 和 `id` 替换下方参数。指定窗口 ID 时窗口变化会拒绝，省略最后一个参数会重新读取当前窗口。另一种格式改用第二个命令名，在新的、不重叠的窗口执行。
+
+```sh
+be14-ucg-dpi-app preview MAC
+be14-ucg-dpi-app once MAC APP_ID WINDOW_ID
+be14-ucg-dpi-app status
+be14-ucg-dpi-app cancel
+```
+
+两包共用一个队列和最近一条结果，存在 R4 私有运行时目录 `/var/run/be14-ucg-dpi`，重启清空。排队最长 60 秒，采样过期则提前失效。`cancel` 只撤销尚未取出的请求。代理在正常 Inform 前复核配对、关联、接口及采样时间。请求取出后不重发，同一采样窗口不可换包重复提交。普通 `be14-ucg-status --applications` 仍只在本地展示，实验结果单独看 `status`。
+
+* `queued` 为待处理。`expired`、`association_changed`、`ineligible` 或 `invalid_counters` 表示未发。用 `id` 区分待处理和最近一次结果。
+* `attempted` 表示已占用窗口，发送结果尚未确认。`rejected` 为 HTTP 拒绝，`transport_unconfirmed` 或 `invalid_reply` 表示未取得有效回执。下一轮回到普通上报。
+* `authenticated_reply` 只说明控制器回了可验证的 Inform。先记录无扩展时同一终端、同一应用的用量增量，再对比两种格式各自窗口的 `up`、`down` 与控制器增量。应使用不同的真实用量并在不同窗口重复，排除原生 DPI 同时计量、方向颠倒、重复计入或记到 R4 名下。只有无线速率、总用量或体验分变化，均不足以确认应用归属。控制器有可能忽略或拒绝字段，也可能将实验用量保留在历史统计中。
+
 ## 在 UniFi 查看 Wi-Fi 客户端
 
 R4 通过 `iwinfo assoclist` 逐个 BSSID 读取关联终端，并向已配对的控制器上报信号、速率及可确认的地址信息。对于已绑定的受管接口，代理核对本机配置、运行状态、频段、完整 SSID 和控制器分配的 WLAN 编号。只读取状态不会触发重新配置。

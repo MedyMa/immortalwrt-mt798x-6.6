@@ -1415,6 +1415,25 @@ def verify_replacement(snapshot, state, identity, wire_mac):
     return confirm_candidate(basic, wire_mac, candidate)
 
 
+def application_body(payload, snapshot, state, mac):
+    # No extra sampling, UCI changes, endpoint or background task. The
+    # optional packages stage one short-lived request in private tmpfs.
+    if not os.path.isfile("/var/run/be14-ucg-dpi/request.json"):
+        return None, None
+    try:
+        import app_usage
+        api = sys.modules[__name__]
+        with locked(blocking=False):
+            report_copy, item = app_usage.claim(api, payload, snapshot, state)
+            if item is not None:
+                body = packet(report_copy, mac, state["key"], True)
+                return body, lambda phase, http=None: app_usage.finish(api, item, phase, http)
+    except (AgentBusy, ImportError, OSError, ValueError, KeyError, TypeError, AttributeError,
+            IndexError, RecursionError, OverflowError):
+        pass
+    return None, None
+
+
 def tick():
     started = time.monotonic()
     snap = local("snapshot")
@@ -1471,12 +1490,18 @@ def tick():
                for a in snap.get("aps", ()) if a.get("address_network")}
     mac = bytes.fromhex(payload["mac"].replace(":", ""))
     pending_activity = LOCAL_ACTIVITY.prepare(payload, measured, state)
-    body = packet(payload, mac, state["key"], state["gcm"])
+    body, trial = application_body(payload, measured, state, mac)
+    if trial is None:
+        body = packet(payload, mac, state["key"], state["gcm"])
 
     replacement = None
     try:
         reply = post(state["url"], body)
     except InformRejected as exc:
+        if trial:
+            # An experimental field rejection must not trigger re-adoption.
+            trial("rejected", exc.args[0])
+            return 1
         record_failure(state, payload["mac"], exc.args[0])
         if (exc.args != (400,) or not recovery_requested(state, payload["mac"]) or "pending" in state
                 or not rejected_pairing(state["url"], payload["mac"])):
@@ -1486,17 +1511,29 @@ def tick():
             return 10
         replacement, reply, msg = result
     except (OSError, http.client.HTTPException):
+        if trial:
+            trial("transport_unconfirmed")
+            return 1
         record_failure(state, payload["mac"], "transport")
         raise
     if reply is None:
+        if trial:
+            trial("rejected", 404)
+            return 1
         record_failure(state, payload["mac"], 404)
         return 5 if state["key"] == FACTORY_KEY else 15
     if replacement is None:
         try:
             msg = unpack(reply, mac, state["key"], state["gcm"])
-        except (ValueError, InvalidTag, zlib.error):
+        except (ValueError, InvalidTag, zlib.error, RecursionError):
+            if trial:
+                trial("invalid_reply", 200)
+                return 1
             record_failure(state, payload["mac"], "reply")
             raise
+        if trial:
+            # GCM authentication confirms only the envelope, never storage.
+            trial("authenticated_reply", 200)
     with locked():
         # The controller can take several seconds to reply. Only apply it to
         # the adoption and AP selection that produced this inform.

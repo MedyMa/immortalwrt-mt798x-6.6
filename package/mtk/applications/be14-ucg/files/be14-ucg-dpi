@@ -1,0 +1,113 @@
+#!/usr/bin/python3 -B
+"""Preview or queue one verified Traffic window on an existing R4 LAN station."""
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+import time
+
+sys.path.insert(0, "/usr/lib/be14-ucg")
+import agent
+import app_usage as usage
+from lan_applications import join, traffic_window
+
+
+def fail(message):
+    raise SystemExit(message)
+
+
+def sample(owner):
+    if not agent.unicast(owner):
+        fail("Expected one unicast MAC")
+    window, reason = traffic_window()
+    if window is None:
+        fail(reason or "Traffic window unavailable")
+    snap = agent.local("snapshot")
+    state = agent.state_for(snap["url"])
+    mac = agent.inform_mac(snap, state, {})
+    payload = agent.station_report(snap, state, mac)
+    if not usage.allowed(state, snap) or state["key"] == agent.FACTORY_KEY:
+        fail("Requires paired GCM Inform and verified local R4 LAN radios")
+    row = usage.station(payload, snap, owner)
+    if row is None:
+        fail("One active non-MLO R4 LAN station required")
+    tags = [agent.session_tag(key) for key, links, lan in agent.LocalActivity.sessions(payload, snap, state)
+            if lan and key[1] == owner and len(links) == 1 and links[0].sta is row]
+    ack = agent.report_info(state, with_sessions=True).get("lan_sessions", {})
+    if (len(tags) != 1 or tags[0] not in ack.get("rates", {})
+            or not 0 <= snap["_be14_sampled"] - ack["sampled"] <= 75):
+        fail("No recent authenticated rate sample for this association")
+    data = join(window, {owner: [row]})
+    if data["association_coverage"][owner] != "observed":
+        fail("No verified Traffic window covering this station")
+    # Take only this app's flow/DNS-supported bytes. Names, aliases,
+    # protocol estimates, other clients and CT/PPE breakdowns stay local.
+    apps = {}
+    for entry in data["clients"][0]["applications"]:
+        ident = entry["dpi_id"]
+        if not ident:
+            continue
+        for kind in ("flow_hint", "client_dns"):
+            part = entry["evidence"].get(kind)
+            if part and part["up"] + part["down"]:
+                values = apps.setdefault(ident, dict(app=ident, up=0, down=0))
+                for direction in ("up", "down"):
+                    values[direction] += part[direction]
+    return data, window, tags[0], apps
+
+
+def control(action):
+    with agent.locked():
+        agent.private_state_dir(usage.DIRECTORY)
+        item = usage.read(usage.REQUEST)
+        if item and (not usage.fresh(item) or action == "cancel"):
+            usage.REQUEST.unlink()
+            item["phase"] = "expired" if not usage.fresh(item) else "cancelled"
+        return dict(request=usage.public(item) or None, last=usage.public(usage.read(usage.LAST)) or None)
+
+
+def main(args):
+    if os.geteuid() != 0:
+        fail("Run as root")
+    os.umask(0o077)
+    name = Path(sys.argv[0]).name
+    mode = next((k for k, v in usage.PROGRAMS.items() if v == name), None)
+    if not mode:
+        fail("Unknown application report layout")
+    if len(args) == 1 and args[0] in ("status", "cancel"):
+        return control(args[0])
+    if not ((len(args) == 2 and args[0] == "preview") or (len(args) in (3, 4) and args[0] == "once")):
+        fail("Usage: " + name + " preview MAC | once MAC APP_ID [WINDOW_ID] | status | cancel")
+    data, window, tag, apps = sample(args[1].lower())
+    if args[0] == "preview":
+        return dict(mode=mode, id=data["id"], start=data["start"], end=data["end"],
+                    coverage=data["coverage"], catalogue=data["dpi_catalogue"],
+                    candidates=list(apps.values()))
+    if data["dpi_catalogue"] != "ready":
+        fail("Import this controller's complete DPI catalogue into Traffic first")
+    if len(args) == 4 and args[3] != data["id"]:
+        fail("Previewed window changed")
+    if not args[2].isascii() or not args[2].isdecimal() or int(args[2]) not in apps:
+        fail("No eligible bytes for this application ID in the current window")
+    item = dict(apps[int(args[2])], mode=mode, session=tag, phase="queued", coverage=data["coverage"],
+                id=data["id"], start=data["start"], end=data["end"], expires=window["expires"],
+                tick=window["sample_mono_ms"], duration=data["interval_ms"],
+                queued=time.clock_gettime_ns(time.CLOCK_BOOTTIME) // 1000000)
+    with agent.locked():
+        agent.private_state_dir(usage.DIRECTORY)
+        pending = usage.read(usage.REQUEST)
+        if pending and usage.fresh(pending):
+            fail("Another report is pending")
+        if not usage.fresh(item) or not usage.unused(item, usage.read(usage.LAST)):
+            fail("Stale, overlapping or consumed Traffic window")
+        agent.save(item, usage.REQUEST)
+    return usage.public(item)
+
+
+if __name__ == "__main__":
+    try:
+        print(json.dumps(main(sys.argv[1:]), separators=(",", ":")))
+    except (OSError, ValueError, KeyError, TypeError, AttributeError, IndexError, RecursionError,
+            RuntimeError, subprocess.SubprocessError):
+        fail("No confirmation. Check status, local association and Traffic window.")

@@ -1,6 +1,7 @@
 """Read-only join of Traffic's routed window and current R4 LAN associations.
 
-Loaded only by be14-ucg-status. No reporting, history or extra dataplane reads.
+Shared by the local status and opt-in DPI commands. This module never
+queues or transmits a report and does not read dataplane counters.
 """
 import json
 import re
