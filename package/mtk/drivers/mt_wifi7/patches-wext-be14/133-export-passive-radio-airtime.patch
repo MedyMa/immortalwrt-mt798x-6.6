@@ -1,0 +1,94 @@
+Subject: [PATCH] mt_wifi7: expose completed MT7990 airtime samples over WEXT
+
+--- a/mt_wifi/ap/ap_cfg.c
++++ b/mt_wifi/ap/ap_cfg.c
+@@ -24885,3 +24885,65 @@
+ }
+-
++
++#if defined(MT7990) && defined(HWIFI_SUPPORT)
++#define BE14_SURVEY_FLAG 0x4d3c
++/* BRF1: BSSID, primary channel, reserved, then five LE64 values.
++ * mt7990_update_mib_bucket advances CurIdx BEFORE issuing the firmware
++ * command. Only the other slot is complete. Never read/clear hardware
++ * or invoke firmware from an Inform query.
++ */
++static INT be14_radio_snapshot(PRTMP_ADAPTER ad, RTMP_IOCTL_INPUT_STRUCT *wrq,
++	struct wifi_dev *ap)
++{
++	MT_MIB_BUCKET_MS *mib;
++	UCHAR buf[12 + 5 * sizeof(u64)] = { 'B', 'R', 'F', '1' };
++	UCHAR idx, slot;
++	ULONG now, stamp, latest;
++
++	if (!capable(CAP_NET_ADMIN))
++		return -EPERM;
++	if (!ad || !ad->physical_dev || !ap || ap->wdev_type != WDEV_TYPE_AP ||
++	    READ_ONCE(ap->sys_handle) != ad || !IS_MT7990(ad))
++		return RTMP_IO_EINVAL;
++	if (!wrq || !wrq->u.data.pointer)
++		return RTMP_IO_EFAULT;
++	if (wrq->u.data.length < sizeof(buf))
++		return RTMP_IO_E2BIG;
++
++	mib = &ad->MsMibBucket;
++	idx = READ_ONCE(mib->CurIdx);
++	if (idx > 1 || !READ_ONCE(mib->Enabled))
++		return RTMP_IO_EAGAIN;
++	slot = idx ^ 1;
++	COPY_MAC_ADDR(buf + 4, ap->bssid);
++	buf[10] = READ_ONCE(ap->channel);
++	smp_rmb();
++	stamp = READ_ONCE(mib->UpdateSystemTime[slot]);
++	latest = READ_ONCE(mib->UpdateSystemTime[idx]);
++	NdisGetSystemUpTime(&now);
++	if (!stamp || !latest || latest - stamp < OS_HZ / 4 ||
++	    latest - stamp > 3 * OS_HZ / 4 || now - latest > OS_HZ * 3 / 4)
++		return RTMP_IO_EAGAIN;
++
++	/* The driver normalizes each duration to a 500000 us window.
++	 * Primary CCA is distinct from CCA + NAV + TX for the radio.
++	 */
++	be14_store_le64(buf + 12, (now - stamp) * 1000 / OS_HZ);
++	be14_store_le64(buf + 20, READ_ONCE(mib->ChannelBusyTimeCcaNavTx[slot]));
++	be14_store_le64(buf + 28, READ_ONCE(mib->MyTxAirtime[slot]));
++	be14_store_le64(buf + 36, READ_ONCE(mib->MyRxAirtime[slot]));
++	be14_store_le64(buf + 44, READ_ONCE(mib->ChannelBusyTime[slot]));
++	smp_rmb();
++	if (idx != READ_ONCE(mib->CurIdx) || !READ_ONCE(mib->Enabled) ||
++	    stamp != READ_ONCE(mib->UpdateSystemTime[slot]) ||
++	    latest != READ_ONCE(mib->UpdateSystemTime[idx]) ||
++	    buf[10] != READ_ONCE(ap->channel) ||
++	    memcmp(buf + 4, ap->bssid, MAC_ADDR_LEN))
++		return RTMP_IO_EAGAIN;
++	if (copy_to_user(wrq->u.data.pointer, buf, sizeof(buf)))
++		return RTMP_IO_EFAULT;
++	wrq->u.data.length = sizeof(buf);
++	return NDIS_STATUS_SUCCESS;
++}
++#endif
++
+ static INT be14_assoc_snapshot(PRTMP_ADAPTER ad, RTMP_IOCTL_INPUT_STRUCT *wrq,
+@@ -25182,4 +25244,10 @@
+ #endif /* DBG */
+         case CMD_RTPRIV_IOCTL_GET_MAC_TABLE_STRUCT:
+ #ifdef DOT11_EHT_BE
++#if defined(MT7990) && defined(HWIFI_SUPPORT)
++                if (wrq && wrq->u.data.flags == BE14_SURVEY_FLAG) {
++                        Status = be14_radio_snapshot(pAd, wrq, pData);
++                        break;
++                }
++#endif
+                 if (wrq && (wrq->u.data.flags == BE14_ASSOC_FLAG ||
+--- a/mt_wifi/os/linux/rt_main_dev.c
++++ b/mt_wifi/os/linux/rt_main_dev.c
+@@ -75,6 +75,9 @@
+ static unsigned int be14_inform6_abi = 1;
+ module_param_cb(be14_inform6_abi, &be14_identity_abi_ops, &be14_inform6_abi, 0444);
+ MODULE_PARM_DESC(be14_inform6_abi, "Read-only BML8 including single-link IPv6 sources");
++static unsigned int be14_survey_abi = 1;
++module_param_cb(be14_survey_abi, &be14_identity_abi_ops, &be14_survey_abi, 0444);
++MODULE_PARM_DESC(be14_survey_abi, "Read-only BRF1 current channel airtime");
+ static unsigned int be14_uplink_abi = 1;
+ module_param_cb(be14_uplink_abi, &be14_identity_abi_ops, &be14_uplink_abi, 0444);
+ MODULE_PARM_DESC(be14_uplink_abi, "Read-only recent station IPv4 observations");

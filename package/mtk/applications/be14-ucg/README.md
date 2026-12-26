@@ -31,6 +31,16 @@ r80 支持在 R4 继续负责 DHCP、网关和 PassWall 分流时独立上报。
 * `requested_seconds` 是控制器请求的间隔，`rate_window_ms` 是实际计算速率的采样间隔。普通 LAN 终端无需绑定 WLAN 编号也会纳入 `local_activity` 和 `local_rates`。采集或应答过慢时自动降低频率。
 * `be14-ucg-status --applications` 按需读取可选的 Traffic `getWindow`，只匹配覆盖整个窗口的同一无线终端。结果留在本机，不发往 UCG。窗口编号 `id` 相同的读数只算一次。`classified_pct` 按该终端本窗口的上下行字节计算。`attribution` 区分 Traffic 标签、专用服务域名补充和未识别流量。`services` 和 `evidence` 是同一应用的细分，可选的 `dpi_id` 只表示名称或别名匹配。`unclassified_breakdown` 细分未识别字节，未匹配的终端及溢出行纳入 `outside_selection`。可核对的 `ct_sources` 是原字节的来源拆分，已包含 PPE 回写，不能再与无线、网口或全局硬件计数相加。
 
+r83 补充本地射频统计和活跃终端刷新。
+
+* `be14-ucg-status --report` 的 `radio_stats` 按频段列出最近一次收到受保护应答的运行数据，包括没有终端的射频。信道、频宽和功率沿用 R4 实际运行值。控制器的期望配置可能不同。
+* `airtime_source=brf1` 需要带 `be14_survey_abi` 的 MT7990 WEXT 驱动。代理只读取驱动已完成、折算为 500 毫秒的采样。`cu_total` 是信道忙时占比，`cu_self_tx` 和 `cu_self_rx` 分别是本机发送和接收占比。三项一致时才计算剩余占比 `cu_interf`，并写入 `radio_table[].athstats`。启动、换频或采样失效时等待稳定数据。旧驱动保留已有的 nl80211 和 MAP 读取方式。
+* `spectrum_table` 只包含当前主 20 MHz 信道的 CCA 占用率和中心频率，`spectrum_table_time` 是样本年龄（秒）。不切换信道，不填补相邻信道或推测干扰功率。仅更新用户态软件包无法让旧 WEXT 驱动提供这些计数。
+* 在关联、频宽、信道和终端清单稳定的连续两个回执之间，按射频汇总发送包数 `tx_packets`（MSDU）和重试帧数 `tx_retries`。重试率 `tx_retries_pct` 按重试 MPDU 数除以总 MPDU 数计算。没有可用分母时省略百分比。MLO 各链路可单独计算重试，但共享的整机包数不会复制给各频段。
+* 本地 LAN 的 10 秒常规心跳在采样完整且响应及时的情况下，按无线收发总速率调整。达到 16 KiB/s 时目标间隔为 5 秒，达到 128 KiB/s 时为 3 秒。空闲时恢复常规间隔。保留控制器的 1～2 秒实时请求及更长的退让间隔。`lan.target_seconds` 是下一轮目标，`lan.rate_window_ms` 是实际计量窗口。终端的 `throughput` 等于两方向整数速率之和，单位为 B/s。回执不代表控制器展示了所有字段。
+
+* 普通报告带有频谱或新增射频窗口字段并收到 HTTP 400 或 422 时，当前配对暂停这两组字段 30 分钟。下一轮重新采集，不重发原报文。兼容模式下的回执会显示 `radio_extensions_paused`。单终端 DPI 实验仍按原有独立规则处理。
+
 r81 在本地管理射频时补充以下数据。
 
 * `--report` 的 `local_radio` 按有终端的 BSS 列出实测频宽、信道占用、平均信号和双向无线速率等可用项。`retry_delta_links` 表示可核对重试增量的链路数，`experience_links` 表示带体验分的链路数。短暂只收到旧制式控制帧时，同一关联、信道和频宽下已观测的无线制式最多保留 60 秒。速率、信号、空间流数不沿用旧值。

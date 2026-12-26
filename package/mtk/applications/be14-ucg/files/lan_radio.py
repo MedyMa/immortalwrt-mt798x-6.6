@@ -41,6 +41,16 @@ def radio_sample(link, now, prior=None, downloaded=0):
     if not prior or prior.get("context") != context:
         prior = {}
     state = dict(context=context, retry=retry_pair(sta))
+    # MTK reports MSDUs for ordinary peers only. An MLD-wide packet
+    # counter cannot be attributed to a physical radio.
+    packets, first = sta.get("tx_packets"), link.first.get("tx_packets")
+    if (not sta.get("is_mlo") and type(packets) is int and type(first) is int
+            and 0 <= first <= packets < 1 << 63):
+        state["packets"] = packets
+        if "packets" in prior and prior["packets"] <= first:
+            state["packet_delta"] = packets - prior["packets"]
+    if "links" in prior:
+        state["prior_links"] = prior["links"]
     # Legacy control frames can temporarily hide a verified association mode.
     # Never carry bitrates, stream counts, MCS, widths or signal into a new sample.
     modes = tuple(k for k in MODES if sta.get(k) is True)
@@ -86,7 +96,37 @@ def radio_sample(link, now, prior=None, downloaded=0):
     return state
 
 
-def radio_summary(payload, lan):
+def radio_window(current, rows, samples):
+    """One interval per physical radio, based only on accepted LAN links."""
+    if (not current.get("up") or not rows or len(rows) != current.get("num_sta")
+            or len({s.get("mld_mac", s["mac"]) for s in rows}) != len(rows)
+            or any(s.get("channel") != current.get("channel") for s in rows)):
+        return
+    states = [samples.get(id(s)) for s in rows]
+    if not all(states):
+        return
+    for sample in states:
+        sample["links"] = len(rows)
+    # Same count rules out departed links. Each survivor must also have
+    # a matching previous association, channel, bandwidth and ACK.
+    if (any(s.get("prior_links") != len(rows) for s in states)
+            or any(k in current for k in ("tx_packets", "tx_retries", "tx_retries_pct"))):
+        return
+    if all("packet_delta" in s for s in states):
+        packets = sum(s["packet_delta"] for s in states)
+        if packets <= 0x7fffffff:
+            current["tx_packets"] = packets
+    if not all("tx_retries_mov" in s and "wifi_tx_attempts_mov" in s for s in rows):
+        return
+    retries = sum(s["tx_retries_mov"] for s in rows)
+    mpdus = retries + sum(s["wifi_tx_attempts_mov"] for s in rows)
+    # Aggregate disjoint counters before division. tx_packets counts
+    # MSDUs and is never the denominator for the MPDU retry ratio.
+    if 0 < mpdus <= 0x7fffffff:
+        current.update(tx_retries=retries, tx_retries_pct=round(100 * retries / mpdus, 2))
+
+
+def radio_summary(payload, lan, samples):
     """No partial averages across mixed BSSes or double-weighted MLDs."""
     vaps = payload.get("vap_table", ())
     by_band = {}
@@ -108,11 +148,15 @@ def radio_summary(payload, lan):
                 and len({s.get("mld_mac", s["mac"]) for s in rows}) == count):
             return max(60, sum(s["satisfaction_real"] for s in rows) // count)
 
+    stats = {r["radio"]: r for r in payload.get("radio_table_stats", ())}
     for radio in payload.get("radio_table", ()):
         band = radio["radio"]
         if any(v["radio"] == band and v["name"] not in complete for v in vaps):
             continue
-        score = average(by_band.get(band), radio.get("num_sta"))
+        rows = by_band.get(band)
+        if band in stats and stats[band].get("num_sta") == radio.get("num_sta"):
+            radio_window(stats[band], rows, samples)
+        score = average(rows, radio.get("num_sta"))
         # A new, partial athstats object would imply zero channel utilization.
         if score is not None and "athstats" in radio:
             radio["athstats"]["satisfaction"] = score

@@ -981,6 +981,9 @@ class LocalActivity:
     def prepare(self, payload, snapshot, state):
         previous, self.previous = self.previous, {}
         pending = {}
+        # Reference only station objects in this payload. Keep packet
+        # baselines private to the acknowledged session, off the wire.
+        samples = {}
         snapshot.pop("_be14_rate_ms", None)
         snapshot.pop("_be14_sessions", None)
         if (payload.get("default") is not False or state.get("key") in (None, FACTORY_KEY)
@@ -997,17 +1000,19 @@ class LocalActivity:
             if not window:
                 radio = [radio_sample(link, now) for link in links] if on_lan else []
                 pending[key] = now, values, radio
+                samples.update((id(s), r) for s, r in zip(stations, radio))
                 continue
             dt, deltas, history = window
             radio = []
             # Network combines affiliated rows. Emit each physical delta
             # only once. AP RX is client upload, AP TX is client download.
             for i, (sta, (up, down)) in enumerate(zip(stations, deltas)):
-                sta["throughput"] = int((up + down) / dt)
                 sta["rx_bytes-r"] = int(up / dt)
                 sta["tx_bytes-r"] = int(down / dt)
+                sta["throughput"] = sta["rx_bytes-r"] + sta["tx_bytes-r"]
                 if on_lan:
                     radio.append(radio_sample(links[i], now, history[i], down))
+                    samples[id(sta)] = radio[-1]
             pending[key] = now, values, radio
             if on_lan:
                 snapshot["_be14_rate_ms"] = round(dt * 1000)
@@ -1021,7 +1026,7 @@ class LocalActivity:
                     scores=[s.get("satisfaction") for s in stations])
         complete_lan = bool(lan and snapshot.get("_be14_lan_complete"))
         if complete_lan:
-            radio_summary(payload, lan)
+            radio_summary(payload, lan, samples)
         # Cadence is AP-wide. Never change it for mixed or unverified inventories.
         if ((pending or complete_lan) and "num_sta" in payload and not snapshot.get("vap_inventory_incomplete")
                 and snapshot.get("_be14_lan_complete", True)
@@ -1031,6 +1036,28 @@ class LocalActivity:
 
 
 LOCAL_ACTIVITY = LocalActivity()
+
+
+def activity_interval(msg, payload, snapshot, state, elapsed, trial):
+    """Adjust only protected local heartbeat cycles, never a provisioning reply."""
+    requested = msg.get("interval")
+    if (msg.get("_type") != "noop" or type(requested) is not int
+            or payload.get("inform_min_interval") != 1
+            or not (requested in (1, 2) or (snapshot.get("_be14_lan_complete") and 3 <= requested <= 60))):
+        return None
+    target = min(requested, 5) if state.get("schedule") else requested
+    # 10 s is the normal idle heartbeat. Keep live view, longer backoff
+    # requests, slow polls and mixed/local recovery cycles on their own clock.
+    sessions = snapshot.get("_be14_sessions", {})
+    if (requested == 10 and elapsed < 1.5 and trial is None and sessions
+            and not snapshot.get("automatic") and not snapshot.get("_be14_misplaced")
+            and not state.get("pending") and not state.get("schedule")
+            and len(sessions) == payload.get("num_sta")
+            and all((v["name"], v["bssid"]) in snapshot["_be14_lan"] for v in payload["vap_table"])):
+        rate = sum(s["up"] + s["down"] for s in sessions.values())
+        if rate >= 16 * 1024:
+            target = 3 if rate >= 128 * 1024 else 5
+    return target
 
 
 def live_delay(requested, elapsed):
@@ -1149,7 +1176,29 @@ def observe_report(msg, payload, state, domains, snapshot=None):
                                             rates={session_tag(k): v for k, v in sessions.items()})
             if typ == "noop" and type(msg.get("interval")) is int:
                 data["lan"]["requested_seconds"] = msg["interval"]
+                if snapshot.get("_be14_target"):
+                    data["lan"]["target_seconds"] = snapshot["_be14_target"]
         local = {a["name"] for a in snapshot.get("aps", ()) if a.get("inform_binding") == "local"}
+        if snapshot.get("_be14_lan"):
+            if snapshot.get("_be14_radio_limited"):
+                data["radio_extensions_paused"] = True
+            tables = {r["radio"]: r for r in payload.get("radio_table", ())}
+            for stats in payload.get("radio_table_stats", ()):
+                band = stats["radio"]
+                table = tables.get(band, {})
+                fields = ("name", "radio", "up", "channel", "bw", "tx_power", "num_sta",
+                          "cu_total", "cu_self_tx", "cu_self_rx", "tx_packets", "tx_retries", "tx_retries_pct")
+                info = {k: stats[k] for k in fields if k in stats}
+                info.update(table.get("athstats", {}))
+                for field in ("spectrum_table", "spectrum_table_time"):
+                    if field in table:
+                        info[field] = table[field]
+                source = snapshot.get("_be14_airtime", {}).get(band)
+                if source:
+                    info["airtime_source"] = source
+                    if source == "brf1":
+                        info["airtime_normalized_ms"] = 500
+                data.setdefault("radio_stats", []).append(info)
         mapped = [v for v in vaps if v["name"] in local and valid_wlan_id(v.get("id"))]
         data["local_mapped"] = wireless_counts(mapped) if "vap_table" in payload else None
         # Report what actually left the AP even when no WLAN ID was assigned.
@@ -1490,6 +1539,10 @@ def tick():
                for a in snap.get("aps", ()) if a.get("address_network")}
     mac = bytes.fromhex(payload["mac"].replace(":", ""))
     pending_activity = LOCAL_ACTIVITY.prepare(payload, measured, state)
+    optional_radio = False
+    if state["key"] != FACTORY_KEY and state.get("adopted_mac") == payload.get("mac"):
+        scope = report_scope(state, payload["mac"])
+        optional_radio, measured["_be14_radio_limited"] = RADIO_SURVEYS.optional_fields(scope, payload)
     body, trial = application_body(payload, measured, state, mac)
     if trial is None:
         body = packet(payload, mac, state["key"], state["gcm"])
@@ -1502,6 +1555,12 @@ def tick():
             # An experimental field rejection must not trigger re-adoption.
             trial("rejected", exc.args[0])
             return 1
+        if optional_radio and exc.args[0] in (400, 422):
+            # Try one normal fresh heartbeat before treating this as a
+            # pairing failure. No replay of the rejected packet or counters.
+            RADIO_SURVEYS.rejected = scope, time.monotonic() + 1800
+            print("BE14 optional radio fields paused after Inform rejection", file=sys.stderr, flush=True)
+            return 3
         record_failure(state, payload["mac"], exc.args[0])
         if (exc.args != (400,) or not recovery_requested(state, payload["mac"]) or "pending" in state
                 or not rejected_pairing(state["url"], payload["mac"])):
@@ -1574,6 +1633,8 @@ def tick():
         protected = bool(int.from_bytes(reply[14:16], "big") & 8) or endpoint(state["url"]).scheme == "https"
         interval = handle(msg, state, snap, protected)
         if protected and replacement is None and msg.get("_type") in ("noop", "setparam", "setstate"):
+            target = activity_interval(msg, payload, measured, state, time.monotonic() - started, trial)
+            measured["_be14_target"] = target
             # Never delay WLAN provisioning or invalidate a good reply on I/O errors.
             with contextlib.suppress(OSError, ValueError, KeyError, TypeError, AttributeError):
                 observe_report(msg, payload, state, domains, measured)
@@ -1584,12 +1645,8 @@ def tick():
                                          subprocess.SubprocessError):
                     LAN_RECOVERY.observe(report_scope(state, payload["mac"]), measured, payload,
                                          native_default_ports(measured), measured.get("_be14_misplaced", {}))
-            requested = msg.get("interval")
-            if (payload.get("inform_min_interval") == 1 and msg["_type"] == "noop" and type(requested) is int
-                    and (requested in (1, 2) or (measured.get("_be14_lan_complete") and 3 <= requested <= 60))):
-                if state.get("schedule"):
-                    requested = min(requested, 5)
-                return live_delay(requested, time.monotonic() - started)
+            if target is not None:
+                return live_delay(target, time.monotonic() - started)
         return min(interval, 5) if state.get("schedule") else interval
 
 

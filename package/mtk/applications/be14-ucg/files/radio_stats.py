@@ -3,6 +3,7 @@
 from array import array
 from collections import Counter
 from contextlib import ExitStack
+from pathlib import Path
 import fcntl
 import hashlib
 import json
@@ -69,18 +70,85 @@ class RadioSurveys:
     def __init__(self):
         self.previous = {}
         self.retry_oid_at = {}
+        self.tuned = {}
+        self.rejected = None
 
-    def sample(self, band, row):
+    def optional_fields(self, scope, payload):
+        """An older Network version may reject a spectrum or interval row."""
+        held = bool(self.rejected and self.rejected[0] == scope and time.monotonic() < self.rejected[1])
+        present = False
+        for radio in payload.get("radio_table", ()):
+            if "spectrum_table" in radio:
+                present = True
+                if held:
+                    radio.pop("spectrum_table")
+                    radio.pop("spectrum_table_time", None)
+        for stats in payload.get("radio_table_stats", ()):
+            # TR-181 supplies cumulative packets together with bytes. Never
+            # suppress those alongside the new LAN-only interval fields.
+            if "tx_bytes" not in stats and ("tx_packets" in stats or "tx_retries_pct" in stats):
+                present = True
+                if held:
+                    for field in ("tx_packets", "tx_retries", "tx_retries_pct"):
+                        stats.pop(field, None)
+        return present and not held, held
+
+    def passive(self, sock, row, current, main, radio):
+        """Only associate completed buckets with a stable AP and channel."""
+        band = current["radio"]
+        self.previous.pop(band, None)
+        prior = self.tuned.pop(band, None)
+        if not main or not main.get("up") or not current.get("up") or sock is None:
+            return {}
+        channel, freq = current.get("channel"), row.get("frequency")
+        if type(channel) is not int or channel <= 0 or type(freq) is not int:
+            return {}
+        values = passive_bucket(sock, main, channel)
+        if values is None:
+            return {}
+        age, busy, tx, rx, primary = values
+        key = (main["name"], main["bssid"], channel, freq, current.get("bw"), row.get("live_htmode"))
+        now = time.monotonic()
+        since = prior[1] if prior and prior[0] == key else now
+        self.tuned[band] = key, since
+        # Allow the entire sampled period to fall after startup or retuning.
+        if now - since < (age + 750) / 1000:
+            return {}
+        # Primary CCA covers just the current 20 MHz channel. Never turn
+        # this into a wide-channel sweep or invent an interference level.
+        mhz = {"ng": 2407, "na": 5000, "6e": 5950}[band] + 5 * channel
+        if band == "ng" and channel == 14:
+            mhz = 2484
+        if band == "6e" and channel == 2:
+            mhz = 5935
+        if freq != mhz:
+            return {}
+        if primary <= 500000 and current.get("bw") in (20, 40, 80, 160, 240, 320):
+            radio.update(spectrum_table=[dict(channel=channel, width=20, center_freq=freq,
+                                              utilization=round(primary / 5000))],
+                         spectrum_table_time=age // 1000)
+        if busy > 500000:
+            return {}
+        result = dict(cu_total=round(busy / 5000))
+        if rx + tx <= busy:
+            # Round the shared boundary once to keep the split additive.
+            result["cu_self_tx"] = round(tx / 5000)
+            result["cu_self_rx"] = round((tx + rx) / 5000) - result["cu_self_tx"]
+        return result
+
+    def sample(self, band, row, width=None):
+        self.tuned.pop(band, None)
         ifname, freq = row.get("ifname"), row.get("frequency")
         prev = self.previous.pop(band, None)
-        if not row.get("up") or not ifname or not freq:
+        if (not row.get("up") or not ifname or not freq
+                or not os.path.exists(f"/sys/class/net/{ifname}/phy80211")):
             return {}
         data = channel_sample(ifname, freq)
         result = {"noise": data["noise"]} if "noise" in data else {}
         active = "channel active time"
         if active not in data:
             return result
-        key = (ifname, freq)
+        key = (ifname, freq, width)
         self.previous[band] = (key, data)
         if not prev or prev[0] != key:
             return result
@@ -114,6 +182,30 @@ _RADIO_COUNTS = struct.Struct("@8L4I9L7I6Li0L")
 # wifi_bss_stats carries additional reserved/unsupported diagnostics after the MIB.
 _BSS_COUNTS = struct.Struct("@4L8I2L2I4LI8L8I0L")
 _IWREQ = struct.Struct("@16sPHH")
+_SURVEY_ABI = Path("/sys/module/mt_wifi/parameters/be14_survey_abi")
+_SURVEY = struct.Struct("<4s6sBx5Q")
+
+
+def passive_bucket(sock, main, channel):
+    name = main["name"]
+    if not re.fullmatch(r"ra[ix]?0", name):
+        return None
+    # Same ioctl as the association snapshots. Bound the request to BRF1
+    # but keep room for a legacy MAC table if the module reloads mid-read.
+    buf = array("B", [0]) * 65535
+    req = bytearray(_IWREQ.pack(name.encode(), buf.buffer_info()[0], _SURVEY.size, 0x4d3c).ljust(32, b"\0"))
+    try:
+        fcntl.ioctl(sock, 0x8bff, req)
+    except OSError:
+        return None
+    if _IWREQ.unpack_from(req)[2] != _SURVEY.size:
+        return None
+    magic, bssid, primary, age, busy, tx, rx, cca = _SURVEY.unpack_from(buf)
+    if (magic != b"BRF1" or not any(bssid) or bssid[0] & 1
+            or bssid.hex(":") != main.get("bssid") or primary != channel
+            or not 240 <= age <= 1500):
+        return None
+    return age, busy, tx, rx, cca
 
 
 def wext_data(sock, ifname, oid, initial=b""):
@@ -382,6 +474,11 @@ def _fill_cached_retries(pending, oid_at, cache_path=None, min_time=0, associati
 
 def add_radio_measurements(report, snapshot, surveys):
     rows = snapshot["radios"]
+    direct_stats = has_link_stats()
+    try:
+        passive = direct_stats and _SURVEY_ABI.read_bytes() in (b"1", b"1\n")
+    except OSError:
+        passive = False
     countries = {row.get("country") for row in rows.values() if row.get("up")}
     if len(countries) == 1:
         country = COUNTRY_CODES.get(countries.pop())
@@ -395,27 +492,38 @@ def add_radio_measurements(report, snapshot, surveys):
         for radio, current in zip(report["radio_table"], report["radio_table_stats"]):
             band = radio["radio"]
             row = rows[band]
-            sample = surveys.sample(band, row)
-            if sock is not None and row.get("up") and row.get("ifname"):
+            vaps = [v for v in report["vap_table"] if v["radio"] == band and v.get("channel") == row.get("channel")]
+            if passive:
+                main = next((v for v in vaps if v["name"] == row.get("ifname")), None)
+                sample = surveys.passive(sock, row, current, main, radio)
+            else:
+                sample = surveys.sample(band, row, current.get("bw"))
+            source = ("brf1" if sample else "brf1_unavailable") if passive else None
+            if not passive and "cu_total" in sample:
+                source = "nl80211"
+            if not passive and sock is not None and row.get("up") and row.get("ifname"):
                 hw = radio_counters(sock, row["ifname"])
                 if "noise" in hw:
                     sample.setdefault("noise", hw["noise"])
                 current.update(hw)
-            vaps = [v for v in report["vap_table"] if v["radio"] == band and v.get("channel") == row.get("channel")]
             airtime = ("cu_total", "cu_self_rx", "cu_self_tx")
             # Network defaults omitted directions in this group to zero.
             if all(k in sample for k in airtime):
                 radio["athstats"] = {k: sample[k] for k in airtime}
-            if sock is not None and row.get("up") and vaps and not any(k in sample for k in airtime):
+                radio["athstats"]["cu_interf"] = sample["cu_total"] - sample["cu_self_rx"] - sample["cu_self_tx"]
+                if "noise" in sample:
+                    radio["athstats"]["noise_floor"] = sample["noise"]
+            if not passive and sock is not None and row.get("up") and vaps and not any(k in sample for k in airtime):
                 cu = map_utilization(sock, vaps[0])
                 if cu is not None:
                     sample["cu_total"] = cu
+                    source = "map"
             current.update(sample)
             for vap in vaps:
                 vap.update(sample)
                 if row.get("frequency"):
                     vap["freq"] = row["frequency"]
-        direct_stats = has_link_stats()
+            snapshot.setdefault("_be14_airtime", {})[band] = source or "unavailable"
         sightings = _address_sightings(report["vap_table"])
         pending = []
         for vap in report["vap_table"]:
@@ -429,7 +537,8 @@ def add_radio_measurements(report, snapshot, surveys):
                     if key in _PACKET_TYPES or key not in vap:
                         vap[key] = value
             stations = vap.get("sta_table") or []
-            idle = station_idle_times(vap["name"]) if stations else {}
+            idle = (station_idle_times(vap["name"]) if stations and
+                    os.path.exists("/sys/class/net/" + vap["name"] + "/phy80211") else {})
             for sta in stations:
                 if sta["mac"] in idle:
                     sta["idletime"] = idle[sta["mac"]]
