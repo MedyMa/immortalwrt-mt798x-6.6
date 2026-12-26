@@ -56,10 +56,9 @@ def sample(owner, top):
     apps = {}
     for entry in data["clients"][0]["applications"]:
         ident = entry["dpi_id"]
-        if not ident:
+        if not stamp or not ident or service_id(names, entry["application"]) != ident:
             continue
-        if top and (ident not in pairs or service_id(names, entry["application"]) != ident
-                    or any(service_id(names, label) not in (None, ident) for label in entry.get("services", ()))):
+        if top and ident not in pairs:
             continue
         for kind in ("flow_hint", "client_dns"):
             part = entry["evidence"].get(kind)
@@ -67,7 +66,9 @@ def sample(owner, top):
                 values = apps.setdefault(ident, dict(app=ident, up=0, down=0))
                 for direction in ("up", "down"):
                     values[direction] += part[direction]
-    extra = dict(binding=agent.session_tag((tags[0], ip)), catalogue=stamp) if top else {}
+    extra = dict(catalogue=stamp)
+    if top:
+        extra["binding"] = agent.session_tag((tags[0], ip))
     return data, window, tags[0], apps, pairs, extra
 
 

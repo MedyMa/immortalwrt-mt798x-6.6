@@ -25,7 +25,7 @@ from telemetry import parse_htmode, wireless_report
 from mlo_identity import InformIdentity
 from lan_radio import MODES, display_rate, radio_sample, radio_summary
 from lan_recovery import LanRecovery
-from wired import NET, controller_bridge, management_addresses, read, unicast, uplink_report
+from wired import NET, PassiveNeighbor, controller_bridge, management_addresses, read, unicast, uplink_report
 from wired_host import host_mac, status as wired_host_status
 import wlan_policy as policy
 import wlan_schedule as schedule
@@ -43,6 +43,7 @@ BOOT_ID = Path("/proc/sys/kernel/random/boot_id")
 
 SYSTEM_STATS = SystemStats()
 RADIO_SURVEYS = RadioSurveys()
+UPLINK_NEIGHBOR = PassiveNeighbor()
 INFORM_IDENTITY = InformIdentity(track_vap_links=True, controller=True)
 LAN_RECOVERY = LanRecovery()
 
@@ -1067,6 +1068,46 @@ class LocalActivity:
 LOCAL_ACTIVITY = LocalActivity()
 
 
+def lan_identity(payload, snapshot, state, scope):
+    """Annotate existing LAN evidence only on an ordinary paired GCM Inform."""
+    if (not scope or state.get("gcm") is not True
+            or any(k in state for k in ("pending", "adoption_window", "adoption_candidate"))
+            or snapshot.get("automatic") or not snapshot.get("_be14_lan")):
+        UPLINK_NEIGHBOR.close()
+        return False
+    optional = False
+    if snapshot.get("_be14_local_lldp") and not payload.get("lldp_table"):
+        UPLINK_NEIGHBOR.close()
+        payload["lldp_table"] = snapshot["_be14_local_lldp"]
+        optional = True
+    elif payload.get("uplink") and not payload.get("lldp_table"):
+        peers, source = UPLINK_NEIGHBOR.poll(scope, payload["if_table"][0])
+        snapshot["_be14_lldp_source"] = source
+        if peers is not None:
+            payload["lldp_table"] = peers
+            optional = True
+    else:
+        UPLINK_NEIGHBOR.close()
+
+    # The gateway's native fingerprint host can include an IPv4 address.
+    # Only corroborate an already reported manual model, station, unique
+    # active lease and continuous association. Never create another client.
+    leases = snapshot.get("_be14_lease_ips", {})
+    if not leases:
+        return optional
+    stable = {key[1]: item for key, item in snapshot.get("_be14_sessions", {}).items()}
+    hosts = payload.get("fingerprints", {}).get("hosts", ())
+    copies = Counter(host.get("mac") for host in hosts)
+    for host in hosts:
+        owner = host.get("mac")
+        if (owner in leases and owner in stable and copies[owner] == 1
+                and host.get("custom") and "ip" not in host):
+            host["ip"] = leases[owner]
+            stable[owner]["fingerprint_ipv4"] = True
+            optional = True
+    return optional
+
+
 def activity_interval(msg, payload, snapshot, state, elapsed, trial):
     """Adjust only protected local heartbeat cycles, never a provisioning reply."""
     requested = msg.get("interval")
@@ -1075,10 +1116,11 @@ def activity_interval(msg, payload, snapshot, state, elapsed, trial):
             or not (requested in (1, 2) or (snapshot.get("_be14_lan_complete") and 3 <= requested <= 60))):
         return None
     target = min(requested, 5) if state.get("schedule") else requested
-    # 10 s is the normal idle heartbeat. Keep live view, longer backoff
+    # Network varies the idle heartbeat within 10-14 s. Keep live view, longer backoff
     # requests, slow polls and mixed/local recovery cycles on their own clock.
     sessions = snapshot.get("_be14_sessions", {})
-    if (requested == 10 and elapsed < 1.5 and trial is None and sessions
+    if (10 <= requested <= 14 and snapshot.get("_be14_lan_complete")
+            and elapsed < 1.5 and trial is None and sessions
             and not snapshot.get("automatic") and not snapshot.get("_be14_misplaced")
             and not state.get("pending") and not state.get("schedule")
             and len(sessions) == payload.get("num_sta")
@@ -1173,6 +1215,8 @@ def lan_summary(payload, snapshot):
     if snapshot.get("_be14_lan_ipv6") is not None:
         result["ipv6_evidence"] = snapshot["_be14_lan_ipv6"]
     result["verified_lease_clients"] = len(snapshot.get("_be14_lease_ips", {}))
+    result["fingerprint_ipv4_clients"] = sum(
+        bool(h.get("ip")) for h in payload.get("fingerprints", {}).get("hosts", ()))
     sessions = list(snapshot.get("_be14_sessions", {}).values())
     if rated and sessions:
         result["counter_window_ms"] = snapshot["_be14_rate_ms"]
@@ -1208,6 +1252,13 @@ def observe_report(msg, payload, state, domains, snapshot=None):
                 uplink_counters=any(counted(r) for r in payload.get("if_table", [])),
                 lldp_neighbors=len(payload["lldp_table"]) if "lldp_table" in payload else None)
     if snapshot is not None:
+        if snapshot.get("_be14_lldp_source"):
+            data["lldp_source"] = snapshot["_be14_lldp_source"]
+        for row in payload.get("if_table", ()):
+            if row.get("name") == payload.get("uplink") and counted(row):
+                data["inform_uplink"] = {k: row[k] for k in ("name", "rx_bytes", "tx_bytes")}
+        if "_be14_reply_ms" in snapshot:
+            data.update(post_at_ms=snapshot["_be14_post_ms"], reply_at_ms=snapshot["_be14_reply_ms"])
         data["inventory_incomplete"] = bool(snapshot.get("vap_inventory_incomplete"))
         data["by_binding"] = wireless_breakdown(payload, snapshot, state)
         if snapshot.get("_be14_lan") and "vap_table" in payload:
@@ -1224,6 +1275,7 @@ def observe_report(msg, payload, state, domains, snapshot=None):
         if snapshot.get("_be14_lan"):
             if snapshot.get("_be14_radio_limited"):
                 data["radio_extensions_paused"] = True
+                data["lan_extensions_paused"] = True
             tables = {r["radio"]: r for r in payload.get("radio_table", ())}
             for stats in payload.get("radio_table_stats", ()):
                 band = stats["radio"]
@@ -1583,27 +1635,35 @@ def tick():
                for a in snap.get("aps", ()) if a.get("address_network")}
     mac = bytes.fromhex(payload["mac"].replace(":", ""))
     pending_activity = LOCAL_ACTIVITY.prepare(payload, measured, state)
-    optional_radio = False
+    scope = None
+    optional_radio = optional_lan = False
     if state["key"] != FACTORY_KEY and state.get("adopted_mac") == payload.get("mac"):
         scope = report_scope(state, payload["mac"])
         optional_radio, measured["_be14_radio_limited"] = RADIO_SURVEYS.optional_fields(scope, payload)
     body, trial = application_body(payload, measured, state, mac)
     if trial is None:
+        if measured.get("_be14_radio_limited"):
+            UPLINK_NEIGHBOR.close()
+        else:
+            optional_lan = lan_identity(payload, measured, state, scope)
         body = packet(payload, mac, state["key"], state["gcm"])
 
     replacement = None
     try:
+        measured["_be14_post_ms"] = time.time_ns() // 1_000_000
         reply = post(state["url"], body)
+        measured["_be14_reply_ms"] = time.time_ns() // 1_000_000
     except InformRejected as exc:
         if trial:
             # An experimental field rejection must not trigger re-adoption.
             trial("rejected", exc.args[0])
             return 1
-        if optional_radio and exc.args[0] in (400, 422):
+        if (optional_radio or optional_lan) and exc.args[0] in (400, 422):
             # Try one normal fresh heartbeat before treating this as a
             # pairing failure. No replay of the rejected packet or counters.
             RADIO_SURVEYS.rejected = scope, time.monotonic() + 1800
-            print("BE14 optional radio fields paused after Inform rejection", file=sys.stderr, flush=True)
+            UPLINK_NEIGHBOR.close()
+            print("BE14 optional telemetry paused after Inform rejection", file=sys.stderr, flush=True)
             return 3
         record_failure(state, payload["mac"], exc.args[0])
         if (exc.args != (400,) or not recovery_requested(state, payload["mac"]) or "pending" in state

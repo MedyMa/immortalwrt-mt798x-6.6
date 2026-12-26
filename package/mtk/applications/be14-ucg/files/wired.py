@@ -3,7 +3,10 @@ import ipaddress
 import json
 from pathlib import Path
 import re
+import shutil
+import socket
 import subprocess
+import time
 from urllib.parse import urlsplit
 
 from radio_stats import command_output
@@ -196,7 +199,9 @@ def ethernet_packet_types(ifname):
         r"^\s*((?:rx|tx)_(?:unicast|multicast|broadcast))_packets:\s*(\d+)[ \t]*$", stats, re.MULTILINE)}
 
 
-def lldp_neighbors(ifname):
+def lldp_neighbors(ifname, local_ids=None):
+    if not shutil.which("lldpcli"):
+        return None
     output = command_output("lldpcli", "-f", "json0", "show", "neighbors", "ports", ifname, "details")
     try:
         doc = json.loads(output)
@@ -223,14 +228,140 @@ def lldp_neighbors(ifname):
         chassis, remote = first(port, "chassis"), first(port, "port")
         mac = (label(chassis, "id") or "").lower()
         port_id = label(remote, "id")
-        if first(chassis, "id").get("type") != "mac" or not unicast(mac) or not port_id:
+        kind = first(chassis, "id").get("type")
+        if not unicast(mac) or not port_id:
             continue
         neighbor = dict(local_port_name=ifname, local_port_idx=1, is_wired=True, chassis_id=mac, port_id=port_id)
+        if kind == "local" and local_ids is not None:
+            if first(remote, "id").get("type") == "mac" and unicast(port_id.lower()):
+                neighbor["port_id"] = port_id.lower()
+                local_ids.append(neighbor)
+            continue
+        if kind != "mac":
+            continue
         for key, value in (("chassis_descr", label(chassis, "descr")), ("port_descr", label(remote, "descr"))):
             if value:
                 neighbor[key] = value
         neighbors.append(neighbor)
     return neighbors
+
+
+def lldp_identity(frame, source):
+    """Extract only the mandatory TLVs from a complete Ethernet LLDPDU."""
+    if not unicast(source) or len(frame) > 2048:
+        return None
+    offset, fields = 0, []
+    while offset + 2 <= len(frame):
+        header = int.from_bytes(frame[offset:offset + 2], "big")
+        kind, size = header >> 9, header & 511
+        offset += 2
+        if offset + size > len(frame):
+            return None
+        if len(fields) < 3:
+            if kind != len(fields) + 1 or not size:
+                return None
+            fields.append(frame[offset:offset + size])
+        elif kind == 0:
+            if size:
+                return None
+            break
+        elif kind <= 3:
+            return None
+        offset += size
+    else:
+        return None
+
+    chassis, port, ttl = fields
+    if len(ttl) != 2 or len(port) != 7 or port[0] != 3 or port[1:].hex(":") != source:
+        return None
+    # Some gateways use a locally assigned ASCII chassis MAC and the
+    # transmitting port's binary MAC. Never derive either from the route.
+    if chassis[0] == 4 and len(chassis) == 7:
+        mac = chassis[1:].hex(":")
+    elif chassis[0] == 7 and len(chassis) == 18 and chassis[1:].isascii():
+        mac = chassis[1:].decode("ascii").lower()
+    else:
+        return None
+    if unicast(mac):
+        return mac, source, int.from_bytes(ttl, "big")
+
+
+class PassiveNeighbor:
+    """A single receive-only listener on the resolved Ethernet uplink."""
+    def __init__(self):
+        self.sock = self.key = self.peer = None
+        self.polled = self.expires = 0
+
+    def close(self):
+        sock = self.sock
+        self.sock = self.key = self.peer = None
+        self.polled = self.expires = 0
+        if sock is not None:
+            try:
+                sock.close()
+            except OSError:
+                pass
+
+    def poll(self, scope, link):
+        try:
+            return self._poll(scope, link)
+        except (AttributeError, OSError, ValueError):
+            self.close()
+            return None, "unavailable"
+
+    def _poll(self, scope, link):
+        name = link["name"]
+        root = NET / name
+        index, changes = read(root / "ifindex"), read(root / "carrier_changes")
+        if not index.isdecimal() or not changes.isdecimal() or not unicast(link.get("mac")):
+            self.close()
+            return None, "unavailable"
+        key = scope, name, index, changes, link["mac"]
+        now = time.clock_gettime(time.CLOCK_BOOTTIME)
+        if key != self.key or now - self.polled >= 120:
+            withdraw = self.peer is not None and self.key[0] == scope
+            self.close()
+            # Protocol zero until bound. No ALL socket, multicast join,
+            # promiscuous mode, probe, bridge change or background worker.
+            self.sock = socket.socket(socket.AF_PACKET, socket.SOCK_DGRAM, 0)
+            self.sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 16384)
+            self.sock.setblocking(False)
+            self.sock.bind((name, 0x88cc))
+            self.key, self.polled = key, now
+            return ([] if withdraw else None), "listening"
+
+        # A queued frame could have arrived just after the last empty read.
+        # Age it from then, never extend a TTL by time spent in the queue.
+        previous = self.peer
+        if self.expires <= now:
+            self.peer = None
+        for _ in range(16):
+            try:
+                frame, addr = self.sock.recvfrom(2049)
+            except BlockingIOError:
+                break
+            if len(addr) < 5 or addr[0] != name or addr[2] != 2 or len(addr[4]) != 6:  # PACKET_MULTICAST
+                continue
+            found = lldp_identity(frame, addr[4].hex(":"))
+            if not found or link["mac"] in found[:2]:
+                continue
+            peer, deadline = found[:2], self.polled + min(found[2], 120)
+            if deadline <= now:
+                if peer == self.peer:
+                    self.peer = None
+                continue
+            if self.peer and self.peer != peer:
+                self.close()
+                return [], "conflict"
+            self.peer, self.expires = peer, deadline
+        else:
+            self.close()
+            return [], "overflow"
+        self.polled = now
+        if not self.peer:
+            return ([] if previous else None), "listening"
+        return [dict(local_port_name=name, local_port_idx=1, is_wired=True,
+                     chassis_id=self.peer[0], port_id=self.peer[1])], "passive"
 
 
 def uplink_report(snapshot):
@@ -244,7 +375,11 @@ def uplink_report(snapshot):
     row.update(interface_counters({name}).get(name, {}))
     row.update(ethernet_packet_types(name))
     report = {"uplink": name, "if_table": [row]}
-    neighbors = lldp_neighbors(name)
+    local_ids = []
+    neighbors = lldp_neighbors(name, local_ids)
+    if len(local_ids) == 1 and row.get("mac") not in (local_ids[0]["chassis_id"], local_ids[0]["port_id"]):
+        snapshot["_be14_local_lldp"] = local_ids
     if neighbors is not None:
         report["lldp_table"] = neighbors
+        snapshot["_be14_lldp_source"] = "lldpcli"
     return report

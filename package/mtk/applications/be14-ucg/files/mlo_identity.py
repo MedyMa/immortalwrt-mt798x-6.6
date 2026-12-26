@@ -512,11 +512,15 @@ def _local_lease_evidence(rows, leases, devices, claims, local_addresses=None, l
         ttl = lease.get("expires")
         # Reuse the full lease and neighbour indexes, including REACHABLE
         # hosts. Only corroborate an independently accepted station IP.
-        if (lan_evidence is not None and lan_rx and type(ttl) is int and ttl > 0
-                and by_ip[ip] == [mac] and by_mac[mac] == [ip] and ip not in own
+        if (lan_evidence is not None and lan_rx and devices.get("br-lan") == {"lan"}
+                and type(ttl) is int and ttl > 0 and by_ip[ip] == [mac] and by_mac[mac] == [ip]
                 and ips.get(mac, []) in ([], [ip]) and owners.get(ip, []) in ([], [mac])
                 and not claims.get(("br-lan", ip), set()) - {mac}):
-            lan_evidence.setdefault("leases", {})[mac] = ip
+            try:
+                if _lan_ipv4(ip, subnets, own):
+                    lan_evidence.setdefault("leases", {})[mac] = ip
+            except ValueError:
+                continue
         if mac in pending:
             dev, candidate, age = pending[mac]
             if candidate != ip or ips[mac] != [ip] or owners[ip] != [mac]:

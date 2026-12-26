@@ -29,7 +29,10 @@ def read(path):
 
 
 def public(item):
-    return {k: item[k] for k in PUBLIC if k in item}
+    data = {k: item[k] for k in PUBLIC if k in item}
+    if data.get("phase") == "authenticated_reply":
+        data["ucg_accounting"] = "unverified"
+    return data
 
 
 def allowed(state, snapshot):
@@ -115,14 +118,18 @@ def claim(api, payload, snapshot, state):
     if (any(type(v) is not int or v < 0 for v in (app, up, down))
             or not 0 < app <= 0x7fffffff or not 0 < up + down < 2**53):
         return skip("invalid_counters")
+    from lan_catalogue import catalogue, gateway_ids
+    names, stamp = catalogue()
+    if not stamp or stamp != item.get("catalogue") or app not in names.values():
+        return skip("catalogue_changed")
+    if not fresh(item):
+        return skip("expired")
     if item["mode"] == "top":
-        from lan_catalogue import catalogue, gateway_ids
         ip = verified_ip(snapshot, row)
         if not ip or api.session_tag((item["session"], ip)) != item.get("binding"):
             return skip("address_changed")
-        names, stamp = catalogue()
         pair = gateway_ids(names).get(app)
-        if not stamp or stamp != item.get("catalogue") or not pair:
+        if not pair:
             return skip("catalogue_changed")
         start, end = item["start"], item["end"]
         if (type(start) is not int or type(end) is not int or not 0 < start < end

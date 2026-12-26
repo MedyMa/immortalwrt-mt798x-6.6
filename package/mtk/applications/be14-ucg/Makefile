@@ -2,7 +2,7 @@ include $(TOPDIR)/rules.mk
 
 PKG_NAME:=be14-ucg
 PKG_VERSION:=1.0
-PKG_RELEASE:=84
+PKG_RELEASE:=85
 PKG_LICENSE:=GPL-2.0-or-later
 
 include $(INCLUDE_DIR)/package.mk
@@ -46,7 +46,7 @@ define Package/be14-ucg-dpi-app
   CATEGORY:=Network
   TITLE:=BE14 one-shot station by_app reporting (experimental)
   DEPENDS:=+be14-ucg
-  EXTRA_DEPENDS:=be14-ucg (>=1.0-r84)
+  EXTRA_DEPENDS:=be14-ucg (>=1.0-r85)
   PKGARCH:=all
 endef
 
@@ -55,7 +55,7 @@ define Package/be14-ucg-dpi-stats
   CATEGORY:=Network
   TITLE:=BE14 one-shot station or top-level dpi_stats reporting (experimental)
   DEPENDS:=+be14-ucg
-  EXTRA_DEPENDS:=be14-ucg (>=1.0-r84)
+  EXTRA_DEPENDS:=be14-ucg (>=1.0-r85)
   PKGARCH:=all
 endef
 

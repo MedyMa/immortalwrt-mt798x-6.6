@@ -15,6 +15,14 @@ ANCHORS = {
 }
 
 
+class Catalogue(dict):
+    """Keep Traffic aliases out of the literal index used for category checks."""
+
+    def __init__(self, names, aliases):
+        super().__init__(names)
+        self.aliases = aliases
+
+
 def catalogue():
     # Reuse the installed importer's size, ambiguity and replacement checks.
     # Do not import a module of the same name from a user's working directory.
@@ -25,7 +33,9 @@ def catalogue():
         cache = {}
         status, names = source.load(cache=cache)
         if status == "ready" and names:
-            return names, hashlib.sha256(cache["raw"]).hexdigest()
+            aliases = getattr(source, "ALIASES", {})
+            index = Catalogue(names, aliases if isinstance(aliases, dict) else {})
+            return index, hashlib.sha256(cache["raw"]).hexdigest()
     except (ImportError, OSError, AttributeError, TypeError, ValueError, KeyError, SyntaxError):
         pass
     return {}, None

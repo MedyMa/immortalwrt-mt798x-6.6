@@ -86,7 +86,8 @@ def service_id(names, label):
     key = " ".join(label.split()).casefold()
     if key in names:
         return names[key]
-    return names.get(SERVICE_ALIASES.get(key))
+    alias = getattr(names, "aliases", {}).get(key, SERVICE_ALIASES.get(key))
+    return names.get(alias) if alias else None
 
 
 def service_name(row):
@@ -195,8 +196,11 @@ def join(window, clients, names=None):
         catalogue = "unavailable"
     if catalogue != "ready":
         names = {}
-    elif names is None:
-        names, _ = read_catalogue()
+    else:
+        if names is None:
+            names, _ = read_catalogue()
+        if not names:
+            catalogue = "unavailable"
     eligible = {mac for mac, links in clients.items() if links and all(
         count(s.get("uptime")) and s["uptime"] * 1000 > age + 1000 for s in links)}
     grouped = {}
@@ -226,10 +230,16 @@ def join(window, clients, names=None):
         service = service_name(row)
         if key:
             origin = "traffic"
-            if not key[1] and row["evidence"] in ("flow_hint", "client_dns"):
-                ident = service_id(names, key[0])
-                if ident and (not service or service_id(names, service) == ident):
-                    key = key[0], ident, "service"
+            # Check the original group before folding sites together. A
+            # conflicting ID must neither earn bytes nor veto valid siblings.
+            ident = service_id(names, key[0])
+            hint = service_id(names, service) if service else None
+            if key[1] is not None:
+                if key[1] != ident or hint not in (None, ident):
+                    key = key[0], None, None
+            elif (ident and row["evidence"] in ("flow_hint", "client_dns")
+                  and (not service or hint == ident)):
+                key = key[0], ident, "service"
         elif service and (row.get("application") is None or
                           str(row["application"]).strip().casefold() in ("", "unknown")):
             origin = "service_domain"
@@ -298,17 +308,21 @@ def join(window, clients, names=None):
                                       for m in clients})
 
 
-def acknowledged_rates(payload, snapshot, state):
+def acknowledged_rates(payload, snapshot, state, info):
     """Read only this association's last authenticated WLAN rate. Never add it to CT."""
-    info = report_info(state, with_sessions=True)
     recent = info.get("lan_sessions")
     if not isinstance(recent, dict) or not isinstance(recent.get("rates"), dict):
         return {}
     sampled = recent.get("sampled")
-    now = snapshot.get("_be14_sampled")
-    if type(sampled) not in (int, float) or type(now) not in (int, float) or not 0 <= now - sampled <= 75:
+    now = time.monotonic()
+    if type(sampled) not in (int, float) or not 0 <= now - sampled <= 75:
         return {}
     age = round((now - sampled) * 1000)
+    # A short live-view counter interval may be followed by an idle
+    # heartbeat. Keep the labelled ACK visible until the next poll is due.
+    lan = info.get("lan")
+    target = lan.get("target_seconds") if isinstance(lan, dict) else None
+    next_poll = target * 1000 + 1500 if type(target) is int and 1 <= target <= 14 else 0
     result = {}
     for key, links, on_lan in LocalActivity.sessions(payload, snapshot, state):
         if not on_lan:
@@ -318,9 +332,10 @@ def acknowledged_rates(payload, snapshot, state):
                 or not 250 <= item["interval_ms"] <= 75000):
             continue
         period = item.get("counter_ms", item["interval_ms"])
-        if not count(period) or not 250 <= period <= item["interval_ms"] or age > max(5000, 2 * period):
+        if not count(period) or not 250 <= period <= item["interval_ms"] or age > max(5000, 2 * period, next_poll):
             continue
         observed = dict(at=info["at"], sample_age_ms=age, interval_ms=item["interval_ms"],
+                        fingerprint_ipv4=item.get("fingerprint_ipv4") is True,
                         up_bps=item["up"] * 8, down_bps=item["down"] * 8)
         if all(count(item.get(k)) for k in ("counter_ms", "raw_up", "raw_down")):
             observed.update(counter_interval_ms=item["counter_ms"],
@@ -375,7 +390,12 @@ def applications():
         data = dict(coverage="unavailable", reason="invalid_or_stale_window", sent_to_ucg=False)
     # One local comparison per owner, even for a multi-link device. These
     # windows measure different layers and can have different start times.
-    ack = acknowledged_rates(payload, snapshot, state)
+    info = report_info(state, with_sessions=True)
+    ack = acknowledged_rates(payload, snapshot, state, info)
+    if ack:
+        # One interface sample for the entire Inform, not one per client.
+        data["last_inform"] = {k: info[k] for k in (
+            "at", "post_at_ms", "reply_at_ms", "inform_uplink", "lldp_source", "lldp_neighbors") if k in info}
     fields = ("radio", "channel", "signal", "rx_rate", "tx_rate", "nss", "chwidth",
               "is_11be", "is_11ax", "is_11ac", "is_11n")
     data["wireless"] = [
