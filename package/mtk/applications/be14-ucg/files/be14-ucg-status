@@ -43,6 +43,14 @@ def main():
         except (OSError, ValueError, KeyError, TypeError, RuntimeError, AgentBusy, subprocess.SubprocessError):
             sys.exit("Association not confirmed. Check the live APs and authenticated WLAN catalogue.")
         return
+    if sys.argv[1:] == ["--applications"]:
+        from lan_applications import applications
+        try:
+            data = applications()
+        except (OSError, ValueError, KeyError, TypeError, AttributeError, RuntimeError, subprocess.SubprocessError):
+            data = dict(coverage="unavailable", reason="invalid_or_missing_sample", sent_to_ucg=False)
+        print(json.dumps(data, separators=(",", ":")))
+        return
     if sys.argv[1:] == ["--report"]:
         cfg = local("settings")
         print(json.dumps(report_info(state_for(cfg["url"])) or {"status": "unavailable"}))

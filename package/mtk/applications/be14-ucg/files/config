@@ -4,6 +4,10 @@ config agent 'main'
 	option management_network 'lan'
 	option wired_host '0'
 	option auto_provision '0'
+	# Remain on LAN after sysupgrade, even with a previously confirmed move.
+	option retry_default '0'
+	# Allow one targeted reassociation only after a verified move back to LAN.
+	option recover_lan_dhcp '1'
 	# Provisioning WLAN ID from the controller. Optional for client reporting.
 	option wlan_id ''
 	# list section 'be14_ucg_test5'

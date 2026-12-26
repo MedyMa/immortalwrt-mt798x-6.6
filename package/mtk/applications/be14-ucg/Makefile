@@ -2,7 +2,7 @@ include $(TOPDIR)/rules.mk
 
 PKG_NAME:=be14-ucg
 PKG_VERSION:=1.0
-PKG_RELEASE:=77
+PKG_RELEASE:=81
 PKG_LICENSE:=GPL-2.0-or-later
 
 include $(INCLUDE_DIR)/package.mk
@@ -11,7 +11,7 @@ define Package/be14-ucg
   SECTION:=net
   CATEGORY:=Network
   TITLE:=UniFi inform client for the BPI-R4 BE14
-  DEPENDS:=+ip-full +ip-bridge +kmod-macvlan +unshare +mtwifi-cfg +libubus-lua +rpcd +rpcd-mod-iwinfo +rpcd-mod-luci +umdns +python3-cryptography +python3-urllib +python3-openssl +python3-codecs
+  DEPENDS:=+ip-full +ip-bridge +kmod-macvlan +unshare +mtwifi-cfg +libubus-lua +rpcd +rpcd-mod-iwinfo +rpcd-mod-luci +umdns +python3-cryptography +python3-urllib +python3-openssl +python3-codecs +ca-bundle
   EXTRA_DEPENDS:=mtwifi-cfg (>=1-r31), be14-wext-link-stats-v1, rpcd-mod-iwinfo (>=2026.09.25~a6c6b63b-r6)
   PKGARCH:=all
 endef
@@ -34,6 +34,7 @@ define Package/be14-ucg/install
 	$(INSTALL_CONF) ./files/config $(1)/etc/config/be14_ucg
 	$(INSTALL_DIR) $(1)/etc/hotplug.d/ntp
 	$(INSTALL_DATA) ./files/98-be14-ucg-clock $(1)/etc/hotplug.d/ntp/98-be14-ucg-clock
+	$(INSTALL_BIN) ./files/upgrade-boot $(1)/etc/init.d/be14-ucg-upgrade
 	$(INSTALL_BIN) ./files/schedule-boot $(1)/etc/init.d/be14-ucg-schedule
 	$(INSTALL_BIN) ./files/init $(1)/etc/init.d/be14-ucg
 	$(INSTALL_DATA) ./files/keep $(1)/lib/upgrade/keep.d/be14-ucg

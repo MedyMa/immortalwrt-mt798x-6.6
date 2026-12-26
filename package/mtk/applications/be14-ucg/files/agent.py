@@ -1,5 +1,5 @@
 """Device-side UniFi adoption, inform and BE14 WLAN provisioning."""
-from collections import Counter
+from collections import Counter, defaultdict, namedtuple
 import contextlib
 import fcntl
 import http.client
@@ -23,6 +23,8 @@ from radio_stats import RadioSurveys
 from system_stats import SystemStats
 from telemetry import parse_htmode, wireless_report
 from mlo_identity import InformIdentity
+from lan_radio import MODES, radio_sample, radio_summary
+from lan_recovery import LanRecovery
 from wired import NET, controller_bridge, management_addresses, read, unicast, uplink_report
 from wired_host import host_mac, status as wired_host_status
 import wlan_policy as policy
@@ -42,6 +44,7 @@ BOOT_ID = Path("/proc/sys/kernel/random/boot_id")
 SYSTEM_STATS = SystemStats()
 RADIO_SURVEYS = RadioSurveys()
 INFORM_IDENTITY = InformIdentity(track_vap_links=True, controller=True)
+LAN_RECOVERY = LanRecovery()
 
 
 def firmware_version(value):
@@ -422,20 +425,40 @@ def linked_local_reports(snapshot, state):
     return linked
 
 
+def lan_candidates(snapshot, state):
+    """Select local main radios, independently of the management network and WLAN catalogue."""
+    if (snapshot.get("vap_inventory_incomplete") or snapshot.get("missing_selection")
+            or snapshot.get("url") != state.get("url") or state.get("key") in (None, FACTORY_KEY)
+            or not unicast(state.get("adopted_mac"))
+            or not (state.get("gcm") or state.get("url", "").startswith("https://"))):
+        return set()
+    ports = set()
+    for ap in snapshot.get("aps", ()):
+        radio = snapshot["radios"].get(ap["radio"], {})
+        if (ap.get("lan_primary") is True and ap.get("inform_binding") == "local"
+                and ap.get("address_network") == "lan" and ap.get("address_device") == "br-lan"
+                and radio.get("up") is True and radio.get("ifname") == ap["name"]
+                and ap["name"] in ("ra0", "rai0", "rax0") and not radio.get("incomplete_associations")):
+            ports.add((ap["name"], ap["bssid"]))
+    return ports
+
+
 def attach_local_reports(snapshot, state, payload, identity, candidates):
     # Assign the statistical ID only AFTER normalization. Never use this ID as
     # ownership proof for a station, an MLD, another bridge or a configuration.
     if state.get("adopted_mac") != payload.get("mac"):
         return
     native = native_default_ports(snapshot)
-    if not candidates and not native:
+    lan = getattr(identity, "lan_ports", set())
+    if not candidates and not native and not lan:
         return
     idle = {a["name"]: a["local_idle"] for a in snapshot["aps"] if isinstance(a.get("local_idle"), dict)}
     verified = getattr(identity, "local_ports", ())
     for v in payload.get("vap_table", ()):
         pin = candidates.get((v["radio"], v["essid"]))
         port = (v["name"], v["bssid"])
-        if (port not in verified or (not pin and port not in native)
+        if (not (port in lan or (port in verified and (pin or port in native)))
+                or (pin and port not in verified)
                 or "id" in v or "num_sta" not in v
                 or not isinstance(v.get("sta_table"), list) or len(v["sta_table"]) != v["num_sta"]
                 or (pin and (pin["name"], pin["bssid"]) != port)):
@@ -443,11 +466,13 @@ def attach_local_reports(snapshot, state, payload, identity, candidates):
         if pin:
             v["id"] = pin["id"]
         for sta in v["sta_table"]:
+            if port in lan and sta.get("mld_mac", sta["mac"]) not in identity.lan_owners:
+                continue
             # A verified association has a radio even without an IP or WLAN ID.
             sta.update(essid=v["essid"], bssid=v["bssid"], ap_mac=payload["mac"])
             if v.get("radio_name") and BANDS.get(v["radio_name"]) == v["radio"]:
                 sta["radio_name"] = v["radio_name"]
-            if not pin:
+            if not pin and port not in lan:
                 continue
             # A copied snapshot cannot supply a rate for this ACK interval.
             for field in ("throughput", "rx_bytes-r", "tx_bytes-r"):
@@ -456,6 +481,9 @@ def attach_local_reports(snapshot, state, payload, identity, candidates):
             seconds = idle.get(v["name"], {}).get(sta["mac"])
             if type(seconds) is int and type(sta.get("uptime")) is int and 0 <= seconds <= sta["uptime"]:
                 sta["idletime"] = seconds
+            if sta.get("is_mlo"):
+                # finish() selected a single owner row for the entire MLD.
+                continue
             ip = identity.local_ipv4.get((v["name"], sta["mac"]))
             if ip:
                 sta.setdefault("ip", ip)
@@ -466,6 +494,36 @@ def attach_local_reports(snapshot, state, payload, identity, candidates):
             hint = identity.local_models.get((v["name"], sta["mac"]))
             if hint:
                 sta.setdefault("device_name", hint)
+
+
+def station_report(snapshot, state, mac, surveys=None):
+    """Normalize once for the AP inform and for read-only, on-demand LAN inspection."""
+    static_networks = {(a["name"], a["bssid"]): a["identity_network"] for a in snapshot.get("aps", ())
+                       if a.get("identity_network")}
+    wireless = wireless_report(snapshot, state.get("report_wlans", {}), surveys)
+    candidates = linked_local_reports(snapshot, state)
+    wireless.local_pins = {(p["name"], p["bssid"]) for p in candidates.values()}
+    wireless.lan_candidates = lan_candidates(snapshot, state)
+    if wireless.lan_candidates:
+        wireless.lan_scope = report_scope(state, mac)
+    msg = dict(mac=mac)
+    msg.update(INFORM_IDENTITY.finish(wireless, snapshot.get("_be14_before", {}), static_networks))
+    snapshot["_be14_lan"] = INFORM_IDENTITY.lan_ports
+    snapshot["_be14_sampled"] = INFORM_IDENTITY.sampled
+    snapshot["_be14_misplaced"] = {mac: candidate for mac, candidate in INFORM_IDENTITY.misplaced.items()
+                                    if mac in INFORM_IDENTITY.lan_owners}
+    if snapshot.get("vap_inventory_incomplete"):
+        # Preserve verified radio measurements without implying that APs disappeared.
+        for field in ("vap_table", "fingerprints", "num_sta"):
+            msg.pop(field, None)
+    attach_local_reports(snapshot, state, msg, INFORM_IDENTITY, candidates)
+    if wireless.lan_candidates:
+        snapshot["_be14_lan_complete"] = (
+            "num_sta" in msg and wireless.lan_candidates == INFORM_IDENTITY.lan_ports
+            and all(s.get("active") is True and s.get("ap_mac") == mac
+                    for v in msg.get("vap_table", ()) if (v["name"], v["bssid"]) in wireless.lan_candidates
+                    for s in v.get("sta_table", ())))
+    return msg
 
 
 def report(snapshot, state):
@@ -495,19 +553,7 @@ def report(snapshot, state):
     if adopted:
         msg.update(SYSTEM_STATS.report(msg["uptime"]))
         msg.update(management_addresses(snapshot))
-        static_networks = {(a["name"], a["bssid"]): a["identity_network"] for a in snapshot.get("aps", ())
-                           if a.get("identity_network")}
-        wireless = wireless_report(snapshot, state.get("report_wlans", {}), RADIO_SURVEYS)
-        candidates = linked_local_reports(snapshot, state)
-        wireless.local_pins = {(p["name"], p["bssid"]) for p in candidates.values()}
-        msg.update(INFORM_IDENTITY.finish(wireless, snapshot.get("_be14_before", {}), static_networks))
-        if snapshot.get("vap_inventory_incomplete"):
-            # A partial (or empty-on-error) VAP list is not an inventory.
-            # Keep verified radio measurements; never describe omitted APs
-            # to the controller as deleted or disconnected.
-            for field in ("vap_table", "fingerprints", "num_sta"):
-                msg.pop(field, None)
-        attach_local_reports(snapshot, state, msg, INFORM_IDENTITY, candidates)
+        msg.update(station_report(snapshot, state, mac, RADIO_SURVEYS))
         msg.update(uplink_report(snapshot))
         # An adopted U7 record may have acknowledged a WLAN configuration
         # that omitted 6 GHz. Request a fresh one with the E7 capabilities.
@@ -819,8 +865,8 @@ def adoption_offer(msg):
     return mgmt.get("authkey"), mgmt
 
 
-# Only retain counts and the presence of recognized configuration *keys*.
-# No controller values, traffic records or changes to the outbound AP report.
+# Retain aggregate measurements and a short-lived index of acknowledged
+# WLAN rates. Never include application windows or controller secrets.
 REPORT_INFO = Path("/var/run/be14-ucg-report.json")
 
 
@@ -829,7 +875,7 @@ def report_scope(state, mac):
     return hashlib.sha256((state["url"] + "|" + mac + "|" + state["key"]).encode()).hexdigest()
 
 
-def report_info(state):
+def report_info(state, *, with_sessions=False):
     try:
         last = json.loads(REPORT_INFO.read_text())
         if (state["key"] != FACTORY_KEY and last.pop("scope") == report_scope(state, state["adopted_mac"])
@@ -838,6 +884,8 @@ def report_info(state):
                 last.pop("configuration", None)
                 last.pop("configured_at", None)
             last.pop("affiliations", None)
+            if not with_sessions:
+                last.pop("lan_sessions", None)
             return last
     except (OSError, ValueError, TypeError, KeyError, AttributeError, RecursionError):
         pass
@@ -848,53 +896,136 @@ def counted(row):
     return all(type(row.get(field)) is int and row[field] >= 0 for field in ("rx_bytes", "tx_bytes"))
 
 
+def session_tag(key):
+    # Same authenticated AP, driver generation, owner, bridge and exact links.
+    # Keep raw addresses, SSIDs and driver cookies out of the rate index.
+    import hashlib
+    return hashlib.sha256(json.dumps(key, separators=(",", ":")).encode()).hexdigest()[:32]
+
+
+ActivityLink = namedtuple("ActivityLink", "member count sta vap first first_mpdu on_lan")
+
+
+def activity_window(previous, links, values, now):
+    if previous is None:
+        return None
+    start, prior, history = previous
+    dt = now - start
+    if not 0.25 <= dt <= 75:
+        return None
+    # The opening census must fall between the last acknowledged counters
+    # and this closing census, even if a reset caught up before the latter.
+    if any(link.on_lan and (link.first["rx_bytes"] < rx or link.first["tx_bytes"] < tx)
+           for link, (rx, tx) in zip(links, prior)):
+        return None
+    deltas = [(rx - a, tx - b) for (rx, tx), (a, b) in zip(values, prior)]
+    if (any(min(up, down) < 0 for up, down in deltas)
+            or sum(up + down for up, down in deltas) / dt > 0x7fffffff):
+        return None
+    return dt, deltas, history
+
+
 class LocalActivity:
-    """One acknowledged sample per pinned association, in this process only."""
+    """One acknowledged sample per owner and exact set of associated links."""
     def __init__(self):
         self.previous = {}
 
-    def prepare(self, payload, snapshot, state):
-        previous, self.previous = self.previous, {}
-        pending = {}
-        if (not state.get("local_reports") or state.get("key") == FACTORY_KEY
-                or payload.get("default") is not False or state.get("adopted_mac") != payload.get("mac")):
-            return pending
+    @staticmethod
+    def sessions(payload, snapshot, state):
+        lan = snapshot.get("_be14_lan", set())
+        if (not (lan or state.get("local_reports")) or state.get("key") in (None, FACTORY_KEY)
+                or state.get("adopted_mac") != payload.get("mac")):
+            return
         scope = report_scope(state, payload["mac"])
-        now = time.monotonic()
+        groups = defaultdict(list)
         for v in payload.get("vap_table", ()):
             port = tuple(v.get(k) for k in ("name", "bssid", "essid", "radio"))
             before = snapshot.get("_be14_before", {}).get(port)
-            if not before or not valid_wlan_id(v.get("id")):
+            on_lan = port[:2] in lan
+            if not before or not (on_lan or valid_wlan_id(v.get("id"))):
                 continue
             binding, (index, bridge, cookie, peers) = before
             for sta in v.get("sta_table", ()):
                 mac = sta.get("mac")
-                # Only attach_local_reports marks ordinary, verified local
-                # rows. Never sample a managed WLAN or an MLD as a side effect.
                 if (sta.get("active") is not True or sta.get("ap_mac") != payload["mac"]
                         or not binding or not binding[1] or binding[1][0] != "local"
-                        or mac not in peers or peers[mac][0] != 1 or not counted(sta)):
+                        or mac not in peers or not counted(sta)):
                     continue
-                key = (scope, port, v["id"], binding, index, bridge, cookie, peers[mac])
-                rx, tx = sta["rx_bytes"], sta["tx_bytes"]
-                pending[key] = now, rx, tx
-                if key not in previous:
+                first = getattr(peers, "metrics", {}).get(mac, {})
+                if on_lan and (not counted(first) or any(first[k] > sta[k] for k in ("rx_bytes", "tx_bytes"))):
                     continue
-                start, old_rx, old_tx = previous[key]
-                dt = now - start
-                if not 0.25 <= dt <= 75 or rx < old_rx or tx < old_tx:
+                role, owner, _, _ = peers[mac]
+                if role == 2:
+                    if not on_lan or sta.get("mld_mac") != owner or sta.get("is_mlo") is not True:
+                        continue
+                    count = peers.link_counts.get(mac)
+                elif role == 1 and owner == mac:
+                    count = 1
+                else:
                     continue
-                # Use the same AP perspective as the cumulative counters:
-                # AP RX is client upload, AP TX is client download. These
-                # are WLAN bytes/s, including LAN traffic, never WAN or DPI.
-                up, down = rx - old_rx, tx - old_tx
-                rate = int((up + down) / dt)
-                if rate <= 0x7fffffff:
-                    sta["throughput"] = rate
-                    sta["rx_bytes-r"] = int(up / dt)
-                    sta["tx_bytes-r"] = int(down / dt)
+                member = (mac, port, v.get("id"), binding, index, bridge, cookie, peers[mac],
+                          mac in getattr(peers, "setup", ()), on_lan)
+                total = getattr(peers, "tx_mpdus", {}).get(mac)
+                retries = first.get("tx_retries")
+                first_mpdu = None
+                if type(retries) is int and type(total) is int and 0 <= retries <= total < 1 << 63:
+                    first_mpdu = (total - retries, retries)
+                groups[owner].append(ActivityLink(member, count, sta, v, first, first_mpdu, on_lan))
+        for owner, links in groups.items():
+            if any(link.count != len(links) for link in links):
+                continue
+            links.sort(key=lambda link: link.sta["mac"])
+            key = (scope, owner, tuple(link.member for link in links))
+            yield key, links, all(link.on_lan for link in links)
+
+    def prepare(self, payload, snapshot, state):
+        previous, self.previous = self.previous, {}
+        pending = {}
+        snapshot.pop("_be14_rate_ms", None)
+        snapshot.pop("_be14_sessions", None)
+        if (payload.get("default") is not False or state.get("key") in (None, FACTORY_KEY)
+                or state.get("adopted_mac") != payload.get("mac")):
+            return pending
+        now = snapshot.get("_be14_sampled")
+        if now is None:
+            now = time.monotonic()
+        lan = snapshot.get("_be14_lan", set())
+        for key, links, on_lan in self.sessions(payload, snapshot, state):
+            stations = [link.sta for link in links]
+            values = tuple((s["rx_bytes"], s["tx_bytes"]) for s in stations)
+            window = activity_window(previous.get(key), links, values, now)
+            if not window:
+                radio = [radio_sample(link, now) for link in links] if on_lan else []
+                pending[key] = now, values, radio
+                continue
+            dt, deltas, history = window
+            radio = []
+            # Network combines affiliated rows. Emit each physical delta
+            # only once. AP RX is client upload, AP TX is client download.
+            for i, (sta, (up, down)) in enumerate(zip(stations, deltas)):
+                sta["throughput"] = int((up + down) / dt)
+                sta["rx_bytes-r"] = int(up / dt)
+                sta["tx_bytes-r"] = int(down / dt)
+                if on_lan:
+                    radio.append(radio_sample(links[i], now, history[i], down))
+            pending[key] = now, values, radio
+            if on_lan:
+                snapshot["_be14_rate_ms"] = round(dt * 1000)
+                if len(stations) > 1 and any("tx_retries_mov" not in s for s in stations):
+                    for s in stations:
+                        s.pop("tx_retries_mov", None)
+                        s.pop("wifi_tx_attempts_mov", None)
+                snapshot.setdefault("_be14_sessions", {})[key] = dict(
+                    up=sum(s["rx_bytes-r"] for s in stations), down=sum(s["tx_bytes-r"] for s in stations),
+                    interval_ms=snapshot["_be14_rate_ms"],
+                    scores=[s.get("satisfaction") for s in stations])
+        complete_lan = bool(lan and snapshot.get("_be14_lan_complete"))
+        if complete_lan:
+            radio_summary(payload, lan)
         # Cadence is AP-wide. Never change it for mixed or unverified inventories.
-        if pending and all(a.get("inform_binding") == "local" for a in snapshot["aps"]):
+        if ((pending or complete_lan) and "num_sta" in payload and not snapshot.get("vap_inventory_incomplete")
+                and snapshot.get("_be14_lan_complete", True)
+                and all(a.get("inform_binding") == "local" for a in snapshot["aps"])):
             payload["inform_min_interval"] = 1
         return pending
 
@@ -954,6 +1085,47 @@ def wireless_breakdown(payload, snapshot, state=None):
     return {k: wireless_counts(v) for k, v in groups.items()}
 
 
+def lan_clients(payload, snapshot):
+    groups = defaultdict(list)
+    for v in payload.get("vap_table", ()):
+        if (v["name"], v["bssid"]) not in snapshot.get("_be14_lan", ()):
+            continue
+        for s in v.get("sta_table", ()):
+            if s.get("active") is True and s.get("ap_mac") == payload["mac"]:
+                groups[s.get("mld_mac", s["mac"])].append(s)
+    return groups
+
+
+def lan_summary(payload, snapshot):
+    groups = lan_clients(payload, snapshot)
+    rows = [s for links in groups.values() for s in links]
+    measured = sum(all(counted(s) for s in links) for links in groups.values())
+    rated = sum(all("throughput" in s and "rx_bytes-r" in s and "tx_bytes-r" in s
+                    for s in links) for links in groups.values())
+    families = [{ipaddress.IPv6Address(addr).packed[0] for s in links
+                 for addr in s.get("ipv6_addresses", ())} for links in groups.values()]
+    # Totals cover only the reported wireless associations, including LAN
+    # traffic. Missing counters cannot become zero or a partial rate.
+    result = dict(clients=len(groups), links=len(rows), measured_clients=measured, rated_clients=rated,
+                  mlo_clients=sum(any(s.get("is_mlo") for s in links) for links in groups.values()),
+                  ipv4_clients=sum(any(s.get("ip") for s in links) for links in groups.values()),
+                  ipv6_clients=sum(any(s.get("ipv6_addresses") for s in links) for links in groups.values()),
+                  ipv6_global_clients=sum(any(b >> 5 == 1 for b in first) for first in families),
+                  ipv6_ula_clients=sum(any(b & 0xfe == 0xfc for b in first) for first in families),
+                  old_subnet_clients=len(snapshot.get("_be14_misplaced", {})),
+                  ipv6_addresses=sum(len(s.get("ipv6_addresses", ())) for s in rows))
+    if rated and snapshot.get("_be14_rate_ms"):
+        result["rate_window_ms"] = snapshot["_be14_rate_ms"]
+    complete = snapshot.get("_be14_lan_complete")
+    result["inventory_complete"] = bool(complete)
+    if complete and rows and measured == len(groups):
+        result["wlan_bytes"] = dict(up=sum(s["rx_bytes"] for s in rows), down=sum(s["tx_bytes"] for s in rows))
+    if complete and rows and rated == len(groups):
+        result["wlan_bytes_per_second"] = dict(up=sum(s["rx_bytes-r"] for s in rows),
+                                               down=sum(s["tx_bytes-r"] for s in rows))
+    return result
+
+
 def observe_report(msg, payload, state, domains, snapshot=None):
     if (state["key"] == FACTORY_KEY or payload.get("default") is not False or
             state.get("adopted_mac") != payload.get("mac")):
@@ -969,6 +1141,14 @@ def observe_report(msg, payload, state, domains, snapshot=None):
     if snapshot is not None:
         data["inventory_incomplete"] = bool(snapshot.get("vap_inventory_incomplete"))
         data["by_binding"] = wireless_breakdown(payload, snapshot, state)
+        if snapshot.get("_be14_lan") and "vap_table" in payload:
+            data["lan"] = lan_summary(payload, snapshot)
+            sessions = snapshot.get("_be14_sessions", {})
+            if snapshot.get("_be14_lan_complete") and 0 < len(sessions) <= 512:
+                data["lan_sessions"] = dict(sampled=snapshot["_be14_sampled"],
+                                            rates={session_tag(k): v for k, v in sessions.items()})
+            if typ == "noop" and type(msg.get("interval")) is int:
+                data["lan"]["requested_seconds"] = msg["interval"]
         local = {a["name"] for a in snapshot.get("aps", ()) if a.get("inform_binding") == "local"}
         mapped = [v for v in vaps if v["name"] in local and valid_wlan_id(v.get("id"))]
         data["local_mapped"] = wireless_counts(mapped) if "vap_table" in payload else None
@@ -978,12 +1158,22 @@ def observe_report(msg, payload, state, domains, snapshot=None):
             rows = v.get("sta_table")
             if v["name"] not in local or not rows:
                 continue
-            data.setdefault("local_radio", []).append(dict(
+            info = dict(
                 radio=v.get("radio"), channel=v.get("channel"), mapped=valid_wlan_id(v.get("id")),
                 links=len(rows), radio_links=sum(bool(s.get("radio_name") and s.get("radio")) for s in rows),
                 channel_links=sum(bool(s.get("channel")) for s in rows),
-                phy_links=sum(any(s.get(k) for k in ("is_11be", "is_11ax", "is_11ac", "is_11n")) for s in rows)))
-        stations = [s for v in mapped for s in v.get("sta_table", ())]
+                phy_links=sum(any(s.get(k) for k in MODES) for s in rows),
+                retry_delta_links=sum("tx_retries_mov" in s for s in rows),
+                experience_links=sum("satisfaction" in s for s in rows))
+            info.update({k: v[k] for k in ("freq", "bw", "tx_power", "avg_client_signal", "cu_total",
+                                           "cu_self_tx", "cu_self_rx", "satisfaction") if k in v})
+            if all("rx_bytes-r" in s and "tx_bytes-r" in s for s in rows):
+                info["wlan_bytes_per_second"] = dict(up=sum(s["rx_bytes-r"] for s in rows),
+                                                     down=sum(s["tx_bytes-r"] for s in rows))
+            data.setdefault("local_radio", []).append(info)
+        reported = {(v["name"], v["bssid"]) for v in mapped}
+        reported.update(snapshot.get("_be14_lan", ()))
+        stations = [s for v in vaps if (v["name"], v["bssid"]) in reported for s in v.get("sta_table", ())]
         if stations:
             data["local_activity"] = dict(ipv4_links=sum(bool(s.get("ip")) for s in stations),
                                           sampled_links=sum("throughput" in s for s in stations),
@@ -1351,9 +1541,17 @@ def tick():
             with contextlib.suppress(OSError, ValueError, KeyError, TypeError, AttributeError):
                 observe_report(msg, payload, state, domains, measured)
             LOCAL_ACTIVITY.previous = pending_activity
+            if (msg["_type"] == "noop" and state["key"] != FACTORY_KEY
+                    and state.get("adopted_mac") == payload.get("mac") and not state.get("pending")):
+                with contextlib.suppress(OSError, ValueError, KeyError, TypeError, AttributeError,
+                                         subprocess.SubprocessError):
+                    LAN_RECOVERY.observe(report_scope(state, payload["mac"]), measured, payload,
+                                         native_default_ports(measured), measured.get("_be14_misplaced", {}))
             requested = msg.get("interval")
             if (payload.get("inform_min_interval") == 1 and msg["_type"] == "noop" and type(requested) is int
-                    and requested in (1, 2)):
+                    and (requested in (1, 2) or (measured.get("_be14_lan_complete") and 3 <= requested <= 60))):
+                if state.get("schedule"):
+                    requested = min(requested, 5)
                 return live_delay(requested, time.monotonic() - started)
         return min(interval, 5) if state.get("schedule") else interval
 
@@ -1403,6 +1601,7 @@ def main():
         except (OSError, ValueError, KeyError, TypeError, RecursionError, InvalidTag, zlib.error,
                 http.client.HTTPException, subprocess.SubprocessError) as exc:
             # Controller replies and local UCI documents may contain credentials.
+            LOCAL_ACTIVITY.previous.clear()
             print("BE14 inform failed (" + type(exc).__name__ + ")", file=sys.stderr, flush=True)
             interval = 10
         time.sleep(interval)

@@ -238,7 +238,7 @@ def _controller_roles(sock, iface, bssid):
     mlo = any(row[0] == 2 for row in records.values())
     extra = _dual_roles(sock, iface, bssid, mlo)
     # An optional observation must never replace MPDU data or hide a VAP.
-    if extra is None and mlo:
+    if extra is None and (mlo or iface in ("ra0", "rai0", "rax0")):
         try:
             if _UPLINK_PATH.read_bytes() in (b"1", b"1\n"):
                 extra = _live_roles(sock, iface, bssid, uplink=True)
@@ -247,9 +247,10 @@ def _controller_roles(sock, iface, bssid):
     if (extra is not None and extra == result and extra[1].setup == records.setup
             and extra[1].link_counts == records.link_counts):
         records.uplink6 = extra[1].uplink6
-        if mlo:
-            records.uplink = extra[1].uplink
-            records.has_uplink = True
+        # BML4 also brackets ordinary stations. Preserve the independent
+        # MPDU counters and use RX only to corroborate local addresses.
+        records.uplink = extra[1].uplink
+        records.has_uplink = True
     return result
 
 
@@ -409,8 +410,63 @@ def _l3_device(scope, device, vlan_cache):
             and data.get("protocol") == "802.1Q")
 
 
-def _local_lease_evidence(rows, leases, devices, claims):
-    """Candidates only. The second driver census and a pinned local BSS must still agree."""
+def _foreign_neighbor(row):
+    # iproute2 may encode a present flag as JSON null.
+    flags = row.get("flags", [])
+    return (not isinstance(flags, list) or any(k in row or k in flags for k in
+            ("router", "proxy", "extern_learn", "extern_valid")))
+
+
+def _lan_neighbors(rows, output):
+    """Retain only unique on-link unicast NDP candidates for the native LAN."""
+    unique = {}
+    for row in rows:
+        if not isinstance(row, dict) or not isinstance(row.get("dst"), str):
+            return
+        if ":" not in row["dst"]:
+            continue
+        try:
+            addr = ipaddress.IPv6Address(row["dst"])
+        except ValueError:
+            return
+        if "%" in row["dst"] or not (addr.packed[0] >> 5 == 1 or addr.packed[0] & 0xfe == 0xfc):
+            continue
+        # Even an unresolved or remote entry can contradict the join.
+        unique[addr] = None if addr in unique else row
+    for addr, row in unique.items():
+        if not row or row.get("dev") != "br-lan" or _foreign_neighbor(row) or row.get("flags"):
+            continue
+        mac = str(row.get("lladdr", "")).lower()
+        age = row.get("confirmed")
+        if (_unicast(mac) and row.get("state") in (["REACHABLE"], ["STALE"], ["DELAY"], ["PROBE"])
+                and type(age) is int and 0 <= age < 300):
+            output[mac].append((str(addr), age))
+
+
+def _lan_prefixes(rows):
+    networks, local = defaultdict(set), set()
+    for row in rows:
+        if not isinstance(row, dict) or not isinstance(row.get("addr_info"), list):
+            return set(), set()
+        for info in row["addr_info"]:
+            if not isinstance(info, dict) or info.get("family") != "inet6":
+                continue
+            try:
+                ip = ipaddress.IPv6Address(info.get("local", ""))
+            except ValueError:
+                return set(), set()
+            local.add(str(ip))
+            if (info.get("scope") == "global" and info.get("prefixlen") == 64
+                    and (ip.packed[0] >> 5 == 1 or ip.packed[0] & 0xfe == 0xfc)):
+                usable = (not any(k in info for k in ("peer", "tentative", "deprecated", "dadfailed", "optimistic"))
+                          and info.get("preferred_life_time") != 0 and info.get("valid_life_time") != 0)
+                networks[ip.packed[:8]].add(row.get("ifname") if usable else None)
+    return {net for net, owners in networks.items() if owners == {"br-lan"}}, local
+
+
+def _local_lease_evidence(rows, leases, devices, claims, local_addresses=None):
+    """Candidates only. The second driver census and the local BSS must still agree."""
+    lan_rx = local_addresses is not None
     if not isinstance(leases, list):
         return {}
     by_ip, by_mac = defaultdict(list), defaultdict(list)
@@ -421,8 +477,7 @@ def _local_lease_evidence(rows, leases, devices, claims):
         if isinstance(ip, str):
             by_ip[ip].append(mac)
             by_mac[mac].append(ip)
-    # A global lease can only corroborate a unique recent neighbor. Even
-    # another bridge's entry may veto the join, never supply an address.
+    # Another bridge's entry can veto the join, never supply an address.
     ips, owners, pending = defaultdict(list), defaultdict(list), {}
     for row in rows:
         if not isinstance(row, dict):
@@ -435,21 +490,33 @@ def _local_lease_evidence(rows, leases, devices, claims):
         age = row.get("confirmed")
         if (isinstance(dev, str) and len(devices.get(dev, ())) == 1 and _unicast(mac)
                 and row.get("state") in (["STALE"], ["DELAY"], ["PROBE"])
-                and row.get("flags", []) == [] and not row.get("proxy") and not row.get("extern_learn")
-                and type(age) is int and 0 <= age < 300):
-            pending[mac] = dev, ip, age
-    if not pending:
+                and row.get("flags", []) == [] and not _foreign_neighbor(row)
+                and type(age) is int and 0 <= age):
+            if age < 300 or (lan_rx and dev == "br-lan"):
+                pending[mac] = dev, ip, age if age < 300 else None
+    if not pending and not lan_rx:
         return {}
     result = {}
-    subnets, own = _local_subnets()
+    subnets, own = _local_subnets(local_addresses)
     for lease in leases:
         mac = str(lease.get("macaddr", "")).lower()
-        if mac not in pending:
+        ip = lease.get("ipaddr")
+        if not _unicast(mac) or not isinstance(ip, str):
             continue
-        dev, ip, age = pending[mac]
+        if mac in pending:
+            dev, candidate, age = pending[mac]
+            if candidate != ip or ips[mac] != [ip] or owners[ip] != [mac]:
+                continue
+        elif (lan_rx and not ips[mac] and not owners[ip]
+              and devices.get("br-lan") == {"lan"}):
+            # None requires the matching bracketed RX and dynamic FDB in
+            # finish(). Never pass it through the stale neighbor path.
+            dev, age = "br-lan", None
+        else:
+            continue
         ttl = lease.get("expires")
         if (type(ttl) is not int or ttl <= 0 or by_ip[ip] != [mac] or by_mac[mac] != [ip]
-                or ips[mac] != [ip] or owners[ip] != [mac] or ip in own
+                or ip in own
                 or claims.get((dev, ip), set()) - {mac}):
             continue
         try:
@@ -469,7 +536,7 @@ def _local_lease_evidence(rows, leases, devices, claims):
 
 
 def _l3_evidence(devices, cache=None, claims=None, controller=False, display_v6=None, claims6=None,
-                 local_leases=None):
+                 local_leases=None, lan_ndp=None, local_addresses=None):
     # Only current, positive evidence. An absent lease source is normal on
     # a bridged AP; unscoped dnsmasq/luci-rpc host hints are not a substitute.
     addresses, names, owners = defaultdict(set), defaultdict(set), defaultdict(set)
@@ -497,14 +564,17 @@ def _l3_evidence(devices, cache=None, claims=None, controller=False, display_v6=
     pending, pending6 = defaultdict(list), defaultdict(dict)
     args = (["ip", "-j", "-s", "neigh", "show"] if cache is not None or local_leases is not None else
             ["ip", "-j", "neigh", "show", "nud", "reachable"])
-    rows = _json_rows(args, list)
-    for row in rows:
+    rows = _json_rows(args, list, required=True) if local_addresses is not None else _json_rows(args, list)
+    if lan_ndp is not None and rows is not None:
+        _lan_neighbors(rows, lan_ndp)
+    for row in rows or ():
         if not isinstance(row, dict):
             continue
         dev, mac, value = row.get("dev"), str(row.get("lladdr", "")).lower(), row.get("dst")
         flags = row.get("flags", [])
         if (not isinstance(dev, str) or dev not in devices or not _unicast(mac)
-                or not isinstance(flags, list) or "proxy" in flags or row.get("proxy")):
+                or not isinstance(flags, list) or "proxy" in flags or row.get("proxy")
+                or (controller and _foreign_neighbor(row))):
             continue
         if (row.get("state") == ["REACHABLE"] or
                 (cache is None and local_leases is None and "state" not in row)):
@@ -577,13 +647,13 @@ def _l3_evidence(devices, cache=None, claims=None, controller=False, display_v6=
                 names.pop((dev, mac, ip), None)
     # dnsmasq + odhcpd-ipv6only does not expose dhcp.ipv4leases.
     # Global leases never supply a station or resolve conflicting owners.
-    if not groups and (local_leases is not None or any(
+    if local_leases is not None or (not groups and any(
             family == 4 and values for (_, _, family), values in addresses.items())):
         leases = _json_rows(["ubus", "-t", "1", "call", "luci-rpc", "getDHCPLeases",
                              '{"family":4}'], dict).get("dhcp_leases")
         _lease_names(leases, devices, addresses, names)
-        if local_leases is not None:
-            local_leases.update(_local_lease_evidence(rows, leases, devices, claims or {}))
+        if local_leases is not None and rows is not None:
+            local_leases.update(_local_lease_evidence(rows, leases, devices, claims or {}, local_addresses))
     return addresses, names
 
 
@@ -641,7 +711,7 @@ def _learned_ports():
 
 
 def _cache_hint(candidate, ports, scope, owner, iface, uptime):
-    if not scope or not candidate or type(uptime) is not int:
+    if not scope or not candidate or type(candidate[1]) is not int or type(uptime) is not int:
         return
     learned = ports.get((scope[0], owner), ())
     if len(learned) != 1 or not learned[0] or learned[0][:2] != (iface, scope[1]):
@@ -680,9 +750,11 @@ def _display_census(ports):
     return _census(ports, query=_display_roles)
 
 
-def _local_subnets():
+def _local_subnets(rows=None):
     subnets, own = defaultdict(set), set()
-    for row in _json_rows(["ip", "-j", "-4", "address", "show"], list):
+    if rows is None:
+        rows = _json_rows(["ip", "-j", "-4", "address", "show"], list)
+    for row in rows:
         if not isinstance(row, dict) or not isinstance(row.get("addr_info"), list):
             continue
         name, index = row.get("ifname"), row.get("ifindex")
@@ -693,7 +765,7 @@ def _local_subnets():
             prefix = info.get("prefixlen")
             if (not isinstance(name, str) or type(index) is not int or info.get("family") != "inet"
                     or type(prefix) is not int or not 1 <= prefix <= 30 or info.get("scope") != "global"
-                    or "peer" in info or info.get("tentative") or info.get("dadfailed")):
+                    or "peer" in info or "tentative" in info or "dadfailed" in info):
                 continue
             try:
                 subnets[name, index].add(ipaddress.IPv4Network((info["local"], prefix), strict=False))
@@ -702,8 +774,18 @@ def _local_subnets():
     return subnets, own
 
 
+def _lan_ipv4(ip, subnets, own):
+    addr = ipaddress.IPv4Address(ip)
+    if (ip in own or not addr.packed[0] or addr.is_loopback or addr.is_link_local
+            or addr.is_multicast or addr.is_reserved):
+        return False
+    matches = [(dev, net) for (dev, _), nets in subnets.items() for net in nets if addr in net]
+    return (len(matches) == 1 and matches[0][0] == "br-lan"
+            and addr not in (matches[0][1].network_address, matches[0][1].broadcast_address))
+
+
 def _observed_hints(keys, vaps, bad, before, after, domains, devices, learned, claims, cache, recent=None,
-                    station_view=False, ingress6=None):
+                    station_view=False, ingress6=None, local_addresses=None, misplaced=None):
     # Keep this separate from leases and fingerprints. An
     # authenticated peer can still choose its own source address. A dynamic
     # bridge entry for its owner must point at the same native ingress port.
@@ -814,9 +896,19 @@ def _observed_hints(keys, vaps, bad, before, after, domains, devices, learned, c
         candidates[owner] = dev, ip, master, iface, session, port, seen
     hints = {}
     if candidates:
-        subnets, own = _local_subnets()
+        subnets, own = _local_subnets(local_addresses)
         for owner, (dev, ip, master, iface, session, port, seen) in candidates.items():
             addr = ipaddress.IPv4Address(ip)
+            if (misplaced is not None and dev == "br-lan" and owner not in blocked
+                    and keys[owner][0][4] == 1 and owners[dev, ip] == {owner}
+                    and ip not in own and now - seen <= 3 and addr.is_private
+                    and not (addr.is_link_local or addr.is_loopback or addr.is_reserved or addr.is_multicast)
+                    and subnets.get((dev, master)) and
+                    [name for (name, _), nets in subnets.items() for net in nets
+                     if addr in net and addr not in (net.network_address, net.broadcast_address)] == ["br-wan"]):
+                # Only a recovery candidate. Never send this address to
+                # Network or use it for host attribution on the new LAN.
+                misplaced[owner] = (iface, ip, port, master)
             if (owners[dev, ip] != {owner} or ip in own or addr.is_link_local or addr.is_loopback
                     or addr.is_multicast or addr.is_reserved or addr.packed[0] == 0
                     or not any(addr in net and addr not in (net.network_address, net.broadcast_address)
@@ -834,7 +926,7 @@ def _observed_hints(keys, vaps, bad, before, after, domains, devices, learned, c
 
 
 def _observed_ipv6(keys, vaps, bad, before, after, domains, devices, learned, claims, ingress,
-                   local_ports=None):
+                   local_ports=None, lan_owners=(), previous=None, current=None, local_addresses=None):
     # A bridged AP may never exchange L3 traffic with a station. An RX
     # observation can decorate a verified owner, never establish one.
     controller = local_ports is not None
@@ -888,11 +980,13 @@ def _observed_ipv6(keys, vaps, bad, before, after, domains, devices, learned, cl
                     not _cache_hint((addr, max(age, first[3])), learned, realm[2],
                                     owner, iface, uptime)):
                 continue
-            pending.append((dev, bridge, owner, addr, iface, age))
+            pending.append((dev, bridge, owner, addr, iface, age, uptime))
     result = defaultdict(set)
     if pending:
         links, local, prefixes = set(), set(), set()
-        for row in _json_rows(["ip", "-j", "address", "show"], list):
+        if local_addresses is None:
+            local_addresses = _json_rows(["ip", "-j", "address", "show"], list)
+        for row in local_addresses:
             if (not isinstance(row, dict) or type(row.get("ifindex")) is not int or
                     not isinstance(row.get("ifname"), str) or not isinstance(row.get("addr_info"), list)):
                 continue
@@ -906,14 +1000,18 @@ def _observed_ipv6(keys, vaps, bad, before, after, domains, devices, learned, cl
                     local.add(str(ip))
                     if (info.get("family") == "inet6" and info.get("scope") == "global"
                             and info.get("prefixlen") == 64 and ip.packed[0] >> 5 == 1
-                            and "peer" not in info and not any(info.get(k) for k in
+                            and "peer" not in info and not any(k in info for k in
                                 ("tentative", "deprecated", "dadfailed", "optimistic"))
                             and info.get("preferred_life_time") != 0 and info.get("valid_life_time") != 0):
                         prefixes.add((row["ifname"], row["ifindex"], ip.packed[:8]))
+        secondary = defaultdict(list)
         if controller or any(keys[owner][0][4] == 1 for _, _, owner, *_ in pending):
-            # Include stale and permanent NDP in the veto only. A failed
-            # lookup isn't an empty table. Leave live neighbors untouched.
-            rows = _json_rows(["ip", "-j", "-6", "neigh", "show"], list, required=True)
+            # Include all NDP states in conflict detection. Only a fresh
+            # confirmation may corroborate a previously observed LAN RX.
+            args = ["ip", "-j", "-6", "neigh", "show"]
+            if lan_owners:
+                args.insert(2, "-s")
+            rows = _json_rows(args, list, required=True)
             if rows is None:
                 prefixes.clear()
             for row in rows or ():
@@ -927,18 +1025,46 @@ def _observed_ipv6(keys, vaps, bad, before, after, domains, devices, learned, cl
                     prefixes.clear()
                     break
                 flags = row.get("flags", [])
-                veto = (row.get("proxy") or row.get("router") or row.get("extern_learn")
-                        or not isinstance(flags, list)
-                        or any(flag in flags for flag in ("proxy", "router", "extern_learn")))
-                claims[row["dev"], addr].add("" if veto else str(row.get("lladdr", "")).lower())
-        for dev, bridge, owner, addr, iface, age in pending:
+                veto = _foreign_neighbor(row)
+                mac = "" if veto else str(row.get("lladdr", "")).lower()
+                claims[row["dev"], addr].add(mac)
+                # NDP can corroborate a previous verified RX, never add an
+                # address by itself. Ignore ambiguous or remote entries.
+                confirmed = row.get("confirmed")
+                if (mac in lan_owners and row["dev"] == "br-lan" and not flags
+                        and row.get("state") in (["REACHABLE"], ["STALE"], ["DELAY"], ["PROBE"])
+                        and type(confirmed) is int and 0 <= confirmed < 120 and "%" not in addr):
+                    secondary[mac].append((confirmed, addr))
+        now = time.monotonic()
+        for dev, bridge, owner, addr, iface, age, uptime in pending:
+            raw = ipaddress.IPv6Address(addr).packed
             if controller or keys[owner][0][4] == 1:
-                raw = ipaddress.IPv6Address(addr).packed
                 if ((dev, bridge, raw[:8]) not in prefixes or int.from_bytes(raw[8:], "big") <= 1
                         or claims[dev, addr] != {owner}):
                     continue
             if (dev, bridge) in links and addr not in local:
                 result[dev, owner].add(addr)
+                if dev == "br-lan" and owner in lan_owners and current is not None:
+                    # Reassociation, a changed link set or a new bridge
+                    # invalidates every prior observation for this owner.
+                    members = []
+                    for i, _, link, *_ in keys[owner]:
+                        p = _port(vaps[i])
+                        records = after[p][3]
+                        members.append((p, before[p][0], after[p][:3], link, records[link],
+                                        link in getattr(records, "setup", ())))
+                    session = (bridge, owner, tuple(sorted(members)))
+                    seen = current.setdefault(session, {})
+                    seen[addr] = now - age
+                    for confirmed, other in sorted(secondary.get(owner, ()))[:8]:
+                        last_rx = (previous or {}).get(session, {}).get(other)
+                        packed = ipaddress.IPv6Address(other).packed
+                        if (last_rx is not None and 0 <= now - last_rx < 120 and other not in seen
+                                and packed[:8] == raw[:8] and int.from_bytes(packed[8:], "big") > 1
+                                and confirmed + 1 < uptime and other not in local
+                                and claims[dev, other] == {owner}):
+                            result[dev, owner].add(other)
+                            seen[other] = last_rx
                 key = dev, bridge, owner
                 if key not in ingress or age < ingress[key][1]:
                     ingress[key] = iface, age
@@ -1060,6 +1186,8 @@ class InformIdentity:
         self.station_view = False
         self.display_sources = None
         self.confirmed_sources = {}
+        self.lan_ipv6 = {}
+        self.lan_scope = None
         self.sample = sample or (_census if controller else _display_census)
         self.track_vap_links = bool(track_vap_links)
 
@@ -1095,8 +1223,17 @@ class InformIdentity:
         self.incomplete_vaps = set()
         self.mld_links = set()
         prior_sources, self.confirmed_sources = self.confirmed_sources, {}
+        prior_ipv6, self.lan_ipv6 = self.lan_ipv6, {}
+        scope = getattr(report, "lan_scope", None)
+        if not scope or scope != self.lan_scope:
+            prior_ipv6 = {}
+        self.lan_scope = scope
         self.model_edits = {}
         self.local_ports = set()
+        self.lan_ports = set()
+        self.lan_owners = set()
+        self.misplaced = {}
+        self.sampled = None
         self.local_models = {}
         self.local_ipv4 = {}
         self.local_hostnames = {}
@@ -1143,15 +1280,24 @@ class InformIdentity:
         has_v6 = any(getattr(item[3], "uplink6", None) for _, item in before.values())
         claims6 = defaultdict(set) if has_v6 else None
         recent = None if self.controller else self.display_sources
-        observe = bool(recent) or any(
-            getattr(records, "uplink", None) and (not self.controller or getattr(records, "has_uplink", False))
-            for _, (_, _, _, records) in before.values())
         pins = getattr(report, "local_pins", ()) if self.controller else ()
-        local_leases = {} if any(p[:2] in pins for p in l3_domains) else None
+        lan = getattr(report, "lan_candidates", set()) if self.controller else set()
+        observe = bool(recent) or any(
+            getattr(records, "uplink", None) and (not self.controller or
+                (getattr(records, "has_uplink", False) and
+                 (p[:2] in lan or any(row[0] == 2 for row in records.values()))))
+            for p, (_, (_, _, _, records)) in before.items())
+        local_leases = {} if any(p[:2] in pins or p[:2] in lan for p in l3_domains) else None
+        local_addresses, lan_ndp = None, None
+        if lan and devices.get("br-lan") == {"lan"}:
+            local_addresses = _json_rows(["ip", "-j", "address", "show"], list)
+            lan_ndp = defaultdict(list)
         neighbors, hostnames = _l3_evidence(devices, cache if observe or not self.controller else None,
-                                            ip_claims, self.controller, display_v6, claims6, local_leases)
-        learned = _learned_ports() if cache or observe or display_v6 or has_v6 or local_leases else {}
+                                            ip_claims, self.controller, display_v6, claims6, local_leases,
+                                            lan_ndp, local_addresses)
+        learned = _learned_ports() if cache or observe or display_v6 or has_v6 or local_leases or lan_ndp else {}
         after = self._snapshot(ports)
+        self.sampled = time.monotonic()
         proof = getattr(report, "bindings", {}) if self.controller else {}
 
         def realm_for(vap, port, scope):
@@ -1329,7 +1475,9 @@ class InformIdentity:
                                        devices, learned, claims6, ingress6)
         hints = (_observed_hints(keys, vaps, bad | uncertain, before, after,
                                  l3_domains, devices, learned, ip_claims, cache, recent,
-                                 station_view=display_v6 is not None, ingress6=ingress6) if observe else {})
+                                 station_view=display_v6 is not None, ingress6=ingress6,
+                                 local_addresses=local_addresses,
+                                 misplaced=self.misplaced if lan else None) if observe else {})
         confirmed, active = {}, {}
         if self.controller:
             for (owner, _), ip in hints.items():
@@ -1346,6 +1494,59 @@ class InformIdentity:
         # A reporting alias may decorate verified ordinary rows only. It
         # cannot make a partial census or an unproven bridge trustworthy.
         if self.controller:
+            # Local LAN does not grant a WLAN ID. It can use independent
+            # link counters only after the same driver and bridge checks.
+            for i, v in enumerate(vaps):
+                p = _port(v)
+                if (not p or p[:2] not in lan or i in bad or i in uncertain
+                        or p not in before or p not in after or after[p][1] != ("br-lan", None)
+                        or getattr(report, "address_domains", {}).get(p[:2]) != ("lan", "br-lan")
+                        or p[:2] not in proof):
+                    continue
+                binding = proof[p[:2]]
+                network = static_networks.get(p[:2])
+                if (binding[0] == "local" and before[p] == ((network, binding), after[p])
+                        and ((network == "lan" and binding[1] and binding[2] == "br-lan")
+                             or (not network and binding[2:4] == ("br-lan", "lan")))):
+                    self.lan_ports.add(p[:2])
+            # Only whole groups can contribute to LAN statistics. An ordinary
+            # peer may also associate to an MLO-capable primary BSS.
+            subnets, own = _local_subnets(local_addresses or ())
+            for owner, group in keys.items():
+                if not all(i not in bad and _port(vaps[i])[:2] in self.lan_ports for i, *_ in group):
+                    continue
+                self.lan_owners.add(owner)
+                live = neighbors.get(("br-lan", owner, 4), ())
+                if (owner in self.misplaced or any(not _lan_ipv4(ip, subnets, own) for ip in live)
+                        or (owner in confirmed and not _lan_ipv4(confirmed[owner], subnets, own))):
+                    # A switch can leave the old address REACHABLE briefly.
+                    # Do not leak it into a new association or a fingerprint.
+                    neighbors.pop(("br-lan", owner, 4), None)
+                    confirmed.pop(owner, None)
+                    continue
+                lease = (local_leases or {}).get(("br-lan", owner))
+                if not lease or neighbors.get(("br-lan", owner, 4)) or owner in confirmed:
+                    continue
+                # A recent driver observation can substitute for an absent
+                # ARP entry only with the same unique DHCP lease. The hints
+                # already require both RX samples, bridge index and FDB.
+                if any(hints.get((owner, vaps[i]["name"])) == lease[0] for i, *_ in group):
+                    confirmed[owner] = lease[0]
+                    if lease[2]:
+                        hostnames.setdefault(("br-lan", owner, lease[0]), set()).add(lease[2])
+                    continue
+                # Never let a global lease override conflicting radio evidence.
+                if any(link in getattr(records, "uplink", {}) for i, _, link, *_ in group
+                       for records in (before[_port(vaps[i])][1][3], after[_port(vaps[i])][3])):
+                    continue
+                for i, sta, *_ in group:
+                    ip = _cache_hint(lease[:2], learned, ("br-lan", None), owner,
+                                     vaps[i]["name"], sta.get("uptime"))
+                    if ip:
+                        confirmed[owner] = ip
+                        if lease[2]:
+                            hostnames.setdefault(("br-lan", owner, ip), set()).add(lease[2])
+                        break
             for i, v in enumerate(vaps):
                 p = _port(v)
                 if (i in bad or i in uncertain or p not in before or p not in after
@@ -1359,7 +1560,8 @@ class InformIdentity:
                         and all(row[4] == 1 for row in rows.get(i, ()))):
                     self.local_ports.add(p[:2])
                     dev = binding[2]
-                    if not local_leases or p[:2] not in pins or after[p][1] != (dev, None):
+                    if (not local_leases or p[:2] not in pins or p[:2] in self.lan_ports
+                            or after[p][1] != (dev, None)):
                         continue
                     for _, sta, link, owner, *_ in rows.get(i, ()):
                         if neighbors.get((dev, owner, 4)):
@@ -1374,7 +1576,30 @@ class InformIdentity:
                                 self.local_hostnames[p[0], link, ip] = lease[2]
             if has_v6:
                 observed6 = _observed_ipv6(keys, vaps, bad | uncertain, before, after, l3_domains,
-                                           devices, learned, claims6, {}, self.local_ports)
+                                           devices, learned, claims6, {}, self.local_ports | self.lan_ports,
+                                           self.lan_owners, prior_ipv6, self.lan_ipv6, local_addresses)
+            if self.lan_owners:
+                prefixes, local = _lan_prefixes(local_addresses or ())
+                for owner in self.lan_owners:
+                    # An NDP entry is useful even on firmware without BML8.
+                    # Restrict it to this association's forwarding port and
+                    # currently preferred LAN /64. Do not extend its lifetime.
+                    accepted = dict.fromkeys(observed6.get(("br-lan", owner), ()), -1)
+                    for addr, age in (lan_ndp or {}).get(owner, ()):
+                        if claims6 and claims6.get(("br-lan", addr), set()) - {owner}:
+                            continue
+                        if any(_cache_hint((addr, age), learned, ("br-lan", None), owner,
+                                           vaps[i]["name"], sta.get("uptime"))
+                               for i, sta, *_ in keys[owner]):
+                            accepted.setdefault(addr, age)
+                    scoped = []
+                    for addr in accepted.keys() - local:
+                        packed = ipaddress.IPv6Address(addr).packed
+                        if packed[:8] in prefixes and int.from_bytes(packed[8:], "big") > 1:
+                            scoped.append((accepted[addr], addr))
+                    # Bound the wire row in the presence of an address flood.
+                    neighbors["br-lan", owner, 6] = {addr for _, addr in sorted(scoped)[:8]}
+                    observed6.pop(("br-lan", owner), None)
         configured = {h["mac"]: h["custom"]["product_model"]
                       for h in report.get("fingerprints", {}).get("hosts", ())
                       if h.get("custom", {}).get("product_model")}
@@ -1444,10 +1669,7 @@ class InformIdentity:
                         s["device_name"] = proof[0]
                 if role != 2 or not self.controller or link == key or (key not in raw and i == primary[key]):
                     if len(ips) == 1:
-                        s["ip"] = ip = next(iter(ips))
-                        scoped_names = hostnames.get((dev, key, ip), ())
-                        if len(scoped_names) == 1:
-                            s["hostname"] = next(iter(scoped_names))
+                        s["ip"] = next(iter(ips))
                     elif not ips and key in confirmed:
                         s["ip"] = confirmed[key]
                     elif not self.controller and not ips and (key, v["name"]) in hints:
@@ -1456,6 +1678,10 @@ class InformIdentity:
                         hint = _cache_hint(cache.get((dev, key)), learned, group[2], key, v["name"], s.get("uptime"))
                         if hint:
                             s["ip_hint"] = hint
+                    if "ip" in s:
+                        scoped_names = hostnames.get((dev, key, s["ip"]), ())
+                        if len(scoped_names) == 1:
+                            s["hostname"] = next(iter(scoped_names))
                     candidates = display_v6.get((dev, key)) if display_v6 and role == 2 else None
                     if candidates and _setup_link(keys[key], vaps, before, after) is not None:
                         # Aging NDP is display-only and requires a complete

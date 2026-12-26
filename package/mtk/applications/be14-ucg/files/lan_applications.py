@@ -1,0 +1,325 @@
+"""Read-only join of Traffic's routed window and current R4 LAN associations.
+
+Loaded only by be14-ucg-status. No reporting, history or extra dataplane reads.
+"""
+import json
+import re
+import subprocess
+import time
+
+from agent import (LocalActivity, inform_mac, lan_clients, local, report_info,
+                   session_tag, state_for, station_report)
+
+
+SOURCES = ("software", "ppe_written", "unknown")
+DIRECTIONS = ("up", "down")
+
+# Dedicated service namespaces only. Never infer the originating app from
+# a shared CDN, port, device model or another client's DNS answers.
+SERVICES = {
+    "chatgpt.com": "ChatGPT", "chat.openai.com": "ChatGPT",
+    "api.openai.com": "OpenAI API", "claude.ai": "Claude",
+    "deepseek.com": "DeepSeek", "kimi.com": "Kimi", "kimi.moonshot.cn": "Kimi",
+    "doubao.com": "Doubao", "grok.com": "Grok", "gemini.google.com": "Gemini",
+    "youtube.com": "YouTube", "youtu.be": "YouTube", "netflix.com": "Netflix",
+    "music.apple.com": "Apple Music", "tv.apple.com": "Apple TV",
+    "apps.apple.com": "App Store", "maps.apple.com": "Apple Maps",
+    "icloud.com": "iCloud", "icloud.com.cn": "iCloud",
+    "mask.icloud.com": "iCloud Private Relay", "mask-h2.icloud.com": "iCloud Private Relay",
+    "mask.apple-dns.net": "iCloud Private Relay", "push.apple.com": "Apple Push",
+    "mail.google.com": "Gmail", "drive.google.com": "Google Drive",
+    "photos.google.com": "Google Photos", "play.google.com": "Google Play",
+    "teams.microsoft.com": "Microsoft Teams", "onedrive.live.com": "OneDrive",
+    "outlook.live.com": "Outlook", "outlook.office.com": "Outlook",
+    "weixin.qq.com": "WeChat", "wechat.com": "WeChat", "v.qq.com": "Tencent Video",
+    "music.163.com": "NetEase Cloud Music", "y.qq.com": "QQ Music",
+    "bilibili.com": "Bilibili", "bilivideo.com": "Bilibili", "douyin.com": "Douyin",
+    "douyinvod.com": "Douyin", "xiaohongshu.com": "Xiaohongshu", "feishu.cn": "Feishu",
+    "mitvos.com": "Mi TV", "ptmi.gitv.tv": "Mi TV", "unifi.ui.com": "UniFi",
+    "steamcommunity.com": "Steam", "steampowered.com": "Steam",
+    "speedtest.net": "Ookla Speedtest", "whatsapp.com": "WhatsApp", "telegram.org": "Telegram",
+    "speedtest.cn": "SpeedTest.cn", "speed.cloudflare.com": "Cloudflare Speed Test",
+    "fast.com": "FAST.com", "wx.qq.com": "WeChat", "mail.qq.com": "QQ Mail",
+    "qzone.qq.com": "Qzone", "meeting.tencent.com": "Tencent Meeting",
+    "lol.qq.com": "League of Legends", "dnf.qq.com": "DNF", "game.qq.com": "Tencent Games",
+    "iqiyi.com": "iQIYI", "qiyi.com": "iQIYI", "youku.com": "Youku",
+    "mgtv.com": "Mango TV", "kuaishou.com": "Kuaishou", "douyu.com": "Douyu",
+    "huya.com": "Huya", "zhihu.com": "Zhihu", "weibo.com": "Weibo",
+    "xhslink.com": "Xiaohongshu", "alipay.com": "Alipay", "taobao.com": "Taobao",
+    "tmall.com": "Tmall", "jd.com": "JD.com", "ctrip.com": "Ctrip",
+    "pan.baidu.com": "Baidu Netdisk", "map.baidu.com": "Baidu Maps",
+    "github.com": "GitHub", "gitlab.com": "GitLab", "discord.com": "Discord",
+    "icloud-content.com": "iCloud",
+    "mask-h2.apple-dns.net": "iCloud Private Relay", "windowsupdate.com": "Windows Update",
+    "windowsupdate.microsoft.com": "Windows Update", "update.microsoft.com": "Microsoft Update",
+}
+SERVICE_DEPTH = max(name.count(".") + 1 for name in SERVICES)
+
+
+def service_name(row):
+    host = row.get("site")
+    if (row.get("evidence") not in ("flow_hint", "client_dns") or not isinstance(host, str)
+            or not 1 <= len(host) <= 253 or not host.isascii()):
+        return None
+    parts = host.lower().removesuffix(".").split(".")
+    if any(not re.fullmatch(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?", p) for p in parts):
+        return None
+    for size in range(min(len(parts), SERVICE_DEPTH), 1, -1):
+        service = SERVICES.get(".".join(parts[-size:]))
+        if service:
+            return service
+
+
+def rates(values, duration):
+    return dict(up_bytes_per_second=values["up"] * 1000 // duration,
+                down_bytes_per_second=values["down"] * 1000 // duration,
+                up_bps=values["up"] * 8000 // duration, down_bps=values["down"] * 8000 // duration)
+
+
+def breakdown(groups, key, row):
+    part = groups.setdefault(key, dict(up=0, down=0))
+    for d in DIRECTIONS:
+        part[d] += row[d]
+
+
+def count(value):
+    return type(value) is int and 0 <= value < 2**53
+
+
+def checked_window(window):
+    # Recheck freshness after station collection. Never carry a window across
+    # a clock jump, collector restart with a missing baseline or stale RPC.
+    fields = ("start", "end", "expires", "interval_ms", "sample_mono_ms", "up", "down")
+    if (type(window.get("schema")) is not int or window["schema"] != 1
+            or window.get("source") != "conntrack" or window.get("coverage") not in ("observed", "limited")
+            or not re.fullmatch("[0-9a-f]{24}", window["id"])
+            or not all(count(window.get(k)) for k in fields)):
+        raise ValueError("missing window")
+    start, end, expires, duration, tick, up, down = (window[k] for k in fields)
+    now = time.clock_gettime_ns(time.CLOCK_BOOTTIME) // 1000000
+    wall = int(time.time())
+    if (not 0 < start < end <= wall < expires or not 0 < duration <= tick <= now
+            or duration > 300000 or now - tick >= min(90000, (expires - end) * 1000)
+            or abs((wall - end) * 1000 - (now - tick)) > 3000
+            or abs((end - start) * 1000 - duration) > 2000
+            or not count(up + down)):
+        raise ValueError("stale window")
+    rows = window["rows"]
+    if not isinstance(rows, list) or len(rows) > 49 or any(not isinstance(r, dict) for r in rows):
+        raise ValueError("invalid groups")
+    for direction in DIRECTIONS:
+        if (not all(count(r.get(direction)) for r in rows)
+                or sum(r[direction] for r in rows) != window[direction]):
+            raise ValueError("unbalanced counters")
+    return now - tick + duration
+
+
+def source_coverage(window):
+    # Hardware byte credits already live inside the connection totals. Only
+    # display their breakdown when both rows and window reconcile exactly.
+    try:
+        proof = window["ct_sources"]
+        if (type(proof["schema"]) is not int or proof["schema"] != 1
+                or proof["coverage"] not in ("observed", "partial")):
+            return "unavailable"
+        for direction in DIRECTIONS:
+            sums = dict.fromkeys(SOURCES, 0)
+            for row in window["rows"]:
+                values = row["ct_sources"][direction]
+                if (not all(count(values[k]) for k in SOURCES)
+                        or sum(values[k] for k in SOURCES) != row[direction]):
+                    return "unavailable"
+                for k in SOURCES:
+                    sums[k] += values[k]
+            if (any(not count(proof[direction][k]) or proof[direction][k] != sums[k] for k in SOURCES)
+                    or (proof["coverage"] == "observed" and sums["unknown"])):
+                return "unavailable"
+        return "partial" if window["coverage"] == "limited" else proof["coverage"]
+    except (TypeError, KeyError):
+        return "unavailable"
+
+
+def application_key(row, catalogue):
+    label = row.get("application")
+    if (row.get("evidence") not in ("flow_hint", "client_dns", "label_only")
+            or not isinstance(label, str) or not label.strip() or len(label) >= 96
+            or not label.isprintable() or label.strip().casefold() == "unknown"):
+        return None
+    # A name match in the optional local catalogue is not a DPI verdict.
+    ident, method = row.get("dpi_id"), row.get("dpi_match")
+    if (catalogue != "ready" or method not in ("alias", "name")
+            or type(ident) is not int or not 0 < ident <= 0x7fffffff):
+        ident = method = None
+    return label, ident, method
+
+
+def join(window, clients):
+    age = checked_window(window)
+    duration = window["interval_ms"]
+    sources = source_coverage(window)
+    catalogue = window.get("dpi_catalogue")
+    if catalogue not in ("ready", "invalid", "missing"):
+        catalogue = "unavailable"
+    eligible = {mac for mac, links in clients.items() if links and all(
+        count(s.get("uptime")) and s["uptime"] * 1000 > age + 1000 for s in links)}
+    grouped = {}
+    remainder = {"up": 0, "down": 0}
+    excluded = {}
+    attribution = {}
+    for row in window["rows"]:
+        mac = row.get("mac")
+        # Traffic has already normalized MLD owners. Do not retroactively
+        # join affiliate addresses or infer a path from a hostname or IP.
+        reason = None
+        if row.get("evidence") in ("overflow", "unconfirmed"):
+            reason = row["evidence"]
+        elif row.get("wifi") is not True:
+            reason = "not_verified_wifi"
+        elif mac not in clients:
+            reason = "not_current_lan_owner"
+        elif mac not in eligible:
+            reason = "association_not_proven_for_window"
+        if reason:
+            breakdown(excluded, reason, row)
+            for d in remainder:
+                remainder[d] += row[d]
+            continue
+        apps = grouped.setdefault(mac, {})
+        key = application_key(row, catalogue)
+        service = service_name(row)
+        if key:
+            origin = "traffic"
+        elif service and (row.get("application") is None or
+                          str(row["application"]).strip().casefold() in ("", "unknown")):
+            origin = "service_domain"
+            key = service, None, None
+        else:
+            origin = "unclassified"
+        breakdown(attribution, origin, row)
+        item = apps.setdefault(key, dict(up=0, down=0, evidence={}))
+        item["up"] += row["up"]
+        item["down"] += row["down"]
+        if not key:
+            # Keep unclassified volumes visible even without any app labels.
+            protocol = row.get("protocol")
+            kind = (protocol if row.get("evidence") == "transport" and protocol in
+                    ("QUIC", "SSL/TLS", "DNS", "HTTP", "STUN", "ICMP") else
+                    "unmapped_site" if row.get("site") else "other")
+            breakdown(item["evidence"], kind, row)
+            continue
+        breakdown(item["evidence"], row["evidence"], row)
+        breakdown(item.setdefault("attribution", {}), origin, row)
+        if service:
+            # A drill-down of this app's own bytes, never a second app row.
+            breakdown(item.setdefault("services", {}), service, row)
+        if sources != "unavailable":
+            split = item.setdefault("ct_sources", {})
+            for d in DIRECTIONS:
+                values = split.setdefault(d, dict.fromkeys(SOURCES, 0))
+                for source in SOURCES:
+                    values[source] += row["ct_sources"][d][source]
+
+    output = []
+    for owner, apps in sorted(grouped.items()):
+        entries = []
+        for key, item in apps.items():
+            if key is None:
+                continue
+            name, ident, method = key
+            entries.append(dict(item, application=name, dpi_id=ident, dpi_match=method,
+                                **rates(item, duration)))
+        entries.sort(key=lambda item: -(item["up"] + item["down"]))
+        unknown = apps.get(None, {})
+        totals = {d: sum(item[d] for item in apps.values()) for d in DIRECTIONS}
+        classified = {d: sum(item[d] for item in entries) for d in DIRECTIONS}
+        volume = sum(totals.values())
+        output.append(dict(mac=owner, links=len(clients[owner]), applications=entries,
+                           totals=totals, classified=classified, **rates(totals, duration),
+                           classified_pct=round(100 * sum(classified.values()) / volume, 2) if volume else None,
+                           unclassified={d: unknown.get(d, 0) for d in DIRECTIONS},
+                           unclassified_breakdown=unknown.get("evidence", {})))
+
+    for d in DIRECTIONS:
+        selected = window[d] - remainder[d]
+        if (sum(part[d] for part in excluded.values()) != remainder[d] or
+                sum(part[d] for part in attribution.values()) != selected or
+                sum(c["classified"][d] + c["unclassified"][d] for c in output) != selected):
+            raise ValueError("unbalanced application attribution")
+
+    return dict(scope="lan_wifi_conntrack", sent_to_ucg=False, coverage=window["coverage"],
+                id=window["id"], start=window["start"], end=window["end"], interval_ms=duration, unit="bytes",
+                dpi_catalogue=catalogue, ct_source_coverage=sources, clients=output,
+                attribution=attribution, window_totals={d: window[d] for d in DIRECTIONS},
+                outside_selection=remainder, excluded=excluded,
+                association_coverage={m: ("observed" if m in grouped else
+                                          "no_matched_rows" if m in eligible else "unproven_interval")
+                                      for m in clients})
+
+
+def acknowledged_rates(payload, snapshot, state):
+    """Read only this association's last authenticated WLAN rate. Never add it to CT."""
+    info = report_info(state, with_sessions=True)
+    recent = info.get("lan_sessions")
+    if not isinstance(recent, dict) or not isinstance(recent.get("rates"), dict):
+        return {}
+    sampled = recent.get("sampled")
+    now = snapshot.get("_be14_sampled")
+    if type(sampled) not in (int, float) or type(now) not in (int, float) or not 0 <= now - sampled <= 75:
+        return {}
+    age = round((now - sampled) * 1000)
+    result = {}
+    for key, links, on_lan in LocalActivity.sessions(payload, snapshot, state):
+        if not on_lan:
+            continue
+        item = recent["rates"].get(session_tag(key))
+        if (not isinstance(item, dict) or not all(count(item.get(k)) for k in ("up", "down", "interval_ms"))
+                or not 250 <= item["interval_ms"] <= 75000 or age > max(5000, 2 * item["interval_ms"])):
+            continue
+        observed = dict(at=info["at"], sample_age_ms=age, interval_ms=item["interval_ms"],
+                        up_bps=item["up"] * 8, down_bps=item["down"] * 8)
+        scores = item.get("scores")
+        if (isinstance(scores, list) and len(scores) == len(links)
+                and all(s is None or type(s) is int and 60 <= s <= 100 for s in scores)):
+            observed["experience"] = [dict(radio=link.vap["radio"], satisfaction=score)
+                                      for link, score in zip(links, scores) if score is not None]
+        result[key[1]] = observed
+    return result
+
+
+def traffic_window():
+    try:
+        raw = subprocess.check_output(["ubus", "-t", "3", "call", "luci.traffic", "getWindow", "{}"],
+                                      timeout=4, stderr=subprocess.DEVNULL)
+        if len(raw) <= 131072:
+            window = json.loads(raw)
+            if isinstance(window, dict) and window.get("coverage") != "unavailable":
+                return window, None
+    except (OSError, subprocess.SubprocessError):
+        return None, "traffic_rpc"
+    except (ValueError, RecursionError):
+        pass
+    return None, "traffic_window"
+
+
+def applications():
+    window, reason = traffic_window()
+    snapshot = local("snapshot")
+    state = state_for(snapshot["url"])
+    payload = station_report(snapshot, state, inform_mac(snapshot, state, {}))
+    if not snapshot.get("_be14_lan") or not snapshot.get("_be14_lan_complete"):
+        return dict(coverage="unavailable", reason="lan_inventory", sent_to_ucg=False)
+    clients = lan_clients(payload, snapshot)
+    try:
+        data = (join(window, clients) if window is not None else
+                dict(coverage="unavailable", reason=reason, sent_to_ucg=False))
+    except (ValueError, KeyError, TypeError, AttributeError, RecursionError):
+        data = dict(coverage="unavailable", reason="invalid_or_stale_window", sent_to_ucg=False)
+    # One local comparison per owner, even for a multi-link device. These
+    # windows measure different layers and can have different start times.
+    ack = acknowledged_rates(payload, snapshot, state)
+    fields = ("radio", "channel", "signal", "rx_rate", "tx_rate", "nss", "chwidth",
+              "is_11be", "is_11ax", "is_11ac", "is_11n")
+    data["wireless"] = [
+        dict(mac=owner, links=[{k: s[k] for k in fields if k in s} for s in links],
+             last_inform_wlan=ack.get(owner)) for owner, links in sorted(clients.items())]
+    return data

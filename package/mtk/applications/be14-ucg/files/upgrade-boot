@@ -1,0 +1,162 @@
+#!/bin/sh /etc/rc.common
+# After preinit restore and S10 defaults, before S17 trial recovery and netifd.
+START=16
+USE_PROCD=1
+
+inspect_native() {
+	local section="$1" device kind driver phy mode network native trial owner field state
+	config_get native "$section" be14_native
+	config_get trial "$section" be14_native_trial
+	[ -n "$native$trial" ] || return 0
+	config_get device "$section" device
+	if [ "$section" != "default_$device" ] ||
+	   ! echo "$section" | grep -Eq '^default_MT799[0-9]_[0-9]+(_[0-9]+)?$'; then
+		invalid=1
+		return 0
+	fi
+	config_get kind "$device" TYPE
+	config_get driver "$device" type
+	config_get phy "$device" phy
+	config_get mode "$section" mode
+	config_get network "$section" network
+	if [ "$kind:$driver:$mode" != wifi-device:mtwifi:ap ]; then
+		invalid=1
+		return 0
+	fi
+	case " $assigned " in *" $section "*) invalid=1 ;; esac
+	case "$phy" in
+		ra0|rai0|rax0)
+			case " $ports " in *" $phy "*) invalid=1 ;; esac
+			ports="$ports $phy" ;;
+		*) invalid=1 ;;
+	esac
+	for field in be14_direct be14_ucg_managed be14_ucg_mlo be14_ucg_scheduled; do
+		config_get owner "$section" "$field"
+		[ -z "$owner" ] || invalid=1
+	done
+	case "$network:$native:$trial" in
+		wan:lan:) state=confirmed ;;
+		wan:lan:lan) state=interrupted ;;
+		lan::wan) state=undo ;;
+		*) invalid=1; return 0 ;;
+	esac
+	[ -z "$group" ] || [ "$group" = "$state" ] || invalid=1
+	group="$state"
+	radios="$radios $section"
+}
+
+inspect_link() {
+	local section="$1" mode id
+	config_get mode "$section" mode
+	[ "$mode" = ap ] || return 0
+	config_get id "$section" mldgroup
+	if [ -z "$id" ]; then
+		config_get_bool id "$section" mlo 0
+	fi
+	case "$id" in
+		0) return 0 ;;
+		[1-9]|1[0-6]) ;;
+		*) id=unknown ;;
+	esac
+	case " $radios " in
+		*" $section "*) primary_links="$primary_links $id" ;;
+		*) other_links="$other_links $id" ;;
+	esac
+}
+
+restore_lan() {
+	local section changes
+	for section in "$@"; do
+		uci -q -t "$delta" set "wireless.$section.network=lan" || return 1
+		if [ "$group" != undo ]; then
+			uci -q -t "$delta" delete "wireless.$section.be14_native" || return 1
+		fi
+		if [ "$group" != confirmed ]; then
+			uci -q -t "$delta" delete "wireless.$section.be14_native_trial" || return 1
+		fi
+	done
+	changes="$(uci -q changes wireless)" && [ -z "$changes" ] || return 1
+	uci -q -t "$delta" commit wireless || return 1
+	changes="$(uci -q -t "$delta" changes wireless)" && [ -z "$changes" ] || return 1
+	# Read back outside the private delta directory before arming the worker.
+	for section in "$@"; do
+		[ "$(uci -q get "wireless.$section.network")" = lan ] || return 1
+		uci -q get "wireless.$section.be14_native" >/dev/null && return 1
+		uci -q get "wireless.$section.be14_native_trial" >/dev/null && return 1
+	done
+	return 0
+}
+
+boot() {
+	local radios='' group='' ports='' invalid=0 delta result=0 changes assigned
+	local enabled=0 automatic=0 management retry_default=0 recover_lan_dhcp=1
+	local primary_links='' other_links='' id
+	[ -f /sysupgrade.tgz ] || [ -f /tmp/sysupgrade.tar ] || return 0
+	[ "$(uci -q get network.lan)" = interface ] &&
+		[ "$(uci -q get network.lan.device)" = br-lan ] &&
+		[ "$(uci -q get network.lan.proto)" = static ] || return 0
+	# A router configured only as an AP may have no usable fallback LAN.
+	[ "$(uci -q get dhcp.lan.interface)" = lan ] || return 0
+	case "$(uci -q get dhcp.lan.ignore)" in
+		''|0|off|false|no|disabled) ;;
+		*) return 0 ;;
+	esac
+	if [ -f /etc/config/be14_ucg ]; then
+		config_load be14_ucg || return 0
+		config_get_bool enabled main enabled 0
+		config_get_bool recover_lan_dhcp main recover_lan_dhcp 1
+		config_get_bool automatic main auto_provision 0
+		config_get_bool retry_default main retry_default 0
+		config_get management main management_network
+		config_get assigned main section
+	fi
+	config_load wireless || return 0
+	config_foreach inspect_native wifi-iface
+	set -- $radios
+	[ "$invalid:$#" = 0:3 ] || return 0
+	# A local MLD can use two or three primary radios. Never move only
+	# some of its members or change a secondary SSID to complete a move.
+	config_foreach inspect_link wifi-iface
+	for id in $primary_links; do
+		case " $other_links " in
+			*" $id "*|*" unknown "*) invalid=1 ;;
+		esac
+		[ "$id" != unknown ] || invalid=1
+	done
+	if [ "$invalid" = 1 ]; then
+		logger -t be14-upgrade "Cannot isolate primary MLO links. Leaving Wi-Fi unchanged."
+		return 0
+	fi
+	changes="$(uci -q changes wireless)" && [ -z "$changes" ] || return 0
+	delta="$(mktemp -d /tmp/be14-upgrade.XXXXXX)" || return 0
+	restore_lan "$@" || result=1
+	rm -f "$delta/wireless"
+	rmdir "$delta"
+	if [ "$result" = 1 ]; then
+		logger -t be14-upgrade "Cannot restore LAN membership. Skipping automatic switch."
+		return 0
+	fi
+	logger -t be14-upgrade "Restored the three local APs to LAN before network startup"
+	# One boot-local handoff for peers still sending from the old subnet.
+	# Do not arm recovery alongside a requested automatic Default trial.
+	if [ "$group:$enabled:$automatic:$management:$retry_default:$recover_lan_dhcp" = confirmed:1:0:wan:0:1 ]; then
+		(umask 077; cut -d' ' -f1 /proc/uptime > /var/run/be14-ucg-restored-lan)
+	fi
+	# An interrupted edit is never consent to try Default again.
+	[ "$group:$enabled:$automatic:$management:$retry_default" = confirmed:1:0:wan:1 ] || return 0
+	[ "$(uci -q get be14_gateway.main.enabled)" = 1 ] &&
+		[ "$(uci -q get be14_gateway.main.managed)" = 1 ] &&
+		[ "$(uci -q get be14_gateway.main.mode)" = shared ] &&
+		[ "$(uci -q get be14_gateway.main.backhaul)" = 0 ] || return 0
+	start
+}
+
+start_service() {
+	# Only boot() supplies these locals. No restart, hotplug or package upgrade
+	# can arm another switch. The worker must not block S20 or S99.
+	[ "$action:$group" = boot:confirmed ] || return 0
+	procd_open_instance
+	procd_set_param command /usr/bin/python3 -B /usr/lib/be14-ucg/upgrade_wifi.py $radios
+	procd_set_param stderr 1
+	procd_close_instance
+}

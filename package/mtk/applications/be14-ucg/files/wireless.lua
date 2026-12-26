@@ -182,7 +182,7 @@ local function station_table(stations, hosts, ap)
                 uptime=sta.connected_time, signal=dbm(sta.signal), noise=dbm(sta.noise),
                 ip=(host.ipaddrs or {})[1], hostname=label(host.name),
                 device_name=override, model_source=override and "manual"}
-            if req.op == "snapshot" and ap.standalone and ap.inform_binding == "local"
+            if req.op == "snapshot" and (ap.standalone or ap.lan_primary) and ap.inform_binding == "local"
                 and type(sta.inactive) == "number" and type(row.uptime) == "number"
                 and sta.inactive >= 0 and sta.inactive <= row.uptime * 1000 then
                 ap.local_idle = ap.local_idle or {}
@@ -719,6 +719,16 @@ local function snapshot()
                                     and off(vif.config.mlo) and not c.be14_direct and vif.config.mode == "ap" then
                                     ap.standalone = true
                                 end
+                                -- Statistical scope only. Never infer a controller WLAN
+                                -- assignment, or include a guest, trial or direct BSS.
+                                if n == "lan" and iface == dev.main_ifname and vif.config.mode == "ap"
+                                    and (ap.standalone or grouped) and not c.be14_direct
+                                    and not c.be14_native and not c.be14_native_trial then
+                                    ap.lan_primary = true
+                                    if not ap.channel and main.bssid == info.bssid and main.ssid == observed then
+                                        ap.channel = main.channel
+                                    end
+                                end
                             end
                         end
                         if n then
@@ -826,6 +836,7 @@ local function snapshot()
         management_device=mgmt_dev, ip=addr and addr.address, url=config.inform_url, wlan_id=config.wlan_id or "",
         firmware_version=config.firmware_version, candidates=candidates, sshd_port=tonumber(config.sshd_port or 22),
         automatic=automatic, slots=slots, direct_radios=req.direct and direct_radios or nil,
+        recover_lan_dhcp=req.op == "snapshot" and (config.recover_lan_dhcp or "1") == "1" or nil,
         driver_policy=fs.stat("/sys/module/mt_wifi/parameters/bss_policy") ~= nil,
         mlo_recovered=recovered or nil, mlo_busy=mlo_busy, stale_mlo=next(stale_mlo) and stale_mlo or nil,
         other_ssids=other_ssids, missing_selection=next(owned) ~= nil,
