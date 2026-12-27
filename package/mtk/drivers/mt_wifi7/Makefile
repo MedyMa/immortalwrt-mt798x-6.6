@@ -7,12 +7,16 @@ include $(TOPDIR)/rules.mk
 include $(INCLUDE_DIR)/kernel.mk
 
 PKG_NAME:=mt_wifi7
-PKG_RELEASE:=18
+PKG_RELEASE:=59
 P4REV:=
 PKG_VERSION:=TEST
 PKG_SOURCE_URL:=
 PKG_BUILD_DIR:=$(KERNEL_BUILD_DIR)/$(PKG_NAME)
 PKG_FILE_DEPENDS:=$(CURDIR)/src/ $(CURDIR)/patches/
+
+BE14_IDENTITY:=$(if $(filter y,$(CONFIG_MTK_WIFI7_CFG80211_SUPPORT)),,$(and $(filter y,$(CONFIG_MTK_WIFI7_OSAL_SUPPORT)),$(filter y,$(CONFIG_MTK_WIFI7_DOT11_EHT_BE))))
+PKG_PREPARED_DEPENDS+=CONFIG_MTK_WIFI7_CFG80211_SUPPORT CONFIG_MTK_WIFI7_OSAL_SUPPORT CONFIG_MTK_WIFI7_DOT11_EHT_BE
+PKG_FILE_DEPENDS+=$(CURDIR)/patches-wext-be14/
 
 PKG_KCONFIG:= \
 	AP_SUPPORT \
@@ -301,6 +305,28 @@ PKG_BUILD_PARALLEL:=1
 include $(INCLUDE_DIR)/package.mk
 
 
+# In a silent parallel build verbose.mk reserves fd 9 for diagnostics.
+# Show the failed step immediately without tracing every compiler command.
+ifeq ($(strip $(OPENWRT_VERBOSE)$(BUILD_LOG)$(QUILT)),)
+  ifeq ($(QUIET),1)
+    wifi7_failure_tail = || { (tail -n 80 "$(PKG_BUILD_DIR)/.$(1).log" >&9) 2>/dev/null || \
+	tail -n 80 "$(PKG_BUILD_DIR)/.$(1).log" >&2; exit 1; }
+    wifi7_patch_log = >"$(PKG_BUILD_DIR)/.wext.log" 2>&1 $(call wifi7_failure_tail,wext)
+    wifi7_cc_log = 2>"$(PKG_BUILD_DIR)/.kbuild.log" $(call wifi7_failure_tail,kbuild)
+  endif
+endif
+
+ifeq ($(BE14_IDENTITY),y)
+  define Build/PatchBe14Identity
+	$(call PatchDir,$(PKG_BUILD_DIR),$(CURDIR)/patches-wext-be14,wext-be14/) $(wifi7_patch_log)
+  endef
+endif
+
+define Build/Prepare
+	$(call Build/Prepare/Default)
+	$(call Build/PatchBe14Identity)
+endef
+
 TAR_CMD=$(HOST_TAR) -C $(1)/ $(TAR_OPTIONS)
 
 BACKPORT_VERSION:=$(sort $(patsubst backports-%,%,$(notdir \
@@ -308,6 +334,9 @@ BACKPORT_VERSION:=$(sort $(patsubst backports-%,%,$(notdir \
 		$(KERNEL_BUILD_DIR)/mac80211-regular/backports-*))))
 
 define KernelPackage/mt_wifi7
+ifeq ($(BE14_IDENTITY),y)
+  PROVIDES:=be14-wext-identity-abi2 be14-wext-identity-abi2-lifetime be14-wext-link-stats-v1
+endif
   CATEGORY:=MTK Properties
   TITLE:=MTK wifi7 AP driver
   DEPENDS:=blkid +MTK_WIFI7_CFG80211_SUPPORT:kmod-cfg80211 \
@@ -394,7 +423,7 @@ define Build/Compile
 		NOSTDINC_FLAGS="$(NOSTDINC_FLAGS)" \
 	 	KCFLAGS="$(KCFLAGS)" \
 		KBUILD_EXTRA_SYMBOLS="$(filter-out $(PKG_SYMVERS_DIR)/$(if $(CONFIG_MTK_WIFI7_OSAL_SUPPORT),mt_wifi_cmn,mt_wifi_osal).symvers,$(wildcard $(PKG_SYMVERS_DIR)/*.symvers))" \
-		modules
+		modules $(wifi7_cc_log)
 	touch $(PKG_BUILD_DIR)/.no_autorebuild
 	cp $(PKG_BUILD_DIR)/mt_wifi_ap/Module.symvers $(PKG_BUILD_DIR)/Module.symvers
 endef

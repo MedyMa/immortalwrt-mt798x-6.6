@@ -1,0 +1,72 @@
+Subject: [PATCH] WEXT: keep EMLMR out of the EMLSR-only STA_REC path
+
+MT7990 UNI_CMD_STAREC_EML_OP_T tag 0x29 only accepts ucEmlsrBitmap.
+An MR notification used to look like an SR disable to the BSS manager.
+Do not advertise MR or acknowledge it without a distinct MCU operation.
+Read only the fields present in an EML notification.
+
+--- a/mt_wifi/common/action.c
++++ b/mt_wifi/common/action.c
+@@ -1915,10 +1915,13 @@
+ 	struct eht_prot_action_frame *eht_prot_act = (struct eht_prot_action_frame *)Elem->Msg;
+-	UINT8 Action = eht_prot_act->prot_eht_action, *pos;
++	UINT8 Action, *pos;
+ 	struct wifi_dev *wdev = Elem->wdev;
+ 	MAC_TABLE_ENTRY *pEntry = NULL;
+ 	struct mld_entry_t *mld_entry = NULL;
+ 	uint16_t mld_sta_idx, mld_link_num;
+ 
++	if (Elem->MsgLen < sizeof(*eht_prot_act))
++		return;
++	Action = eht_prot_act->prot_eht_action;
+ 	if (!VALID_UCAST_ENTRY_WCID(pAd, Elem->Wcid) || !wdev)
+ 		return;
+ 
+@@ -1990,16 +1993,23 @@
+ 			pos = eht_prot_act->data;
+ 
++			if (Elem->MsgLen < sizeof(*eht_prot_act) + 2)
++				return;
+ 			NdisMoveMemory(&eml_op.dialog_token, pos, sizeof(eml_op.dialog_token));
+ 			pos += sizeof(eml_op.dialog_token);
+ 
+-			NdisMoveMemory(&eml_mode_bmap, pos, sizeof(eml_mode_bmap));
++			eml_mode_bmap = pos[0];
++			if (GET_DOT11BE_EML_CTRL_EMLMR_MODE(eml_mode_bmap))
++				return;
+ 
+ 			eml_op.mld_sta_idx = mld_sta_idx;
+ 			eml_op.emlsr_en = GET_DOT11BE_EML_CTRL_EMLSR_MODE(eml_mode_bmap);
+-			eml_op.emlmr_en = GET_DOT11BE_EML_CTRL_EMLMR_MODE(eml_mode_bmap);
+ 			eml_op.emlsr_param_upd_ctrl = GET_DOT11BE_EML_CTRL_EMLSR_PARAM_UPD_CTRL(eml_mode_bmap);
+-			if (eml_op.emlsr_en || eml_op.emlmr_en) { /* D3.0 */
+-				eml_op.eml_link_bmap = GET_DOT11BE_EML_CTRL_EMLSR_LINK_BMAP(eml_mode_bmap);
+-				eml_op.eml_link_bmap = cpu_to_le16(eml_op.eml_link_bmap);
++			if (Elem->MsgLen < sizeof(*eht_prot_act) + 2 +
++			    (eml_op.emlsr_en ? 2 : 0) + (eml_op.emlsr_param_upd_ctrl ? 1 : 0))
++				return;
++			if (eml_op.emlsr_en) {
++				eml_op.eml_link_bmap = pos[1] | ((u16)pos[2] << 8);
++				if (eml_op.eml_link_bmap > (UINT8)~0U)
++					return;
+ 			}
+ 			eml_op.priv_ptr = (void *)pEntry;
+--- a/mt_wifi/common/bss_mngr/bss_mngr_main.c
++++ b/mt_wifi/common/bss_mngr/bss_mngr_main.c
+@@ -967,6 +967,6 @@
+ 		struct eht_prot_action_frame eml_op_act;
+ 
+-		if (!pEntry)
++		if (!pEntry || eml_op->emlmr_en)
+ 			return;
+ 
+ 		/* update values */
+@@ -1702,5 +1702,6 @@
+ 	case EMLMR:
++		/* No MR bitmap/ack in the private STA_REC ABI. */
+ 		mld_attr->eml_caps.emlsr_supp = FALSE;
+-		mld_attr->eml_caps.emlmr_supp = TRUE;
+-		mld_attr->eml_caps.en = TRUE;
++		mld_attr->eml_caps.emlmr_supp = FALSE;
++		mld_attr->eml_caps.en = FALSE;
+ 		break;

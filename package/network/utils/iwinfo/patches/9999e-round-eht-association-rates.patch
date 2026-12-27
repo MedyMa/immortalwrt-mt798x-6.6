@@ -1,0 +1,12 @@
+--- a/iwinfo_cli.c
++++ b/iwinfo_cli.c
+@@ -314 +314,8 @@
+-		p += snprintf(p, l, "%s", format_rate(r->rate));
++		if (r->is_eht)
++		{
++			unsigned int tenths = ((unsigned int)r->rate + 50) / 100;
++
++			p += snprintf(p, l, "%u.%u MBit/s", tenths / 10, tenths % 10);
++		}
++		else
++			p += snprintf(p, l, "%s", format_rate(r->rate));

@@ -1,0 +1,207 @@
+Subject: [PATCH] wifi7: honor bridge port conversion for local LAN router advertisements
+
+--- a/mt_wifi/common/cmm_data.c
++++ b/mt_wifi/common/cmm_data.c
+@@ -1303,6 +1303,161 @@
+ 	return ret;
+ }
+ 
++#if defined(MT7990) && defined(HWIFI_SUPPORT) && defined(DOT11_EHT_BE) && \
++	defined(CONFIG_AP_SUPPORT) && defined(NETDEV_HAS_BR_MCAST_TO_UCAST)
++/* ff02::1 has no MLD membership reports. Use acknowledged Wi-Fi
++ * delivery for local, untagged br-lan router advertisements.
++ * Leave IPv6 (including its multicast destination and checksum) intact.
++ */
++static bool be14_local_ra(struct wifi_dev *wdev, struct sk_buff *skb)
++{
++	static const u8 all_nodes[16] = { 0xff, 2, [15] = 1 };
++	static const u8 da[ETH_ALEN] = { 0x33, 0x33, 0, 0, 0, 1 };
++	struct net_device *br, *dev = wdev->if_dev;
++	const u8 *ip;
++	u16 len;
++	bool local;
++
++	if (wdev->wdev_type != WDEV_TYPE_AP || !dev || skb->dev != dev ||
++	    !netif_is_bridge_port(dev) || !netif_running(dev) || !netif_carrier_ok(dev) ||
++	    (READ_ONCE(wdev->forbid_data_tx) & (1UL << MSDU_FORBID_CONNECTION_NOT_READY)) ||
++#ifdef VLAN_SUPPORT
++	    wdev->bVLAN_Tag || wdev->VLAN_VID ||
++#endif
++	    wdev->PortSecured != WPA_802_1X_PORT_SECURED || skb->skb_iif ||
++	    skb_headlen(skb) < ETH_HLEN + 40 + 16 || skb_vlan_tag_present(skb) ||
++	    memcmp(skb->data, da, ETH_ALEN) || skb->data[12] != 0x86 ||
++	    skb->data[13] != 0xdd)
++		return false;
++	ip = skb->data + ETH_HLEN;
++	len = (ip[4] << 8) | ip[5];
++	if ((ip[0] >> 4) != 6 || len < 16 || len != skb->len - ETH_HLEN - 40 ||
++	    ip[6] != IPPROTO_ICMPV6 || ip[7] != 255 ||
++	    ip[8] != 0xfe || (ip[9] & 0xc0) != 0x80 ||
++	    memcmp(ip + 24, all_nodes, 16) || ip[40] != 134 || ip[41])
++		return false;
++
++	mt_rcu_read_lock();
++	br = netdev_master_upper_dev_get_rcu(dev);
++	local = br && netif_is_bridge_master(br) &&
++		!strcmp(br->name, "br-lan") &&
++		!memcmp(skb->data + ETH_ALEN, br->dev_addr, ETH_ALEN);
++	mt_rcu_read_unlock();
++	return local;
++}
++
++static noinline bool be14_deliver_ra(RTMP_ADAPTER *ad, struct wifi_dev *wdev, PNDIS_PACKET pkt)
++{
++	u8 peers[32][ETH_ALEN];
++	struct sk_buff *copies[ARRAY_SIZE(peers)];
++	unsigned int n = 0, i;
++	bool retry = false;
++
++	if (!READ_ONCE(RTPKT_TO_OSPKT(pkt)->dev->br_mcast_to_ucast))
++		return false;
++
++	/* Snapshot only this BSS. Keep normal group delivery for mixed MLO,
++	 * dynamic VLAN, four-address and large BSS configurations. */
++	NdisAcquireSpinLock(ad->MacTabLock);
++	for (i = 1; VALID_UCAST_ENTRY_WCID(ad, i); i++) {
++		MAC_TABLE_ENTRY *e = entry_get(ad, i);
++		STA_TR_ENTRY *tr;
++		unsigned int j;
++
++		if (!e || e->wdev != wdev)
++			continue;
++#ifdef WDS_SUPPORT
++		if (IS_ENTRY_WDS(e)) {
++			n = 0;
++			break;
++		}
++#endif
++		if (!IS_ENTRY_CLIENT(e) || e->Sst != SST_ASSOC)
++			continue;
++		tr = tr_entry_get(ad, i);
++		if (!tr || e->wcid != i || !is_valid_ether_addr(e->Addr) ||
++		    tr->PortSecured != WPA_802_1X_PORT_SECURED ||
++#ifdef DYNAMIC_VLAN_SUPPORT
++		    e->vlan_id ||
++#endif
++#ifdef A4_CONN
++		    IS_ENTRY_A4(e) || e->roaming_entry ||
++#endif
++		    IS_ENTRY_MLO(e) || n == ARRAY_SIZE(peers)) {
++			n = 0;
++			break;
++		}
++		/* During reassociation two WCIDs can briefly identify one peer. */
++		for (j = 0; j < n; j++)
++			if (!memcmp(peers[j], e->Addr, ETH_ALEN))
++				break;
++		if (j != n) {
++			n = 0;
++			break;
++		}
++		memcpy(peers[n], e->Addr, ETH_ALEN);
++		n++;
++	}
++	NdisReleaseSpinLock(ad->MacTabLock);
++	if (!n)
++		return false;
++
++	/* Prepare the entire batch before consuming anything. */
++	for (i = 0; i < n; i++) {
++		OS_PKT_COPY(pkt, copies[i]);
++		if (!copies[i])
++			goto discard;
++		memcpy(copies[i]->data, peers[i], ETH_ALEN);
++		RTMP_SET_PACKET_WDEV(copies[i], wdev->wdev_idx);
++		RTMP_SET_PACKET_SN_VLD(copies[i], 0);
++	}
++	if (!READ_ONCE(RTPKT_TO_OSPKT(pkt)->dev->br_mcast_to_ucast))
++		goto discard;
++	for (i = 0; i < n; i++) {
++		int rc = send_data_pkt_exec(ad, wdev, copies[i]);
++
++		/* REQUEUE transfers ownership to the station delay queue. */
++		if (rc != NDIS_STATUS_SUCCESS && rc != NDIS_STATUS_PKT_REQUEUE)
++			retry = true;
++	}
++	/* Prefer one normal group fallback to stranding an associated
++	 * peer on partial failure. Never retry an enqueued unicast. */
++	if (retry)
++		return false;
++	RELEASE_NDIS_PACKET(ad, pkt, NDIS_STATUS_SUCCESS);
++	return true;
++
++discard:
++	while (i) {
++		i--;
++		RELEASE_NDIS_PACKET(ad, copies[i], NDIS_STATUS_FAILURE);
++	}
++	return false;
++}
++
++/* Only consider copies already selected by the vendor BMC agent.
++ * Incomplete link metadata must leave the normal group path intact.
++ */
++static bool be14_ra_link(struct wifi_dev *src, struct wifi_dev *dst)
++{
++	const struct bss_mld_info *a = &src->bss_info_argument.mld_info;
++	const struct bss_mld_info *b = &dst->bss_info_argument.mld_info;
++	bool same_bridge;
++
++	if (src == dst)
++		return true;
++	if (!src->if_dev || !dst->if_dev || a->mld_group_idx == MLD_GROUP_NONE ||
++	    a->mld_group_idx != b->mld_group_idx || a->link_id == b->link_id ||
++	    !is_valid_ether_addr(a->mld_addr) || memcmp(a->mld_addr, b->mld_addr, ETH_ALEN))
++		return false;
++	mt_rcu_read_lock();
++	same_bridge = netdev_master_upper_dev_get_rcu(src->if_dev) ==
++		netdev_master_upper_dev_get_rcu(dst->if_dev);
++	mt_rcu_read_unlock();
++	return same_bridge;
++}
++#endif
++
+ INT send_data_pkt(RTMP_ADAPTER *pAd, struct wifi_dev *wdev, PNDIS_PACKET pkt)
+ {
+ 	INT ret = NDIS_STATUS_SUCCESS;
+@@ -1359,6 +1514,11 @@
+ 		UINT8 agent_bss = 0;
+ 		struct wifi_dev *wdev_list[BSS_MNGR_MAX_BAND_NUM] = {NULL};
+ 		PNDIS_PACKET pkt_list[BSS_MNGR_MAX_BAND_NUM] = {NULL};
++#if defined(MT7990) && defined(HWIFI_SUPPORT) && defined(DOT11_EHT_BE) && \
++	defined(CONFIG_AP_SUPPORT) && defined(NETDEV_HAS_BR_MCAST_TO_UCAST)
++		bool local_ra = pkt_va[0] == 0x33 && IS_MT7990(pAd) &&
++			be14_local_ra(wdev, RTPKT_TO_OSPKT(pkt));
++#endif
+ 
+ 		ap_group_frame_sn(pAd, wdev, pkt, &mld, &agent_bss, wdev_list, pkt_list);
+ 
+@@ -1375,6 +1535,16 @@
+ 					if (!target_wdev || !target_pkt)
+ 						continue;
+ 					target_ad = target_wdev->sys_handle;
++#if defined(MT7990) && defined(HWIFI_SUPPORT) && defined(DOT11_EHT_BE) && \
++	defined(CONFIG_AP_SUPPORT) && defined(NETDEV_HAS_BR_MCAST_TO_UCAST)
++					if (local_ra && IS_MT7990(target_ad) &&
++					    be14_ra_link(wdev, target_wdev) &&
++					    be14_local_ra(target_wdev, RTPKT_TO_OSPKT(target_pkt)) &&
++					    be14_deliver_ra(target_ad, target_wdev, target_pkt)) {
++						ret = NDIS_STATUS_SUCCESS;
++						continue;
++					}
++#endif
+ 					ret = send_data_pkt_exec(target_ad, target_wdev, target_pkt);
+ 				}
+ 			} else {
+@@ -1383,6 +1553,11 @@
+ 
+ 			return ret;
+ 		}
++#if defined(MT7990) && defined(HWIFI_SUPPORT) && defined(DOT11_EHT_BE) && \
++	defined(CONFIG_AP_SUPPORT) && defined(NETDEV_HAS_BR_MCAST_TO_UCAST)
++		if (local_ra && be14_deliver_ra(pAd, wdev, pkt))
++			return NDIS_STATUS_SUCCESS;
++#endif
+ 	}
+ 
+ 	ret = send_data_pkt_exec(pAd, wdev, pkt);

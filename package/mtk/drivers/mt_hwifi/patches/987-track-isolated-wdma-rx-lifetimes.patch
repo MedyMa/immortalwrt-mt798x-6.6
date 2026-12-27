@@ -1,0 +1,121 @@
+--- a/wlan_hwifi/tk_mgmt.h
++++ b/wlan_hwifi/tk_mgmt.h
+@@ -32,6 +32,9 @@
+ #define __MTK_TK_MGMT_H_
+ 
+ #include "wsys.h"
++#ifdef CONFIG_MTK_WDMA_SHADOW
++#include <linux/mtk_wdma_shadow.h>
++#endif
+ 
+ struct mtk_hw_dev;
+ struct mtk_rx_tk_mgmt;
+@@ -157,6 +160,9 @@
+ 	dma_addr_t pkt_pa_bk;
+ 	void *pkt_va;
+ 	struct mtk_idr_entry sid;
++#ifdef CONFIG_MTK_WDMA_SHADOW
++	struct mtk_shadow_buffer shadow;
++#endif
+ } ____cacheline_aligned;
+ 
+ /** struct mtk_rx_tk_ops - RX token manager callbacks
+--- a/wlan_hwifi/tk_mgmt.c
++++ b/wlan_hwifi/tk_mgmt.c
+@@ -322,6 +322,9 @@
+ 	if (!tk_entry || !tk_entry->txd_ptr)
+ 		return;
+ 
++#ifdef CONFIG_MTK_WDMA_SHADOW
++	mtk_shadow_host_done(tk_entry->dma_addr);
++#endif
+ 	dma_unmap_single(tk_mgmt->pdev, tk_entry->dma_addr,
+ 			tk_entry->fbuf_size, DMA_TO_DEVICE);
+ 	kfree(tk_entry->txd_ptr);
+@@ -358,6 +361,9 @@
+ 	if (!tk_entry)
+ 		return -EINVAL;
+ 
++#ifdef CONFIG_MTK_WDMA_SHADOW
++	mtk_shadow_host_done(tk_entry->dma_addr);
++#endif
+ 	mtk_hw_tx_skb_unmap(dev, tk_entry);
+ 	return 0;
+ }
+@@ -906,6 +912,9 @@
+ 	tk_entry->pkt_va = va;
+ 	tk_entry->pkt_pa = pa;
+ 	tk_entry->pkt_pa_bk = pa;
++#ifdef CONFIG_MTK_WDMA_SHADOW
++	mtk_shadow_add(&tk_entry->shadow, tk->pdev, va, pa, len, MTK_SHADOW_WLAN_RX);
++#endif
+ 
+ 	return 0;
+ }
+@@ -946,6 +955,9 @@
+ 	if (!tk_entry || unlikely(!tk_entry->pkt))
+ 		return NULL;
+ 
++#ifdef CONFIG_MTK_WDMA_SHADOW
++	mtk_shadow_del(&tk_entry->shadow);
++#endif
+ 	dma_unmap_single(tk->pdev, tk_entry->pkt_pa,
+ 		tk_entry->pkt_size, DMA_FROM_DEVICE);
+ 	pkt = tk_entry->pkt;
+@@ -1025,6 +1037,9 @@
+ static inline void
+ mtk_rx_tk_free_entry(struct mtk_rx_tk_mgmt *tk, struct mtk_rx_tk_entry *tk_entry)
+ {
++#ifdef CONFIG_MTK_WDMA_SHADOW
++	mtk_shadow_del(&tk_entry->shadow);
++#endif
+ 	kfree(tk_entry);
+ }
+ 
+--- a/wlan_hwifi/chips/bmac_connac.c
++++ b/wlan_hwifi/chips/bmac_connac.c
+@@ -404,6 +404,9 @@
+ {
+ 	u8 i = 0;
+ 	__le32 *_buf_info = buf_info;
++#ifdef CONFIG_MTK_WDMA_SHADOW
++	dma_addr_t shadow[MTK_SHADOW_MSDUS];
++#endif
+ 	struct sk_buff *pkt_next;
+ 	u32 buf_cnt = skb_queue_len(&tk_entry->tx_q);
+ 
+@@ -422,6 +425,10 @@
+ 			goto err;
+ 		}
+ 
++#ifdef CONFIG_MTK_WDMA_SHADOW
++		if (i < MTK_SHADOW_MSDUS)
++			shadow[i] = pkt_dma_addr;
++#endif
+ 		if (i % 2 == 0) {
+ 			*_buf_info = SET_FIELD(HIF_TXP_BUF_PTR0_L, pkt_dma_addr);
+ 			*_buf_info = cpu_to_le32(*_buf_info);
+@@ -456,6 +463,11 @@
+ 		*_buf_info = cpu_to_le32(*_buf_info);
+ 
+ 	*ml_info =  cpu_to_le32(*ml_info);
++#ifdef CONFIG_MTK_WDMA_SHADOW
++	if (max_buf_cnt == MTK_SHADOW_MSDUS && i == buf_cnt && !tk_entry->hf)
++		mtk_shadow_host_tx(dev->dev, tk_entry->dma_addr,
++				   &tk_entry->tx_q, shadow, i);
++#endif
+ 	return 0;
+ err:
+ 	bmac_skb_unmap(dev, buf_info, i);
+--- a/wlan_hwifi/mac_ops_connac.c
++++ b/wlan_hwifi/mac_ops_connac.c
+@@ -206,6 +206,9 @@
+ 
+ 	return 0;
+ err_tx_data_queue:
++#ifdef CONFIG_MTK_WDMA_SHADOW
++	mtk_shadow_host_done(tk_entry->dma_addr);
++#endif
+ err_write_txp:
+ 	mtk_tk_release_entry(dev, tk_entry);
+ err_no_txres:

@@ -1,0 +1,284 @@
+--- a/mt_wifi/ap/ap_cfg.c
++++ b/mt_wifi/ap/ap_cfg.c
+@@ -24811,6 +24811,39 @@
+  */
+ #define BE14_ASSOC_FLAG 0x4d32
+ #define BE14_ASSOC_ROW (3 * MAC_ADDR_LEN + 1 + 8 + 8)
++#define BE14_STATS_FLAG 0x4d33
++/* BML3 appends setup-link, MLD link count and a validity mask before the five counters. */
++#define BE14_STATS_ROW (BE14_ASSOC_ROW + 3 + 5 * sizeof(u64))
++
++static bool be14_native_peer(struct wifi_dev *ap, MAC_TABLE_ENTRY *e)
++{
++#ifdef VLAN_SUPPORT
++	/* RX policy is radio-wide: a tagged sibling can switch every BSS to
++	 * RX_ALLOW. Neither ALLOW nor UNTAG assigns a VLAN to this peer. */
++	const UCHAR rx_policy = READ_ONCE(ap->VLAN_Policy[RX_VLAN]);
++
++	if (READ_ONCE(ap->bVLAN_Tag) || READ_ONCE(ap->VLAN_VID) ||
++	    READ_ONCE(ap->VLAN_Policy[TX_VLAN]) != VLAN_TX_ALLOW ||
++	    (rx_policy != VLAN_RX_UNTAG && rx_policy != VLAN_RX_ALLOW))
++		return false;
++#endif
++#ifdef CONFIG_VLAN_GTK_SUPPORT
++	if (READ_ONCE(ap->vlan_cnt))
++		return false;
++#endif
++#ifdef DYNAMIC_VLAN_SUPPORT
++	if (READ_ONCE(e->vlan_id))
++		return false;
++#endif
++	return true;
++}
++
++static void be14_store_le64(UCHAR *dst, u64 value)
++{
++	__le64 wire = cpu_to_le64(value);
++
++	memcpy(dst, &wire, sizeof(wire));
++}
+ 
+ /* Module reload can reset admission counters while userspace survives. No
+  * per-station data are cached; the random cookie only discriminates loads.
+@@ -24836,7 +24869,8 @@
+ static INT be14_assoc_snapshot(PRTMP_ADAPTER ad, RTMP_IOCTL_INPUT_STRUCT *wrq,
+ 	struct wifi_dev *ap)
+ {
+-	const UINT cap = 12 + BE14_MLD_MAX * BE14_ASSOC_ROW;
++	bool stats;
++	UINT stride, cap;
+ 	UINT used = 12;
+ 	u64 cookie;
+ 	INT i, ret = NDIS_STATUS_SUCCESS;
+@@ -24847,17 +24881,19 @@
+ 		return RTMP_IO_EINVAL;
+ 	if (!wrq || !wrq->u.data.pointer)
+ 		return RTMP_IO_EFAULT;
++	stats = wrq->u.data.flags == BE14_STATS_FLAG;
++	stride = stats ? BE14_STATS_ROW : BE14_ASSOC_ROW;
++	cap = 12 + BE14_MLD_MAX * stride;
+ 	if (wrq->u.data.length < cap)
+ 		return RTMP_IO_E2BIG;
+ 	cookie = be14_cookie();
+ 	if (!cookie)
+ 		return RTMP_IO_EAGAIN;
+-	os_alloc_mem(NULL, &buf, cap);
++	buf = kvmalloc(cap, GFP_KERNEL);
+ 	if (!buf)
+ 		return RTMP_IO_ENOMEM;
+-	memcpy(buf, "BML2", 4);
+-	for (i = 0; i < 8; i++)
+-		buf[4 + i] = (UCHAR)(cookie >> (8 * i));
++	memcpy(buf, stats ? "BML3" : "BML2", 4);
++	be14_store_le64(buf + 4, cookie);
+ 	NdisAcquireSpinLock(ad->MacTabLock);
+ 	mt_rcu_read_lock();
+ 	for (i = 1; VALID_UCAST_ENTRY_WCID(ad, i); i++) {
+@@ -24869,13 +24905,13 @@
+ 
+ 		if (e->wdev != ap || !IS_ENTRY_CLIENT(e) || e->Sst != SST_ASSOC)
+ 			continue;
+-		if (used + BE14_ASSOC_ROW > cap) {
++		if (used + stride > cap) {
+ 			ret = RTMP_IO_E2BIG;
+ 			break;
+ 		}
+ 		row = buf + used;
+-		used += BE14_ASSOC_ROW;
+-		memset(row, 0, BE14_ASSOC_ROW);
++		used += stride;
++		memset(row, 0, stride);
+ 		COPY_MAC_ADDR(row, ap->bssid);
+ 		COPY_MAC_ADDR(row + 6, e->Addr);
+ 		stamp = (u64)atomic64_read_acquire(&e->be14_assoc_stamp);
+@@ -24889,16 +24925,8 @@
+ 				continue;
+ 			COPY_MAC_ADDR(row + 12, row + 6);
+ 		} else {
+-			/* The wire format has no per-client VID. Do not join clients
+-			 * across a VLAN context the caller cannot prove from the bridge. */
+-#ifdef VLAN_SUPPORT
+-			if (READ_ONCE(ad->CommonCfg.bEnableVlan) || READ_ONCE(ap->bVLAN_Tag))
++			if (!be14_native_peer(ap, e))
+ 				continue;
+-#endif
+-#ifdef DYNAMIC_VLAN_SUPPORT
+-			if (READ_ONCE(e->vlan_id))
+-				continue;
+-#endif
+ 			ticket = READ_ONCE(e->be14_group_token);
+ 			if (!m || !READ_ONCE(m->valid) || !READ_ONCE(e->mlo.mlo_en) ||
+ 			    !be14_group_alive(m->mld_sta_idx, ticket))
+@@ -24911,6 +24939,31 @@
+ 				continue;
+ 			COPY_MAC_ADDR(row + 12, m->addr);
+ 		}
++		if (stats) {
++			UCHAR *extra = row + BE14_ASSOC_ROW;
++
++			extra[0] = role == 2 && READ_ONCE(m->setup_link_wcid) == i &&
++				READ_ONCE(e->mlo.is_setup_link_entry);
++			extra[1] = role == 2 ? READ_ONCE(m->link_num) : 1;
++			/* Zero is a reading only after firmware supplied this counter for
++			 * the current acceptance stamp. Samples can arrive out of order. */
++			if (smp_load_acquire(&e->be14_bytes_sample) == stamp) {
++				extra[2] |= 1;
++				be14_store_le64(extra + 3, READ_ONCE(e->RxBytes));
++				be14_store_le64(extra + 11, READ_ONCE(e->TxBytes));
++			}
++			/* Firmware MSDU counts are per MLD and may appear on multiple
++			 * WCIDs. Only ordinary peers have link-local packet counts. */
++			if (role == 1 && smp_load_acquire(&e->be14_packets_sample) == stamp) {
++				extra[2] |= 2;
++				be14_store_le64(extra + 19, READ_ONCE(e->RxPackets.QuadPart));
++				be14_store_le64(extra + 27, READ_ONCE(e->TxPackets.QuadPart));
++			}
++			if (smp_load_acquire(&e->be14_retries_sample) == stamp) {
++				extra[2] |= 4;
++				be14_store_le64(extra + 35, READ_ONCE(e->TxRetriedPktCount));
++			}
++		}
+ 		/* A transition can invalidate the ticket independently of MacTabLock.
+ 		 * Recheck after reading the immutable RCU record. Userspace brackets
+ 		 * station counters with two such snapshots at the same generation.
+@@ -24921,16 +24974,14 @@
+ 		    memcmp(row, ap->bssid, MAC_ADDR_LEN) ||
+ 		    memcmp(row + 6, e->Addr, MAC_ADDR_LEN) ||
+ 		    (role == 2 && READ_ONCE(e->be14_group_token) != ticket) ||
+-		    (role == 2 && !be14_group_alive(m->mld_sta_idx, ticket))) {
+-			memset(row + 12, 0, 6);
++		    (role == 2 && (!be14_native_peer(ap, e) ||
++		     !be14_group_alive(m->mld_sta_idx, ticket)))) {
++			memset(row + 12, 0, stride - 12);
+ 			continue;
+ 		}
+ 		row[18] = role;
+-		for (j = 0; j < 8; j++) {
+-			row[19 + j] = (UCHAR)(gen >> (8 * j));
+-			if (role == 2)
+-				row[27 + j] = (UCHAR)(ticket >> (8 * j));
+-		}
++		be14_store_le64(row + 19, gen);
++		be14_store_le64(row + 27, ticket);
+ 	}
+ 	mt_rcu_read_unlock();
+ 	NdisReleaseSpinLock(ad->MacTabLock);
+@@ -24940,7 +24991,7 @@
+ 		else
+ 			wrq->u.data.length = used;
+ 	}
+-	os_free_mem(buf);
++	kvfree(buf);
+ 	return ret;
+ }
+ 
+@@ -25074,7 +25125,8 @@
+ #endif /* DBG */
+         case CMD_RTPRIV_IOCTL_GET_MAC_TABLE_STRUCT:
+ #ifdef DOT11_EHT_BE
+-                if (wrq && wrq->u.data.flags == BE14_ASSOC_FLAG) {
++                if (wrq && (wrq->u.data.flags == BE14_ASSOC_FLAG ||
++                            wrq->u.data.flags == BE14_STATS_FLAG)) {
+                         Status = be14_assoc_snapshot(pAd, wrq, pData);
+                         break;
+                 }
+--- a/mt_wifi/os/linux/rt_main_dev.c
++++ b/mt_wifi/os/linux/rt_main_dev.c
+@@ -54,6 +54,9 @@
+ };
+ module_param_cb(be14_identity_abi, &be14_identity_abi_ops, &be14_identity_abi, 0444);
+ MODULE_PARM_DESC(be14_identity_abi, "Read-only associated-peer evidence format");
++static unsigned int be14_link_stats_abi = 1;
++module_param_cb(be14_link_stats_abi, &be14_identity_abi_ops, &be14_link_stats_abi, 0444);
++MODULE_PARM_DESC(be14_link_stats_abi, "Read-only counters scoped to an accepted peer");
+ #endif
+ #endif
+ MODULE_PARM_DESC(mac, "rt_wifi: wireless mac addr");
+--- a/mt_wifi/include/common/mgmt/mgmt_entrytb.h
++++ b/mt_wifi/include/common/mgmt/mgmt_entrytb.h
+@@ -929,6 +929,9 @@
+ 	UCHAR current_reassoc_mac[MAC_ADDR_LEN];
+ #endif /* MAP_R6 */
+ #endif
++#ifdef DOT11_EHT_BE
++	u64 be14_bytes_sample, be14_packets_sample, be14_retries_sample;
++#endif
+ } MAC_TABLE_ENTRY, *PMAC_TABLE_ENTRY;
+ 
+ struct mld_mac_table_entry_t {
+--- a/mt_wifi/chip/mcu/cmm_fw_uni_event.c
++++ b/mt_wifi/chip/mcu/cmm_fw_uni_event.c
+@@ -7560,6 +7560,9 @@
+ 
+ 		if (pEntry && pEntry->wdev && (IS_ENTRY_CLIENT(pEntry) ||
+ 			IS_ENTRY_PEER_AP(pEntry) || IS_ENTRY_REPEATER(pEntry)) && pEntry->Sst == SST_ASSOC) {
++#ifdef DOT11_EHT_BE
++			u64 sample_stamp = atomic64_read(&pEntry->be14_assoc_stamp);
++#endif
+ 			tx_bytes = 0;
+ 			rx_bytes = 0;
+ 			for (k = 0; k < MAX_ACCESS_CAT_NUM; k++) {
+@@ -7572,6 +7575,9 @@
+ 			/* sta counter by mpdu, per link */
+ 			pEntry->TxBytes += tx_bytes;
+ 			pEntry->RxBytes += rx_bytes;
++#ifdef DOT11_EHT_BE
++			smp_store_release(&pEntry->be14_bytes_sample, sample_stamp);
++#endif
+ 			pEntry->OneSecTxBytes = tx_bytes;
+ 			pEntry->OneSecRxBytes = rx_bytes;
+ 
+@@ -7740,8 +7746,14 @@
+ 			struct UNI_EVENT_ONE_STA_TRX_MSDU_COUNT_T *prTRxMsduCountResult =
+ 				(struct UNI_EVENT_ONE_STA_TRX_MSDU_COUNT_T *)&prEventResult->arTRxMsduCountResult[Idx];
+ 
++#ifdef DOT11_EHT_BE
++			u64 sample_stamp = atomic64_read(&pEntry->be14_assoc_stamp);
++#endif
+ 			pEntry->TxPackets.QuadPart += le2cpu32(prTRxMsduCountResult->u4TxMsduCnt);
+ 			pEntry->RxPackets.QuadPart += le2cpu32(prTRxMsduCountResult->u4RxMsduCnt);
++#ifdef DOT11_EHT_BE
++			smp_store_release(&pEntry->be14_packets_sample, sample_stamp);
++#endif
+ 			pEntry->one_sec_rx_pkts = le2cpu32(prTRxMsduCountResult->u4RxMsduCnt);
+ 			pEntry->one_sec_tx_pkts = le2cpu32(prTRxMsduCountResult->u4TxMsduCnt);
+ 
+@@ -7938,6 +7950,9 @@
+ 			struct UNI_EVENT_ONE_STA_DATA_TX_RETRY_COUNT_T *prDataTxRetryCountResult =
+ 							(struct UNI_EVENT_ONE_STA_DATA_TX_RETRY_COUNT_T *)&prEventResult->arDataTxRetryCountResult[Idx];
+ 
++#if defined(DOT11_EHT_BE) && defined(TR181_SUPPORT)
++			u64 sample_stamp = atomic64_read(&pEntry->be14_assoc_stamp);
++#endif
+ #ifdef TXRX_STAT_SUPPORT
+ 			pEntry->TxPacketsRetryCnt.QuadPart += prDataTxRetryCountResult->u2TxRetryCnt;
+ 			if (pEntry->pAd) {
+@@ -7953,6 +7968,9 @@
+ #endif
+ #ifdef TR181_SUPPORT
+ 			pEntry->TxRetriedPktCount += le2cpu16(prDataTxRetryCountResult->u2TxRetryCnt);
++#ifdef DOT11_EHT_BE
++			smp_store_release(&pEntry->be14_retries_sample, sample_stamp);
++#endif
+ 			MTWF_DBG(pAd, DBG_CAT_AP, CATAP_TR181, DBG_LVL_INFO,
+ 				"wcid(%d), TxRetriedPktCount(%ld)\n",
+ 				prDataTxRetryCountResult->u2WlanIdx, pEntry->TxRetriedPktCount);
+--- a/mt_wifi/chip/mcu/andes_mt.c
++++ b/mt_wifi/chip/mcu/andes_mt.c
+@@ -2930,10 +2930,16 @@
+ 	for (WcidIdx = 0; VALID_UCAST_ENTRY_WCID(pAd, WcidIdx); WcidIdx++) {
+ 		pEntry = entry_get(pAd, WcidIdx);
+ 		if (pEntry && IS_ENTRY_CLIENT(pEntry) && pEntry->Sst == SST_ASSOC) {
++#ifdef DOT11_EHT_BE
++			u64 sample_stamp = atomic64_read(&pEntry->be14_assoc_stamp);
++#endif
+ #ifdef CFG_BIG_ENDIAN
+ 			pEntry->TxRetriedPktCount += cpu2le16(CmdWtblTxCounterResult->PerStaRetriedPktCnt[WcidIdx]);
+ #else
+ 			pEntry->TxRetriedPktCount += CmdWtblTxCounterResult->PerStaRetriedPktCnt[WcidIdx];
++#endif
++#ifdef DOT11_EHT_BE
++			smp_store_release(&pEntry->be14_retries_sample, sample_stamp);
+ #endif
+ 		}
+ 

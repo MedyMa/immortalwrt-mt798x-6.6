@@ -15,14 +15,15 @@ MTWIFI_CFG_IFNAME_KEY="mtwifi_ifname"
 
 drv_mtwifi_init_device_config() {
 	config_add_int txpower beacon_int channel2
-	config_add_boolean mu_beamformer dbdc_main whnat vht_1024 acs_exclude_dfs sre_enable
+	config_add_boolean mu_beamformer dbdc_main whnat vht_1024 acs_exclude_dfs sre_enable eht240
+	config_add_string eht_emlsr eht_eml_timeout eht_eml_omn eht_t2lm
 	config_add_string country twt eht_restricted_twt tx_burst doth tx_preamble he_ldpc dfs zw_dfs bss_color
 	config_add_array chanlist acs_skiplist
 }
 
 drv_mtwifi_init_iface_config() {
 	config_add_string 'ssid:string' macfilter macfile bssid kicklow assocthres 'macaddr:macaddr'
-	config_add_string auth_server auth_secret ownip beacon_ap_name
+	config_add_string auth_server auth_secret ownip beacon_ap_name bawinsize phymode
 	config_add_int auth_port sae_anti_clogging sae_sync
 	config_add_boolean prefer_5ghz mlo wmm hidden isolate ieee80211k bss_transition mac_repeater
 	config_add_int mldgroup
@@ -48,13 +49,56 @@ mtwifi_notify() {
 	return "$result"
 }
 
+# MT7990 keeps its primary netdev across an in-place AP reconfiguration.
+# The previous netifd hotplug member then survives and wins the bridge
+# claim. Release just the old membership before _wireless_set_up claims
+# the new one. This also runs when rpcd restores the previous UCI file.
+mtwifi_release_previous_bridge() {
+	local port="$1" net="$2" bridge="$3" current old attempt
+
+	case "$port" in ra0|rai0|rax0) ;; *) return 0 ;; esac
+	[ "$port" = "$main_ifname" ] || return 0
+	# One primary AP, one network. Only release a stale membership
+	# between verified netifd bridges. Never infer a VLAN parent or
+	# manipulate an uplink, a secondary BSS or a manually owned port.
+	case "$net" in ''|*[!A-Za-z0-9_]*) return 0 ;; esac
+	[ "$bridge" = "br-$net" ] || return 0
+	case "$net" in
+		lan|wan) ;;
+		*) [ "$(uci -q get "network.$net.device")" = "$bridge" ] || return 0 ;;
+	esac
+	current="$(readlink "/sys/class/net/$port/master")" || current=""
+	[ "${current##*/}" != "$bridge" ] || return 0
+	mtwifi_target_bridge="$bridge"
+	old="${current##*/}"
+	case "$old" in br-?*) old="${old#br-}" ;; *) return 0 ;; esac
+	case "$old" in
+		lan|wan) ;;
+		*[!A-Za-z0-9_]*) return 0 ;;
+		*) [ "$(uci -q get "network.$old.device")" = "br-$old" ] || return 0 ;;
+	esac
+	[ -d "/sys/class/net/$bridge/bridge" ] || return 1
+	ubus -t 2 call "network.interface.$old" remove_device \
+		"{\"name\":\"$port\",\"link-ext\":true}" >/dev/null
+	# A lost ubus reply is harmless only if the old membership is gone.
+	for attempt in 0 1 2 3 4 5; do
+		[ "$attempt" = 0 ] || sleep 0.1
+		current="$(readlink "/sys/class/net/$port/master")" || return 0
+		[ "${current##*/}" != "br-$old" ] && return 0
+	done
+	logger -t netifd-mtwifi "could not release $port from br-$old"
+	return 1
+}
+
 mtwifi_vif_config() {
 	local name="$1"
 	local ifname=""
-	local disabled=""
+	local disabled="" mode="" networks=""
 
 	json_select config
 	json_get_var disabled disabled
+	json_get_var mode mode
+	[ "$mode" != ap ] || json_get_values networks network
 	json_select ..
 
 	[ "$disabled" = "1" ] && return
@@ -63,7 +107,11 @@ mtwifi_vif_config() {
 
 	if [ -n "$ifname" ]; then
 		logger -t "netifd-mtwifi" "add $ifname to vifidx $name"
-		mtwifi_notify _wireless_add_vif "$name" "$ifname" || MTWIFI_NOTIFY_FAILED=1
+		if ! mtwifi_notify _wireless_add_vif "$name" "$ifname"; then
+			MTWIFI_NOTIFY_FAILED=1
+		elif [ "$mode" = ap ] && [ "$MTWIFI_NOTIFY_FAILED" = 0 ]; then
+			mtwifi_release_previous_bridge "$ifname" "$networks" "$network_bridge" || MTWIFI_NOTIFY_FAILED=1
+		fi
 	fi
 }
 
@@ -89,16 +137,40 @@ mtwifi_vif_sta_set_data() {
 	json_add_string "$MTWIFI_CFG_IFNAME_KEY" "$ifname"
 }
 
+# Keep fd 9 in synchronous driver operations even if netifd kills the wrapper.
+# mtwifi_cfg closes it explicitly for daemons and background ubus requests.
 drv_mtwifi_setup() {
 	if ! flock -x 9; then
 		wireless_setup_failed "MTWIFI_LOCK_FAILED"
 		return 1
 	fi
-	mtwifi_setup_locked "$@" 9>&-
+	mtwifi_setup_locked "$@"
 } 9>>"$LOCK_FILE"
 
+# A delayed netifd claim needs the same WHNAT reconciliation as a fast
+# claim. Do not hold up another band, change membership or cycle the AP.
+mtwifi_late_whnat() {
+	local port="$1" bridge="$2" radio="$3" slot="$4" index="$5" master="$6"
+	local delay current
+
+	for delay in 0.2 0.3 0.5 1 2 3; do
+		sleep "$delay"
+		{
+			flock -n 9 || continue
+			[ "$(cat "/sys/class/net/$port/ifindex" 2>/dev/null)" = "$index" ] || return 0
+			[ "$(cat "/sys/class/net/$bridge/ifindex" 2>/dev/null)" = "$master" ] || return 0
+			current="$(readlink "/sys/class/net/$port/master")" || continue
+			[ "${current##*/}" = "$bridge" ] || return 0
+			MTWIFI_OWNER_SLOT="$slot" MTWIFI_RECHECK_RADIO="$radio" MTWIFI_RECHECK_LINK="$index:$master" \
+				/sbin/mtwifi_cfg whnat-bridge "$port" && return 0
+		} 9>>"$LOCK_FILE"
+	done
+	logger -t netifd-mtwifi "WHNAT refresh unconfirmed on $port ($bridge)"
+}
+
 mtwifi_setup_locked() {
-	local dev="$1" main_ifname wait_file
+	local dev="$1" main_ifname wait_file result=0
+	local mtwifi_target_bridge="" actual attempt port_index bridge_index
 
 	json_add_string device "$dev"
 	main_ifname="$(l1util get "$dev" main_ifname)"
@@ -110,7 +182,8 @@ mtwifi_setup_locked() {
 				# The add event may have arrived while publishing the waiter.
 				if [ ! -d "/sys/class/net/$main_ifname" ]; then
 					wireless_setup_failed "MTWIFI_WAITING_FOR_NETDEVICE"
-					return 1
+					# Distinguish a pending PCI device from a config error.
+					return 76
 				fi
 			fi
 			rm -f "$wait_file"
@@ -128,7 +201,18 @@ mtwifi_setup_locked() {
 	APCLI_IDX=0
 	for_each_interface sta mtwifi_vif_sta_set_data
 
-	if ! json_dump | /sbin/mtwifi_cfg setup; then
+	local owner_slot
+	json_get_var owner_slot mtwifi_owner_slot
+	json_dump | MTWIFI_OWNER_SLOT="$owner_slot" /sbin/mtwifi_cfg setup || result=$?
+	# Keep these results distinct all the way to wdev_setup_cb().
+	# 75 untouched, 77 needs primary setup, 78 unsafe to unwind.
+	case "$result" in
+		75|77|78) return "$result" ;;
+	esac
+	# A killed Lua child may have reopened a later slot. The shell
+	# interprets its signal as 128 + signo, not as a waitpid signal.
+	[ "$result" -lt 128 ] || return 78
+	if [ "$result" != 0 ]; then
 		wireless_setup_failed "MTWIFI_CFG_SETUP_FAILED"
 		return 1
 	fi
@@ -142,15 +226,42 @@ mtwifi_setup_locked() {
 	for_each_interface "ap sta" mtwifi_vif_config
 
 	if [ "$MTWIFI_NOTIFY_FAILED" = 1 ] || ! mtwifi_notify _wireless_set_up; then
-		/sbin/mtwifi_cfg down "$dev"
+		# A successful Lua setup may already have reopened a later slot.
+		MTWIFI_OWNER_SLOT="$owner_slot" /sbin/mtwifi_cfg unwind "$dev" || return 78
 		wireless_setup_failed "MTWIFI_NETIFD_NOTIFY_FAILED"
 		return 1
 	fi
+	if [ -n "$mtwifi_target_bridge" ]; then
+		# netifd may acknowledge setup before the kernel exposes the new master.
+		for attempt in 0 1 2 3 4 5; do
+			[ "$attempt" = 0 ] || sleep 0.1
+			actual="$(readlink "/sys/class/net/$main_ifname/master")" || actual=""
+			[ "${actual##*/}" != "$mtwifi_target_bridge" ] || break
+		done
+		if [ "${actual##*/}" = "$mtwifi_target_bridge" ]; then
+			/sbin/mtwifi_cfg whnat-bridge "$main_ifname" && return 0
+			logger -t netifd-mtwifi "WHNAT refresh failed on $main_ifname ($mtwifi_target_bridge)"
+		else
+			logger -t netifd-mtwifi "$main_ifname awaiting bridge $mtwifi_target_bridge"
+		fi
+		# Close the inherited setup lock before sleeping. A stale
+		# worker must never claim a recycled interface or radio.
+		if [ -n "$owner_slot" ] &&
+		   read -r port_index < "/sys/class/net/$main_ifname/ifindex" &&
+		   read -r bridge_index < "/sys/class/net/$mtwifi_target_bridge/ifindex"; then
+			(
+				exec 9>&-
+				mtwifi_late_whnat "$main_ifname" "$mtwifi_target_bridge" "$dev" \
+					"$owner_slot" "$port_index" "$bridge_index"
+			) </dev/null >/dev/null 2>&1 &
+		fi
+	fi
+	return 0
 }
 
 drv_mtwifi_teardown() {
 	flock -x 9 || return 1
-	mtwifi_teardown_locked "$@" 9>&-
+	mtwifi_teardown_locked "$@"
 } 9>>"$LOCK_FILE"
 
 mtwifi_teardown_locked() {
@@ -158,8 +269,15 @@ mtwifi_teardown_locked() {
 
 	logger -t "netifd-mtwifi" "down: $dev"
 
-	local result=0
-	/sbin/mtwifi_cfg down "$dev" || result=1
+	local result=0 unwind retired owner_slot op=down
+	json_get_var unwind mtwifi_unwind
+	json_get_var retired mtwifi_removed_slot
+	[ "$unwind" = 1 ] && op=unwind
+	json_get_var owner_slot mtwifi_owner_slot
+	MTWIFI_REMOVED_SLOT="$retired" MTWIFI_OWNER_SLOT="$owner_slot" /sbin/mtwifi_cfg "$op" "$dev" || result=$?
+	# A stale removal did not touch the radio. A new checked job owns it.
+	[ "$result" != 79 ] || return 79
+	[ "$result" = 0 ] || result=1
 	# A disabled primary radio can still change the chip's WHNAT setting.
 	/sbin/mtwifi_cfg whnat || logger -t netifd-mtwifi "WHNAT update failed"
 

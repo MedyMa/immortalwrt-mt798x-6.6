@@ -1,0 +1,148 @@
+Subject: [PATCH] wifi7: use TX-free terminal drops for MT7990 AP errors and isolate station samples
+
+--- a/mt_wifi/include/rtmp.h
++++ b/mt_wifi/include/rtmp.h
+@@ -3241,4 +3241,6 @@
+ 	UINT32 reconfig_state_bitmap_bypass;
+ #endif
++	/* TX-free STAT=1 only. Keep ALL_STA attempt failures in TxErrorCount. */
++	atomic_long_t tx_final_drops;
+ 	atomic_long_t rx_null_handled;
+ 	atomic_long_t rx_null_cm_handled;
+--- a/mt_wifi/include/common/mgmt/mgmt_entrytb.h
++++ b/mt_wifi/include/common/mgmt/mgmt_entrytb.h
+@@ -932,5 +932,5 @@
+ #ifdef DOT11_EHT_BE
+ 	u64 be14_bytes_sample, be14_packets_sample, be14_retries_sample;
+-	u64 be14_mpdu_sample;
++	u64 be14_mpdu_sample, be14_completion_sample;
+ #endif
+ } MAC_TABLE_ENTRY, *PMAC_TABLE_ENTRY;
+--- a/mt_wifi/hw_ctrl/hwifi_main.c
++++ b/mt_wifi/hw_ctrl/hwifi_main.c
+@@ -2286,4 +2286,34 @@
+ EXPORT_SYMBOL(mtk_mac_rx_unsolicited_event);
+ 
++#if defined(CONFIG_AP_SUPPORT) && defined(MT7990) && defined(HWIFI_SUPPORT) && defined(DOT11_EHT_BE) && defined(HWIFI_TXSTATS_SUPPORT) && defined(EAP_STATS_SUPPORT)
++/* The TX-free path reports terminal drops. ALL_STA also counts attempts
++ * recovered by retries. Never combine the two or charge a different BSS. */
++static void be14_tx_completion(RTMP_ADAPTER *ad, MAC_TABLE_ENTRY *e,
++			       const struct mtk_tx_status *tx)
++{
++	UCHAR idx;
++	u64 stamp;
++	BSS_STRUCT *bss;
++
++	if (!IS_MT7990(ad) || tx->stat > 1 || !IS_ENTRY_CLIENT(e) ||
++	    READ_ONCE(e->pAd) != ad || READ_ONCE(e->wcid) != tx->wcid)
++		return;
++	stamp = atomic64_read_acquire(&e->be14_assoc_stamp);
++	/* Successful completions only need to mark the first sample. */
++	if (tx->stat == 0 && READ_ONCE(e->be14_completion_sample) == stamp)
++		return;
++	idx = READ_ONCE(e->func_tb_idx);
++	if (idx >= MAX_MBSSID_NUM(ad))
++		return;
++	bss = &ad->ApCfg.MBSSID[idx];
++	if (READ_ONCE(e->pMbss) != bss || READ_ONCE(e->wdev) != &bss->wdev ||
++	    stamp != atomic64_read_acquire(&e->be14_assoc_stamp))
++		return;
++	if (tx->stat == 1)
++		atomic_long_inc(&bss->tx_final_drops);
++	smp_store_release(&e->be14_completion_sample, stamp);
++}
++#endif
++
+ int
+ mtk_mac_tx_status(struct mtk_mac_hw *hw, struct mtk_tx_status *tx_status)
+@@ -2329,4 +2359,7 @@
+ 			pEntry->txm.fail_cnt++;
+ 		}
++#if defined(CONFIG_AP_SUPPORT) && defined(MT7990) && defined(HWIFI_SUPPORT) && defined(DOT11_EHT_BE)
++		be14_tx_completion(ad, pEntry, tx_status);
++#endif
+ 		pEntry->txm.total_cnt++;
+ 
+--- a/mt_wifi/common/cmm_cfg.c
++++ b/mt_wifi/common/cmm_cfg.c
+@@ -1684,5 +1684,10 @@
+ 				pStats->tx_bytes = pAd->ApCfg.MBSSID[index].TransmittedByteCount;
+ 				pStats->rx_errors = pAd->ApCfg.MBSSID[index].RxErrorCount;
+-				pStats->tx_errors = pAd->ApCfg.MBSSID[index].TxErrorCount;
++#if defined(MT7990) && defined(HWIFI_SUPPORT) && defined(DOT11_EHT_BE) && defined(HWIFI_TXSTATS_SUPPORT) && defined(EAP_STATS_SUPPORT)
++				if (IS_MT7990(pAd))
++					pStats->tx_errors = atomic_long_read(&pAd->ApCfg.MBSSID[index].tx_final_drops);
++				else
++#endif
++					pStats->tx_errors = pAd->ApCfg.MBSSID[index].TxErrorCount;
+ 				pStats->rx_drop_count = pAd->ApCfg.MBSSID[index].RxDropCount;
+ 				pStats->tx_drop_count = pAd->ApCfg.MBSSID[index].TxDropCount;
+--- a/mt_wifi/common/cmm_info.c
++++ b/mt_wifi/common/cmm_info.c
+@@ -5299,4 +5299,5 @@
+ 	atomic_long_set(&pAd->ApCfg.MBSSID[apidx].rx_null_bad_cm, 0);
+ 	atomic_long_set(&pAd->ApCfg.MBSSID[apidx].rx_null_bad_cipher, 0);
++	atomic_long_set(&pAd->ApCfg.MBSSID[apidx].tx_final_drops, 0);
+ 	pAd->ApCfg.MBSSID[apidx].TxErrorCount = 0;
+ 	pAd->ApCfg.MBSSID[apidx].TxDropCount = 0;
+@@ -7990,7 +7991,18 @@
+ 
+ 	/* iwinfo uses native 32-bit counters, as for TxPackets. */
++	/* NoDataIdleCount advances once per second. StaIdleTimeout is a
++	 * policy threshold and can be smaller than the TWT extension. */
++	row->InactiveTime = min_t(ULONG, READ_ONCE(e->NoDataIdleCount),
++				 U32_MAX / 1000U) * 1000U;
+ 	row->TxStatsTag = 0x54580100;
++#if defined(CONFIG_AP_SUPPORT) && defined(HWIFI_TXSTATS_SUPPORT) && defined(EAP_STATS_SUPPORT)
++	/* Unknown until this association has a completion. A confirmed zero
++	 * must remain distinguishable from a missing TX-free event. */
++	if (smp_load_acquire(&e->be14_completion_sample) == stamp) {
++		row->TxFailed = (UINT32)READ_ONCE(e->mpdu_xretries.QuadPart);
++#else
+ 	if (smp_load_acquire(&e->be14_mpdu_sample) == stamp) {
+ 		row->TxFailed = (UINT32)READ_ONCE(e->TxFailCount);
++#endif
+ 		row->TxStatsTag |= 1;
+ 	}
+--- a/mt_wifi/ap/ap_cfg.c
++++ b/mt_wifi/ap/ap_cfg.c
+@@ -16753,4 +16753,9 @@
+ 		   RtmpOsGetNetDevName(wdev->if_dev),
+ 		   READ_ONCE(mbss->TxErrorCount), READ_ONCE(mbss->TxDropCount));
++#if defined(MT7990) && defined(HWIFI_SUPPORT) && defined(DOT11_EHT_BE) && defined(HWIFI_TXSTATS_SUPPORT) && defined(EAP_STATS_SUPPORT)
++	if (IS_MT7990(pAd))
++		MTWF_PRINT("%s: hw_tx_drop=%lu\n", RtmpOsGetNetDevName(wdev->if_dev),
++			   (unsigned long)atomic_long_read(&mbss->tx_final_drops));
++#endif
+ 	limit = GET_MAX_UCAST_NUM(pAd);
+ 	for (i = 0; i < limit && i < WTBL_MAX_NUM(pAd); ++i) {
+--- a/mt_wifi/ap/ap.c
++++ b/mt_wifi/ap/ap.c
+@@ -2680,5 +2680,4 @@
+ 	struct _RTMP_CHIP_CAP *cap;
+ 	struct peak_tp_ctl *peak_tp_ctl = NULL;
+-	BOOLEAN is_no_rx_cnt = FALSE;
+ 	BOOLEAN is_tx_traffic = FALSE, is_rx_traffic = FALSE;
+ 	UINT32 tx_ratio = 0, rx_ratio = 0;
+@@ -2822,4 +2821,5 @@
+ 		struct BA_INFO *ba_info = &pEntry->ba_info;
+ 		BOOLEAN bDisconnectSta = FALSE;
++		BOOLEAN is_no_rx_cnt = FALSE; /* IAPP activity belongs to this WCID */
+ #ifdef RACTRL_LIMIT_MAX_PHY_RATE
+ #ifdef DOT11_HE_AX
+--- a/mt_wifi/chip/mcu/cmm_fw_uni_event.c
++++ b/mt_wifi/chip/mcu/cmm_fw_uni_event.c
+@@ -7805,5 +7805,6 @@
+ 						"mld_entry = NULL\n");
+ 					mt_rcu_read_unlock();
+-					goto done;
++					/* A departing MLD must not discard the remaining WCIDs. */
++					continue;
+ 				}
+ 				mt_rcu_read_unlock();
+@@ -7947,5 +7948,4 @@
+ 	}
+ 
+-done:
+ 	if (mldsta_added)
+ 		os_free_mem(mldsta_added);

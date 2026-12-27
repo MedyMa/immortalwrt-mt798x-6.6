@@ -1,0 +1,43 @@
+Subject: [PATCH] validate peer MR requests without acknowledging unsupported modes
+
+--- a/mt_wifi/common/action.c
++++ b/mt_wifi/common/action.c
+@@ -1984,3 +1984,38 @@
+ 			mld_link_num = mld_entry->link_num;
+ 			mld_sta_idx = mld_entry->mld_sta_idx;
++			/* Validate the peer request while its association is pinned.
++			 * Do not send an OMN response, change SR, or touch STA_REC:
++			 * this firmware ABI cannot confirm a transition into MR. */
++			if (Elem->MsgLen >= sizeof(*eht_prot_act) + 2 &&
++			    GET_DOT11BE_EML_CTRL_EMLMR_MODE(eht_prot_act->data[1])) {
++				const u8 *ctrl = &eht_prot_act->data[1];
++				unsigned int len = Elem->MsgLen - sizeof(*eht_prot_act) - 1;
++				unsigned int i, bytes;
++				u16 links, associated = 0;
++
++				if (len < 4 || (ctrl[0] & (BIT(0) | BIT(2))) || ctrl[3] > 2 ||
++				    !GET_DOT11BE_ML_BASIC_CMM_EML_CAP_EMLMR_SUP(mld_entry->eml_cap) ||
++				    !READ_ONCE(mld_entry->valid) || pEntry->wdev != wdev ||
++				    pEntry->Sst != SST_ASSOC ||
++				    !MAC_ADDR_EQUAL(eht_prot_act->Hdr.Addr2, pEntry->Addr))
++					goto mr_done;
++				links = ctrl[1] | ((u16)ctrl[2] << 8);
++				bytes = 3 * (1 + ctrl[3]);
++				if (len < 4 + bytes || hweight16(links) < 2 || (links & BIT(15)))
++					goto mr_done;
++				for (i = 0; i < MLD_LINK_MAX && i < 15; i++)
++					if (READ_ONCE(mld_entry->link_entry[i]))
++						associated |= BIT(i);
++				if (links & ~associated)
++					goto mr_done;
++				for (i = 0; i < bytes; i++)
++					if ((ctrl[4 + i] >> 4) > 8 || (ctrl[4 + i] & 15) > 8)
++						goto mr_done;
++				MTWF_DBG(pAd, DBG_CAT_PROTO, CATPROTO_EHT, DBG_LVL_INFO,
++					 "EMLMR peer request links=0x%x maps=%u, no execution ABI\n",
++					 links, ctrl[3] + 1U);
++mr_done:
++				mt_rcu_read_unlock();
++				return;
++			}
+ 			mt_rcu_read_unlock();

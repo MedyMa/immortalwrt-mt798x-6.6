@@ -1,0 +1,93 @@
+Subject: [PATCH] mt_wifi7: expose read-only AP EML and 6 GHz policy snapshot
+
+--- a/mt_wifi/ap/ap_cfg.c
++++ b/mt_wifi/ap/ap_cfg.c
+@@ -24887,4 +24887,67 @@
+ #if defined(MT7990) && defined(HWIFI_SUPPORT)
++#define BE14_POLICY_FLAG 0x4d3e
++/* BWP1 is diagnostic only. Never use a cached response as authority to
++ * transmit. Slots 0..45 are 20 MHz bins in UNII-5/6/7, in half-dB units. */
++static void be14_read_policy(PRTMP_ADAPTER ad, struct wifi_dev *ap, u8 *out)
++{
++	COPY_MAC_ADDR(out + 4, ap->bssid);
++	out[10] = READ_ONCE(ap->channel);
++	out[11] = wlan_config_get_emlsr_mr(ap);
++	out[12] = !!WMODE_CAP_6G(ap->PhyMode);
++#ifdef CONFIG_6G_AFC_SUPPORT
++	if (out[12]) {
++		struct AFC_RESPONSE_DATA *r = &ad->afc_response_data;
++		u16 code = READ_ONCE(r->response_code);
++		u32 expiry = READ_ONCE(r->expiry_time);
++		unsigned int i;
++
++		out[13] = 1;
++		out[14] = READ_ONCE(ad->CommonCfg.AfcDeviceType);
++		out[15] = READ_ONCE(ad->afc_ctrl.AfcStateMachine.CurrState);
++		out[16] = code;
++		out[17] = code >> 8;
++		for (i = 0; i < 4; i++)
++			out[18 + i] = expiry >> (8 * i);
++		if (out[15] != AFC_RUN || code)
++			return;
++		for (i = 0; i < 46; i++) {
++			unsigned int band = i < 24 ? BAND_6G_UNII_5 :
++				(i < 29 ? BAND_6G_UNII_6 : BAND_6G_UNII_7);
++			unsigned int j = i < 24 ? i : (i < 29 ? i - 24 : i - 29);
++			struct AFC_TX_PWR_INFO *t = &r->afc_txpwr_info[band];
++
++			out[22 + 2 * i] = READ_ONCE(t->max_psd_bw20[j]);
++			out[23 + 2 * i] = READ_ONCE(t->max_eirp_bw20[j]);
++		}
++	}
++#endif
++}
++
++static INT be14_policy_snapshot(PRTMP_ADAPTER ad, RTMP_IOCTL_INPUT_STRUCT *wrq,
++	struct wifi_dev *ap)
++{
++	u8 buf[114] = { 'B', 'W', 'P', '1' }, check[114] = { 'B', 'W', 'P', '1' };
++
++	if (!capable(CAP_NET_ADMIN))
++		return -EPERM;
++	if (!ad || !ad->physical_dev || !ap || !ap->wpf_cfg || ap->wdev_type != WDEV_TYPE_AP ||
++	    READ_ONCE(ap->sys_handle) != ad || !IS_MT7990(ad))
++		return RTMP_IO_EINVAL;
++	if (!wrq->u.data.pointer)
++		return RTMP_IO_EFAULT;
++	if (wrq->u.data.length < sizeof(buf))
++		return RTMP_IO_E2BIG;
++	be14_read_policy(ad, ap, buf);
++	smp_rmb();
++	be14_read_policy(ad, ap, check);
++	if (memcmp(buf, check, sizeof(buf)))
++		return RTMP_IO_EAGAIN;
++	if (copy_to_user(wrq->u.data.pointer, buf, sizeof(buf)))
++		return RTMP_IO_EFAULT;
++	wrq->u.data.length = sizeof(buf);
++	return NDIS_STATUS_SUCCESS;
++}
++
+ #define BE14_SURVEY_FLAG 0x4d3c
+ /* BRF1: BSSID, primary channel, reserved, then five LE64 values.
+  * mt7990_update_mib_bucket advances CurIdx BEFORE issuing the firmware
+@@ -25344,5 +25407,9 @@
+ #ifdef DOT11_EHT_BE
+ #if defined(MT7990) && defined(HWIFI_SUPPORT)
++                if (wrq && wrq->u.data.flags == BE14_POLICY_FLAG) {
++                        Status = be14_policy_snapshot(pAd, wrq, pData);
++                        break;
++                }
+                 if (wrq && wrq->u.data.flags == BE14_SURVEY_FLAG) {
+                         Status = be14_radio_snapshot(pAd, wrq, pData);
+                         break;
+--- a/mt_wifi/os/linux/rt_main_dev.c
++++ b/mt_wifi/os/linux/rt_main_dev.c
+@@ -81,5 +81,8 @@
+ static unsigned int be14_link_details_abi = 1;
+ module_param_cb(be14_link_details_abi, &be14_identity_abi_ops, &be14_link_details_abi, 0444);
+ MODULE_PARM_DESC(be14_link_details_abi, "Read-only BML9 MLO link state and capabilities");
++static unsigned int be14_policy_abi = 1;
++module_param_cb(be14_policy_abi, &be14_identity_abi_ops, &be14_policy_abi, 0444);
++MODULE_PARM_DESC(be14_policy_abi, "Read-only BWP1 AP EML and AFC policy");
+ static unsigned int be14_uplink_abi = 1;
+ module_param_cb(be14_uplink_abi, &be14_identity_abi_ops, &be14_uplink_abi, 0444);

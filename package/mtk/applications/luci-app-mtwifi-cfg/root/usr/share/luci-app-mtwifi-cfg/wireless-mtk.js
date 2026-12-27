@@ -551,6 +551,13 @@ function add_mlo_interface_option(section, section_id, radioNet) {
 	if (uci.get('wireless', device, 'type') != 'mtwifi')
 		return;
 
+	// A controller-created MLD has no LuCI group to close or restore.
+	// Use the interface section, never the radio or a shared SSID.
+	var groupId = uci.get('wireless', section_id, 'mldgroup');
+	if (uci.get('wireless', section_id, 'be14_ucg_managed') == '1' &&
+	    uci.get('wireless', section_id, 'be14_ucg_mlo') && +groupId > 0)
+		return;
+
 	mlo_install_inline_styles();
 	var state = { status: null, group: null, operation: null, payload: null, preview: null, checkbox: null, rows: {}, editing: false, editor: null,
 		can_create: radioNet.getMode() == 'ap' && uci.get('wireless', section_id, 'wds') != '1' && /^EHT/.test(htmode) };
@@ -590,10 +597,19 @@ function add_mlo_interface_option(section, section_id, radioNet) {
 	option.default = '0';
 	option.retain = true;
 	option.depends('mode', 'ap');
+	var checkDepends = option.checkDepends;
+	option.checkDepends = function(id) {
+		return !state.external && checkDepends.call(this, id);
+	};
 	option.load = function(id) {
 		return mlo_rpc('/usr/sbin/mtwifi-mlo-status', 'status', {}).then(function(status) {
 			state.status = status;
 			state.group = mlo_group_for_section(status, id);
+			// Explicit groups from other tools also lack a local snapshot.
+			// Leave legacy mlo=1 flags under the existing cleanup workflow.
+			state.external = !state.group && (+groupId > 0 || status.inventory.some(function(item) {
+				return item.section === id && item.device === device && item.grouped && !item.legacy;
+			}));
 			if (mlo_pending_action && mlo_pending_action.owner == id) {
 				state.operation = mlo_pending_action.action;
 				state.payload = mlo_pending_action.payload;
@@ -622,6 +638,7 @@ function add_mlo_interface_option(section, section_id, radioNet) {
 			_('Finish the other MLO change before starting another one.') : true;
 	};
 	option.parse = async function(id) {
+		if (state.external) return;
 		if (mlo_pending_action && mlo_pending_action.owner != id)
 			throw new TypeError(_('Finish the other MLO change before starting another one.'));
 		if (this.isActive(id) && this.formvalue(id) == '1' && (!state.group || state.editing)) {
@@ -791,17 +808,6 @@ function render_network_badge(radioNet) {
 			radioNet.isUp() ? radioNet.getSignalPercent() : -1,
 			radioNet.getSignal(), radioNet.getNoise(), false, radioNet.getMode());
 }
-function fixMtkEht320Bitrate(radioNet, bitrate) {
-	var radio = radioNet ? radioNet.getWifiDeviceName() : null;
-
-	if (radio && uci.get('wireless', radio, 'type') == 'mtwifi' &&
-	    uci.get('wireless', radio, 'htmode') == 'EHT320' &&
-	    bitrate >= 500 && bitrate <= 530)
-		return 8647;
-
-	return bitrate;
-}
-
 function mtkMldGroup(config) {
 	var value = config.mldgroup;
 
@@ -911,11 +917,11 @@ function mtkRadioHtMode(map, device) {
 			return value[0];
 	}
 
-	return uci.get('wireless', device, 'htmode');
+	return mtwifi_configured_width(device);
 }
 
 function mtkIsEhtMode(value) {
-	return /^EHT(?:20|40|80|80_80|160|320)$/.test(String(value || ''));
+	return /^EHT(?:20|40|80|80_80|160|240|320(?:-[12])?)$/.test(String(value || ''));
 }
 
 function validateMtkMloGroups(records, focusedDevice) {
@@ -1059,8 +1065,8 @@ function validateMtkMloForm(map, currentSection, currentGroup) {
 			original: original,
 			current: current,
 			deviceType: device ? uci.get('wireless', device, 'type') : null,
-			originalHtMode: device ? uci.get('wireless', device, 'htmode') : null,
-			currentHtMode: device ? (device === focusedDevice ? mtkRadioHtMode(map, device) : uci.get('wireless', device, 'htmode')) : null,
+			originalHtMode: device ? mtwifi_configured_width(device) : null,
+			currentHtMode: device ? (device === focusedDevice ? mtkRadioHtMode(map, device) : mtwifi_configured_width(device)) : null,
 			originalRadioDisabled: device ? mtkMloDisabled(uci.get('wireless', device, 'disabled')) : false,
 			radioDisabled: device ? mtkMloDisabled(device === focusedDevice ? formValue('disabled', device, uci.get('wireless', device, 'disabled')) : uci.get('wireless', device, 'disabled')) : false
 		});
@@ -1077,7 +1083,7 @@ function render_radio_status(radioDev, wifiNets) {
 	for (var i = 0; i < wifiNets.length; i++) {
 		channel   = channel   || wifiNets[i].getChannel();
 		frequency = frequency || wifiNets[i].getFrequency();
-		bitrate   = bitrate   || fixMtkEht320Bitrate(wifiNets[i], wifiNets[i].getBitRate());
+		bitrate   = bitrate   || wifiNets[i].getBitRate();
 	}
 
 	if (radioDev.isUp())
@@ -1150,7 +1156,7 @@ function render_modal_status(node, radioNet) {
 		_('Tx-Power'),   is_assoc ? '%d %s'.format(radioNet.getTXPower(), _('dBm')) : null,
 		_('Signal'),     (is_assoc && (hwtype != 'mtwifi')) ? '%d %s'.format(radioNet.getSignal(), _('dBm')) : null,
 		_('Noise'),      (is_assoc && noise != null) ? '%d %s'.format(noise, _('dBm')) : null,
-		_('Bitrate'),    is_assoc ? '%.1f %s'.format(fixMtkEht320Bitrate(radioNet, radioNet.getBitRate()) || 0, _('Mbit/s')) : null,
+		_('Bitrate'),    is_assoc ? '%.1f %s'.format(radioNet.getBitRate() || 0, _('Mbit/s')) : null,
 		_('Country'),    is_assoc ? radioNet.getCountryCode() : null
 	], [ ' | ', E('br'), E('br'), E('br'), E('br'), E('br'), ' | ', E('br'), ' | ' ]);
 
@@ -1399,6 +1405,7 @@ function add_dep_be_feature(o) {
 	o.depends({'_freq': 'EHT40', '!contains': true});
 	o.depends({'_freq': 'EHT80', '!contains': true});
 	o.depends({'_freq': 'EHT160', '!contains': true});
+	o.depends({'_freq': 'EHT240', '!contains': true});
 	o.depends({'_freq': 'EHT320', '!contains': true});
 	o.depends({'_freq': 'EHT320-1', '!contains': true});
 	o.depends({'_freq': 'EHT320-2', '!contains': true});
@@ -1420,7 +1427,7 @@ function add_dep_eht_ap_feature(o) {
 }
 
 function add_dep_eht_radio_feature(o) {
-	[ 'EHT20', 'EHT40', 'EHT80', 'EHT160', 'EHT320', 'EHT320-1', 'EHT320-2' ].forEach(function(mode) {
+	[ 'EHT20', 'EHT40', 'EHT80', 'EHT160', 'EHT240', 'EHT320', 'EHT320-1', 'EHT320-2' ].forEach(function(mode) {
 		o.depends({ '_freq': mode, '!contains': true });
 	});
 }
@@ -1462,6 +1469,9 @@ function validate_mtwifi_frequency(section_id, value, channels) {
 	if (!Array.isArray(value) || !value[0] || ['2g', '5g', '6g'].indexOf(value[1]) < 0 ||
 	    !(value[2] == 'auto' || /^[1-9][0-9]*$/.test(String(value[2] || ''))))
 		return _('Wireless band or channel information is unavailable. Refresh before saving.');
+	if (value[0] == 'EHT240')
+		return value[1] == '6g' && mtwifi_320_layout(value[2], channels?.['6g'])
+			? true : _('Select a fixed 6 GHz primary channel within a permitted 320 MHz block.');
 	var band = value[1], mode = String(value[0]).match(/^(HT|VHT|HE|EHT)(20|40|80_80|80|160|320)([+-]|-[12])?$/);
 	var split = mode && mode[2] == '80_80';
 	var valid = value[0] == 'NOHT' ? band != '6g' : mode &&
@@ -1498,6 +1508,35 @@ function mtwifi_320_primary(channel, layout, channels) {
 			return true;
 	}
 	return false;
+}
+
+// The over-the-air channel stays EHT320. Resolve the overlapping layouts
+// deterministically and require every subchannel, including the punctured edge.
+function mtwifi_320_layout(channel, channels) {
+	if (!channels || !+channel) return 0;
+	return mtwifi_320_primary(+channel, 1, channels) ? 1 :
+		mtwifi_320_primary(+channel, 2, channels) ? 2 : 0;
+}
+
+function mtwifi_configured_width(section_id) {
+	var width = uci.get('wireless', section_id, 'htmode');
+	if (uci.get('wireless', section_id, 'type') == 'mtwifi' && /^EHT320-[12]$/.test(width))
+		return uci.get('wireless', section_id, 'eht240') == '1' ? 'EHT240' : 'EHT320';
+	return width;
+}
+
+// Present a single width, but keep the stored layout on overlapping blocks.
+// ACS can select either layout unless the existing ACS configuration pins one.
+function mtwifi_320_mode(section_id, channel, channels, punctured) {
+	var mode = uci.get('wireless', section_id, 'htmode');
+	var previous = uci.get('wireless', section_id, 'channel');
+	if (/^EHT320-[12]$/.test(mode) && (channel == 'auto'
+	    ? previous == 'auto' || previous == '0'
+	    : mtwifi_320_primary(+channel, +mode.slice(7), channels)))
+		return mode;
+	if (channel == 'auto' || (!punctured && mode == 'EHT320' && channel == previous))
+		return 'EHT320';
+	return 'EHT320-' + mtwifi_320_layout(channel, channels);
 }
 
 var CBIWifiFrequencyValue = form.Value.extend({
@@ -1609,16 +1648,13 @@ var CBIWifiFrequencyValue = form.Value.extend({
 				],
 				'be': [
 					'EHT320', '320 MHz', htmodelist.EHT320,
+					'EHT240', '240 MHz', this.mtwifi && this.radio?.pp240 && htmodelist.EHT320,
 					'EHT160', '160 MHz', htmodelist.EHT160,
 					'EHT80', '80 MHz',  htmodelist.EHT80,
 					'EHT40', '40 MHz',  htmodelist.EHT40,
 					'EHT20', '20 MHz',  htmodelist.EHT20
 				]
 			};
-
-			if (this.mtwifi && htmodelist.EHT320)
-				this.htmodes.be.unshift('EHT320-1', _('320 MHz (320-1)'), true,
-					'EHT320-2', _('320 MHz (320-2)'), true);
 
 			var configured = String(uci.get('wireless', section_id, 'htmode') || '').match(/^(HT|VHT|HE|EHT)40[+-]$/);
 			if (this.mtwifi && configured && htmodelist[configured[1] + '40']) {
@@ -1704,7 +1740,27 @@ var CBIWifiFrequencyValue = form.Value.extend({
 		this.country = country;
 		this.updateMtkChannels();
 		var node = this.map.findElement('data-field', this.cbid(this.sectionId));
+		if (node && this.radio?.pp240) {
+			var width = node.querySelector('.htmode');
+			var was240 = width.value == 'EHT240';
+			this.toggleWifiHTMode(node);
+			if (was240 && width.value != 'EHT240') width.value = '';
+		}
 		if (node) this.toggleWifiChannel(node);
+	},
+
+	canPuncture: function() {
+		if (this.radio?.band != '6g' || this.radio.pp240 !== true) return false;
+		var country = this.country || this.radio.country || '';
+		var vifs = uci.sections('wireless', 'wifi-iface').filter(function(vif) {
+			return vif.device == this.sectionId && !mtkMloDisabled(vif.disabled);
+		}, this);
+		return vifs.some(function(vif) { return vif.mode == 'ap'; }) &&
+			!vifs.some(function(vif) { return vif.mode == 'sta'; }) &&
+			!String(this.radio.pp_blacklist || '').toUpperCase().split(';').includes(country.toUpperCase()) &&
+			this.channels['6g']?.some(function(ch, i, channels) {
+				return i % 3 == 0 && mtwifi_320_layout(ch, channels);
+			});
 	},
 
 	toggleWifiMode: function(elem) {
@@ -1723,6 +1779,7 @@ var CBIWifiFrequencyValue = form.Value.extend({
 			var maximum = band == '2g' ? 40 : band == '5g' ? 160 : band == '6g' ? 320 : 0;
 			for (var i = 0; values && i < values.length; i += 3) {
 				var width = +(String(values[i]).match(/[0-9]+/) || [20])[0];
+				if (width == 240 && !this.canPuncture()) continue;
 				if (width <= maximum && (width != 320 || (band == '6g' && mode.value == 'be')))
 					filtered.push(values[i], values[i+1], values[i+2]);
 			}
@@ -1777,10 +1834,12 @@ var CBIWifiFrequencyValue = form.Value.extend({
 		var width = elem.querySelector('.htmode').value;
 		var split = this.mtwifi && /^(VHT|HE)80_80$/.test(width);
 		var eht320 = this.mtwifi && /^EHT320(?:-[12])?$/.test(width);
-		if (split || eht320) {
+		var eht240 = this.mtwifi && width == 'EHT240';
+		if (split || eht320 || eht240) {
 			var filtered = [];
 			for (var i = 0; values && i < values.length; i += 3)
 				if (split ? mtwifi_segment_available(this.channels, band.value, values[i]) :
+				    eht240 ? mtwifi_320_layout(values[i], values) :
 				    values[i] == 'auto' || mtwifi_320_primary(+values[i], +width.slice(7), values))
 					filtered.push(values[i], values[i+1], values[i+2]);
 			values = filtered;
@@ -1796,7 +1855,7 @@ var CBIWifiFrequencyValue = form.Value.extend({
 		    band = elem.querySelector('.band'),
 		    chan = elem.querySelector('.channel'),
 		    bwdt = elem.querySelector('.htmode'),
-		    htval = uci.get('wireless', section_id, 'htmode'),
+		    htval = mtwifi_configured_width(section_id),
 		    hwval = uci.get('wireless', section_id, 'hwmode'),
 		    chval = uci.get('wireless', section_id, 'channel'),
 		    bandval = (this.radio && this.radio.band) || uci.get('wireless', section_id, 'band');
@@ -1806,7 +1865,7 @@ var CBIWifiFrequencyValue = form.Value.extend({
 
 		this.setValues(mode, this.modes);
 
-		if (/EHT20|EHT40|EHT80|EHT80_80|EHT160|EHT320/.test(htval))
+		if (/EHT20|EHT40|EHT80|EHT80_80|EHT160|EHT240|EHT320/.test(htval))
 			mode.value = 'be';
 		else if (/HE20|HE40|HE80|HE80_80|HE160/.test(htval))
 			mode.value = 'ax';
@@ -1898,7 +1957,7 @@ var CBIWifiFrequencyValue = form.Value.extend({
 
 	cfgvalue: function(section_id) {
 		var values = [
-		    uci.get('wireless', section_id, 'htmode'),
+		    mtwifi_configured_width(section_id),
 		    uci.get('wireless', section_id, 'hwmode') || uci.get('wireless', section_id, 'band'),
 		    uci.get('wireless', section_id, 'channel')
 		];
@@ -1919,6 +1978,8 @@ var CBIWifiFrequencyValue = form.Value.extend({
 	validate: function(section_id, value) {
 		var valid = validate_mtwifi_frequency(section_id, value, this.channels);
 		if (valid !== true || !this.mtwifi) return valid;
+		if (value[0] == 'EHT240' && !this.canPuncture())
+			return _('Static puncturing is unavailable on this radio or in this region.');
 		if (this.radio?.band && value[1] != this.radio.band)
 			return _('The selected band does not match this radio.');
 		if (/^EHT320(?:-[12])?$/.test(value[0]) && value[2] != 'auto' &&
@@ -1936,7 +1997,14 @@ var CBIWifiFrequencyValue = form.Value.extend({
 		if (uci.get('wireless', section_id, 'type') == 'mtwifi') {
 			var valid = this.validate(section_id, value);
 			if (valid !== true) throw new Error(valid);
-			uci.set('wireless', section_id, 'htmode', value[0]);
+			var width = value[0];
+			if (width == 'EHT320' || width == 'EHT240')
+				width = mtwifi_320_mode(section_id, value[2], this.channels['6g'], width == 'EHT240');
+			if (value[0] == 'EHT240')
+				uci.set('wireless', section_id, 'eht240', '1');
+			else
+				uci.unset('wireless', section_id, 'eht240');
+			uci.set('wireless', section_id, 'htmode', width);
 			uci.set('wireless', section_id, 'band', value[1]);
 			uci.set('wireless', section_id, 'channel', value[2]);
 			if (/^(VHT|HE)80_80$/.test(value[0]))
@@ -2523,12 +2591,18 @@ return view.extend({
 						o.default = o.disabled;
 						o.rmempty = false;
 
-						o = ss.taboption('advanced', form.ListValue, 'twt', _('Target Wake Time'));
+						o = ss.taboption('advanced', form.ListValue, 'twt', _('Target Wake Time'),
+							_('Applies to all SSIDs on this radio. Restricted TWT also enables broadcast TWT support.'));
 						add_dep_he_feature(o);
 						add_dep_be_feature(o);
-						o.value('', _('Disable'));
-						o.value('1', _('Enable'));
-						o.value('2', _('Force'));
+						o.value('0', _('Disabled'));
+						o.value('1', _('Individual TWT'));
+						o.value('2', _('Broadcast TWT'));
+						o.value('3', _('Individual and broadcast TWT'));
+						o.retain = true;
+						o.cfgvalue = function(id) {
+							return uci.get('wireless', id, 'twt') || '0';
+						};
 
 						if (ifmode == 'ap') {
 							o = ss.taboption('advanced', form.ListValue, 'eht_restricted_twt', _('EHT Restricted TWT'), _('Controls the vendor EHT Restricted TWT capability. This is separate from HE Target Wake Time; leave unset to preserve the profile value.'));
@@ -2572,6 +2646,43 @@ return view.extend({
 					o.remove = function(section_id) {
 						this.write(section_id, this.enabled);
 					};
+
+					if (ifmode == 'ap') {
+						// Reuse the chip topology lookup. No extra process per control.
+						const topology = o;
+						const loadTopology = topology.load;
+						let pendingTopology;
+						topology.load = function(id) {
+							return pendingTopology || (pendingTopology = loadTopology.call(this, id));
+						};
+						const shared = (key, title, choices) => {
+							const field = ss.taboption('advanced', form.ListValue, key, title,
+								_('Applies to all radios on this chip. Existing clients may need to reconnect.'));
+							add_dep_eht_radio_feature(field);
+							field.value('', _('Use profile setting'));
+							choices.forEach(([value, label]) => field.value(value, label));
+							field.retain = true;
+							field.rmempty = true;
+							field.load = id => topology.load(id).then(() => field.cfgvalue(id));
+							field.cfgvalue = id => uci.get('wireless', id, key) || '';
+							field.write = function(id, value) {
+								const owner = topology.whnatOwners[id];
+								if (!owner) throw new Error(_('Failed to load the wireless configuration'));
+								Object.keys(topology.whnatOwners).forEach(device => {
+									if (topology.whnatOwners[device] !== owner || uci.get('wireless', device, 'type') !== 'mtwifi') return;
+									if (value) uci.set('wireless', device, key, value);
+									else uci.unset('wireless', device, key);
+								});
+							};
+							field.remove = id => { if (field.cfgvalue(id)) field.write(id, ''); };
+						};
+						const toggles = [['1', _('Enabled')], ['0', _('Disabled')]];
+						shared('eht_emlsr', _('EMLSR support'), toggles);
+						shared('eht_eml_timeout', _('EML transition timeout (code)'), Array.from({length: 11}, (_, i) => [String(i), String(i)]));
+						shared('eht_eml_omn', _('EML operating mode notification'), toggles);
+						shared('eht_t2lm', _('TID-to-link negotiation'),
+							[['0', _('Disabled')], ['1', _('Same links for all TIDs')], ['3', _('Per-TID link sets')]]);
+					}
 
 					if (is_dbdc_main)
 					{
@@ -2851,7 +2962,7 @@ return view.extend({
 					o.depends('mode', 'ap');
 					o.default = o.enabled;
 
-					add_mlo_interface_option(ss, s.section, radioNet);
+					add_mlo_interface_option(ss, radioNet.getName(), radioNet);
 
 					o = ss.taboption('advanced', form.Flag, 'isolate', _('Isolate Clients'), _('Prevents client-to-client communication'));
 					o.depends('mode', 'ap');
@@ -2928,6 +3039,15 @@ return view.extend({
 					o = ss.taboption('advanced', form.Flag, 'autoba', _('Auto Block ACK'));
 					o.depends('mode', 'ap');
 					o.default = o.enabled;
+
+					o = ss.taboption('advanced', form.Value, 'bawinsize', _('Block ACK Window Size'),
+						_('Maximum Block ACK window size (1-1024, capped by the radio mode). Leave empty to use the mode default.'));
+					o.depends('mode', 'ap');
+					o.datatype = 'and(uinteger,range(1,1024))';
+					o.placeholder = _('Auto');
+					o.optional = true;
+					o.rmempty = true;
+					o.retain = true;
 
 					o = ss.taboption('advanced', form.Flag, 'uapsd', _('U-APSD'));
 					o.depends('mode', 'ap');

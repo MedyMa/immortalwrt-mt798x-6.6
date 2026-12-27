@@ -1,0 +1,157 @@
+Subject: [PATCH] mt_wifi7: add an opt-in association-bound MLO link snapshot
+
+BML9 appends setup, count, protocol ID, capability flags, LE16 valid,
+enabled and NSTR bitmaps, and DL/UL TID maps to BML2. Enabled reflects
+the driver's LINK_STS_ENABLE, not simultaneous transmission. Never
+inspect the global EPCS table or issue firmware queries. No changes to
+the normal station views or the data path.
+
+--- a/mt_wifi/ap/ap_cfg.c
++++ b/mt_wifi/ap/ap_cfg.c
+@@ -24945,8 +24945,96 @@
+ }
+ #endif
+-
++
++#define BE14_DETAILS_FLAG 0x4d3d
++#define BE14_DETAILS_SIZE 12
++
++/* Called inside the BML2 MacTabLock/RCU snapshot. Require every member
++ * to be published, accepted under the same ticket and still associated.
++ * Reconfiguration, partial publication and stale WCIDs yield no details. */
++static bool be14_mlo_details(MAC_TABLE_ENTRY *e, struct mld_entry_t *m,
++	u64 ticket, UCHAR *out)
++{
++	u64 stamps[BSS_MNGR_MAX_BAND_NUM] = {};
++	u8 dl[BSS_MNGR_MAX_BAND_NUM] = {}, ul[BSS_MNGR_MAX_BAND_NUM] = {};
++	u16 valid = 0, active = 0, nstr = 0, eml = READ_ONCE(m->eml_cap);
++	u8 id = READ_ONCE(e->mlo.link_info.link_id);
++	u8 setup = READ_ONCE(m->setup_link_id);
++	unsigned int j;
++
++	if (id >= BSS_MNGR_MAX_BAND_NUM || setup >= BSS_MNGR_MAX_BAND_NUM ||
++	    m->link_entry[id] != e || !m->link_entry[setup])
++		return false;
++	for (j = 0; j < MLD_LINK_MAX; j++) {
++		MAC_TABLE_ENTRY *p = m->link_entry[j];
++		u8 status;
++
++		if (!p)
++			continue;
++		if (j >= BSS_MNGR_MAX_BAND_NUM)
++			return false;
++		stamps[j] = atomic64_read_acquire(&p->be14_assoc_stamp);
++		if (!(stamps[j] >> 2) || (stamps[j] & 3) != 2 ||
++		    READ_ONCE(p->be14_group_token) != ticket ||
++		    rcu_dereference(p->mld_entry) != m ||
++		    memcmp(p->be14_assoc_owner, m->addr, MAC_ADDR_LEN) ||
++		    !IS_ENTRY_CLIENT(p) || p->Sst != SST_ASSOC ||
++		    !READ_ONCE(p->mlo.mlo_en) || READ_ONCE(p->mlo.link_info.link_id) != j ||
++		    !!READ_ONCE(p->mlo.is_setup_link_entry) != (j == setup) ||
++		    (j == setup && READ_ONCE(m->setup_link_wcid) != p->wcid))
++			return false;
++		dl[j] = READ_ONCE(p->mlo.link_info.tid_map_dl);
++		ul[j] = READ_ONCE(p->mlo.link_info.tid_map_ul);
++		status = READ_ONCE(p->mlo.link_info.link_sts);
++		if (status != ((dl[j] | ul[j]) ? LINK_STS_ENABLE : LINK_STS_DISABLE))
++			return false;
++		valid |= BIT(j);
++		if (status == LINK_STS_ENABLE)
++			active |= BIT(j);
++		/* The BSS manager may clear the STR bit in only one
++		 * direction. A pair is STR only when both directions permit. */
++		if (j != id && (!(m->str_map[id] & BIT(j)) || !(m->str_map[j] & BIT(id))))
++			nstr |= BIT(j);
++	}
++	if (hweight16(valid) != READ_ONCE(m->link_num))
++		return false;
++	smp_rmb();
++	for (j = 0; j < BSS_MNGR_MAX_BAND_NUM; j++) {
++		MAC_TABLE_ENTRY *p = m->link_entry[j];
++
++		if (!(valid & BIT(j)))
++			continue;
++		if (!p || (u64)atomic64_read(&p->be14_assoc_stamp) != stamps[j] ||
++		    rcu_dereference(p->mld_entry) != m ||
++		    READ_ONCE(p->mlo.link_info.tid_map_dl) != dl[j] ||
++		    READ_ONCE(p->mlo.link_info.tid_map_ul) != ul[j] ||
++		    READ_ONCE(p->mlo.link_info.link_sts) != !!(active & BIT(j)))
++			return false;
++	}
++	out[0] = id == setup;
++	out[1] = hweight16(valid);
++	out[2] = id;
++	out[3] = !!GET_DOT11BE_ML_BASIC_CMM_EML_CAP_EMLSR_SUP(eml);
++	if (GET_DOT11BE_ML_BASIC_CMM_EML_CAP_EMLMR_SUP(eml))
++		out[3] |= BIT(1);
++	if (GET_DOT11BE_MAC_CAP_NSEP_PRI_ACCESS(READ_ONCE(e->eht_mac_cap)))
++		out[3] |= BIT(2);
++#ifdef QOS_R1
++	if (READ_ONCE(e->MSCSSupport))
++		out[3] |= BIT(3);
++#endif
++	out[4] = valid;
++	out[5] = valid >> 8;
++	out[6] = active;
++	out[7] = active >> 8;
++	out[8] = nstr;
++	out[9] = nstr >> 8;
++	out[10] = dl[id];
++	out[11] = ul[id];
++	return true;
++}
++
+ static INT be14_assoc_snapshot(PRTMP_ADAPTER ad, RTMP_IOCTL_INPUT_STRUCT *wrq,
+ 	struct wifi_dev *ap)
+ {
+-	bool stats, uplink, air, mpdu, dual, inform6;
++	bool stats, uplink, air, mpdu, dual, inform6, details;
+ 	UINT stride, cap;
+@@ -24964,11 +25052,14 @@
+ 	inform6 = wrq->u.data.flags == BE14_INFORM6_FLAG;
++	details = wrq->u.data.flags == BE14_DETAILS_FLAG;
+ 	dual = inform6 || wrq->u.data.flags == BE14_DUAL_FLAG;
+ 	uplink = dual || wrq->u.data.flags == BE14_UPLINK_FLAG;
+ 	air = wrq->u.data.flags == BE14_AIR_FLAG;
+ 	mpdu = wrq->u.data.flags == BE14_MPDU_FLAG;
+-	if ((uplink || air || mpdu) && !capable(CAP_NET_ADMIN))
++	if ((uplink || air || mpdu || details) && !capable(CAP_NET_ADMIN))
+ 		return -EPERM;
+ 	stats = mpdu || air || uplink || wrq->u.data.flags == BE14_STATS_FLAG;
+ 	stride = stats ? BE14_STATS_ROW : BE14_ASSOC_ROW;
++	if (details)
++		stride += BE14_DETAILS_SIZE;
+ 	if (mpdu)
+ 		stride += sizeof(u64);
+@@ -24988,5 +25079,5 @@
+ 	if (!buf)
+ 		return RTMP_IO_ENOMEM;
+-	memcpy(buf, inform6 ? "BML8" : dual ? "BML7" : mpdu ? "BML6" : air ? "BML5" :
++	memcpy(buf, details ? "BML9" : inform6 ? "BML8" : dual ? "BML7" : mpdu ? "BML6" : air ? "BML5" :
+ 	       uplink ? "BML4" : stats ? "BML3" : "BML2", 4);
+ 	be14_store_le64(buf + 4, cookie);
+@@ -25031,6 +25122,8 @@
+ 			if (j == MLD_LINK_MAX ||
+ 			    memcmp(e->be14_assoc_owner, m->addr, MAC_ADDR_LEN))
+ 				continue;
++			if (details && !be14_mlo_details(e, m, ticket, row + BE14_ASSOC_ROW))
++				continue;
+ 			COPY_MAC_ADDR(row + 12, m->addr);
+ 		}
+ 		if (stats) {
+@@ -25255,3 +25348,4 @@
+                             wrq->u.data.flags == BE14_INFORM6_FLAG ||
++                            wrq->u.data.flags == BE14_DETAILS_FLAG ||
+                             wrq->u.data.flags == BE14_DUAL_FLAG ||
+                             wrq->u.data.flags == BE14_UPLINK_FLAG ||
+--- a/mt_wifi/os/linux/rt_main_dev.c
++++ b/mt_wifi/os/linux/rt_main_dev.c
+@@ -78,5 +78,8 @@
+ static unsigned int be14_survey_abi = 1;
+ module_param_cb(be14_survey_abi, &be14_identity_abi_ops, &be14_survey_abi, 0444);
+ MODULE_PARM_DESC(be14_survey_abi, "Read-only BRF1 current channel airtime");
++static unsigned int be14_link_details_abi = 1;
++module_param_cb(be14_link_details_abi, &be14_identity_abi_ops, &be14_link_details_abi, 0444);
++MODULE_PARM_DESC(be14_link_details_abi, "Read-only BML9 MLO link state and capabilities");
+ static unsigned int be14_uplink_abi = 1;
+ module_param_cb(be14_uplink_abi, &be14_identity_abi_ops, &be14_uplink_abi, 0444);

@@ -1,0 +1,141 @@
+Subject: [PATCH] mt_wifi7: validate complete RX vectors and expose secured MLO AIDs
+
+Accept a fresh per-link P-RXV even when the separate contention
+query changes MCS or fails. Validate optional C-RXV and RU limits.
+Add an opt-in privileged association snapshot for checking independent
+downlink observations. No changes to the regular MAC table or TX path.
+
+--- a/mt_wifi/common/cmm_data.c
++++ b/mt_wifi/common/cmm_data.c
+@@ -6340,2 +6340,22 @@
+-/* Connac3 RX group 3, DW20 and DW22 (wf_rx_descriptor_besra.h). */
+-static u32 be14_rx_word(u32 v0, u32 v2)
++/* Connac3 RX group 3, DW20 and DW22 (wf_rx_descriptor_besra.h). */
++/* P-RXV RU_ALLOC = PS160:B7..B0. Match the size and position
++ * constraints in iwinfo. Zero is also the absent hardware field. */
++static bool be14_ru_fits(u32 ru, u32 bw)
++{
++	u32 idx = (ru >> 1) & 127;
++
++	if (!ru || idx == 18 || idx > 106 || (bw < 4 && (ru & 256)) ||
++	    (bw < 3 && (ru & 1)))
++		return false;
++	if (bw == 0)
++		return idx <= 8 || (idx >= 37 && idx <= 40) ||
++			(idx >= 53 && idx <= 54) || idx == 61;
++	if (bw == 1)
++		return idx <= 17 || (idx >= 37 && idx <= 44) ||
++			(idx >= 53 && idx <= 56) || (idx >= 61 && idx <= 62) || idx == 65;
++	if (bw == 2)
++		return idx <= 67 || (idx >= 70 && idx <= 93);
++	return bw >= 4 || (idx != 69 && idx <= 99);
++}
++
++static u32 be14_rx_word(u32 v0, u32 v2)
+@@ -6347,1 +6367,1 @@
+-	    !ru || mcs > 13 || nsts > 3 || gi > 2 || bw > 5 ||
++	    mcs > 13 || nsts > 3 || gi > 2 || bw > 5 || !be14_ru_fits(ru, bw) ||
+@@ -6362,1 +6382,1 @@
+-	u32 groups, off, d1, length;
++	u32 groups, off, d1, length, v2;
+@@ -6370,2 +6390,1 @@
+-	if (!(groups & BIT(2)) || ((d1 >> 27) & 3) != band ||
+-	    (groups & BIT(4)))
++	if (!(groups & BIT(2)) || ((d1 >> 27) & 3) != band)
+@@ -6377,1 +6396,17 @@
+-	return be14_rx_word(le32_to_cpu(dw[off]), le32_to_cpu(dw[off + 2]));
++	v2 = le32_to_cpu(dw[off + 2]);
++	/* For a full Connac3 descriptor Group 5 follows P-RXV. Accept
++	 * only a complete uplink C-RXV agreeing with this same MPDU. */
++	if (groups & BIT(4)) {
++		u32 c0;
++
++		if (span < (off + 4 + 24) * sizeof(*dw))
++			return 0;
++		c0 = le32_to_cpu(dw[off + 4]);
++		if ((c0 & 3) || !(le32_to_cpu(dw[off + 5]) & BIT(2)) ||
++		    (le32_to_cpu(dw[off + 8]) & BIT(31)) ||
++		    ((c0 >> 4) & 15) != ((v2 >> 11) & 15) ||
++		    ((c0 >> 11) & 7) != (v2 & 7) ||
++		    ((c0 >> 16) & 3) != ((v2 >> 3) & 3))
++			return 0;
++	}
++	return be14_rx_word(le32_to_cpu(dw[off]), v2);
+--- a/mt_wifi/common/cmm_info.c
++++ b/mt_wifi/common/cmm_info.c
+@@ -7806,5 +7806,8 @@
+-			/* The MCU reports the last contention rate. A triggered
+-			 * uplink is not a contention sample. Prefer that complete
+-			 * fresh RX vector over an unrelated MU query. Never graft
+-			 * its allocation onto the MCU rate or the TX direction. */
+-			if (wrq->u.data.flags == 0x4d34 && IS_MT7990(pAd) && (rx_stamp & 3) == 2) {
++			/* The asynchronous contention query is not the captured
++			 * MPDU. When it cannot give a rate, use an entire recent
++			 * authenticated link vector, never just its RU. Preserve
++			 * decodable MCU samples and the legacy WEXT layout. */
++			if (wrq->u.data.flags == 0x4d34 && IS_MT7990(pAd) && (rx_stamp & 3) == 2 &&
++			    (pDst->LastRxRate.field.MODE == MODE_EHT_TB ||
++			     pDst->LastRxRate.field.MODE == MODE_EHT_MU ||
++			     pDst->LastRxRate.field.MODE == MODE_RATE_UNKNOWN_FIX)) {
+@@ -7818,6 +7821,3 @@
+-					if (sample.word && ((sample.word & 0xfffff) == pDst->LastRxRate.word ||
+-					    (sample.field.MODE == MODE_EHT_TB &&
+-					     pDst->LastRxRate.field.MODE == MODE_EHT_MU &&
+-					     mtk_rate_map_bw_for_wdev(sample_wdev,
+-						sample.field.BW == BW_320 ? 4 : sample.field.BW, &width) &&
+-					     width == sample.field.BW)))
++					if (sample.word && mtk_rate_map_bw_for_wdev(sample_wdev,
++					    sample.field.BW == BW_320 ? 4 : sample.field.BW, &width) &&
++					    width == sample.field.BW)
+--- a/mt_wifi/ap/ap_cfg.c
++++ b/mt_wifi/ap/ap_cfg.c
+@@ -24816,1 +24816,4 @@
+-#define BE14_UPLINK_SIZE 13
++#define BE14_UPLINK_SIZE 13
++/* BML5 = BML3 + LE16 secured MLO AID + primary channel, or three
++ * zero bytes. This is a read-only identity check, not a TX result. */
++#define BE14_AIR_FLAG 0x4d36
+@@ -24874,1 +24877,1 @@
+-	bool stats, uplink;
++	bool stats, uplink, air;
+@@ -24887,3 +24890,4 @@
+-	if (uplink && !capable(CAP_NET_ADMIN))
+-		return -EPERM;
+-	stats = uplink || wrq->u.data.flags == BE14_STATS_FLAG;
++	air = wrq->u.data.flags == BE14_AIR_FLAG;
++	if ((uplink || air) && !capable(CAP_NET_ADMIN))
++		return -EPERM;
++	stats = air || uplink || wrq->u.data.flags == BE14_STATS_FLAG;
+@@ -24892,1 +24896,3 @@
+-		stride += BE14_UPLINK_SIZE;
++		stride += BE14_UPLINK_SIZE;
++	if (air)
++		stride += 3;
+@@ -24902,1 +24908,1 @@
+-	memcpy(buf, uplink ? "BML4" : stats ? "BML3" : "BML2", 4);
++	memcpy(buf, air ? "BML5" : uplink ? "BML4" : stats ? "BML3" : "BML2", 4);
+@@ -24975,1 +24981,11 @@
+-		if (uplink && IS_MT7990(ad) && be14_native_peer(ap, e))
++		if (air && role == 2 && IS_MT7990(ad) &&
++		    READ_ONCE(e->tr_entry.PortSecured) == WPA_802_1X_PORT_SECURED) {
++			UINT aid = READ_ONCE(e->Aid);
++
++			if (aid && aid <= 2007) {
++				row[BE14_STATS_ROW] = aid & 255;
++				row[BE14_STATS_ROW + 1] = aid >> 8;
++				row[BE14_STATS_ROW + 2] = READ_ONCE(ap->channel);
++			}
++		}
++		if (uplink && IS_MT7990(ad) && be14_native_peer(ap, e))
+@@ -25141,1 +25157,2 @@
+-                            wrq->u.data.flags == BE14_UPLINK_FLAG)) {
++                            wrq->u.data.flags == BE14_UPLINK_FLAG ||
++                            wrq->u.data.flags == BE14_AIR_FLAG)) {
+--- a/mt_wifi/os/linux/rt_main_dev.c
++++ b/mt_wifi/os/linux/rt_main_dev.c
+@@ -63,1 +63,4 @@
+-MODULE_PARM_DESC(be14_uplink_abi, "Read-only recent station IPv4 observations");
++MODULE_PARM_DESC(be14_uplink_abi, "Read-only recent station IPv4 observations");
++static unsigned int be14_air_abi = 1;
++module_param_cb(be14_air_abi, &be14_identity_abi_ops, &be14_air_abi, 0444);
++MODULE_PARM_DESC(be14_air_abi, "Read-only secured MLO AID and channel");

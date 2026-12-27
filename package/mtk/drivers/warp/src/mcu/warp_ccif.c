@@ -18,6 +18,7 @@
 #include "warp.h"
 #include "warp_wo.h"
 #include "warp_ccif.h"
+#include "warp_hw.h"
 #include "warp_meminfo_list.h"
 
 #define AP2WOCCIF_DEV_NODE "mediatek,ap2woccif"
@@ -82,6 +83,9 @@ static int ccif_init(struct woif_bus *bus, u8 idx,
 
 	ccif->base_addr = (unsigned long)of_iomap(node, idx);
 	ccif->irq = irq_of_parse_and_map(node, idx);
+	of_node_put(node);
+	if (!ccif->base_addr || !ccif->irq)
+		goto err;
 
 	warp_dbg(WARP_DBG_INF, "%s(): ccif: %p, addr: %lx, irq:%d, idx:%d!\n",
 		__func__, ccif, ccif->base_addr, ccif->irq, idx);
@@ -89,19 +93,22 @@ static int ccif_init(struct woif_bus *bus, u8 idx,
 	/*initial virtual ring*/
 	warp_ccif_tx_ring_get_hw(ccif, bus_to_tx_ring(bus));
 	warp_ccif_rx_ring_get_hw(ccif, bus_to_rx_ring(bus));
-	/*assign interrupt*/
+	/* Keep the source masked until the rings and tasklet are ready. */
+	warp_ccif_isr_ctrl(ccif, false);
 	if (request_irq(ccif->irq, (irq_handler_t)isr,
 		trig_flag, "ccif_wo_isr", bus)) {
 		warp_dbg(WARP_DBG_ERR, "%s(): register irq: %d for ccif fail!\n",
 			 __func__, ccif->irq);
+		goto err;
 	}
-
-	warp_dbg(WARP_DBG_INF, "%s(): enable isr!\n", __func__);
+	warp_woif_bus_init_hw(bus);
+	smp_store_release(&bus->online, true);
 	warp_ccif_isr_ctrl(ccif, true);
-
 	return 0;
 err:
 	if (ccif) {
+		if (ccif->base_addr)
+			iounmap((void *)ccif->base_addr);
 		warp_os_free_mem(ccif);
 		bus->hw = NULL;
 	}
@@ -125,7 +132,8 @@ static int ccif_pre_rx(struct woif_bus *bus)
 static int ccif_post_rx(struct woif_bus *bus)
 {
 	warp_ccif_set_ack(bus->hw);
-	warp_ccif_isr_ctrl(bus->hw, true);
+	if (READ_ONCE(bus->online))
+		warp_ccif_isr_ctrl(bus->hw, true);
 	return 0;
 }
 
@@ -146,8 +154,10 @@ static void ccif_exit(struct woif_bus *bus)
 
 	if (ccif) {
 		warp_ccif_isr_ctrl(ccif, false);
-		disable_irq(ccif->irq);
 		free_irq(ccif->irq, bus);
+		tasklet_kill(&bus->rx_task);
+		/* A tasklet already in post_rx may have unmasked the source. */
+		warp_ccif_isr_ctrl(ccif, false);
 		if (ccif->base_addr)
 			iounmap((void *)ccif->base_addr);
 		warp_os_free_mem(ccif);

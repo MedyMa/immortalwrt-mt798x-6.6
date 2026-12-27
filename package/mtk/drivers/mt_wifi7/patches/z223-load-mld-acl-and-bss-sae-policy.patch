@@ -173,12 +173,22 @@ Subject: [PATCH] wifi7: load MLD ACL and per-BSS SAE thresholds from profiles
  VOID sae_set_retransmit_timer(
 --- a/mt_wifi/os/linux/rt_main_dev.c
 +++ b/mt_wifi/os/linux/rt_main_dev.c
-@@ -43,6 +43,9 @@
+@@ -43,6 +43,19 @@
  #else
  module_param(mac, charp, 0);
  module_param(mode, charp, 0);
-+static const unsigned int bss_policy = 1;
-+module_param(bss_policy, uint, 0444);
++/* Module arguments can reach .set even for read-only sysfs attributes. */
++static int mt_wifi_reject_capability(const char *val, const struct kernel_param *kp)
++{
++	return -EPERM;
++}
++
++static const struct kernel_param_ops mt_wifi_capability_ops = {
++	.set = mt_wifi_reject_capability,
++	.get = param_get_uint,
++};
++static unsigned int bss_policy = 1;
++module_param_cb(bss_policy, &mt_wifi_capability_ops, &bss_policy, 0444);
 +MODULE_PARM_DESC(bss_policy, "Per-BSS SAE and profile MLD access control version");
  #endif
  MODULE_PARM_DESC(mac, "rt_wifi: wireless mac addr");

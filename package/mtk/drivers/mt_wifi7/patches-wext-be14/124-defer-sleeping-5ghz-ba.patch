@@ -1,0 +1,40 @@
+Subject: [PATCH] wifi7: bound power-save ADDBA deferrals separately from retries
+
+--- a/mt_wifi/include/tr_ba.h
++++ b/mt_wifi/include/tr_ba.h
+@@ -109,4 +109,5 @@
+ 	UCHAR Token;
+ 	UCHAR amsdu_cap;
++	UCHAR TxDoze; /* bounded per negotiation, never an on-air retry */
+ 	/* Sequence is to fill every outgoing QoS DATA frame's sequence field in 802.11 header. */
+ 	USHORT Sequence;
+--- a/mt_wifi/common/ba_action.c
++++ b/mt_wifi/common/ba_action.c
+@@ -527,10 +527,16 @@
+ 		if (!ba_tx_pending(ctl, pEntry, pBAEntry->TID, pBAEntry))
+ 			goto end;
+-		/* Doze between setup and the timer is not a rejection.
+-		 * Charge each deferral to the existing finite retry budget. */
+-		if (sta_is_ps && pBAEntry->Token < ORI_SESSION_MAX_RETRY &&
++		/* Sleep is not an ADDBA attempt. Keep the outstanding dialog
++		 * valid, including the last retry, without an unbounded timer.
++		 * Weak sleeping peers get a longer wake interval, never more
++		 * requests or a change to the negotiated rate/window.
++		 */
++		if (sta_is_ps && pBAEntry->TxDoze < ORI_SESSION_MAX_RETRY - 1 &&
+ 		    !(ba_info->PolicyNotSupBitmap & (1 << pBAEntry->TID))) {
+-			pBAEntry->Token++;
+-			RTMPSetTimer(&pBAEntry->ORIBATimer, 250);
++			signed char rssi = RTMPAvgRssi(pAd, &pEntry->RssiSample);
++
++			pBAEntry->TxDoze++;
++			RTMPSetTimer(&pBAEntry->ORIBATimer,
++				     rssi > -127 && rssi <= -78 ? 500 : 250);
+ 			goto end;
+ 		}
+@@ -1976,4 +1982,5 @@
+ 
+ 	WRITE_ONCE(pBAEntry->TxDialog, 0);
++	pBAEntry->TxDoze = 0;
+ 	ba_info->OriWcidArray[TID] = Idx;
+ 	pBAEntry->ORI_BA_Status = Originator_WaitRes;

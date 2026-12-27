@@ -1,0 +1,94 @@
+Subject: [PATCH] wifi7: validate MSCS descriptors and WAPP EPCS EDCA updates
+
+--- a/mt_wifi/common/qos.c
++++ b/mt_wifi/common/qos.c
+@@ -704,22 +704,22 @@
+ 	cs_param.requet_type = *ptr;
+ 	cs_param.up_bitmap = *(ptr + 1);
+ 	cs_param.up_limit = (*(ptr + 2)) & 0x07;
+-	cs_param.timeout = ((*((UINT32 *)(ptr + 3)))*1024)/1000000;
++	/* TU to seconds, independent of host alignment and byte order. */
++	cs_param.timeout = (((u64)ptr[3] | ((u64)ptr[4] << 8) |
++		((u64)ptr[5] << 16) | ((u64)ptr[6] << 24)) * 1024) / 1000000;
+ 	ptr += 7;
+ 	leftlen -= 7;
+ 	if (cs_param.requet_type == SCS_REQ_TYPE_REMOVE) {
+ 		indicate_mscs_classifier_parameter(pAd, wdev, (UCHAR *)&cs_param, sizeof(cs_param));
+ 		return 0;
+ 	}
+-	while (leftlen >= 4 && (*ptr) == IE_WLAN_EXTENSION &&
+-	       (*(ptr + 2)) == IE_EXTENSION_ID_TCLAS_MASK) {
++	while (leftlen >= 3 && *ptr == IE_WLAN_EXTENSION &&
++	       ptr[2] == IE_EXTENSION_ID_TCLAS_MASK) {
+ 		subielen = *(ptr + 1);
+ 		ptr += 2;
+ 		leftlen -= 2;
+-		if (subielen < 2 || subielen > leftlen)
+-			break;
++		if (subielen < 3 || subielen > leftlen)
++			return 0;
+ 		if ((*(ptr+1)) == MSCS_CLASSIFIER_TYPE4) {
+-			if (subielen < 3)
+-				break;
+ 			cs_param.cs.header.cs_type = *(ptr + 1);
+ 			cs_param.cs.header.cs_mask = *(ptr + 2);
+@@ -1603,13 +1603,27 @@
+ 		"EPCS STA: %pM, %s\n", sta->mac, sta->state ? "Enabled" : "Torndown");
+ 
+ 	pEntry = MacTableLookupForTx(pAd, sta->mac, wdev);
+-	if (!pEntry) {
++	if (!pEntry || !IS_ENTRY_CLIENT(pEntry) || pEntry->wdev != wdev ||
++	    !MAC_ADDR_EQUAL(pEntry->Addr, sta->mac)) {
+ 		MTWF_DBG(pAd, DBG_CAT_PROTO, CATPROTO_QOS_MAP, DBG_LVL_ERROR,
+ 			"can't find STA(%pM) Entry.\n", sta->mac);
+ 		return;
+ 	}
+-
++
++	/* WAPP owns authorization. Never grant priority on capability alone. */
++	if (sta->state == STATE_EPCS_ENABLED) {
++		if (pEntry->Sst != SST_ASSOC ||
++		    !GET_DOT11BE_MAC_CAP_NSEP_PRI_ACCESS(pEntry->eht_mac_cap))
++			return;
++		for (i = 0; i < 4; i++)
++			if (sta->wmmpe[i].cwmin > sta->wmmpe[i].cwmax ||
++			    sta->wmmpe[i].cwmax > 15 ||
++			    !sta->wmmpe[i].aifsn || sta->wmmpe[i].aifsn > 15)
++				return;
++	} else if (sta->state != STATE_EPCS_TORNDOWN) {
++		return;
++	}
+ 	epcsEntry = alloc_epcs_entry(sta->mac, pEntry->wcid);
+ 	if (!epcsEntry) {
+ 		MTWF_DBG(pAd, DBG_CAT_PROTO, CATPROTO_QOS_MAP, DBG_LVL_ERROR,
+ 			"alloc epcs entry failed.\n");
+@@ -1645,22 +1659,24 @@
+ 				i, sta->wmmpe[j].cwmin, sta->wmmpe[j].cwmax, sta->wmmpe[j].aifsn, sta->wmmpe[j].txop);
+ 		}
+-
+-		fill_epcs_entry(sta->mac, epcs_cmd.u2WlanIdx, epcs_cmd.u2Idx);
+ 	} else if (epcsEntry->flag == EPCS_ENTRY_VALID) {
+ 		memset(&epcs_cmd, 0, sizeof(epcs_cmd));
+ 		epcs_cmd.u2WlanIdx = epcsEntry->u2WlanIdx;
+ 		epcs_cmd.u2Idx = epcsEntry->u2Idx;
+ 		epcs_cmd.fgEnable = STATE_EPCS_TORNDOWN;
+ 		epcs_cmd.EdcaSetting.u2StatusFlag = EPCS_ENTRY_INVALID;
+-
+-		clean_epcs_entry(sta->mac, pEntry->wcid);
+ 	} else {
+ 		MTWF_DBG(pAd, DBG_CAT_PROTO, CATPROTO_QOS_MAP, DBG_LVL_ERROR,
+ 			"disable epcs fail as no valid epcs entry found.\n");
+ 		return;
+ 	}
+ 
+-	uni_cmd_epcs_ctrl(pAd, EPCS_ENABLE_STA, (UINT8 *)&epcs_cmd);
++	/* Track commands accepted for submission, not firmware completion. */
++	if (uni_cmd_epcs_ctrl(pAd, EPCS_ENABLE_STA, (UINT8 *)&epcs_cmd) != NDIS_STATUS_SUCCESS)
++		return;
++	if (epcs_cmd.fgEnable)
++		fill_epcs_entry(sta->mac, epcs_cmd.u2WlanIdx, epcs_cmd.u2Idx);
++	else
++		clean_epcs_entry(sta->mac, epcs_cmd.u2WlanIdx);
+ }
+ 
+ INT Query_Epcs_Entry_Proc(RTMP_ADAPTER *pAd, RTMP_STRING *arg)

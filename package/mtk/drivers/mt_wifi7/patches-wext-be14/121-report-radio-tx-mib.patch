@@ -1,0 +1,98 @@
+Subject: [PATCH] wifi7: distinguish radio retry drops from MPDU errors
+
+Keep the existing per-band offsets. A TX-only request skips the
+unrelated beacon and TCP resets of the full MIB dump. Avoid invalid
+ratios when counters are empty or sampled across a wrap.
+
+--- a/mt_wifi/chip/mt7990/mt7990_dbg.c
++++ b/mt_wifi/chip/mt7990/mt7990_dbg.c
+@@ -520,4 +520,23 @@
+ }
+ 
++static void mt7990_print_tx_mib(const UINT32 *ampdu_cnt, UINT32 mpdu_retry_drop_cnt,
++				UINT32 rts_drop_cnt)
++{
++	MTWF_PRINT("\tAMPDU Cnt=0x%x\n", ampdu_cnt[0]);
++	MTWF_PRINT("\tAMPDU MPDU Cnt=0x%x\n", ampdu_cnt[1]);
++	MTWF_PRINT("\tAMPDU MPDU Ack Cnt=0x%x\n", ampdu_cnt[2]);
++	/* Separate registers can straddle a reset or counter wrap. */
++	if (!ampdu_cnt[1] || ampdu_cnt[2] > ampdu_cnt[1]) {
++		MTWF_PRINT("\tAMPDU MPDU PER=unavailable\n");
++	} else {
++		UINT32 per = div_u64((u64)(ampdu_cnt[1] - ampdu_cnt[2]) * 1000,
++				     ampdu_cnt[1]);
++
++		MTWF_PRINT("\tAMPDU MPDU PER=%u.%u%%\n", per / 10, per % 10);
++	}
++	MTWF_PRINT("\tMPDU Retry Drop Cnt=0x%x\n", mpdu_retry_drop_cnt);
++	MTWF_PRINT("\tRTS Drop Cnt=0x%x\n", rts_drop_cnt);
++}
++
+ static INT32 chip_dump_mib_info(
+ 	struct hdev_ctrl *ctrl, RTMP_STRING *arg)
+@@ -540,5 +559,4 @@
+ 	UINT32 mpdu_retry_drop_cnt = 0;
+ 	UINT32 rts_drop_cnt = 0;
+-	ULONG per = 0;
+ #ifdef CONFIG_AP_SUPPORT
+ 	PBCN_CHECK_INFO_STRUC pBcnCheckInfo = NULL;
+@@ -563,4 +581,27 @@
+ 		break;
+ 	default:
++		return TRUE;
++	}
++
++	/* mibinfo=tx skips the full dump, including its beacon and TCP
++	 * accounting resets. Use the existing per-radio MIB mapping only. */
++	if (!hc_get_io_ops(pAd->hdev_ctrl)->mac_io_read32)
++		return FALSE;
++	RTMP_IO_READ32(pAd->hdev_ctrl,
++		BN0_WF_MIB_TOP_TSCR0_ADDR + band_offset, &ampdu_cnt[0]);
++	RTMP_IO_READ32(pAd->hdev_ctrl,
++		BN0_WF_MIB_TOP_TSCR3_ADDR + band_offset, &ampdu_cnt[1]);
++	RTMP_IO_READ32(pAd->hdev_ctrl,
++		BN0_WF_MIB_TOP_TSCR4_ADDR + band_offset, &ampdu_cnt[2]);
++	ampdu_cnt[1] &= BN0_WF_MIB_TOP_TSCR3_AMPDU_MPDU_COUNT_MASK;
++	ampdu_cnt[2] &= BN0_WF_MIB_TOP_TSCR4_AMPDU_ACKED_COUNT_MASK;
++	RTMP_IO_READ32(pAd->hdev_ctrl,
++		BN0_WF_MIB_TOP_TSCR15_ADDR + band_offset, &mpdu_retry_drop_cnt);
++	RTMP_IO_READ32(pAd->hdev_ctrl,
++		BN0_WF_MIB_TOP_TSCR16_ADDR + band_offset, &rts_drop_cnt);
++
++	if (arg && !strcmp(arg, "tx")) {
++		MTWF_PRINT("Band %d TX MIB\n", band_idx);
++		mt7990_print_tx_mib(ampdu_cnt, mpdu_retry_drop_cnt, rts_drop_cnt);
+ 		return TRUE;
+ 	}
+@@ -594,17 +635,4 @@
+ 	RTMP_IO_READ32(pAd->hdev_ctrl,
+ 		BN0_WF_MIB_TOP_MSR2_ADDR + band_offset, &msr2);
+-	RTMP_IO_READ32(pAd->hdev_ctrl,
+-		BN0_WF_MIB_TOP_TSCR0_ADDR + band_offset, &ampdu_cnt[0]);
+-	RTMP_IO_READ32(pAd->hdev_ctrl,
+-		BN0_WF_MIB_TOP_TSCR3_ADDR + band_offset, &ampdu_cnt[1]);
+-	RTMP_IO_READ32(pAd->hdev_ctrl,
+-		BN0_WF_MIB_TOP_TSCR4_ADDR + band_offset, &ampdu_cnt[2]);
+-	ampdu_cnt[1] &= BN0_WF_MIB_TOP_TSCR3_AMPDU_MPDU_COUNT_MASK;
+-	ampdu_cnt[2] &= BN0_WF_MIB_TOP_TSCR4_AMPDU_ACKED_COUNT_MASK;
+-	RTMP_IO_READ32(pAd->hdev_ctrl,
+-		BN0_WF_MIB_TOP_TSCR15_ADDR + band_offset, &mpdu_retry_drop_cnt);
+-	RTMP_IO_READ32(pAd->hdev_ctrl,
+-		BN0_WF_MIB_TOP_TSCR16_ADDR + band_offset, &rts_drop_cnt);
+-
+ 	MTWF_PRINT("===Phy/Timing Related Counters===\n");
+ 	MTWF_PRINT("\tChannelIdleCnt=0x%x\n",
+@@ -657,12 +685,5 @@
+ 	MTWF_PRINT("\tTx 320MHz Cnt=0x%x\n",
+ 		tbcr4 & BN0_WF_MIB_TOP_TBCR4_TX_320MHZ_CNT_MASK);
+-	MTWF_PRINT("\tAMPDU Cnt=0x%x\n", ampdu_cnt[0]);
+-	MTWF_PRINT("\tAMPDU MPDU Cnt=0x%x\n", ampdu_cnt[1]);
+-	MTWF_PRINT("\tAMPDU MPDU Ack Cnt=0x%x\n", ampdu_cnt[2]);
+-	per = (ampdu_cnt[2] == 0 ?
+-		0 : 1000 * (ampdu_cnt[1] - ampdu_cnt[2]) / ampdu_cnt[1]);
+-	MTWF_PRINT("\tAMPDU MPDU PER=%ld.%1ld%%\n", per / 10, per % 10);
+-	MTWF_PRINT("\tMPDU Retry Drop Cnt=0x%x\n", mpdu_retry_drop_cnt);
+-	MTWF_PRINT("\tRTS Drop Cnt=0x%x\n", rts_drop_cnt);
++	mt7990_print_tx_mib(ampdu_cnt, mpdu_retry_drop_cnt, rts_drop_cnt);
+ 
+ 	MTWF_PRINT("===MU Related Counters===\n");

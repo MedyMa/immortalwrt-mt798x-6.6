@@ -1,0 +1,89 @@
+Subject: [PATCH] wifi7: distinguish confirmed cleartext Null frames from RX errors
+
+An unprotected power-save Null on a secured BSS can carry CM. Require
+a matching raw header, transmitter, independent RXD Null indication and
+no payload or security error. Never forward such a frame. Keep per-BSS
+breakdowns at the two data RX failure exits for rx_drop_info.
+
+--- a/mt_wifi/ap/ap_data.c
++++ b/mt_wifi/ap/ap_data.c
+@@ -4332 +4332 @@
+-	    (rx_blk->Flags & (fRX_AMSDU | fRX_CM | fRX_CLM |
++	    (rx_blk->Flags & (fRX_AMSDU | fRX_CLM |
+@@ -4336 +4336,13 @@
+-	atomic_long_inc(&mbss->rx_null_handled);
++	/* CM alone can mark an unprotected power-save notification on a
++	 * secured BSS. Only consume a hardware-confirmed empty raw Null.
++	 * No MSDU or security state is accepted on this path.
++	 */
++	if (RX_BLK_TEST_FLAG(rx_blk, fRX_CM)) {
++		if (!IS_MT7990(pAd) || empty_size || !info->NULLDATA ||
++		    RX_BLK_TEST_FLAG(rx_blk, fRX_HDR_TRANS) || fc->Wep ||
++		    rx_blk->sec_mode || !rx_blk->Addr2 ||
++		    !MAC_ADDR_EQUAL(rx_blk->Addr2, entry->Addr))
++			return FALSE;
++		atomic_long_inc(&mbss->rx_null_cm_handled);
++	}
++	atomic_long_inc(&mbss->rx_null_handled);
+--- a/mt_wifi/ap/ap_cfg.c
++++ b/mt_wifi/ap/ap_cfg.c
+@@ -16747 +16747,8 @@
+-		   READ_ONCE(mbss->RxDropCount), READ_ONCE(mbss->RxErrorCount));
++		   READ_ONCE(mbss->RxDropCount), READ_ONCE(mbss->RxErrorCount));
++	MTWF_PRINT("%s: rx_null_cm_handled=%lu rx_reject_lookup=%lu rx_reject_null=%lu rx_reject_translated=%lu rx_reject_raw=%lu\n",
++		   RtmpOsGetNetDevName(wdev->if_dev),
++		   (unsigned long)atomic_long_read(&mbss->rx_null_cm_handled),
++		   (unsigned long)atomic_long_read(&mbss->rx_reject_lookup),
++		   (unsigned long)atomic_long_read(&mbss->rx_reject_null),
++		   (unsigned long)atomic_long_read(&mbss->rx_reject_translated),
++		   (unsigned long)atomic_long_read(&mbss->rx_reject_raw));
+--- a/mt_wifi/common/cmm_data.c
++++ b/mt_wifi/common/cmm_data.c
+@@ -6071,2 +6071,11 @@
+-		pAd->ApCfg.MBSSID[pRxBlk->bss_idx].RxDropCount++;
+-		pAd->ApCfg.MBSSID[pRxBlk->bss_idx].RxErrorCount++;
++		BSS_STRUCT *mbss = &pAd->ApCfg.MBSSID[pRxBlk->bss_idx];
++
++		if (!pEntry)
++			atomic_long_inc(&mbss->rx_reject_lookup);
++		else if (pFmeCtrl->SubType == SUBTYPE_DATA_NULL ||
++			 pFmeCtrl->SubType == SUBTYPE_QOS_NULL)
++			atomic_long_inc(&mbss->rx_reject_null);
++		else
++			atomic_long_inc(&mbss->rx_reject_translated);
++		mbss->RxDropCount++;
++		mbss->RxErrorCount++;
+@@ -6126,2 +6135,11 @@
+-		pAd->ApCfg.MBSSID[pRxBlk->bss_idx].RxDropCount++;
+-		pAd->ApCfg.MBSSID[pRxBlk->bss_idx].RxErrorCount++;
++		BSS_STRUCT *mbss = &pAd->ApCfg.MBSSID[pRxBlk->bss_idx];
++
++		if (!pEntry)
++			atomic_long_inc(&mbss->rx_reject_lookup);
++		else if (pFmeCtrl->SubType == SUBTYPE_DATA_NULL ||
++			 pFmeCtrl->SubType == SUBTYPE_QOS_NULL)
++			atomic_long_inc(&mbss->rx_reject_null);
++		else
++			atomic_long_inc(&mbss->rx_reject_raw);
++		mbss->RxDropCount++;
++		mbss->RxErrorCount++;
+--- a/mt_wifi/common/cmm_info.c
++++ b/mt_wifi/common/cmm_info.c
+@@ -5289 +5289,6 @@
+-	atomic_long_set(&pAd->ApCfg.MBSSID[apidx].rx_null_handled, 0);
++	atomic_long_set(&pAd->ApCfg.MBSSID[apidx].rx_null_handled, 0);
++	atomic_long_set(&pAd->ApCfg.MBSSID[apidx].rx_null_cm_handled, 0);
++	atomic_long_set(&pAd->ApCfg.MBSSID[apidx].rx_reject_lookup, 0);
++	atomic_long_set(&pAd->ApCfg.MBSSID[apidx].rx_reject_null, 0);
++	atomic_long_set(&pAd->ApCfg.MBSSID[apidx].rx_reject_translated, 0);
++	atomic_long_set(&pAd->ApCfg.MBSSID[apidx].rx_reject_raw, 0);
+--- a/mt_wifi/include/rtmp.h
++++ b/mt_wifi/include/rtmp.h
+@@ -3243 +3243,6 @@
+-	atomic_long_t rx_null_handled;
++	atomic_long_t rx_null_handled;
++	atomic_long_t rx_null_cm_handled;
++	atomic_long_t rx_reject_lookup;
++	atomic_long_t rx_reject_null;
++	atomic_long_t rx_reject_translated;
++	atomic_long_t rx_reject_raw;

@@ -1,0 +1,104 @@
+Subject: [PATCH] hwifi: walk complete Connac3 TX status records
+
+The 4-DW aggregate header is followed by 12-DW MPDU/PPDU records.
+The first eight words do not cover the whole record. Stepping by eight
+reads the tail of the previous status as the next PID, delay and flags.
+See MediaTek's mt76 "mt7996: revise TXS size" (d92f98eaf0e5) and the
+20250613 hwifi implementation of bmac_rx_txs().
+
+Validate the full linear event before dumping or delivering any status.
+Only deliver completions requested by the host. PID identifies a callback,
+not a firmware scheduler serial number or an OFDMA allocation.
+
+--- a/wlan_hwifi/chips/bmac.h
++++ b/wlan_hwifi/chips/bmac.h
+@@ -53,6 +53,7 @@
+ #define MODE_HE_SU	8
+ 
+ #define BMAC_TXS_TR_DELAY_UNIT	32
++#define BMAC_TXS_DWORDS		12
+ 
+ /* GROUP VLD
+  * Bit[0] indicates GROUP1 (DW10~DW13)
+--- a/wlan_hwifi/chips/bmac.c
++++ b/wlan_hwifi/chips/bmac.c
+@@ -40,6 +40,12 @@
+ 	enum rx_pkt_type type;
+ 	enum rx_pkt_type sw_type;
+ 	__le32 *rxd = (__le32 *)skb->data;
++
++	if (unlikely(skb_headlen(skb) < sizeof(*rxd))) {
++		dbg_bus_rx_err_inc(trans);
++		dev_kfree_skb(skb);
++		return;
++	}
+ 
+ 	type = GET_FIELD(WF_RX_DESCRIPTOR_PACKET_TYPE,
+ 					le32_to_cpu(rxd[0]));
+--- a/wlan_hwifi/chips/bmac_connac.c
++++ b/wlan_hwifi/chips/bmac_connac.c
+@@ -1794,21 +1794,33 @@
+ 	struct mtk_hw_dev *dev = to_hw_dev(trans);
+ 	struct bmac_txs *txs = (struct bmac_txs *)skb->data;
+ 	struct txs_info_t txs_info = {0};
+-	u32 txs_dw0, txs_dw2, txs_dw3, tr_delay, rx_bytes = 0;
+-	u16 txs_cnt, dw_idx, pid, i;
++	u32 txs_dw0, txs_dw2, txs_dw3, tr_delay, rx_bytes;
++	u16 txs_cnt, pid, i;
+ 	bool l_err, r_err, m_err;
++
++	if (unlikely(skb_headlen(skb) < sizeof(*txs)))
++		goto invalid;
+ 
+ 	txs_cnt = GET_FIELD(WF_DS_AGG_TXS_DW00_TXS_CNT, le32_to_cpu(txs->dw0));
+ 	rx_bytes = GET_FIELD(WF_DS_AGG_TXS_DW00_RX_BYTE_COUNT, le32_to_cpu(txs->dw0));
+ 
++	/* Both MPDU and PPDU status include four more DWs after DW7. */
++	if (unlikely(!txs_cnt || rx_bytes > skb_headlen(skb) ||
++		     rx_bytes != sizeof(*txs) +
++				 txs_cnt * BMAC_TXS_DWORDS * sizeof(*txs->info)))
++		goto invalid;
++
+ 	mtk_dbg_dump(MTK_RX, "TXS ", (void *)txs, rx_bytes);
+ 
+-	rx_bytes -= (4 * sizeof(u32));
+-
+-	for (dw_idx = 0, i = 0; i < txs_cnt && rx_bytes; i++) {
+-		txs_dw0 = le32_to_cpu(txs->info[dw_idx]);
+-		txs_dw2 = le32_to_cpu(txs->info[dw_idx + 2]);
+-		txs_dw3 = le32_to_cpu(txs->info[dw_idx + 3]);
++	for (i = 0; i < txs_cnt; i++) {
++		const __le32 *record = txs->info + i * BMAC_TXS_DWORDS;
++
++		txs_dw0 = le32_to_cpu(record[0]);
++		if (!GET_FIELD(WF_DS_TXS_MPDU_DW00_TXS2H, txs_dw0))
++			continue;
++
++		txs_dw2 = le32_to_cpu(record[2]);
++		txs_dw3 = le32_to_cpu(record[3]);
+ 
+ 		l_err = GET_FIELD(WF_DS_TXS_MPDU_DW00_LE, txs_dw0);
+ 		r_err = GET_FIELD(WF_DS_TXS_MPDU_DW00_RE, txs_dw0);
+@@ -1822,17 +1834,14 @@
+ 		txs_info.tr_delay = tr_delay * BMAC_TXS_TR_DELAY_UNIT;
+ 
+ 		mtk_mac_txs_handler(dev, txs_info);
+-		rx_bytes -= (8 * sizeof(u32));
+-		dw_idx += 8;
+-	}
+-
+-	if (i < txs_cnt) {
+-		dev_err(dev->dev, "%s(): txs might leak! due to only %d txs report, but should be %d\n",
+-				__func__, i, txs_cnt);
+-		dbg_bus_txs_err_inc(trans);
+ 	}
+ 
+ 	dbg_bus_txs_inc(trans);
++	dev_kfree_skb(skb);
++	return;
++
++invalid:
++	dbg_bus_txs_err_inc(trans);
+ 	dev_kfree_skb(skb);
+ }
+ 

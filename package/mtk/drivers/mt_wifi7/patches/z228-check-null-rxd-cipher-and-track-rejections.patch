@@ -1,0 +1,170 @@
+Subject: [PATCH] wifi7: distinguish RXD key context from a protected Null
+
+On MT7990, a nonzero SEC_MODE alone does not establish decryption
+when CM is set. Only account a matching pairwise cipher on a raw,
+unprotected hardware-confirmed empty Null with verified addresses.
+Never indicate an MSDU or change key or power-save state here.
+Expose per-BSS diagnostics for remaining rejects via rx_drop_info.
+
+--- a/mt_wifi/ap/ap_data.c
++++ b/mt_wifi/ap/ap_data.c
+@@ -4310,4 +4310,26 @@
+-}
+-
+-/* An accepted Null/QoS Null has no MSDU to indicate to the network stack.
+- * TRUE transfers packet ownership here, just like a successful data indication.
++}
++
++/* RXD SEC_MODE describes the key context. In the presence of CM it
++ * does not prove that the MPDU was encrypted or decrypted. Only allow
++ * the station's configured pairwise algorithm, never a group cipher.
++ */
++static BOOLEAN ap_null_pairwise_mode(MAC_TABLE_ENTRY *entry, UINT8 mode)
++{
++	UINT32 cipher = READ_ONCE(entry->SecConfig.PairwiseCipher);
++
++	switch (mode) {
++	case WTBL_CIPHER_CCMP_128_PMF:
++		return IS_CIPHER_CCMP128(cipher);
++	case WTBL_CIPHER_CCMP_256:
++		return IS_CIPHER_CCMP256(cipher);
++	case WTBL_CIPHER_GCMP_128:
++		return IS_CIPHER_GCMP128(cipher);
++	case WTBL_CIPHER_GCMP_256:
++		return IS_CIPHER_GCMP256(cipher);
++	default:
++		return FALSE;
++	}
++}
++
++/* An accepted Null/QoS Null has no MSDU to indicate to the network stack.
++ * TRUE transfers packet ownership here, just like a successful data indication.
+@@ -4320,28 +4342,47 @@
+-	BSS_STRUCT *mbss = READ_ONCE(entry->pMbss);
+-
+-	if (fc->Type != FC_TYPE_DATA ||
+-	    (fc->SubType != SUBTYPE_DATA_NULL && fc->SubType != SUBTYPE_QOS_NULL) ||
+-	    !IS_ENTRY_CLIENT(entry) || entry->Sst != SST_ASSOC || !mbss ||
+-	    !info->U2M || !fc->ToDs || fc->FrDs || fc->MoreFrag || rx_blk->FN ||
+-	    (fc->Order && fc->SubType != SUBTYPE_QOS_NULL) ||
+-	    rx_blk->DataSize != empty_size || !rx_blk->pRxPacket)
+-		return FALSE;
+-
+-	if (info->Crc || info->CipherErr || info->FRAG || rx_blk->ErrFlags ||
+-	    rx_blk->DeAmsduFail || rx_blk->AmsduState ||
+-	    (rx_blk->Flags & (fRX_AMSDU | fRX_CLM |
+-			      fRX_ICV_ERR | fRX_TKIP_MIC_ERR)))
+-		return FALSE;
+-
+-	/* CM alone can mark an unprotected power-save notification on a
+-	 * secured BSS. Only consume a hardware-confirmed empty raw Null.
+-	 * No MSDU or security state is accepted on this path.
+-	 */
+-	if (RX_BLK_TEST_FLAG(rx_blk, fRX_CM)) {
+-		if (!IS_MT7990(pAd) || empty_size || !info->NULLDATA ||
+-		    RX_BLK_TEST_FLAG(rx_blk, fRX_HDR_TRANS) || fc->Wep ||
+-		    rx_blk->sec_mode || !rx_blk->Addr2 ||
+-		    !MAC_ADDR_EQUAL(rx_blk->Addr2, entry->Addr))
+-			return FALSE;
+-		atomic_long_inc(&mbss->rx_null_cm_handled);
+-	}
++	BSS_STRUCT *mbss = READ_ONCE(entry->pMbss);
++
++	if (!mbss || fc->Type != FC_TYPE_DATA ||
++	    (fc->SubType != SUBTYPE_DATA_NULL && fc->SubType != SUBTYPE_QOS_NULL))
++		return FALSE;
++
++	if (!IS_ENTRY_CLIENT(entry) || entry->Sst != SST_ASSOC ||
++	    !info->U2M || !fc->ToDs || fc->FrDs || fc->MoreFrag || rx_blk->FN ||
++	    (fc->Order && fc->SubType != SUBTYPE_QOS_NULL) || !rx_blk->pRxPacket) {
++		atomic_long_inc(&mbss->rx_null_bad_peer);
++		return FALSE;
++	}
++
++	if (rx_blk->DataSize != empty_size) {
++		atomic_long_inc(&mbss->rx_null_bad_length);
++		return FALSE;
++	}
++
++	if (info->Crc || info->CipherErr || info->FRAG || rx_blk->ErrFlags ||
++	    rx_blk->DeAmsduFail || rx_blk->AmsduState ||
++	    (rx_blk->Flags & (fRX_AMSDU | fRX_CLM | fRX_WCID_MISMATCH |
++			      fRX_ICV_ERR | fRX_TKIP_MIC_ERR))) {
++		atomic_long_inc(&mbss->rx_null_bad_status);
++		return FALSE;
++	}
++
++	/* Never deliver a CM frame. The only possible success here is
++	 * consuming a header-only Null from the associated transmitter.
++	 */
++	if (RX_BLK_TEST_FLAG(rx_blk, fRX_CM)) {
++		if (!IS_MT7990(pAd) || empty_size || !info->NULLDATA ||
++		    RX_BLK_TEST_FLAG(rx_blk, fRX_HDR_TRANS) || fc->Wep ||
++		    !rx_blk->Addr2 || !MAC_ADDR_EQUAL(rx_blk->Addr2, entry->Addr)) {
++			atomic_long_inc(&mbss->rx_null_bad_cm);
++			return FALSE;
++		}
++		if (rx_blk->sec_mode) {
++			if (!rx_blk->Addr1 ||
++			    !MAC_ADDR_EQUAL(rx_blk->Addr1, mbss->wdev.bssid) ||
++			    !ap_null_pairwise_mode(entry, rx_blk->sec_mode)) {
++				atomic_long_inc(&mbss->rx_null_bad_cipher);
++				return FALSE;
++			}
++			atomic_long_inc(&mbss->rx_null_cm_pairwise);
++		}
++		atomic_long_inc(&mbss->rx_null_cm_handled);
++	}
+--- a/mt_wifi/ap/ap_cfg.c
++++ b/mt_wifi/ap/ap_cfg.c
+@@ -16753,4 +16753,12 @@
+-		   (unsigned long)atomic_long_read(&mbss->rx_reject_translated),
+-		   (unsigned long)atomic_long_read(&mbss->rx_reject_raw));
+-	return TRUE;
+-}
++		   (unsigned long)atomic_long_read(&mbss->rx_reject_translated),
++		   (unsigned long)atomic_long_read(&mbss->rx_reject_raw));
++	MTWF_PRINT("%s: rx_null_cm_pairwise=%lu rx_null_bad_length=%lu rx_null_bad_status=%lu rx_null_bad_peer=%lu rx_null_bad_cm=%lu rx_null_bad_cipher=%lu\n",
++		   RtmpOsGetNetDevName(wdev->if_dev),
++		   (unsigned long)atomic_long_read(&mbss->rx_null_cm_pairwise),
++		   (unsigned long)atomic_long_read(&mbss->rx_null_bad_length),
++		   (unsigned long)atomic_long_read(&mbss->rx_null_bad_status),
++		   (unsigned long)atomic_long_read(&mbss->rx_null_bad_peer),
++		   (unsigned long)atomic_long_read(&mbss->rx_null_bad_cm),
++		   (unsigned long)atomic_long_read(&mbss->rx_null_bad_cipher));
++	return TRUE;
++}
+--- a/mt_wifi/include/rtmp.h
++++ b/mt_wifi/include/rtmp.h
+@@ -3247,4 +3247,10 @@
+-	atomic_long_t rx_reject_translated;
+-	atomic_long_t rx_reject_raw;
+-} BSS_STRUCT;
+-
++	atomic_long_t rx_reject_translated;
++	atomic_long_t rx_reject_raw;
++	atomic_long_t rx_null_cm_pairwise;
++	atomic_long_t rx_null_bad_length;
++	atomic_long_t rx_null_bad_status;
++	atomic_long_t rx_null_bad_peer;
++	atomic_long_t rx_null_bad_cm;
++	atomic_long_t rx_null_bad_cipher;
++} BSS_STRUCT;
++
+--- a/mt_wifi/common/cmm_info.c
++++ b/mt_wifi/common/cmm_info.c
+@@ -5293,4 +5293,10 @@
+-	atomic_long_set(&pAd->ApCfg.MBSSID[apidx].rx_reject_translated, 0);
+-	atomic_long_set(&pAd->ApCfg.MBSSID[apidx].rx_reject_raw, 0);
+-	pAd->ApCfg.MBSSID[apidx].TxErrorCount = 0;
+-	pAd->ApCfg.MBSSID[apidx].TxDropCount = 0;
++	atomic_long_set(&pAd->ApCfg.MBSSID[apidx].rx_reject_translated, 0);
++	atomic_long_set(&pAd->ApCfg.MBSSID[apidx].rx_reject_raw, 0);
++	atomic_long_set(&pAd->ApCfg.MBSSID[apidx].rx_null_cm_pairwise, 0);
++	atomic_long_set(&pAd->ApCfg.MBSSID[apidx].rx_null_bad_length, 0);
++	atomic_long_set(&pAd->ApCfg.MBSSID[apidx].rx_null_bad_status, 0);
++	atomic_long_set(&pAd->ApCfg.MBSSID[apidx].rx_null_bad_peer, 0);
++	atomic_long_set(&pAd->ApCfg.MBSSID[apidx].rx_null_bad_cm, 0);
++	atomic_long_set(&pAd->ApCfg.MBSSID[apidx].rx_null_bad_cipher, 0);
++	pAd->ApCfg.MBSSID[apidx].TxErrorCount = 0;
++	pAd->ApCfg.MBSSID[apidx].TxDropCount = 0;

@@ -1,0 +1,549 @@
+Subject: [PATCH] mt_wifi7: gate AP MLD changes and republish DFS links after CAC
+
+--- a/mt_wifi/include/bss_mngr.h
++++ b/mt_wifi/include/bss_mngr.h
+@@ -1105,6 +1105,11 @@
+ 
+ 	/* advertised at2lm */
+ 	struct at2lm_ctrl_t at2lm_ctrl[BSS_MNGR_MAX_AT2LM_SET_NUM];
++#ifdef DOT11_EHT_BE
++	u8 cac_channel; /* discovery held until in-band CAC completion */
++	bool cac_done;
++	bool cac_refresh;
++#endif
+ };
+ 
+ /* mld link entry */
+@@ -1169,6 +1174,9 @@
+ #endif
+ NDIS_STATUS bss_mngr_con_ie_update_rnr_for_6g(struct bmgr_entry *entry);
+ #ifdef DOT11_EHT_BE
++bool bmgr_link_visible(struct bmgr_entry *entry);
++bool bmgr_mld_change_busy(struct wifi_dev *wdev, u8 group);
++void bmgr_cac_update(struct wifi_dev *wdev, bool completed);
+ NDIS_STATUS bss_mngr_con_ie_update_rnr_for_mld(struct bmgr_entry *entry);
+ NDIS_STATUS bss_mngr_con_build_rnr_for_mld(struct bmgr_entry *entry);
+ NDIS_STATUS bss_mngr_con_ie_update_mld(struct bmgr_entry *entry);
+--- a/mt_wifi/common/bss_mngr/bss_mngr.c
++++ b/mt_wifi/common/bss_mngr/bss_mngr.c
+@@ -1058,6 +1058,166 @@
+ }
+ 
+ #ifdef DOT11_EHT_BE
++/* Keep the registered link, peer tables and HW offload ownership intact.
++ * In particular, do not run the instant-removal path on a DFS event.
++ */
++bool bmgr_link_visible(struct bmgr_entry *entry)
++{
++	struct wifi_dev *wdev;
++	struct DOT11_H *h;
++
++	if (!BMGR_VALID_MLO_BSS_ENTRY(entry) || !entry->pwdev)
++		return false;
++	wdev = entry->pwdev;
++	h = wdev->pDot11_H;
++	return !READ_ONCE(entry->cac_channel) &&
++		(!h || (READ_ONCE(h->ChannelMode) != CHAN_SILENCE_MODE &&
++			READ_ONCE(h->ChannelMode) != CHAN_NOP_MODE));
++}
++
++static bool bmgr_radio_busy(struct wifi_dev *wdev, bool withdrawing)
++{
++	struct DOT11_H *h;
++	BSS_STRUCT *mbss;
++	u8 next = 0, count = 0;
++
++	if (!wdev || wdev->wdev_type != WDEV_TYPE_AP || !wdev->func_dev || !wdev->if_dev)
++		return true;
++	h = wdev->pDot11_H;
++	if (READ_ONCE(wdev->csa_count))
++		return true;
++	if (h && (READ_ONCE(h->csa_ap_bitmap) ||
++		  (!withdrawing && READ_ONCE(h->ChannelMode) != CHAN_NORMAL_MODE)))
++		return true;
++
++	mbss = wdev->func_dev;
++	if (READ_ONCE(mbss->reconfig_state) != BSS_RECONFIG_IDLE_STAGE)
++		return true;
++	return wlan_operate_get_he_bss_next_color(wdev, &next, &count) == WLAN_OPER_OK && count;
++}
++
++static bool bmgr_group_busy(struct bmgr_mlo_dev *mld, struct bmgr_entry *updating, bool quiet)
++{
++	u8 i;
++
++	if (!BMGR_VALID_MLO_DEV(mld))
++		return true;
++	if (READ_ONCE(mld->reconf_ie.ie_status) == BUF_STAT_IE_READY)
++		return true;
++	for (i = 0; i < BSS_MNGR_MAX_AT2LM_SET_NUM; i++)
++		if (READ_ONCE(mld->at2lm_crt_ctl.contract[i].sts) == AT2LM_STS_OCCUPY)
++			return true;
++
++	for (i = 0; i < BSS_MNGR_MAX_BAND_NUM; i++) {
++		u8 idx = mld->bss_idx_mld[i];
++		struct bmgr_entry *peer;
++
++		if (!BMGR_VALID_BSS_IDX(idx))
++			continue;
++		peer = GET_BSS_ENTRY_BY_IDX(idx);
++		if (!BMGR_VALID_MLO_BSS_ENTRY(peer) || peer->mld_ptr != mld ||
++		    peer->link_id != i || (!updating && READ_ONCE(peer->cac_channel)) ||
++		    bmgr_radio_busy(peer->pwdev, peer == updating && quiet))
++			return true;
++	}
++	return false;
++}
++
++/* Only gate new requests. Never discard an in-flight FW completion or
++ * prevent mandatory netdev teardown.
++ */
++bool bmgr_mld_change_busy(struct wifi_dev *wdev, u8 group)
++{
++	struct bmgr_entry *entry;
++	bool busy = true;
++
++	if (!READ_ONCE(bss_mngr.inited) || bmgr_radio_busy(wdev, false))
++		return true;
++	mutex_lock(&bss_mngr.op_mutex);
++	entry = get_bss_entry_by_netdev(wdev->if_dev);
++	if (BMGR_VALID_MLO_BSS_ENTRY(entry) &&
++	    (!bmgr_link_visible(entry) || bmgr_group_busy(entry->mld_ptr, NULL, false)))
++		goto out;
++	if (group && (!BMGR_VALID_MLD_GRP_IDX(group) ||
++		      bmgr_group_busy(GET_MLD_BY_GRP_IDX(group), NULL, false)))
++		goto out;
++	busy = false;
++out:
++	mutex_unlock(&bss_mngr.op_mutex);
++	return busy;
++}
++
++/* Called by the AP MLME and the actual in-band DFS completion. A busy
++ * beacon transaction leaves the refresh pending for the next MLME tick.
++ */
++void bmgr_cac_update(struct wifi_dev *wdev, bool completed)
++{
++	struct bmgr_entry *entry;
++	struct DOT11_H *h = wdev->pDot11_H;
++	bool quiet;
++	u8 channel;
++
++	if (!h || !wdev->if_dev || !wdev->if_up_down_state ||
++	    !WMODE_CAP_5G(wdev->PhyMode) || !WMODE_CAP_BE(wdev->PhyMode))
++		return;
++
++	channel = wdev->channel;
++	entry = get_bss_entry_by_netdev(wdev->if_dev);
++	if (!channel || !BMGR_VALID_MLO_BSS_ENTRY(entry) || entry->pwdev != wdev)
++		return;
++
++	quiet = READ_ONCE(h->ChannelMode) == CHAN_SILENCE_MODE;
++	if (quiet) {
++		if (entry->cac_channel != channel || entry->cac_done) {
++			WRITE_ONCE(entry->cac_channel, channel);
++			entry->cac_done = false;
++			entry->cac_refresh = true;
++		}
++	} else {
++		if (!entry->cac_channel || READ_ONCE(h->ChannelMode) != CHAN_NORMAL_MODE)
++			return;
++		if (completed && entry->cac_channel == channel)
++			entry->cac_done = true;
++		if (entry->entry_info.channel != channel || WDEV_BSS_STATE(wdev) < BSS_READY)
++			return;
++		/* A channel move supersedes the old hold only after the new
++		 * BSS is ready and the DFS state machine allows beaconing.
++		 */
++		if (entry->cac_channel == channel && !entry->cac_done)
++			return;
++		entry->cac_refresh = true;
++	}
++	if (!entry->cac_refresh || bss_mngr_is_in_mlo_csa(wdev) ||
++	    bmgr_group_busy(entry->mld_ptr, entry, quiet))
++		return;
++	if (!quiet && !bcn_bpcc_op_lock(wdev->sys_handle, wdev, TRUE, BCN_BPCC_ADD_LINK))
++		return;
++	if (!BMGR_VALID_MLO_BSS_ENTRY(entry) || channel != wdev->channel ||
++	    READ_ONCE(h->ChannelMode) != (quiet ? CHAN_SILENCE_MODE : CHAN_NORMAL_MODE) ||
++	    bss_mngr_is_in_mlo_csa(wdev) ||
++	    bmgr_group_busy(entry->mld_ptr, entry, quiet)) {
++		if (!quiet)
++			bcn_bpcc_op_unlock(wdev->sys_handle, wdev, TRUE);
++		return;
++	}
++	if (!quiet)
++		WRITE_ONCE(entry->cac_channel, 0);
++	if (bss_mngr_ie_update(wdev) != NDIS_STATUS_SUCCESS) {
++		if (!quiet) {
++			WRITE_ONCE(entry->cac_channel, channel);
++			bcn_bpcc_op_unlock(wdev->sys_handle, wdev, TRUE);
++		}
++		return;
++	}
++	entry->cac_refresh = false;
++	if (quiet)
++		bss_mngr_sync_bcn_update(wdev);
++	else
++		UpdateBeaconHandler_BPCC(wdev->sys_handle, wdev,
++			BCN_REASON(BCN_UPDATE_IE_CHG), BCN_BPCC_ADD_LINK, TRUE);
++	bss_mngr_mld_sync_ml_probe_rsp(wdev);
++}
++
+ /*
+  * build rnr of bss within the same mld w/o self
+  */
+@@ -1120,7 +1280,7 @@
+ 
+ 			if (BMGR_VALID_BSS_IDX(bss_idx_mld) && (bss_idx_mld != bss_idx)) {
+ 				mld_entry = GET_BSS_ENTRY_BY_IDX(bss_idx_mld);
+-				if (BMGR_VALID_MLO_BSS_ENTRY(mld_entry)) {
++				if (bmgr_link_visible(mld_entry)) {
+ 					MTWF_DBG(NULL, DBG_CAT_MLO, CATMLO_BMGR, DBG_LVL_INFO,
+ 							"\ttx bss[%d] add rnr[%d] 11be_mld_id(%d), f_buf = %p\n",
+ 							bss_idx_tx, bss_idx_mld, dot11be_mld_id, f_buf);
+@@ -1129,10 +1289,20 @@
+ 					ie_len = pos - f_buf;
+ 					tx_entry->rnr.len += ie_len;
+ 					f_buf = pos;
+-				} else {
+-					if (mld_entry && tx_entry->entry_info.single_rnr) {
+-						TBTT_BITMAP_CLEAR(tx_entry->rnr_nap->tbtt_bitmap, mld_entry->pwdev->func_idx);
+-						tx_entry->rnr_nap->tbtt_cnt--;
++				} else if (mld_entry && mld_entry->pwdev && mld_entry->pwdev->sys_handle &&
++					   tx_entry->entry_info.single_rnr) {
++					u8 band = HcGetBandByWdev(mld_entry->pwdev);
++					u8 idx = mld_entry->pwdev->func_idx;
++					struct rnr_nap_info *nap;
++
++					if (band >= ARRAY_SIZE(tx_entry->rnr_nap))
++						continue;
++					nap = &tx_entry->rnr_nap[band];
++					if (idx < ARRAY_SIZE(nap->tbtt) &&
++					    IS_TBTT_BITMAP_SET(nap->tbtt_bitmap, idx)) {
++						TBTT_BITMAP_CLEAR(nap->tbtt_bitmap, idx);
++						if (nap->tbtt_cnt)
++							nap->tbtt_cnt--;
+ 					}
+ 				}
+ 			}
+@@ -3214,6 +3384,11 @@
+ 
+ 	entry = get_bss_entry_by_netdev(pNetDev);
+ 	if (entry) {
++#ifdef DOT11_EHT_BE
++		WRITE_ONCE(entry->cac_channel, 0);
++		entry->cac_refresh = false;
++		entry->cac_done = false;
++#endif
+ 		entry->valid = FALSE;
+ 		entry->mlo_en = FALSE;
+ 
+@@ -4681,6 +4856,8 @@
+ 					MTWF_DBG(NULL, DBG_CAT_MLO, CATMLO_BMGR, DBG_LVL_INFO,
+ 							"Link(%d)'s BSS [%d]\n", i, mld_bss_idx);
+ 					mld_entry = GET_BSS_ENTRY_BY_IDX(mld_bss_idx);
++					if (!bmgr_link_visible(mld_entry) || mld_entry->mld_ptr != mld)
++						continue;
+ 					bmgr_sta->mld_link[i].active = TRUE;
+ 					bmgr_sta->mld_link[i].requested = TRUE;
+ 					COPY_MAC_ADDR(bmgr_sta->mld_link[i].link_addr, ml_info->link[i].link_addr);
+@@ -4849,6 +5026,8 @@
+ 	u16 i, mld_sta_idx;
+ 
+ 	if (entry) {
++		if (BMGR_VALID_MLO_BSS_ENTRY(entry) && !bmgr_link_visible(entry))
++			return NDIS_STATUS_FAILURE;
+ 		if (!BMGR_VALID_MLO_BSS_ENTRY(entry)) {
+ 			MTWF_DBG(NULL, DBG_CAT_MLO, CATMLO_BMGR, DBG_LVL_ERROR,
+ 					"[%d] is invalid (vld=%d, ml=%d)\n",
+--- a/mt_wifi/common/bss_mngr/bss_mngr_element.c
++++ b/mt_wifi/common/bss_mngr/bss_mngr_element.c
+@@ -897,7 +897,7 @@
+ 	u16 mld_ctrl = 0;
+ 	struct bmgr_entry *mld_entry;
+ 	struct bmgr_mlo_dev *mld = entry->mld_ptr;
+-	u8 link_id, ml_ctrl_type;
++	u8 link_id, ml_ctrl_type, visible = 0;
+ 	u16 present_bmap = 0;
+ 	bool is_repted;
+ #ifdef DOT11_BE_D12
+@@ -910,6 +910,21 @@
+ 				"\t[%d] ml ie not required\n", entry->bss_idx);
+ 		goto end;
+ 	}
++
++	/* The advertised maximum is encoded as N-1. Do not change the
++	 * registered count used by resource management and teardown.
++	 */
++	for (link_id = 0; link_id < BSS_MNGR_MAX_BAND_NUM; link_id++) {
++		u8 idx = mld->bss_idx_mld[link_id];
++
++		if (!BMGR_VALID_BSS_IDX(idx))
++			continue;
++		mld_entry = GET_BSS_ENTRY_BY_IDX(idx);
++		if (bmgr_link_visible(mld_entry) && mld_entry->mld_ptr == mld)
++			visible++;
++	}
++	if (!visible)
++		goto end;
+ 
+ 	if (eid) {
+ 		eid->Eid = IE_WLAN_EXTENSION;
+@@ -960,7 +975,7 @@
+ 
+ 			if (mld->attr.med_sync.en)
+ 				present_bmap |= DOT11BE_ML_BASIC_PRESENCE_MD_SYNC_DELAY;
+-			if (mld->attr.eml_caps.en && (mld->mld_link_cnt > 1))
++			if (mld->attr.eml_caps.en && (visible > 1))
+ 				present_bmap |= DOT11BE_ML_BASIC_PRESENCE_EML_CAPS;
+ 			if (mld->attr.mld_caps.en)
+ 				present_bmap |= DOT11BE_ML_BASIC_PRESENCE_MLD_CAPS_N_OP;
+@@ -1047,7 +1062,7 @@
+ 		if (present_bmap & DOT11BE_ML_BASIC_PRESENCE_MLD_CAPS_N_OP) {
+ 			u16 mld_caps = 0;
+ 
+-			SET_DOT11BE_ML_BASIC_CMM_MLD_CAP_MAX_LINKS(mld_caps, (mld->mld_link_cnt - 1));
++			SET_DOT11BE_ML_BASIC_CMM_MLD_CAP_MAX_LINKS(mld_caps, (visible - 1));
+ 			SET_DOT11BE_ML_BASIC_CMM_MLD_CAP_SRS_SUP(mld_caps, mld->attr.mld_caps.srs_supp);
+ 			SET_DOT11BE_ML_BASIC_CMM_MLD_CAP_TID2LNK_NEGO_SUP(mld_caps, mld->attr.mld_caps.t2l_nego_supp);
+ 			SET_DOT11BE_ML_BASIC_CMM_MLD_CAP_FREQ_SEP_STR(mld_caps, mld->attr.mld_caps.freq_sep_str);
+@@ -1097,7 +1112,7 @@
+ 					mld_entry = GET_BSS_ENTRY_BY_IDX(bss_idx_mld);
+ 					/* check this link is requested by peer */
+ 					sta_mld_link = &bmgr_sta->mld_link[link_id];
+-					if (is_repted && BMGR_VALID_MLO_BSS_ENTRY(mld_entry) && sta_mld_link->requested) {
++					if (is_repted && bmgr_link_visible(mld_entry) && sta_mld_link->requested) {
+ 						MTWF_DBG(NULL, DBG_CAT_MLO, CATMLO_BMGR, DBG_LVL_INFO,
+ 								"\t  Add link(%d):\n", link_id);
+ 						pos = build_multi_link_per_sta_profile(
+@@ -1115,7 +1130,7 @@
+ 				is_repted = (link_id != entry->link_id) ? TRUE : FALSE;
+ 				if (BMGR_VALID_BSS_IDX(bss_idx_mld)) {
+ 					mld_entry = GET_BSS_ENTRY_BY_IDX(bss_idx_mld);
+-					if (is_repted && BMGR_VALID_MLO_BSS_ENTRY(mld_entry)) {
++					if (is_repted && bmgr_link_visible(mld_entry)) {
+ 						MTWF_DBG(NULL, DBG_CAT_MLO, CATMLO_BMGR, DBG_LVL_INFO,
+ 						   "\t	Add link(%d):\n", link_id);
+ 						pos = build_multi_link_per_sta_profile(
+@@ -1182,7 +1197,7 @@
+ 				mld->bss_idx_mld[repted_link] : BMGR_INVALID_BSS_IDX;
+ 			if (BMGR_VALID_BSS_IDX(mld_bss_idx)) {
+ 				mld_entry = GET_BSS_ENTRY_BY_IDX(mld_bss_idx);
+-				if (mld_entry && mld_entry->valid && mld_entry->mlo_en) {
++				if (bmgr_link_visible(mld_entry)) {
+ 					/*
+ 					 * if peer transmits ML Probe Request by link 1:
+ 					 *  - [link 0 entry] deliver per_sta_pf[1] to [link 1].
+@@ -1236,7 +1251,7 @@
+ 			MTWF_DBG(NULL, DBG_CAT_MLO, CATMLO_BMGR, DBG_LVL_INFO,
+ 					"\trepted_link=%d\n", repted_link);
+ 			repted_entry = GET_BSS_ENTRY_BY_IDX(mld_bss_idx);
+-			if (repted_entry && repted_entry->valid && repted_entry->mlo_en) {
++			if (bmgr_link_visible(repted_entry)) {
+ 				/*
+ 				 * if peer transmits ML Probe Request by link 1:
+ 				 *  - [link 0 entry] deliver per_sta_pf[1] to [link 1].
+--- a/mt_wifi/ap/ap_mlme.c
++++ b/mt_wifi/ap/ap_mlme.c
+@@ -362,6 +362,9 @@
+ 					}
+ 				}
+ 			}
++#endif
++#ifdef DOT11_EHT_BE
++			bmgr_cac_update(wdev, false);
+ #endif
+ 			if (pDot11hTest->ChannelMode == CHAN_SILENCE_MODE) {
+ 				if (BandInCac == TRUE)
+--- a/mt_wifi/common/cmm_rdm_mt.c
++++ b/mt_wifi/common/cmm_rdm_mt.c
+@@ -4015,13 +4015,17 @@
+ 	PDFS_PARAM pDfsParam = &pAd->CommonCfg.DfsParameter;
+ 	UINT_8 BssIdx = 0;
+ 	struct wifi_dev *wdev = NULL;
++	INT cac_status;
+ 	UCHAR wdev_band_index = DBDC_BAND0;
+ 
+ 
+ 	MTWF_DBG(pAd, DBG_CAT_CHN, CATCHN_DFS, DBG_LVL_WARN, "[RDM] CAC end. Enable MAC TX.\n");
+ 	BandIdx = (UCHAR)(Elem->Priv);
+ 	RddIdx = (BandIdx == BAND1) ? RDD_INBAND_IDX_1 : RDD_INBAND_IDX_2;
+-	mtRddControl(pAd, CAC_END, RddIdx, 0, 0);
++	cac_status = mtRddControl(pAd, CAC_END, RddIdx, 0, 0);
++	if (cac_status != NDIS_STATUS_SUCCESS)
++		MTWF_DBG(pAd, DBG_CAT_CHN, CATCHN_DFS, DBG_LVL_ERROR,
++			"Rdd CAC_END failed (%d), keep MLD link hidden\n", cac_status);
+ 
+ 	if (DfsCacTimeOutCallBack) {
+ 		DfsCacTimeOutCallBack(BandIdx, pDfsParam->band_bw, pDfsParam->band_ch);
+@@ -4039,6 +4043,10 @@
+ 				"[RDM] Enabling Beaconing.\n");
+ 			UpdateBeaconHandler(pAd, wdev, BCN_REASON(BCN_UPDATE_ENABLE_TX));
+ 		}
++#ifdef DOT11_EHT_BE
++		if (cac_status == NDIS_STATUS_SUCCESS && wdev_band_index == BandIdx)
++			bmgr_cac_update(wdev, true);
++#endif
+ 	}
+ 
+ #ifdef DFS_SLAVE_SUPPORT
+--- a/mt_wifi/ap/ap.c
++++ b/mt_wifi/ap/ap.c
+@@ -7404,7 +7404,7 @@
+ 				"\tAP (%s) Add Link fail (grp=%d), join SL\n",
+ 				RtmpOsGetNetDevName(wdev->if_dev), mld_group_idx);
+ 			eht_ap_add_to_single_link_mld(wdev);
+-			// return NDIS_STATUS_FAILURE;
++			return NDIS_STATUS_FAILURE;
+ 		}
+ 
+ 		/* collect result */
+@@ -8266,7 +8266,21 @@
+ 	return ret;
+ }
+ 
+-INT set_ap_mld_proc(RTMP_ADAPTER *pAd, RTMP_STRING *arg)
++static bool be14_target_idle(struct wifi_dev *wdev, struct eht_mld_op_ctrl *op, u32 present)
++{
++	struct query_mld_basic target = {0};
++
++	if (present & MLD_OP_PARAM_PRES_GROUP_IDX)
++		target.mld_grp_idx = op->mld_grp;
++	else if (present & MLD_OP_PARAM_PRES_ADDR) {
++		COPY_MAC_ADDR(target.addr, op->mld_addr);
++		if (bss_mngr_query_mld_basic(&target) != NDIS_STATUS_SUCCESS)
++			return false;
++	}
++	return target.mld_grp_idx && !bmgr_mld_change_busy(wdev, target.mld_grp_idx);
++}
++
++static INT be14_set_ap_mld(RTMP_ADAPTER *pAd, RTMP_STRING *arg)
+ {
+ 	POS_COOKIE pObj = (POS_COOKIE) pAd->OS_Cookie;
+ 	struct wifi_dev *wdev = get_wdev_by_ioctl_idx_and_iftype(pAd,
+@@ -8283,6 +8297,9 @@
+ 		return FALSE;
+ 	}
+ 
++	if (bmgr_mld_change_busy(wdev, 0))
++		return FALSE;
++
+ 	mld_op = arg;
+ 	MTWF_PRINT("(%s) command: %s\n", RtmpOsGetNetDevName(wdev->if_dev), mld_op);
+ 
+@@ -8298,16 +8315,18 @@
+ 		if (!parse_mld_create_args(op_attr, &op_ctrl, &pres_bmap))
+ 			goto err;
+ 
+-		eht_ap_mld_create(wdev, &op_ctrl.mld_grp,
+-			op_ctrl.mld_addr, &op_ctrl.mld_param, &mld_type);
++		return eht_ap_mld_create(wdev, &op_ctrl.mld_grp,
++			op_ctrl.mld_addr, &op_ctrl.mld_param, &mld_type) == NDIS_STATUS_SUCCESS;
+ 	} else if (strcmp("destroy", mld_op) == 0) {
+ 		if (!parse_mld_destroy_args(op_attr, &op_ctrl, &pres_bmap))
+ 			goto err;
++		if (!be14_target_idle(wdev, &op_ctrl, pres_bmap))
++			return FALSE;
+ 
+ 		if (pres_bmap & MLD_OP_PARAM_PRES_GROUP_IDX) {
+-			eht_ap_mld_destroy(wdev, op_ctrl.mld_grp);
++			return eht_ap_mld_destroy(wdev, op_ctrl.mld_grp) == NDIS_STATUS_SUCCESS;
+ 		} else if (pres_bmap & MLD_OP_PARAM_PRES_ADDR) {
+-			eht_ap_mld_destroy_by_mld_addr(wdev, op_ctrl.mld_addr);
++			return eht_ap_mld_destroy_by_mld_addr(wdev, op_ctrl.mld_addr) == NDIS_STATUS_SUCCESS;
+ 		} else {
+ 			MTWF_PRINT("Err: one of group and addr is required.\n");
+ 			goto err;
+@@ -8315,11 +8334,13 @@
+ 	} else if (strcmp("addlink", mld_op) == 0) {
+ 		if (!parse_mld_add_link_args(op_attr, &op_ctrl, &pres_bmap))
+ 			goto err;
++		if (!be14_target_idle(wdev, &op_ctrl, pres_bmap))
++			return FALSE;
+ 
+ 		if (pres_bmap & MLD_OP_PARAM_PRES_GROUP_IDX) {
+-			eht_ap_mld_add_link(wdev, op_ctrl.mld_grp);
++			return eht_ap_mld_add_link(wdev, op_ctrl.mld_grp) == NDIS_STATUS_SUCCESS;
+ 		} else if (pres_bmap & MLD_OP_PARAM_PRES_ADDR) {
+-			eht_ap_mld_add_link_by_mld_addr(wdev, op_ctrl.mld_addr);
++			return eht_ap_mld_add_link_by_mld_addr(wdev, op_ctrl.mld_addr) == NDIS_STATUS_SUCCESS;
+ 		} else {
+ 			MTWF_PRINT("Err: one of group and addr is required.\n");
+ 			goto err;
+@@ -8331,7 +8352,7 @@
+ 		if ((pres_bmap & MLD_OP_PARAM_PRES_RECONFIG_TO) && op_ctrl.reconfig_to) {
+ 			/* trigger 802.11be MLO Reconfiguration*/
+ 			MTWF_PRINT("trigger MLO reconfiguration (to=%d)\n", op_ctrl.reconfig_to);
+-			eht_ap_mld_trig_link_reconfiguration(wdev, op_ctrl.reconfig_to);
++			return eht_ap_mld_trig_link_reconfiguration(wdev, op_ctrl.reconfig_to) == NDIS_STATUS_SUCCESS;
+ 		} else {
+ 			struct query_mld_ap_basic bss_mld_info_basic = {0};
+ 			struct reconfig_tmr_to_t reconfig_to_info = {0};
+@@ -8349,20 +8370,22 @@
+ 			COPY_MAC_ADDR(reconfig_to_info.mld_addr, bss_mld_info_basic.addr);
+ 			reconfig_to_info.to_link_id_bmap |= BIT(bss_mld_info_basic.link_id);
+ 			reconfig_to_info.args.reconfig_mode = MLD_RECONFIG_MODE_INSTANT;
+-			eht_ap_mld_exec_link_reconfiguration(&reconfig_to_info);
++			return eht_ap_mld_exec_link_reconfiguration(&reconfig_to_info) == NDIS_STATUS_SUCCESS;
+ 		}
+ 	} else if (strcmp("tsfrlink", mld_op) == 0) {
+ 		if (!parse_mld_link_transfer_args(op_attr, &op_ctrl, &pres_bmap))
+ 			goto err;
++		if (!be14_target_idle(wdev, &op_ctrl, pres_bmap))
++			return FALSE;
+ 
+ 		if ((pres_bmap & MLD_OP_PARAM_PRES_RECONFIG_TO) && op_ctrl.reconfig_to) {
+ 			/* trigger 802.11be MLO Reconfiguration*/
+-			MTWF_PRINT("TODO: trigger MLO reconfiguration\n");
++			return FALSE;
+ 		} else {
+ 			if (pres_bmap & MLD_OP_PARAM_PRES_GROUP_IDX) {
+-				eht_ap_mld_link_transfer(wdev, op_ctrl.mld_grp);
++				return eht_ap_mld_link_transfer(wdev, op_ctrl.mld_grp) == NDIS_STATUS_SUCCESS;
+ 			} else if (pres_bmap & MLD_OP_PARAM_PRES_ADDR) {
+-				; /* TODO */
++				return FALSE;
+ 			} else {
+ 				MTWF_PRINT("Err: one of group and addr is required.\n");
+ 				goto err;
+@@ -8371,13 +8394,15 @@
+ 	} else if (strcmp("attr", mld_op) == 0) {
+ 		if (!parse_mld_attr_set_args(op_attr, &op_ctrl, &pres_bmap))
+ 			goto err;
++		if (!be14_target_idle(wdev, &op_ctrl, pres_bmap))
++			return FALSE;
+ 
+ 		op_ctrl.pres_bmap = pres_bmap;
+ 
+ 		if (pres_bmap & MLD_OP_PARAM_PRES_GROUP_IDX) {
+-			eht_ap_mld_attr_set(wdev, op_ctrl.mld_grp, &op_ctrl);
++			return eht_ap_mld_attr_set(wdev, op_ctrl.mld_grp, &op_ctrl) == NDIS_STATUS_SUCCESS;
+ 		} else if (pres_bmap & MLD_OP_PARAM_PRES_ADDR) {
+-			eht_ap_mld_attr_set_by_mld_addr(wdev, op_ctrl.mld_addr, &op_ctrl);
++			return eht_ap_mld_attr_set_by_mld_addr(wdev, op_ctrl.mld_addr, &op_ctrl) == NDIS_STATUS_SUCCESS;
+ 		} else {
+ 			MTWF_PRINT("Err: one of group and addr is required.\n");
+ 			goto err;
+@@ -8413,6 +8438,21 @@
+ 	return FALSE;
+ }
+ 
++/* Serialize WEXT requests across affiliated radios. FW callbacks and the
++ * asynchronous countdown run outside this lock.
++ */
++INT set_ap_mld_proc(RTMP_ADAPTER *pAd, RTMP_STRING *arg)
++{
++	static DEFINE_MUTEX(control);
++	INT result;
++
++	if (!mutex_trylock(&control))
++		return FALSE;
++	result = be14_set_ap_mld(pAd, arg);
++	mutex_unlock(&control);
++	return result;
++}
++
+ BOOLEAN eht_ap_mld_available_address_search(
+ 	IN struct wifi_dev *wdev,
+ 	IN u8 mld_group_idx,

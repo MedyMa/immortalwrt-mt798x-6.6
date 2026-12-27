@@ -1,0 +1,55 @@
+#!/bin/sh
+# Retire only identifiable, previously managed primary bridge moves. Run once
+# before netifd, never bounce a live AP on package installation.
+grep -q 'be14_native' /etc/config/wireless 2>/dev/null || exit 0
+pidof netifd >/dev/null && exit 1
+changes="$(uci -q changes wireless)" && [ -z "$changes" ] || exit 1
+lua - <<'LUA'
+local c = require("uci").cursor()
+local function skip()
+    os.execute("logger -t mtwifi-cfg 'Preserved ambiguous legacy wireless settings for manual review'")
+    os.exit(0)
+end
+local lan = c:get_all("network", "lan")
+local dhcp = c:get_all("dhcp", "lan")
+if not lan or lan[".type"] ~= "interface" or lan.device ~= "br-lan" or lan.proto ~= "static"
+    or not dhcp or dhcp.interface ~= "lan" or (dhcp.ignore and dhcp.ignore ~= "0")
+    or (dhcp.dhcpv4 and dhcp.dhcpv4 ~= "server") then skip() end
+
+local primary, seen, groups, other = {}, {}, {}, {}
+local count, phase = 0, nil
+local states = { ["wan:lan:"] = true, ["wan:lan:lan"] = true, ["lan::wan"] = true }
+local ports = { ra0 = true, rai0 = true, rax0 = true }
+assert(c:foreach("wireless", "wifi-iface", function(row)
+    local name = row[".name"]
+    local marked = row.be14_native or row.be14_native_trial
+    if marked then
+        local dev = row.device and c:get_all("wireless", row.device)
+        if not (name:match("^default_MT799%d_%d+$") or name:match("^default_MT799%d_%d+_%d+$"))
+            or not dev or name ~= "default_" .. row.device or dev[".type"] ~= "wifi-device"
+            or dev.type ~= "mtwifi" or not ports[dev.phy] or seen[dev.phy] or row.mode ~= "ap"
+            or row.be14_direct or row.be14_ucg_managed or row.be14_ucg_mlo or row.be14_ucg_scheduled
+            or type(row.network) ~= "string" then skip() end
+        local state = row.network .. ":" .. (row.be14_native or "") .. ":" .. (row.be14_native_trial or "")
+        if not states[state] or (phase and phase ~= state) then skip() end
+        count, phase, seen[dev.phy], primary[name] = count + 1, state, true, row
+    end
+    if row.mode == "ap" then
+        local id = tonumber(row.mldgroup or row.mlo or "0")
+        if not id or id < 0 or id > 16 or id % 1 ~= 0 then skip() end
+        if id > 0 then
+            local set = marked and groups or other
+            set[id] = true
+        end
+    end
+end))
+if count ~= 3 then skip() end
+for id in pairs(groups) do if other[id] then skip() end end
+for name, row in pairs(primary) do
+    if row.network ~= "lan" then assert(c:set("wireless", name, "network", "lan")) end
+    if row.be14_native then assert(c:delete("wireless", name, "be14_native")) end
+    if row.be14_native_trial then assert(c:delete("wireless", name, "be14_native_trial")) end
+end
+assert(c:commit("wireless"))
+LUA
+exit $?

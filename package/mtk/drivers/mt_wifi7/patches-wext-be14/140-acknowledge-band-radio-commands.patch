@@ -1,0 +1,160 @@
+Subject: [PATCH] propagate explicit per-band radio replies
+
+--- a/mt_wifi/include/hw_ctrl.h
++++ b/mt_wifi/include/hw_ctrl.h
+@@ -794,5 +794,5 @@
+ 
+ VOID RTMP_GET_TEMPERATURE(struct _RTMP_ADAPTER *pAd, UINT8 ucDbdcIdx, UINT32 *pTemperature);
+-VOID RTMP_RADIO_ON_OFF_CTRL(struct _RTMP_ADAPTER *pAd, UINT8 ucDbdcIdx, UINT8 ucRadio);
++NDIS_STATUS RTMP_RADIO_ON_OFF_CTRL(struct _RTMP_ADAPTER *pAd, UINT8 ucDbdcIdx, UINT8 ucRadio);
+ VOID RTMP_FREE_RRO_SETBL(struct _RTMP_ADAPTER *pAd, UINT16 seid);
+ 
+
+--- a/mt_wifi/hw_ctrl/hw_ctrl_cmd.c
++++ b/mt_wifi/hw_ctrl/hw_ctrl_cmd.c
+@@ -209,8 +209,9 @@
+ }
+ 
+-VOID RTMP_RADIO_ON_OFF_CTRL(RTMP_ADAPTER *pAd, UINT8 ucDbdcIdx, UINT8 ucRadio)
+-{
+-	HW_CTRL_TXD HwCtrlTxd;
+-	RADIO_ON_OFF_T RadioOffOn = {0};
+-	os_zero_mem(&HwCtrlTxd, sizeof(HW_CTRL_TXD));
++NDIS_STATUS RTMP_RADIO_ON_OFF_CTRL(RTMP_ADAPTER *pAd, UINT8 ucDbdcIdx, UINT8 ucRadio)
++{
++	HW_CTRL_TXD HwCtrlTxd = {0};
++	RADIO_ON_OFF_T RadioOffOn = {0};
++	NDIS_STATUS ret;
++	BOOLEAN acknowledged = FALSE;
+ 	RadioOffOn.ucDbdcIdx = ucDbdcIdx;
+@@ -217,6 +218,11 @@
+ 	RadioOffOn.ucRadio = ucRadio;
+ 	HW_CTRL_TXD_BASIC(pAd, HWCMD_TYPE_RADIO, HWCMD_ID_RADIO_ON_OFF, sizeof(RADIO_ON_OFF_T), &RadioOffOn, HwCtrlTxd);
+-	HW_CTRL_TXD_RSP(pAd, 0, NULL, HWCTRL_CMD_WAITTIME, HwCtrlTxd);
+-	HwCtrlEnqueueCmd(pAd, HwCtrlTxd);
++	/* HwCtrlEnqueueCmd allocates a zeroed, queue-owned reply and only
++	 * copies it out on completion. A drained queue has no positive ACK. */
++	HW_CTRL_TXD_RSP(pAd, sizeof(acknowledged), &acknowledged, HWCTRL_CMD_WAITTIME, HwCtrlTxd);
++	ret = HwCtrlEnqueueCmd(pAd, HwCtrlTxd);
++	if (ret != NDIS_STATUS_SUCCESS)
++		return ret;
++	return acknowledged ? NDIS_STATUS_SUCCESS : NDIS_STATUS_FAILURE;
+ }
+ 
+
+--- a/mt_wifi/hw_ctrl/hw_ctrl.c
++++ b/mt_wifi/hw_ctrl/hw_ctrl.c
+@@ -1755,7 +1755,23 @@
+ {
+ 	PRADIO_ON_OFF_T pRadioOnOff = (PRADIO_ON_OFF_T)CMDQelmt->buffer;
+-
+-	AsicRadioOnOffCtrl(pAd, pRadioOnOff->ucDbdcIdx, pRadioOnOff->ucRadio);
+-	return NDIS_STATUS_SUCCESS;
++	INT32 ret;
++
++	if (!IS_HIF_TYPE(pAd, HIF_MT) || !pRadioOnOff || CMDQelmt->bufferlength != sizeof(*pRadioOnOff))
++		return NDIS_STATUS_FAILURE;
++#ifdef CONFIG_6G_AFC_SUPPORT
++	if (READ_ONCE(pAd->afc_ctrl.stop_latched) && pRadioOnOff->ucRadio == WIFI_RADIO_ON)
++		return NDIS_STATUS_FAILURE;
++#endif
++	ret = AsicRadioOnOffCtrl(pAd, pRadioOnOff->ucDbdcIdx, pRadioOnOff->ucRadio);
++#ifdef CONFIG_6G_AFC_SUPPORT
++	if (ret == NDIS_STATUS_SUCCESS && pRadioOnOff->stop_epoch &&
++	    pRadioOnOff->ucRadio == WIFI_RADIO_OFF &&
++	    pRadioOnOff->ucDbdcIdx == hc_get_hw_band_idx(pAd) &&
++	    READ_ONCE(pAd->afc_ctrl.stop_latched))
++		WRITE_ONCE(pAd->afc_ctrl.ack_epoch, pRadioOnOff->stop_epoch);
++#endif
++	if (CMDQelmt->RspBuffer && CMDQelmt->RspBufferLen == sizeof(BOOLEAN))
++		*(BOOLEAN *)CMDQelmt->RspBuffer = ret == NDIS_STATUS_SUCCESS;
++	return ret;
+ }
+ 
+
+--- a/mt_wifi/hw_ctrl/cmm_chip_mt.c
++++ b/mt_wifi/hw_ctrl/cmm_chip_mt.c
+@@ -82,5 +82,7 @@
+ {
+ 	/*  Send radio on command and wait for ack */
+-	RTMP_RADIO_ON_OFF_CTRL(pAd, HcGetBandByChannel(pAd, wdev->channel), WIFI_RADIO_ON);
++	if (RTMP_RADIO_ON_OFF_CTRL(pAd, HcGetBandByChannel(pAd, wdev->channel),
++				   WIFI_RADIO_ON) != NDIS_STATUS_SUCCESS)
++		return;
+ 
+ 	/* Send Led on command */
+@@ -96,9 +98,7 @@
+ 		HcGetBandByChannel(pAd, wdev->channel), tx_rx_empty);
+ 
+-	/* Set Radio off flag */
+-	HcSetRadioCurStatByChannel(pAd, wdev->channel, PHY_RADIOOFF);
+-
+-	/* Send radio off command and wait for ack */
+-	RTMP_RADIO_ON_OFF_CTRL(pAd, HcGetBandByChannel(pAd, wdev->channel), WIFI_RADIO_OFF);
++	if (RTMP_RADIO_ON_OFF_CTRL(pAd, HcGetBandByChannel(pAd, wdev->channel),
++				   WIFI_RADIO_OFF) == NDIS_STATUS_SUCCESS)
++		HcSetRadioCurStatByChannel(pAd, wdev->channel, PHY_RADIOOFF);
+ }
+ 
+@@ -113,5 +113,7 @@
+ 	RTMP_SET_FLAG(pAd, fRTMP_ADAPTER_MCU_SEND_IN_BAND_CMD);
+ 	/*  Send radio on command and wait for ack */
+-	RTMP_RADIO_ON_OFF_CTRL(pAd, hc_get_hw_band_idx(pAd), WIFI_RADIO_ON);
++	if (RTMP_RADIO_ON_OFF_CTRL(pAd, hc_get_hw_band_idx(pAd),
++				   WIFI_RADIO_ON) != NDIS_STATUS_SUCCESS)
++		return;
+ 	/* Send Led on command */
+ 	/* Enable RX */
+@@ -195,6 +197,4 @@
+ 	/* Below function is offloaded to AsicExtPmStateCtrl() */
+ 	/* AsicSetMacTxRx(pAd, ASIC_MAC_RX, FALSE); */
+-	/* Set Radio off flag*/
+-	HcSetAllSupportedBandsRadioOff(pAd);
+ 	/* Delay for CR access */
+ 	msleep(1000);
+@@ -201,5 +201,7 @@
+ 	/*  Send Led off command */
+ 	/*  Send radio off command and wait for ack */
+-	RTMP_RADIO_ON_OFF_CTRL(pAd, hc_get_hw_band_idx(pAd), WIFI_RADIO_OFF);
++	if (RTMP_RADIO_ON_OFF_CTRL(pAd, hc_get_hw_band_idx(pAd),
++				   WIFI_RADIO_OFF) == NDIS_STATUS_SUCCESS)
++		HcSetAllSupportedBandsRadioOff(pAd);
+ 	/*  Polling TX/RX path until packets empty */
+ 	MTHifPolling(pAd, HcGetBandByWdev(wdev));
+
+--- a/mt_wifi/hw_ctrl/hw_ctrl_basic.c
++++ b/mt_wifi/hw_ctrl/hw_ctrl_basic.c
+@@ -660,4 +660,6 @@
+ 
+ 	NdisZeroMemory(cmdqelmt, sizeof(HwCmdQElmt));
++	/* The request and reply allocation failures below both drop a reference. */
++	os_kref_init(&cmdqelmt->refcnt);
+ 	/*initial lock*/
+ 	NdisAllocateSpinLock(NULL, &cmdqelmt->lock);
+@@ -687,5 +689,6 @@
+ 	cmdqelmt->command = HwCtrlTxd.CmdId;
+ 	cmdqelmt->type = HwCtrlTxd.CmdType;
+-	cmdqelmt->RspBuffer = HwCtrlTxd.pRespBuffer;
++	/* A waiter owns its destination. Never store or free that address here. */
++	cmdqelmt->RspBuffer = NULL;
+ 	cmdqelmt->RspBufferLen = HwCtrlTxd.RespBufferLength;
+ 
+@@ -706,6 +709,4 @@
+ 	cmdqelmt->CallbackArgs = HwCtrlTxd.CallbackArgs;
+ 	cmdqelmt->pAd = (VOID *)pAd;
+-	/*create reference count*/
+-	os_kref_init(&cmdqelmt->refcnt);
+ 
+ 	NdisAcquireSpinLock(&pHwCtrl->HwCtrlQLock);
+
+--- a/mt_wifi/include/mcu/mt_cmd.h
++++ b/mt_wifi/include/mcu/mt_cmd.h
+@@ -6494,4 +6494,8 @@
+ 	UINT8 ucDbdcIdx;
+ 	UINT8 ucRadio;
++#ifdef CONFIG_6G_AFC_SUPPORT
++	/* Host queue only. This field is never serialized to MCU. */
++	UINT32 stop_epoch;
++#endif
+ } RADIO_ON_OFF_T, *PRADIO_ON_OFF_T;
+ 

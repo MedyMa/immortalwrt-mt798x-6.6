@@ -1,0 +1,180 @@
+Subject: [PATCH] wifi7: bound per-peer keepalive TX batches and continue past stale links
+
+Keepalive success must not wrap on inconsistent counts or leak to a
+different MLD after setup WCID reuse. Skip stale records individually.
+Use the declared TLV size so transport padding is never read as a peer.
+
+--- a/mt_wifi/chip/mcu/cmm_fw_uni_event.c
++++ b/mt_wifi/chip/mcu/cmm_fw_uni_event.c
+@@ -7251,94 +7251,65 @@
+ 	UINT32 Length)
+ {
+-	struct UNI_EVENT_PER_STA_TX_CNT_T *event;
+-	UINT16 wcid;
+-	struct _MAC_TABLE_ENTRY *entry;
+-	struct _STA_TR_ENTRY *tr_entry;
+-	UINT32 tx_success;
+-	UINT32 stanum;
+-	event = (struct UNI_EVENT_PER_STA_TX_CNT_T *)Data;
+-
+-	stanum = Length / sizeof(struct UNI_EVENT_PER_STA_TX_CNT_T);
+-	while (stanum > 0) {
+-		stanum--;
+-
+-		wcid = event->u2WlanIdx;
+-
+-		if (!VALID_UCAST_ENTRY_WCID(pAd, wcid))
+-			return;
+-
++	const struct UNI_EVENT_PER_STA_TX_CNT_T *event = (const void *)Data;
++	UINT32 i;
++
++	/* One stale WCID must not consume the rest of a keepalive batch.
++	 * ALL_STA owns cumulative errors. Do not add these results twice. */
++	if (Length % sizeof(*event))
++		return;
++	for (i = 0; i < Length / sizeof(*event); i++, event++) {
++		UINT16 wcid = le2cpu16(get_unaligned(&event->u2WlanIdx));
++		struct _MAC_TABLE_ENTRY *entry;
++		struct _STA_TR_ENTRY *tr_entry;
++		UINT32 total, failed, tx_success;
++
++		if (!VALID_UCAST_ENTRY_WCID(pAd, wcid) || !IS_WCID_VALID(pAd, wcid))
++			continue;
+ 		entry = entry_get(pAd, wcid);
+-
+-		if (IS_ENTRY_NONE(entry))
+-			return;
+-
++		if (!entry || IS_ENTRY_NONE(entry) || entry->wcid != wcid ||
++		    !IS_WCID_VALID(pAd, entry->tr_tb_idx))
++			continue;
+ 		tr_entry = tr_entry_get(pAd, entry->tr_tb_idx);
+-
+ 		if (tr_entry->StaRec.ConnectionState != STATE_PORT_SECURE)
+-			return;
+-
+-		event->u4EntryTxCount = le2cpu32(event->u4EntryTxCount);
+-		event->u4EntryTxFailCount = le2cpu32(event->u4EntryTxFailCount);
+-		if (event->u4EntryTxCount > 0) {
+-			tx_success = event->u4EntryTxCount - event->u4EntryTxFailCount;
+-			entry->TotalTxSuccessCnt += tx_success;
+-			entry->one_sec_tx_succ_pkts = tx_success;
+-			entry->ContinueTxFailCnt += event->u4EntryTxFailCount;
+-			entry->TxStatRspCnt++;
+-		}
+-
+-		/* sync to setup link for MLO case */
++			continue;
++
++		total = le2cpu32(get_unaligned(&event->u4EntryTxCount));
++		failed = le2cpu32(get_unaligned(&event->u4EntryTxFailCount));
++		if (!total)
++			continue;
++		tx_success = total > failed ? total - failed : 0;
++		entry->TotalTxSuccessCnt += tx_success;
++		entry->one_sec_tx_succ_pkts = tx_success;
++		entry->ContinueTxFailCnt += failed;
++		entry->TxStatRspCnt++;
++
+ #ifdef DOT11_EHT_BE
+-		{
+-			BOOLEAN sync_flag = FALSE;
+-			struct mld_entry_t *mld_entry = NULL;
+-			UINT16	setup_wcid = 0xffff;
+-			struct _MAC_TABLE_ENTRY *setup_entry;
+-			struct _STA_TR_ENTRY *setup_tr_entry;
+-
+-			if (IS_ENTRY_MLO(entry) && !entry->mlo.is_setup_link_entry)
+-				sync_flag = TRUE;
+-			if (sync_flag) {
+-				mt_rcu_read_lock();
+-				mld_entry = get_mld_entry_by_mac(entry->mlo.mld_addr);
+-				if (mld_entry)
+-					setup_wcid = mld_entry->setup_link_wcid;
+-				mt_rcu_read_unlock();
+-
+-				if (setup_wcid != 0xffff) {
+-					setup_entry = entry_get(pAd, setup_wcid);
+-
+-					setup_tr_entry = tr_entry_get(pAd, setup_entry->tr_tb_idx);
+-					if (setup_tr_entry->StaRec.ConnectionState != STATE_PORT_SECURE)
+-						return;
+-					if (event->u4EntryTxCount > 0) {
+-						tx_success = event->u4EntryTxCount - event->u4EntryTxFailCount;
+-						setup_entry->TotalTxSuccessCnt += tx_success;
+-						setup_entry->TxStatRspCnt++;
+-					}
+-					if (setup_entry->bTxPktChk) {
+-						MTWF_DBG(pAd, DBG_CAT_AP, CATAP_KPLIVE, DBG_LVL_DEBUG,
+-							"wcid(%d),setup_wcid(%d),TotalTxCnt(%u) - TotalTxFail(%u) = %u (%s)\n",
+-							wcid, setup_wcid,
+-							event->u4EntryTxCount,
+-							event->u4EntryTxFailCount,
+-							entry->TotalTxSuccessCnt,
+-							(entry->TxStatRspCnt) ? "Valid":"Invalid");
++		if (IS_ENTRY_MLO(entry) && !entry->mlo.is_setup_link_entry) {
++			struct mld_entry_t *mld;
++			struct _MAC_TABLE_ENTRY *setup;
++			UINT16 id;
++
++			mt_rcu_read_lock();
++			mld = rcu_dereference(entry->mld_entry);
++			if (mld && READ_ONCE(mld->valid)) {
++				id = READ_ONCE(mld->setup_link_wcid);
++				if (id != wcid && VALID_UCAST_ENTRY_WCID(pAd, id) &&
++				    IS_WCID_VALID(pAd, id)) {
++					setup = entry_get(pAd, id);
++					if (IS_ENTRY_MLO(setup) && setup->wcid == id &&
++					    setup->mlo.is_setup_link_entry &&
++					    rcu_dereference(setup->mld_entry) == mld &&
++					    setup->tr_entry.StaRec.ConnectionState == STATE_PORT_SECURE) {
++						setup->TotalTxSuccessCnt += tx_success;
++						setup->TxStatRspCnt++;
+ 					}
+ 				}
+-				return;
+ 			}
++			mt_rcu_read_unlock();
+ 		}
+ #endif
+-
+ 		MTWF_DBG(pAd, DBG_CAT_FW, CATFW_DBGINFO, DBG_LVL_INFO,
+-			"wcid(%d), TotalTxCnt(%u) - TotalTxFail(%u) = %u (%s)\n",
+-			wcid,
+-			event->u4EntryTxCount,
+-			event->u4EntryTxFailCount,
+-			entry->TotalTxSuccessCnt,
+-			(entry->TxStatRspCnt) ? "Valid" : "Invalid");
+-
+-		event++;
++			"wcid(%d), TotalTxCnt(%u) - TotalTxFail(%u) = %u\n",
++			wcid, total, failed, tx_success);
+ 	}
+ }
+@@ -7357,17 +7328,13 @@
+ 	struct _RTMP_ADAPTER *pAd = physical_device_get_first_mac_adapter(physical_dev);
+ 
++	if (!pAd || !pData || Length < fixed_len + sizeof(*tlv))
++		return;
+ 	event = (struct UNI_EVENT_PER_STA_INFO_T *)pData;
+-	tlv = (struct UNI_EVENT_PER_STA_INFO_COMMON_T *) &(event->au1TlvBuffer[0]);
+-
+-	if (Length < fixed_len) {
+-		MTWF_DBG(NULL, DBG_CAT_FW, CATFW_DBGINFO, DBG_LVL_WARN,
+-			"invalid length = %d\n",
+-			Length);
+-		return;
+-	}
+-
+-	tags_len = Length - fixed_len;
+-
+-	switch (tlv->u2Tag) {
++	tlv = (struct UNI_EVENT_PER_STA_INFO_COMMON_T *)&event->au1TlvBuffer[0];
++	tags_len = le2cpu16(get_unaligned(&tlv->u2Length));
++	if (tags_len < sizeof(*tlv) || tags_len > Length - fixed_len)
++		return;
++
++	switch (le2cpu16(get_unaligned(&tlv->u2Tag))) {
+ 	case UNI_EVENT_PER_STA_TX_CNT:
+ #ifdef RACTRL_FW_OFFLOAD_SUPPORT

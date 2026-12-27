@@ -1,0 +1,26 @@
+--- a/mt_wifi/common/cmm_info.c
++++ b/mt_wifi/common/cmm_info.c
+@@ -7594,1 +7594,13 @@
+-static BOOLEAN mtk_rate_map_bw_for_wdev(struct wifi_dev *wdev, UINT8 raw_bw, UINT8 *out_bw)
++/* The WEXT tuple has two GI bits and shares the MCS byte with NSS.
++ * A high MCS bit may carry an HE DCM indication. Do not publish it
++ * as a different, non-DCM rate when the format cannot represent it. */
++static bool be14_rate_fits(UINT8 mode, UINT8 mcs, UINT8 gi, UINT8 bw)
++{
++	if (mode == MODE_EHT || mode >= MODE_EHT_ER_SU)
++		return mcs <= 15 && gi <= 2;
++	if (mode >= MODE_HE && mode <= MODE_HE_MU)
++		return mcs <= 11 && gi <= 2 && bw != BW_320;
++	return true;
++}
++
++static BOOLEAN mtk_rate_map_bw_for_wdev(struct wifi_dev *wdev, UINT8 raw_bw, UINT8 *out_bw)
+@@ -7704,2 +7716 @@
+-		    ((raw_mode == MODE_EHT || raw_mode >= MODE_EHT_ER_SU) &&
+-		     (raw_mcs > 15 || rTxStatResult.rEntryTxRate.ShortGI > 2)))
++		    !be14_rate_fits(raw_mode, raw_mcs, rTxStatResult.rEntryTxRate.ShortGI, mapped_bw))
+@@ -7766,2 +7777,2 @@
+-	if ((raw_mode == MODE_EHT || raw_mode >= MODE_EHT_ER_SU) &&
+-	    (raw_nsts > 3 || raw_mcs > 15 || rRxStatResult.u1Gi > 2))
++	if (raw_mode >= MODE_HE && (raw_nsts > 3 ||
++	    !be14_rate_fits(raw_mode, raw_mcs, rRxStatResult.u1Gi, mapped_bw)))

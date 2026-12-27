@@ -149,6 +149,10 @@ mtwifi_defs.enc2dat = {
     ["owe+ccmp"] = {"OWE", "AES"},
 }
 
+function mtwifi_defs.allows_mlo(cap)
+    return cap == nil or cap == "" or (type(cap) == "string" and cap:upper() == "EHT")
+end
+
 function mtwifi_defs.disabled(value)
     return value == true or value == 1 or value == "1"
 end

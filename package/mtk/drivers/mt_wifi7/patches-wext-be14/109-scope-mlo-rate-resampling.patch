@@ -1,0 +1,326 @@
+Subject: [PATCH] mt_wifi7: retry incomplete EHT directions within the link lifetime
+
+0x4d34 requests link rates, 0x4d37 is the same snapshot without extra
+MCU queries for interface summaries. Keep the existing table layout.
+Only complete samples may replace an ambiguous one. Never infer TX RU.
+
+--- a/mt_wifi/common/cmm_info.c
++++ b/mt_wifi/common/cmm_info.c
+@@ -7718,2 +7718,97 @@
+-
+-static INT RTMPValidateMacTableStaInfoRequest(RTMP_IOCTL_INPUT_STRUCT *wrq)
++
++#if defined(MT7990) && defined(HWIFI_SUPPORT) && defined(DOT11_EHT_BE)
++static bool be14_incomplete(union _HTTRANSMIT_SETTING_FIX rate)
++{
++	/* A complete P-RXV already carries a tagged allocation. */
++	return !(rate.word >> 20) &&
++		(rate.field.MODE == MODE_EHT_MU || rate.field.MODE == MODE_EHT_TB);
++}
++
++/* A complete uplink vector can arrive during an MCU wait. Check for
++ * it before requesting more samples, and after the last RX wait. */
++static void be14_try_rx_vector(PRTMP_ADAPTER ad, MAC_TABLE_ENTRY *e, struct wifi_dev *wdev,
++			       PRT_802_11_MAC_ENTRY_FIX row, UINT16 id, u64 stamp)
++{
++	union _HTTRANSMIT_SETTING_FIX sample;
++	UINT8 width;
++
++	if (!be14_incomplete(row->LastRxRate) && row->LastRxRate.field.MODE != MODE_RATE_UNKNOWN_FIX)
++		return;
++	NdisAcquireSpinLock(ad->MacTabLock);
++	if (e->wdev == wdev && e->pAd == ad && MAC_ADDR_EQUAL(row->Addr, e->Addr)) {
++		sample.word = be14_recent_rx(e, stamp, id);
++		if (sample.word && mtk_rate_map_bw_for_wdev(wdev,
++		    sample.field.BW == BW_320 ? 4 : sample.field.BW, &width) &&
++		    width == sample.field.BW)
++			row->LastRxRate = sample;
++	}
++	NdisReleaseSpinLock(ad->MacTabLock);
++}
++
++#if defined(RACTRL_FW_OFFLOAD_SUPPORT) && defined(WIFI_UNIFIED_COMMAND)
++/* Never hold the MAC table lock or an RCU reference across a firmware wait. */
++static bool be14_retry_peer(PRTMP_ADAPTER ad, MAC_TABLE_ENTRY *e, struct wifi_dev *wdev,
++			    PRT_802_11_MAC_ENTRY_FIX row, UINT16 id, UCHAR channel,
++			    u64 stamp, u64 token)
++{
++	struct mld_entry_t *m;
++	unsigned int i;
++	bool valid = false;
++
++	NdisAcquireSpinLock(ad->MacTabLock);
++	mt_rcu_read_lock();
++	m = rcu_dereference(e->mld_entry);
++	if (e->wdev != wdev || e->pAd != ad || e->wcid != id || !IS_ENTRY_CLIENT(e) ||
++	    e->Sst != SST_ASSOC || !MAC_ADDR_EQUAL(row->Addr, e->Addr) ||
++	    !channel || channel != READ_ONCE(wdev->channel) || !(stamp >> 2) ||
++	    stamp != atomic64_read_acquire(&e->be14_assoc_stamp) ||
++	    !e->mlo.mlo_en || !m || !READ_ONCE(m->valid) ||
++	    e->be14_group_token != token || !be14_group_alive(m->mld_sta_idx, token) ||
++	    !MAC_ADDR_EQUAL(m->addr, e->be14_assoc_owner) ||
++	    READ_ONCE(e->tr_entry.PortSecured) != WPA_802_1X_PORT_SECURED)
++		goto out;
++	for (i = 0; i < MLD_LINK_MAX; i++)
++		if (READ_ONCE(m->link_entry[i]) == e) {
++			valid = true;
++			break;
++		}
++out:
++	mt_rcu_read_unlock();
++	NdisReleaseSpinLock(ad->MacTabLock);
++	return valid;
++}
++
++static bool be14_retry_link(PRTMP_ADAPTER ad, MAC_TABLE_ENTRY *e, struct wifi_dev *wdev,
++			    PRT_802_11_MAC_ENTRY_FIX row, UINT16 id, UCHAR channel,
++			    u64 stamp, u64 token, unsigned long deadline, unsigned int *budget)
++{
++	unsigned int dir;
++
++	/* Admission deadline only. Do not extend firmware timeouts or sleep
++	 * to wait for traffic. Never join two PPDUs or borrow a peer's RU. */
++	for (dir = 0; dir < 2; dir++) {
++		union _HTTRANSMIT_SETTING_FIX *dst = dir ? &row->LastRxRate : &row->TxRate;
++		union _HTTRANSMIT_SETTING_FIX fresh;
++
++		if (!be14_incomplete(*dst))
++			continue;
++		if (!*budget || time_after_eq(jiffies, deadline) ||
++		    !be14_retry_peer(ad, e, wdev, row, id, channel, stamp, token))
++			break;
++		(*budget)--;
++		fresh.word = dir ? RTMPGetLastRxRate(ad, e) : RTMPGetLastTxRate_FIX(ad, e);
++		if (!be14_retry_peer(ad, e, wdev, row, id, channel, stamp, token))
++			return false;
++		if (fresh.field.MODE == MODE_RATE_UNKNOWN_FIX)
++			*budget = 0;
++		else if ((fresh.field.MODE == MODE_EHT || fresh.field.MODE == MODE_EHT_ER_SU) &&
++			 !fresh.field.STBC && (fresh.field.MCS & 15) != 14)
++			*dst = fresh;
++		be14_try_rx_vector(ad, e, wdev, row, id, stamp);
++	}
++	return true;
++}
++#endif
++#endif
++
++static INT RTMPValidateMacTableStaInfoRequest(RTMP_IOCTL_INPUT_STRUCT *wrq)
+@@ -7734,3 +7829,2 @@
+-	INT status;
+-	BOOLEAN need_send = FALSE;
+-	RT_802_11_MAC_TABLE_FIX *pMacTab = NULL;
++	INT status;
++	RT_802_11_MAC_TABLE_FIX *pMacTab = NULL;
+@@ -7738,3 +7832,9 @@
+-	PMAC_TABLE_ENTRY pEntry;
+-	CHAR rssi[4] = {-127, -127, -127, -127};
+-
++	PMAC_TABLE_ENTRY pEntry;
++#if defined(MT7990) && defined(HWIFI_SUPPORT) && defined(DOT11_EHT_BE)
++	bool scoped;
++#if defined(RACTRL_FW_OFFLOAD_SUPPORT) && defined(WIFI_UNIFIED_COMMAND)
++	unsigned int budget = 8;
++	unsigned long deadline = jiffies + msecs_to_jiffies(20);
++#endif
++#endif
++
+@@ -7744,2 +7844,5 @@
+-
+-	/* allocate memory */
++
++#if defined(MT7990) && defined(HWIFI_SUPPORT) && defined(DOT11_EHT_BE)
++	scoped = IS_MT7990(pAd) && (wrq->u.data.flags == 0x4d34 || wrq->u.data.flags == 0x4d37);
++#endif
++	/* allocate memory */
+@@ -7755,4 +7858,6 @@
+-	rssi_len = MCS_NSS_CAP(pAd)->max_path[MAX_PATH_RX];
+-	if (rssi_len > (int)(sizeof(rssi) / sizeof(rssi[0])))
+-		rssi_len = sizeof(rssi) / sizeof(rssi[0]);
+-
++	rssi_len = MCS_NSS_CAP(pAd)->max_path[MAX_PATH_RX];
++	if (rssi_len < 0)
++		rssi_len = 0;
++	else if (rssi_len > 4)
++		rssi_len = 4;
++
+@@ -7760,22 +7865,26 @@
+-#if defined(MT7990) && defined(HWIFI_SUPPORT) && defined(DOT11_EHT_BE)
+-		u64 rx_stamp;
+-		struct wifi_dev *sample_wdev;
+-#endif
+-		pEntry = entry_get(pAd, i);
+-#if defined(MT7990) && defined(HWIFI_SUPPORT) && defined(DOT11_EHT_BE)
+-		rx_stamp = atomic64_read_acquire(&pEntry->be14_assoc_stamp);
+-		sample_wdev = READ_ONCE(pEntry->wdev);
+-#endif
+-		need_send = FALSE;
+-		if (pEntry->wdev != NULL && pEntry->wdev->if_dev != NULL) {
+-			/* As per new GUI design ifname with index as ra0/ra1/rai0/rai1/... (may not work with older GUI)*/
+-			if (!strcmp(wrq->ifr_ifrn.ifrn_name, pEntry->wdev->if_dev->name))
+-				need_send = TRUE;
+-			else
+-				need_send = FALSE;
+-		}
+-
+-		if (((IS_ENTRY_CLIENT(pEntry) || IS_ENTRY_PEER_AP(pEntry) || IS_ENTRY_REPEATER(pEntry))
+-			&& (pEntry->Sst == SST_ASSOC) && (need_send == TRUE)) ||
+-			(IS_ENTRY_WDS(pEntry) && (need_send == TRUE))) {
+-			if (pMacTab->Num >= ARRAY_SIZE(pMacTab->Entry))
++#if defined(MT7990) && defined(HWIFI_SUPPORT) && defined(DOT11_EHT_BE)
++		u64 stamp, token;
++		u8 channel;
++#endif
++		CHAR rssi[4] = {-127, -127, -127, -127};
++		struct wifi_dev *wdev;
++		struct net_device *dev;
++
++		pEntry = entry_get(pAd, i);
++		if (!pEntry)
++			continue;
++#if defined(MT7990) && defined(HWIFI_SUPPORT) && defined(DOT11_EHT_BE)
++		stamp = atomic64_read_acquire(&pEntry->be14_assoc_stamp);
++		token = READ_ONCE(pEntry->be14_group_token);
++#endif
++		wdev = READ_ONCE(pEntry->wdev);
++		dev = wdev ? READ_ONCE(wdev->if_dev) : NULL;
++		if (!dev || strcmp(wrq->ifr_ifrn.ifrn_name, dev->name))
++			continue;
++#if defined(MT7990) && defined(HWIFI_SUPPORT) && defined(DOT11_EHT_BE)
++		channel = READ_ONCE(wdev->channel);
++#endif
++
++		if (((IS_ENTRY_CLIENT(pEntry) || IS_ENTRY_PEER_AP(pEntry) || IS_ENTRY_REPEATER(pEntry))
++		    && pEntry->Sst == SST_ASSOC) || IS_ENTRY_WDS(pEntry)) {
++			if (pMacTab->Num >= ARRAY_SIZE(pMacTab->Entry))
+@@ -7790,4 +7899,8 @@
+-#endif /* DOT11_N_SUPPORT */
+-			/* Fill in RSSI per entry*/
+-			rtmp_get_rssi(pAd, pEntry->wcid, rssi, rssi_len);
+-			pDst->AvgRssi0 = rssi[0];
++#endif /* DOT11_N_SUPPORT */
++			/* The AP entry is already indexed. Avoid another full WCID
++			 * walk per client and never inherit the preceding row's RSSI. */
++			if (IS_ENTRY_CLIENT(pEntry) && pEntry->wcid == i)
++				memcpy(rssi, pEntry->RssiSample.AckRssi, rssi_len);
++			else
++				rtmp_get_rssi(pAd, pEntry->wcid, rssi, rssi_len);
++			pDst->AvgRssi0 = rssi[0];
+@@ -7805,23 +7918,21 @@
+-#if defined(MT7990) && defined(HWIFI_SUPPORT) && defined(DOT11_EHT_BE)
+-			/* The asynchronous contention query is not the captured
+-			 * MPDU. When it cannot give a rate, use an entire recent
+-			 * authenticated link vector, never just its RU. Preserve
+-			 * decodable MCU samples and the legacy WEXT layout. */
+-			if (wrq->u.data.flags == 0x4d34 && IS_MT7990(pAd) && (rx_stamp & 3) == 2 &&
+-			    (pDst->LastRxRate.field.MODE == MODE_EHT_TB ||
+-			     pDst->LastRxRate.field.MODE == MODE_EHT_MU ||
+-			     pDst->LastRxRate.field.MODE == MODE_RATE_UNKNOWN_FIX)) {
+-				union _HTTRANSMIT_SETTING_FIX sample = { .word = 0 };
+-				UINT8 width;
+-
+-				NdisAcquireSpinLock(pAd->MacTabLock);
+-				if (sample_wdev && pEntry->wdev == sample_wdev && pEntry->pAd == pAd &&
+-				    MAC_ADDR_EQUAL(pDst->Addr, pEntry->Addr)) {
+-					sample.word = be14_recent_rx(pEntry, rx_stamp, i);
+-					if (sample.word && mtk_rate_map_bw_for_wdev(sample_wdev,
+-					    sample.field.BW == BW_320 ? 4 : sample.field.BW, &width) &&
+-					    width == sample.field.BW)
+-						pDst->LastRxRate.word = sample.word;
+-				}
+-				NdisReleaseSpinLock(pAd->MacTabLock);
+-			}
++#if defined(MT7990) && defined(HWIFI_SUPPORT) && defined(DOT11_EHT_BE)
++			if (scoped && (stamp & 3) == 2) {
++				/* MLD-wide counters cannot qualify a zero legacy rate word. */
++				if (!pDst->TxRate.word || (pDst->TxRate.field.MODE == MODE_CCK &&
++				    wlan_config_get_ch_band(wdev) != CMD_CH_BAND_24G))
++					pDst->TxRate.word = MODE_RATE_UNKNOWN_FIX << 16;
++				if (!pDst->LastRxRate.word || (pDst->LastRxRate.field.MODE == MODE_CCK &&
++				    wlan_config_get_ch_band(wdev) != CMD_CH_BAND_24G))
++					pDst->LastRxRate.word = MODE_RATE_UNKNOWN_FIX << 16;
++				be14_try_rx_vector(pAd, pEntry, wdev, pDst, i, stamp);
++#if defined(RACTRL_FW_OFFLOAD_SUPPORT) && defined(WIFI_UNIFIED_COMMAND)
++				if (wrq->u.data.flags == 0x4d34 && budget &&
++				    (be14_incomplete(pDst->TxRate) || be14_incomplete(pDst->LastRxRate))) {
++					if (!be14_retry_link(pAd, pEntry, wdev, pDst, i, channel,
++							     stamp, token, deadline, &budget)) {
++						os_free_mem(pMacTab);
++						return RTMP_IO_EAGAIN;
++					}
++				}
++#endif
++			}
+@@ -7838,7 +7949,9 @@
+-			 * or turn a failed snapshot into a disconnect. */
+-			if (wrq->u.data.flags == 0x4d34 && IS_MT7990(pAd) &&
+-			    (!sample_wdev || sample_wdev != READ_ONCE(pEntry->wdev) ||
+-			     pEntry->wcid != i || (IS_ENTRY_CLIENT(pEntry) && pEntry->Sst != SST_ASSOC) ||
+-			     !MAC_ADDR_EQUAL(pDst->Addr, pEntry->Addr) ||
+-			     rx_stamp != atomic64_read_acquire(&pEntry->be14_assoc_stamp))) {
+-				os_free_mem(pMacTab);
++			 * or turn a failed snapshot into a disconnect. */
++			if (scoped &&
++			    (wdev != READ_ONCE(pEntry->wdev) || dev != READ_ONCE(wdev->if_dev) ||
++			     channel != READ_ONCE(wdev->channel) ||
++			     ((stamp & 3) == 2 && token != READ_ONCE(pEntry->be14_group_token)) ||
++			     pEntry->wcid != i || (IS_ENTRY_CLIENT(pEntry) && pEntry->Sst != SST_ASSOC) ||
++			     !MAC_ADDR_EQUAL(pDst->Addr, pEntry->Addr) ||
++			     stamp != atomic64_read_acquire(&pEntry->be14_assoc_stamp))) {
++				os_free_mem(pMacTab);
+--- a/mt_wifi/chip/mcu/cmm_fw_uni_event.c
++++ b/mt_wifi/chip/mcu/cmm_fw_uni_event.c
+@@ -7126,23 +7126,12 @@
+-	PUINT8 pu1SNR;
+-	struct UNI_EVENT_PER_STA_INFO_T *event;
+-	struct UNI_EVENT_PER_STA_INFO_COMMON_T *tlv;
+-	struct UNI_EVENT_PER_STA_SNR_T *ptr;
+-
+-	if (!msg || !rsp_payload ||
+-	    rsp_payload_len < sizeof(struct UNI_EVENT_PER_STA_INFO_T) +
+-				 sizeof(struct UNI_EVENT_PER_STA_INFO_COMMON_T) +
+-				 sizeof(struct UNI_EVENT_PER_STA_SNR_T) ||
+-	    rsp_payload_len > (0xFFFF - sizeof(EVENT_RXD)))
+-		return;
+-
+-	pu1SNR = (PUINT8)msg->attr.rsp.wb_buf_in_calbk;
+-	if (!pu1SNR)
+-		return;
+-
+-	event = (struct UNI_EVENT_PER_STA_INFO_T *)rsp_payload;
+-	tlv = (struct UNI_EVENT_PER_STA_INFO_COMMON_T *)&event->au1TlvBuffer[0];
+-	if (le2cpu16(tlv->u2Tag) != UNI_EVENT_PER_STA_SNR)
+-		return;
+-
+-	ptr = (struct UNI_EVENT_PER_STA_SNR_T *)&tlv->au1PerStaContent[0];
+-	pu1SNR[0] = ptr->au1Snr[0];
++	PUINT8 pu1SNR;
++	const struct UNI_EVENT_PER_STA_SNR_T *ptr;
++
++	ptr = be14_sta_rate_payload(msg, rsp_payload, rsp_payload_len,
++				    UNI_EVENT_PER_STA_SNR, sizeof(*ptr));
++	if (!ptr || le2cpu16(ptr->u2WlanIdx) != msg->wcid) {
++		if (msg)
++			msg->cmd_return_status = NDIS_STATUS_FAILURE;
++		return;
++	}
++	pu1SNR = (PUINT8)msg->attr.rsp.wb_buf_in_calbk;
++	pu1SNR[0] = ptr->au1Snr[0];
+--- a/mt_wifi/chip/mcu/cmm_fw_uni_cmd.c
++++ b/mt_wifi/chip/mcu/cmm_fw_uni_cmd.c
+@@ -34072,2 +34072,3 @@
+-	AndesInitCmdMsg(msg, attr);
+-	msg->seq = AndesGetCmdMsgSeq(pAd);
++	AndesInitCmdMsg(msg, attr);
++	msg->wcid = u2WlanIdx;
++	msg->seq = AndesGetCmdMsgSeq(pAd);
+--- a/mt_wifi/os/linux/rt_main_dev.c
++++ b/mt_wifi/os/linux/rt_main_dev.c
+@@ -63,2 +63,7 @@
+ MODULE_PARM_DESC(be14_uplink_abi, "Read-only recent station IPv4 observations");
++#if defined(RACTRL_FW_OFFLOAD_SUPPORT) && defined(WIFI_UNIFIED_COMMAND)
++static unsigned int be14_rate_retry_abi = 1;
++module_param_cb(be14_rate_retry_abi, &be14_identity_abi_ops, &be14_rate_retry_abi, 0444);
++MODULE_PARM_DESC(be14_rate_retry_abi, "Bounded directional MLO rate resampling");
++#endif
+ static unsigned int be14_air_abi = 1;

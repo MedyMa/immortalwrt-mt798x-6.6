@@ -1,0 +1,87 @@
+Subject: [PATCH] hwifi: check captured EHT MU allocation against the common vector
+
+In Connac3 radiotap mode require the frame and both RX vectors before
+forwarding a downlink allocation. Do not infer anything about local TX.
+Keep the shared RX_BLK layout unchanged.
+
+--- a/wlan_hwifi/chips/bmac.h
++++ b/wlan_hwifi/chips/bmac.h
+@@ -51,6 +51,7 @@
+ #define BMAC_RXD_HO_MASK (0x7 << 13)
+ #define BMAC_RXD_HO_SHIFT 13
+ #define MODE_HE_SU	8
++#define BMAC_MODE_EHT_MU	15
+ 
+ #define BMAC_TXS_TR_DELAY_UNIT	32
+ #define BMAC_TXS_DWORDS		12
+--- a/wlan_hwifi/chips/bmac_connac.c
++++ b/wlan_hwifi/chips/bmac_connac.c
+@@ -1326,8 +1326,13 @@
+ 	u32 rxd37 = 0;
+ 	u32 rxd41 = 0;
+ 
+-	if (rx_blk->sniffermode == 0)
++	/* HW RRO describes delivered MSDUs with its own length and
++	 * Ethernet header offset. There is no raw MPDU to observe.
++	 */
++	if (!rx_blk->sniffermode || ((struct mtk_bus_rx_info *)skb->cb)->hw_rro)
+ 		return 0;
++	if (skb_headlen(skb) < rxd_len)
++		return -EINVAL;
+ 
+ 	rmac_info =  (u8 *)skb->data;
+ 	rxd_grp0 = (struct bmac_rxd_g_0 *)rmac_info;
+@@ -1335,7 +1340,9 @@
+ 	rxd1 = le32_to_cpu(rxd_grp0->rxd_1);
+ 	rxd2 = le32_to_cpu(rxd_grp0->rxd_2);
+ 	rxd3 = le32_to_cpu(rxd_grp0->rxd_3);
+-	skb->len = GET_FIELD(WF_RX_DESCRIPTOR_RX_BYTE_COUNT, rxd0);
++	/* A gathered MPDU may have a non-linear payload. */
++	if (GET_FIELD(WF_RX_DESCRIPTOR_RX_BYTE_COUNT, rxd0) > skb->len)
++		return -EINVAL;
+ 
+ 	/* Group4 */
+ 	if (GET_FIELD(WF_RX_DESCRIPTOR_GROUP_VLD, rxd1) &
+@@ -1374,6 +1381,11 @@
+ 
+ 	if ((rxd_grp2 == NULL) || (rxd_grp3 == NULL) || (rxd_grp5 == NULL))
+ 		return 0;
++
++	if (rxd_len + 2 * GET_FIELD(WF_RX_DESCRIPTOR_HO, rxd2) > skb_headlen(skb) ||
++	    rxd_len + 2 * GET_FIELD(WF_RX_DESCRIPTOR_HO, rxd2) >=
++		GET_FIELD(WF_RX_DESCRIPTOR_RX_BYTE_COUNT, rxd0))
++		return -EINVAL;
+ 
+ 	rxd16 = le32_to_cpu(rxd_grp2->rxd_16);
+ 	rxd20 = le32_to_cpu(rxd_grp3->rxd_20);
+@@ -1432,6 +1444,30 @@
+ 		radiotap_info.u2VhtPartialAid =
+ 			GET_FIELD(WF_RX_DESCRIPTOR_C_RXV_PART_AID, rxd28);
+ 		radiotap_info.u2RuAllocation = GET_FIELD(WF_RX_DESCRIPTOR_P_RXV_RU_ALLOC, rxd20);
++		/* Only export an allocation when the per-user
++		 * and common RX vectors describe the same downlink PPDU.
++		 * Zero is treated as unavailable by the BE14 radiotap writer.
++		 */
++		if (radiotap_info.ucRxMode == BMAC_MODE_EHT_MU) {
++			u32 prxv = le32_to_cpu(rxd_grp3->rxd_22);
++
++			if (GET_FIELD(WF_RX_DESCRIPTOR_TX_MODE, prxv) != radiotap_info.ucRxMode ||
++			    GET_FIELD(WF_RX_DESCRIPTOR_DBW, prxv) != radiotap_info.ucFrMode ||
++			    GET_FIELD(WF_RX_DESCRIPTOR_GI, prxv) != radiotap_info.ucShortGI ||
++			    GET_FIELD(WF_RX_DESCRIPTOR_DCM, prxv) ||
++			    GET_FIELD(WF_RX_DESCRIPTOR_STBC, prxv) ||
++			    GET_FIELD(WF_RX_DESCRIPTOR_C_RXV_UL_DL, rxd25) ||
++			    GET_FIELD(WF_RX_DESCRIPTOR_H, rxd2) ||
++			    GET_FIELD(WF_RX_DESCRIPTOR_NDATA, rxd2) ||
++			    GET_FIELD(WF_RX_DESCRIPTOR_NUL, rxd2) ||
++			    GET_FIELD(WF_RX_DESCRIPTOR_DAF, rxd2) ||
++			    GET_FIELD(WF_RX_DESCRIPTOR_I, rxd1) ||
++			    GET_FIELD(WF_RX_DESCRIPTOR_T, rxd1) ||
++			    GET_FIELD(WF_RX_DESCRIPTOR_BIPN_FAIL, rxd1) ||
++			    GET_FIELD(WF_RX_DESCRIPTOR_A1_TYPE, rxd3) >= 2 ||
++			    GET_FIELD(WF_RX_DESCRIPTOR_PACKET_TYPE, rxd0) != PKT_TYPE_NORMAL)
++				radiotap_info.u2RuAllocation = 0;
++		}
+ 		radiotap_info.u2BssClr = GET_FIELD(WF_RX_DESCRIPTOR_C_RXV_BSS_COLOR, rxd29);
+ 		radiotap_info.u2BeamChange = GET_FIELD(WF_RX_DESCRIPTOR_C_RXV_BEAM_CHANGE, rxd28);
+ 		radiotap_info.u2UlDl = GET_FIELD(WF_RX_DESCRIPTOR_C_RXV_UL_DL, rxd25);

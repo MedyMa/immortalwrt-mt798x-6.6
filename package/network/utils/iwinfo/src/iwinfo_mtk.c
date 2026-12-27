@@ -1,9 +1,11 @@
 #include <ctype.h>
+#include <errno.h>
 #include <inttypes.h>
 #include <stddef.h>
 #include "iwinfo.h"
 #include "iwinfo_wext.h"
 #include "mtwifi.h"
+#include "mtk_phy.h"
 
 #include "iwinfo_mtk_ccode.c"
 
@@ -131,14 +133,11 @@ out:
 	return ret;
 }
 
-static int mtk_get_band(const char *dev, int *buf)
+static int mtk_get_radio_band(const char *dev, int *buf)
 {
 	char ifname[IFNAMSIZ];
 	struct iwreq wrq = {};
-	unsigned char band = 0;
-
-	if (!mtk_get_band_from_uci(dev, buf))
-		return 0;
+	unsigned char band = 0xff;
 
 	if (mtk_dev2phy(dev, ifname))
 		return -1;
@@ -151,12 +150,20 @@ static int mtk_get_band(const char *dev, int *buf)
 	wrq.u.data.flags = OID_GET_WIRELESS_BAND;
 
 	if (mtk_ioctl(ifname, RT_PRIV_IOCTL, &wrq) >= 0 &&
-	    band <= MTK_CH_BAND_6G) {
+	    wrq.u.data.length == sizeof(band) && band <= MTK_CH_BAND_6G) {
 		*buf = band;
 		return 0;
 	}
 
 	return -1;
+}
+
+static int mtk_get_band(const char *dev, int *buf)
+{
+	if (!mtk_get_band_from_uci(dev, buf))
+		return 0;
+
+	return mtk_get_radio_band(dev, buf);
 }
 
 static int mtk_get_phy_mode(const char *dev, unsigned long *buf)
@@ -525,7 +532,7 @@ static int mtk_get_bssid(const char *dev, char *buf)
 static int mtk_is_eht320(const char *dev)
 {
 	struct uci_section *s;
-	const char *htmode = NULL;
+	const char *htmode, *punctured;
 	int ret = 0;
 
 	s = iwinfo_uci_get_radio(dev, "mtwifi");
@@ -533,7 +540,9 @@ static int mtk_is_eht320(const char *dev)
 		goto out;
 
 	htmode = uci_lookup_option_string(uci_ctx, s, "htmode");
-	if (htmode && !strcmp(htmode, "EHT320"))
+	punctured = uci_lookup_option_string(uci_ctx, s, "eht240");
+	if (htmode && (!strcmp(htmode, "EHT320") || !strcmp(htmode, "EHT320-1") ||
+		       !strcmp(htmode, "EHT320-2")) && (!punctured || strcmp(punctured, "1")))
 		ret = 1;
 
 out:
@@ -687,8 +696,31 @@ static int mtk_get_quality_max(const char *dev, int *buf)
 	return 0;
 }
 
+/* Keep the result in kbit/s until presentation. Rounding to whole
+ * Mbit/s before applying GI loses precision, especially at low MCS. */
+static uint32_t mtk_eht_kbps(unsigned int nsd, unsigned int mcs,
+                             unsigned int nss, unsigned int gi)
+{
+	/* Six times the coded data bits per subcarrier, MCS 0..13.
+	 * Symbol duration includes GI, in tenths of a microsecond. */
+	static const unsigned int bits6[] = { 3, 6, 9, 12, 18, 24, 27, 30, 36, 40, 45, 50, 54, 60 };
+	static const unsigned int sym[] = { 136, 144, 160 };
+	unsigned int denom;
+
+	if (gi > 2 || !nss || nss > 4 || mcs == 14 || mcs > 15)
+		return 0;
+
+	/* EHT MCS 15 uses MCS 0 with dual carrier modulation. */
+	denom = 6 * sym[gi];
+	if (mcs == 15) {
+		mcs = 0;
+		denom *= 2;
+	}
+	return ((uint64_t)nsd * bits6[mcs] * nss * 10000 + denom / 2) / denom;
+}
+
 static void fill_rate_info(HTTRANSMIT_SETTING HTSetting,
-	struct iwinfo_rate_entry *re, unsigned int mcs, unsigned int nss)
+	struct iwinfo_rate_entry *re, unsigned int mcs, unsigned int nss, int tx)
 {
 	enum { RATE_UNKNOWN, RATE_LEGACY, RATE_HE, RATE_EHT } family = RATE_UNKNOWN;
 	unsigned long DataRate = 0;
@@ -705,10 +737,13 @@ static void fill_rate_info(HTTRANSMIT_SETTING HTSetting,
 	re->is_ht = 0;
 	re->is_short_gi = 0;
 	re->is_40mhz = 0;
+	re->is_80p80 = 0;
+	re->is_eht_rx_mru_3x996 = 0;
 	re->he_gi = 0;
 	re->he_dcm = 0;
 	re->eht_gi = 0;
 	re->eht_dcm = 0;
+	re->rate_issue = 0;
 	re->mhz_hi = 0;
 	re->mhz = 0;
 	re->rate = 0;
@@ -755,16 +790,66 @@ static void fill_rate_info(HTTRANSMIT_SETTING HTSetting,
 		else if (mode >= MODE_HTMIX && mode <= MODE_HTGREENFIELD)
 			re->is_ht = 1;
 
+		/* The MTK rate word holds a per-direction OID width. A raw
+		 * BW_160 can also represent 80+80; only BW_8080 proves the layout. */
 		switch (bw) {
+		case BW_5: re->mhz = 5; break;
+		case BW_10: re->mhz = 10; break;
 		case BW_20: re->mhz = 20; break;
 		case BW_40: re->mhz = 40; break;
 		case BW_80: re->mhz = 80; break;
-		case BW_8080:
+		case BW_8080: re->is_80p80 = 1; /* fall through */
 		case BW_160: re->mhz = 160; break;
-		case BW_320: re->mhz_hi = 320 / 256, re->mhz = 320 % 256; break;
-		default: re->mhz = 20; break;
+		default: break;
 		}
-		re->is_40mhz = (re->mhz == 40);
+
+		if (mode == MODE_CCK) {
+			static const uint16_t cck_kbps[] = { 1000, 2000, 5500, 11000, 0, 2000, 5500, 11000 };
+			/* CCK cannot use LDPC or STBC. In particular 0x40
+			 * cannot establish a 1 Mbit/s transmission. */
+			if (bw != BW_20 || HTSetting.field.ldpc || HTSetting.field.STBC) {
+				re->rate_issue = IWINFO_RATE_INVALID_CCK;
+				re->mcs = 0;
+				re->nss = 0;
+				re->mhz = 0;
+				re->is_80p80 = 0;
+				return;
+			}
+			if (mcs < sizeof(cck_kbps) / sizeof(cck_kbps[0]))
+				re->rate = cck_kbps[mcs];
+			return;
+		}
+		if (mode == MODE_OFDM) {
+			/* A duplicate PPDU has a reported width, not a wider OFDM rate. */
+			static const uint16_t ofdm_20[] = { 6000, 9000, 12000, 18000, 24000, 36000, 48000, 54000 };
+			if (mcs < sizeof(ofdm_20) / sizeof(ofdm_20[0]) &&
+			    (bw == BW_5 || bw == BW_10 || bw == BW_20))
+				re->rate = (uint32_t)ofdm_20[mcs] * re->mhz / 20;
+			return;
+		}
+
+		if ((re->is_ht && bw != BW_20 && bw != BW_40) ||
+		    (re->is_vht && (bw == BW_5 || bw == BW_10))) {
+			re->mhz = 0;
+			re->is_80p80 = 0;
+			return;
+		}
+		if (re->is_ht)
+			re->nss = iwinfo_ht_nss(mcs, re->mhz);
+		re->is_40mhz = re->mhz == 40;
+		if (!re->mhz || short_gi > 1 || (re->is_vht && !re->nss))
+			return;
+		if (re->is_ht && mcs == 32) {
+			if (bw == BW_40)
+				re->rate = short_gi ? 6700 : 6000;
+			return;
+		}
+		if ((re->is_ht && mcs > 31) || (re->is_vht && mcs > 11))
+			return;
+		if (bw == BW_8080)
+			HTSetting.field.BW = BW_160; /* same VHT rate table */
+		if (re->is_vht)
+			HTSetting.field.MCS = ((re->nss - 1) << 4) | mcs;
 		getRate(HTSetting, &DataRate);
 		re->rate = (uint32_t)(DataRate * 1000);
 		return;
@@ -777,20 +862,20 @@ static void fill_rate_info(HTTRANSMIT_SETTING HTSetting,
 		case BW_20: re->mhz = 20; table_bw = 0; break;
 		case BW_40: re->mhz = 40; table_bw = 1; break;
 		case BW_80: re->mhz = 80; table_bw = 2; break;
-		case BW_8080:
+		case BW_8080: re->is_80p80 = 1; /* fall through */
 		case BW_160: re->mhz = 160; table_bw = 3; break;
 		default: width_valid = 0; break;
 		}
 	} else {
 		re->is_eht = 1;
 		re->eht_gi = short_gi;
-		/* NSS shares the MCS byte. Only EHT MCS 15 implies DCM. */
+		/* EHT DUP (MCS 14) requires separate band validation below. */
 		re->eht_dcm = (table_mcs == 15);
 		switch (bw) {
 		case BW_20: re->mhz = 20; table_bw = 0; break;
 		case BW_40: re->mhz = 40; table_bw = 1; break;
 		case BW_80: re->mhz = 80; table_bw = 2; break;
-		case BW_8080:
+		case BW_8080: re->is_80p80 = 1; /* fall through */
 		case BW_160: re->mhz = 160; table_bw = 3; break;
 		case BW_320:
 			re->mhz_hi = 320 / 256;
@@ -818,10 +903,21 @@ static void fill_rate_info(HTTRANSMIT_SETTING HTSetting,
 		return;
 	}
 
-	if (family == RATE_EHT)
-		get_rate_eht(table_mcs, table_bw, nss, 0, &DataRate);
-	else
-		get_rate_he(table_mcs, table_bw, nss, 0, &DataRate);
+	/* Use the sampled tuple for nominal HE TX and EHT rates without
+	 * a per-user RU. Keep HE RX dependent on its own allocation. */
+	if (!tx && (mode == MODE_HE_TRIG || mode == MODE_HE_MU)) {
+		re->rate_issue = mode == MODE_HE_TRIG ? IWINFO_RATE_TB_NO_RU : IWINFO_RATE_MU_NO_RU;
+		return;
+	}
+
+	if (family == RATE_EHT) {
+		static const unsigned int full_nsd[] = { 234, 468, 980, 1960, 3920 };
+
+		re->rate = mtk_eht_kbps(full_nsd[table_bw], table_mcs, nss, short_gi);
+		return;
+	}
+
+	get_rate_he(table_mcs, table_bw, nss, 0, &DataRate);
 
 	if (short_gi == 1)
 		DataRate = (DataRate * 967) >> 10;
@@ -831,7 +927,96 @@ static void fill_rate_info(HTTRANSMIT_SETTING HTSetting,
 	re->rate = (uint32_t)(DataRate * 1000);
 }
 
-static void mtk_parse_rateinfo(RT_802_11_MAC_ENTRY *pe, 
+/* MT7990 BE14 opt-in LastRxRate extension. Decode the allocation in
+ * this vector only. Width constrains placement, never supplies the RU. */
+static unsigned int be14_eht_nsd(unsigned int ru, unsigned int mhz)
+{
+	unsigned int idx = (ru >> 1) & 127;
+
+	/* PS160 and B0 select the 160 and 80 MHz segments. A zero
+	 * descriptor field is indistinguishable from missing telemetry. */
+	if (!ru || (mhz < 320 && (ru & 256)) || (mhz < 160 && (ru & 1)))
+		return 0;
+	if (idx <= 36)
+		return idx != 18 && idx < (mhz == 20 ? 9 : mhz == 40 ? 18 : 37) ? 24 : 0;
+	if (idx <= 52)
+		return idx < (mhz == 20 ? 41 : mhz == 40 ? 45 : 53) ? 48 : 0;
+	if (idx <= 60)
+		return idx < (mhz == 20 ? 55 : mhz == 40 ? 57 : 61) ? 102 : 0;
+	if (idx <= 64)
+		return mhz >= 20 * (idx - 60) ? 234 : 0;
+	if (idx <= 66)
+		return mhz >= 40 * (idx - 64) ? 468 : 0;
+	if (idx == 67)
+		return mhz >= 80 ? 980 : 0;
+	if (idx == 68)
+		return mhz >= 160 ? 1960 : 0;
+	if (idx == 69)
+		return mhz == 320 ? 3920 : 0;
+	/* EHT MRUs. Restrict small combinations to complete 80 MHz
+	 * segments. Larger combinations need at least 160 or 320 MHz. */
+	if (idx <= 81)
+		return mhz >= 80 ? 72 : 0;
+	if (idx <= 89)
+		return mhz >= 80 ? 126 : 0;
+	if (idx <= 93)
+		return mhz >= 80 ? 702 : 0;
+	if (idx <= 95)
+		return mhz >= 160 ? 1448 : 0;
+	if (idx <= 99)
+		return mhz >= 160 ? 1682 : 0;
+	if (mhz != 320)
+		return 0;
+	if (idx <= 103)
+		return 2428;
+	if (idx == 104)
+		return 2940;
+	return idx <= 106 ? 3408 : 0;
+}
+
+static void be14_rx_rate(HTTRANSMIT_SETTING sample, struct iwinfo_rate_entry *re)
+{
+	unsigned int nsd, mcs = sample.field.MCS & 15;
+
+	if ((sample.word >> 29) != 5 || !re->is_eht ||
+	    (sample.field.MODE != MODE_EHT_MU && sample.field.MODE != MODE_EHT_TB) ||
+	    !sample.field.ldpc || (sample.word & 0xe000) || re->is_80p80 ||
+	    !re->nss || re->nss > 4 || mcs > 13 || re->eht_gi > 2)
+		return;
+
+	nsd = be14_eht_nsd((sample.word >> 20) & 511, re->mhz + 256 * re->mhz_hi);
+	if (!nsd)
+		return;
+	re->rate = mtk_eht_kbps(nsd, mcs, re->nss, re->eht_gi);
+	re->is_eht_rx_mru_3x996 = (nsd == 2940 && re->rate != 0);
+	re->rate_issue = 0;
+}
+
+/* EHT DUP uses one stream, DCM and two copies of the same data.
+ * A masked MCS nibble alone is insufficient. Verify the operating band
+ * once per table, only for a possible DUP sample. Never infer it from UCI. */
+static void mtk_eht_dup_rate(const char *dev, int *band, HTTRANSMIT_SETTING sample,
+	struct iwinfo_rate_entry *re)
+{
+	unsigned int mhz = re->mhz + 256 * re->mhz_hi;
+
+	if (!re->is_eht || re->nss != 1 || sample.field.MCS != 14 ||
+	    (sample.field.MODE != MODE_EHT && sample.field.MODE != MODE_EHT_MU) ||
+	    !sample.field.ldpc || sample.field.STBC || (sample.word >> 20) || re->is_80p80 ||
+	    (mhz != 80 && mhz != 160 && mhz != 320))
+		return;
+
+	if (*band < 0 && mtk_get_radio_band(dev, band))
+		*band = 0xff;
+	if (*band != MTK_CH_BAND_6G)
+		return;
+
+	/* MCS 15 modulation over half the subcarriers, rounded only once. */
+	re->rate = mtk_eht_kbps(490 * (mhz / 80), 15, 1, re->eht_gi);
+	re->eht_dcm = 1;
+}
+
+static void mtk_parse_rateinfo(const char *dev, int *band, RT_802_11_MAC_ENTRY *pe,
 	struct iwinfo_rate_entry *rx_rate, struct iwinfo_rate_entry *tx_rate)
 {
 	HTTRANSMIT_SETTING TxRate;
@@ -846,7 +1031,7 @@ static void mtk_parse_rateinfo(RT_802_11_MAC_ENTRY *pe,
 	TxRate.word = pe->TxRate.word;
 	RxRate.word = pe->LastRxRate.word;
 
-	if (TxRate.field.MODE != MODE_UNKNOWN) {
+	if (TxRate.field.MODE != MODE_UNKNOWN && (TxRate.word || pe->TxPackets)) {
 		mcs = TxRate.field.MCS;
 
 		if (TxRate.field.MODE >= MODE_VHT) {
@@ -859,37 +1044,35 @@ static void mtk_parse_rateinfo(RT_802_11_MAC_ENTRY *pe,
 		}
 
 		tx_rate->mcs = mcs;
-		fill_rate_info(TxRate, tx_rate, mcs, nss);
+		fill_rate_info(TxRate, tx_rate, mcs, nss, 1);
+		mtk_eht_dup_rate(dev, band, TxRate, tx_rate);
 	}
 
-	if (RxRate.field.MODE != MODE_UNKNOWN) {
+	if (RxRate.field.MODE != MODE_UNKNOWN && (RxRate.word || pe->RxPackets)) {
 		mcs_r = RxRate.field.MCS;
 
 		if (RxRate.field.MODE >= MODE_VHT) {
-			nss_r = (((mcs_r & (0x3 << 4)) >> 4) + 1) /
-				(RxRate.field.STBC + 1);
+			unsigned int nsts = ((mcs_r >> 4) & 3) + 1;
+			unsigned int div = RxRate.field.STBC + 1;
+			nss_r = nsts % div ? 0 : nsts / div;
 			mcs_r = mcs_r & 0xF;
 			rx_rate->nss = nss_r;
 		} else {
 			rx_rate->nss = 1;
-			if (RxRate.field.MODE >= MODE_HTMIX) {
-				mcs_r = mcs_r & 0x3f;
-			} else if (RxRate.field.MODE == MODE_OFDM) {
-				mcs_r = mcs_r & 0xf;
-				RxRate.field.MCS = mcs_r;
-			} else if (RxRate.field.MODE == MODE_CCK) {
-				mcs_r = cck_to_mcs(mcs_r & 0x7);
-				RxRate.field.MCS = mcs_r;
-			}
 		}
 
 		rx_rate->mcs = mcs_r;
-		fill_rate_info(RxRate, rx_rate, mcs_r, nss_r);
+		fill_rate_info(RxRate, rx_rate, mcs_r, nss_r, 0);
+		mtk_eht_dup_rate(dev, band, RxRate, rx_rate);
+		be14_rx_rate(RxRate, rx_rate);
 	}
 }
 
-static RT_802_11_MAC_TABLE *mtk_get_mac_table(const char *dev)
+#define BE14_TX_STATS_FLAG 0x4d3a
+
+static RT_802_11_MAC_TABLE *mtk_get_mac_table(const char *dev, int *tx_stats)
 {
+	int rc;
 	struct iwreq wrq = {};
 	RT_802_11_MAC_TABLE *table;
 	char ifname[IFNAMSIZ];
@@ -903,8 +1086,29 @@ static RT_802_11_MAC_TABLE *mtk_get_mac_table(const char *dev)
 
 	wrq.u.data.pointer = (caddr_t)table;
 	wrq.u.data.length  = sizeof(RT_802_11_MAC_TABLE);
+	/* Both newer snapshots preserve the first PPDU. Only request link
+	 * counters for assoclist. Never retry a stale association (EAGAIN). */
+	wrq.u.data.flags = !access("/sys/module/mt_wifi/parameters/be14_rate_retry_abi", F_OK)
+		? 0x4d37 : 0x4d34;
+	if (tx_stats && !access("/sys/module/mt_wifi/parameters/be14_tx_stats_abi", F_OK))
+		wrq.u.data.flags = BE14_TX_STATS_FLAG;
 
-	if (mtk_ioctl(ifname, RTPRIV_IOCTL_GET_MAC_TABLE_STRUCT, &wrq) < 0 ||
+	for (;;) {
+		unsigned int requested = wrq.u.data.flags;
+
+		rc = mtk_ioctl(ifname, RTPRIV_IOCTL_GET_MAC_TABLE_STRUCT, &wrq);
+		if (rc >= 0 || !requested || (errno != EINVAL && errno != EOPNOTSUPP)) {
+			if (tx_stats)
+				*tx_stats = requested == BE14_TX_STATS_FLAG &&
+					wrq.u.data.flags == BE14_TX_STATS_FLAG;
+			break;
+		}
+		memset(table, 0, sizeof(*table));
+		wrq.u.data.pointer = (caddr_t)table;
+		wrq.u.data.length = sizeof(*table);
+		wrq.u.data.flags = requested == BE14_TX_STATS_FLAG ? 0x4d37 : 0;
+	}
+	if (rc < 0 ||
 	    wrq.u.data.length < offsetof(RT_802_11_MAC_TABLE, Entry) ||
 	    wrq.u.data.length > sizeof(*table) ||
 	    table->Num > (wrq.u.data.length - offsetof(RT_802_11_MAC_TABLE, Entry)) /
@@ -913,6 +1117,14 @@ static RT_802_11_MAC_TABLE *mtk_get_mac_table(const char *dev)
 		return NULL;
 	}
 
+	/* Never interpret legacy padding as allocation evidence. */
+	if (wrq.u.data.flags != 0x4d34 && wrq.u.data.flags != 0x4d37 &&
+	    wrq.u.data.flags != BE14_TX_STATS_FLAG) {
+		size_t i;
+
+		for (i = 0; i < table->Num; i++)
+			table->Entry[i].LastRxRate.word &= 0xfffff;
+	}
 	return table;
 }
 
@@ -924,14 +1136,39 @@ static size_t mtk_mac_table_count(const RT_802_11_MAC_TABLE *table)
 	return table->Num;
 }
 
+static void mtk_assoc_signal(const RT_802_11_MAC_ENTRY *pe,
+                             struct iwinfo_assoclist_entry *e)
+{
+	int signal = pe->AvgRssi0;
+	int noise = signal - pe->AvgSnr;
+
+	/* Firmware maps invalid RCPI to -127. A missing SNR is zero.
+	 * Validate in int before narrowing: -107 - 63 would wrap to +86.
+	 * Zero is iwinfo's unknown value, never a measured noise floor. */
+	if (signal >= 0 || signal <= -127)
+		return;
+
+	/* An idle affiliate can have no ACK sample. Do not use shared
+	 * MLD packet counts to corroborate a contradictory ACK/SNR pair. */
+	if (noise < INT8_MIN && !pe->TxBytes && pe->TxRate.field.MODE == MODE_UNKNOWN)
+		return;
+
+	e->signal = e->signal_avg = signal;
+	if (pe->AvgSnr && noise >= INT8_MIN)
+		e->noise = noise;
+}
+
 static int mtk_get_assoclist(const char *dev, char *buf, int *len)
 {
 	RT_802_11_MAC_TABLE *table;
+	int band = -1;
 	size_t count;
 	size_t max_entries;
 	size_t i;
+	int tx_stats = 0;
 
-	table = mtk_get_mac_table(dev);
+	*len = 0;
+	table = mtk_get_mac_table(dev, &tx_stats);
 	if (!table)
 		return -1;
 
@@ -946,16 +1183,26 @@ static int mtk_get_assoclist(const char *dev, char *buf, int *len)
 
 		memset(e, 0, sizeof(*e));
 		memcpy(e->mac, pe->Addr, 6);
-		e->signal = pe->AvgRssi0;
-		e->signal_avg = pe->AvgRssi0;
-		e->noise = pe->AvgRssi0 - pe->AvgSnr;
+		mtk_assoc_signal(pe, e);
 		e->inactive = pe->InactiveTime;
 		e->connected_time = pe->ConnectedTime;
 		e->rx_packets = pe->RxPackets;
 		e->tx_packets = pe->TxPackets;
 		e->rx_bytes = pe->RxBytes;
 		e->tx_bytes = pe->TxBytes;
-		mtk_parse_rateinfo(pe, &e->rx_rate, &e->tx_rate);
+		/* The driver may echo an unknown flag. Require the per-row
+		 * version tag and independent sample bits, including real zeros. */
+		if (tx_stats && (pe->TxStatsTag & ~3U) == 0x54580100U) {
+			if (pe->TxStatsTag & 1) {
+				e->tx_failed = pe->TxFailed;
+				e->mtk_tx_failed_valid = 1;
+			}
+			if (pe->TxStatsTag & 2) {
+				e->tx_retries = pe->TxRetries;
+				e->mtk_tx_retries_valid = 1;
+			}
+		}
+		mtk_parse_rateinfo(dev, &band, pe, &e->rx_rate, &e->tx_rate);
 	}
 
 	*len = count * sizeof(struct iwinfo_assoclist_entry);
@@ -969,16 +1216,17 @@ static int mtk_get_assoc_bitrate(const char *dev, int *buf)
 	struct iwinfo_rate_entry rx_rate;
 	struct iwinfo_rate_entry tx_rate;
 	uint32_t best = 0;
+	int band = -1;
 	size_t count;
 	size_t i;
 
-	table = mtk_get_mac_table(dev);
+	table = mtk_get_mac_table(dev, NULL);
 	if (!table)
 		return -1;
 
 	count = mtk_mac_table_count(table);
 	for (i = 0; i < count; i++) {
-		mtk_parse_rateinfo(&table->Entry[i], &rx_rate, &tx_rate);
+		mtk_parse_rateinfo(dev, &band, &table->Entry[i], &rx_rate, &tx_rate);
 
 		if (tx_rate.rate > best)
 			best = tx_rate.rate;
@@ -1987,7 +2235,7 @@ static int mtk_get_htmodelist(const char *dev, int *buf)
 static int mtk_get_htmode(const char *dev, int *buf)
 {
 	char ifname[IFNAMSIZ];
-	struct iwreq wrq;
+	struct iwreq wrq = {};
 	unsigned char bw = 0;
 	unsigned long wmode = 0;
 
@@ -2001,13 +2249,13 @@ static int mtk_get_htmode(const char *dev, int *buf)
 	wrq.u.data.pointer = &bw;
 	wrq.u.data.flags = OID_802_11_BW;
 
-	if (mtk_ioctl(ifname, RT_PRIV_IOCTL, &wrq) >= 0)
+	if (mtk_ioctl(ifname, RT_PRIV_IOCTL, &wrq) == 0 && wrq.u.data.length == sizeof(bw))
 	{
 		wrq.u.data.length = sizeof(wmode);
 		wrq.u.data.pointer = &wmode;
 		wrq.u.data.flags = RT_OID_802_11_PHY_MODE;
 
-		if (mtk_ioctl(ifname, RT_PRIV_IOCTL, &wrq) >= 0)
+		if (mtk_ioctl(ifname, RT_PRIV_IOCTL, &wrq) == 0 && wrq.u.data.length == sizeof(wmode))
 		{
 			if (WMODE_CAP_BE(wmode)) {
 				switch (bw) {
@@ -2017,6 +2265,7 @@ static int mtk_get_htmode(const char *dev, int *buf)
 					case BW_8080: *buf = IWINFO_HTMODE_EHT80_80; break;
 					case BW_160: *buf = IWINFO_HTMODE_EHT160; break;
 					case BW_320: *buf = IWINFO_HTMODE_EHT320; break;
+					default: return -1;
 				}
 			} else if (WMODE_CAP_AX(wmode)) {
 				switch (bw) {
@@ -2025,6 +2274,7 @@ static int mtk_get_htmode(const char *dev, int *buf)
 					case BW_80: *buf = IWINFO_HTMODE_HE80; break;
 					case BW_8080: *buf = IWINFO_HTMODE_HE80_80; break;
 					case BW_160: *buf = IWINFO_HTMODE_HE160; break;
+					default: return -1;
 				}
 			} else if (WMODE_CAP_AC(wmode)) {
 				switch (bw) {
@@ -2033,14 +2283,18 @@ static int mtk_get_htmode(const char *dev, int *buf)
 					case BW_80: *buf = IWINFO_HTMODE_VHT80; break;
 					case BW_8080: *buf = IWINFO_HTMODE_VHT80_80; break;
 					case BW_160: *buf = IWINFO_HTMODE_VHT160; break;
+					default: return -1;
 				}
 			} else if (WMODE_CAP_N(wmode)) {
 				switch (bw) {
 					case BW_20: *buf = IWINFO_HTMODE_HT20; break;
 					case BW_40: *buf = IWINFO_HTMODE_HT40; break;
+					default: return -1;
 				}
-			} else {
+			} else if (wmode & (WMODE_A | WMODE_B | WMODE_G)) {
 				*buf = IWINFO_HTMODE_NOHT;
+			} else {
+				return -1;
 			}
 			return 0;
 		}
@@ -2137,6 +2391,26 @@ static int mtk_get_encryption(const char *dev, char *buf)
 	}
 
 	return -1;
+}
+
+/* This callback takes a wifi-device section, not an arbitrary netdev. */
+static int mtk_lookup_phy(const char *section, char *buf)
+{
+	struct uci_section *s;
+	const char *path, *mac;
+	int ret = -1;
+
+	if (!section || !*section || !buf)
+		return -1;
+	s = iwinfo_uci_get_radio(section, "mtwifi");
+	if (s) {
+		path = uci_lookup_option_string(uci_ctx, s, "path");
+		mac = uci_lookup_option_string(uci_ctx, s, "macaddr");
+		if ((!path || !*path) && (!mac || !*mac))
+			ret = mtk_configured_wiphy(uci_lookup_option_string(uci_ctx, s, "phy"), buf);
+	}
+	iwinfo_uci_free();
+	return ret;
 }
 
 static int mtk_get_phyname(const char *dev, char *buf)
@@ -2296,6 +2570,7 @@ const struct iwinfo_ops mtk_ops = {
 	.hardware_name    = mtk_get_hardware_name,
 	.encryption       = mtk_get_encryption,
 	.phyname          = mtk_get_phyname,
+	.lookup_phy       = mtk_lookup_phy,
 	.assoclist        = mtk_get_assoclist,
 	.txpwrlist        = mtk_get_txpwrlist,
 	.scanlist         = mtk_get_scanlist,

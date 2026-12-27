@@ -1,0 +1,214 @@
+--- a/mt_wifi/include/eht.h
++++ b/mt_wifi/include/eht.h
+@@ -229,1 +229,3 @@
+-u32 be14_recent_rx(struct _MAC_TABLE_ENTRY *peer, u64 stamp, u16 id);
++u32 be14_recent_rx(struct _MAC_TABLE_ENTRY *peer, u64 stamp, u16 id);
++void be14_read_ipv4(struct _MAC_TABLE_ENTRY *e, u64 stamp, u16 id,
++	const u8 *owner, u8 *out);
+--- a/mt_wifi/common/cmm_data.c
++++ b/mt_wifi/common/cmm_data.c
+@@ -28,1 +28,4 @@
+-#include "txs.h"
++#include "txs.h"
++#if defined(MT7990) && defined(HWIFI_SUPPORT) && defined(DOT11_EHT_BE)
++#include <linux/if_vlan.h>
++#endif
+@@ -2990,4 +2993,1 @@
+-#if defined(MT7990) && defined(HWIFI_SUPPORT) && defined(DOT11_EHT_BE)
+-	be14_record_rx(pAd, pRxBlk);
+-#endif
+-	/* pass this 802.3 packet to upper layer or forward this packet to WM directly*/
++	/* pass this 802.3 packet to upper layer or forward this packet to WM directly*/
+@@ -3055,1 +3055,4 @@
+-	} else {
++	} else {
++#if defined(MT7990) && defined(HWIFI_SUPPORT) && defined(DOT11_EHT_BE)
++		be14_record_rx(pAd, pRxBlk);
++#endif
+@@ -6377,1 +6380,130 @@
+-static void be14_record_rx(RTMP_ADAPTER *ad, struct _RX_BLK *rx)
++/* A bridge can forward station traffic without populating the AP's ARP
++ * cache. Keep only an address observation, never packet contents. Readers
++ * must also prove membership of the ingress port in the same L3 domain. */
++struct be14_ipv4_sample {
++	atomic_t busy;
++	u64 stamp, received, conflict;
++	u32 port, bridge;
++	u8 addr[4], ta[MAC_ADDR_LEN], source[MAC_ADDR_LEN], band;
++	bool repeated;
++};
++
++static struct be14_ipv4_sample be14_ipv4[MT7990_MT_WTBL_SIZE];
++
++static const u8 *be14_sender(const u8 *eth, unsigned int len, unsigned int linear)
++{
++	const u8 *p;
++
++	if (len < 34 || linear < 34 || eth[12] != 8)
++		return NULL;
++	p = eth + 14;
++	if (eth[13] == 0) {
++		u32 sum = 0;
++		unsigned int i, total = (p[2] << 8) | p[3];
++
++		if (p[0] != 0x45 || total < 20 || total > len - 14 ||
++		    (p[6] & 0xbf) || p[7] || !p[8])
++			return NULL;
++		for (i = 0; i < 20; i += 2)
++			sum += (p[i] << 8) | p[i + 1];
++		sum = (sum & 0xffff) + (sum >> 16);
++		return ((sum & 0xffff) + (sum >> 16) == 0xffff) ? p + 12 : NULL;
++	}
++	if (eth[13] == 6 && len >= 42 && linear >= 42 &&
++	    !memcmp(p, "\x00\x01\x08\x00\x06\x04\x00", 7) &&
++	    (p[7] == 1 || p[7] == 2) && !memcmp(p + 8, eth + 6, MAC_ADDR_LEN))
++		return p + 14;
++	return NULL;
++}
++
++static void be14_note_ipv4(MAC_TABLE_ENTRY *peer, struct _RX_BLK *rx,
++	struct sk_buff *skb, u64 stamp, const u8 *ta, u64 now)
++{
++	struct be14_ipv4_sample *v = &be14_ipv4[rx->link_wcid];
++	const u8 *addr, *source, *owner;
++	struct net_device *br;
++	u32 port, master;
++
++	/* Check the original RXD VLAN bit as well as the translated skb.
++	 * Ignore fragments, four-address frames and packets from behind a STA. */
++	if (!skb->dev || skb->data != rx->pData || skb->len != rx->DataSize ||
++	    rx->pRxInfo->FRAG || (rx->rmac_info[15] & BIT(7)) ||
++	    (rx->rmac_info[11] & BIT(1)) || skb_vlan_tag_present(skb))
++		return;
++	addr = be14_sender(skb->data, skb->len, skb_headlen(skb));
++	if (!addr || !addr[0] || addr[0] == 127 || addr[0] >= 224)
++		return;
++	source = skb->data + 6;
++	owner = (stamp & 3) == 2 ? peer->be14_assoc_owner : peer->Addr;
++	if (memcmp(source, owner, MAC_ADDR_LEN) ||
++	    (memcmp(ta, peer->Addr, MAC_ADDR_LEN) && memcmp(ta, owner, MAC_ADDR_LEN)))
++		return;
++	mt_rcu_read_lock();
++	br = netdev_master_upper_dev_get_rcu(skb->dev);
++	master = br && netif_is_bridge_master(br) ? br->ifindex : 0;
++	port = skb->dev->ifindex;
++	mt_rcu_read_unlock();
++	if (!master || !port || atomic_cmpxchg(&v->busy, 0, 1))
++		return;
++	if (atomic64_read(&peer->be14_assoc_stamp) != stamp ||
++	    (stamp == v->stamp && now < v->received))
++		goto out;
++	if (stamp != v->stamp || v->port != port || v->bridge != master ||
++	    now - v->received >= 120 * HZ) {
++		v->repeated = false;
++		v->conflict = 0;
++	} else if (memcmp(v->addr, addr, 4)) {
++		v->repeated = false;
++		v->conflict = now;
++	} else if (now > v->received) {
++		v->repeated = true;
++	}
++	v->stamp = stamp;
++	v->port = port;
++	v->bridge = master;
++	v->received = now;
++	v->band = rx->link_band;
++	memcpy(v->addr, addr, 4);
++	memcpy(v->ta, ta, MAC_ADDR_LEN);
++	memcpy(v->source, source, MAC_ADDR_LEN);
++out:
++	atomic_set_release(&v->busy, 0);
++}
++
++/* BML4 appends IPv4 bytes, age in seconds, then LE32 ingress and bridge
++ * ifindices. Zero means absent. A conflicting source vetoes other links. */
++void be14_read_ipv4(struct _MAC_TABLE_ENTRY *e, u64 stamp, u16 id,
++	const u8 *owner, u8 *out)
++{
++	struct be14_ipv4_sample *v;
++	u64 now;
++	__le32 index;
++
++	if (!id || id >= ARRAY_SIZE(be14_ipv4) || e->wcid != id ||
++	    !e->wdev || !e->wdev->sys_handle ||
++	    READ_ONCE(e->tr_entry.PortSecured) != WPA_802_1X_PORT_SECURED)
++		return;
++	v = &be14_ipv4[id];
++	if (atomic_cmpxchg(&v->busy, 0, 1))
++		return;
++	now = get_jiffies_64();
++	if (v->stamp != stamp || now - v->received >= 120 * HZ ||
++	    memcmp(v->source, owner, MAC_ADDR_LEN) ||
++	    (memcmp(v->ta, e->Addr, MAC_ADDR_LEN) && memcmp(v->ta, owner, MAC_ADDR_LEN)) ||
++	    v->band != HcGetBandByWdev(e->wdev))
++		goto done;
++	if (!v->repeated || (v->conflict && now - v->conflict < 120 * HZ)) {
++		out[4] = 0xff;
++		goto done;
++	}
++	memcpy(out, v->addr, 4);
++	out[4] = (now - v->received) / HZ;
++	index = cpu_to_le32(v->port);
++	memcpy(out + 5, &index, sizeof(index));
++	index = cpu_to_le32(v->bridge);
++	memcpy(out + 9, &index, sizeof(index));
++done:
++	atomic_set_release(&v->busy, 0);
++}
++
++static void be14_record_rx(RTMP_ADAPTER *ad, struct _RX_BLK *rx)
+@@ -6398,1 +6530,1 @@
+-	if ((stamp & 3) != 2 || !(stamp >> 2) ||
++	if (((stamp & 3) != 2 && (stamp & 3) != 1) || !(stamp >> 2) ||
+@@ -6414,1 +6546,5 @@
+-	now = get_jiffies_64();
++	now = get_jiffies_64();
++	if (RX_BLK_TEST_FLAG(rx, fRX_HDR_TRANS))
++		be14_note_ipv4(peer, rx, skb, stamp, ta, now);
++	if ((stamp & 3) != 2)
++		return;
+--- a/mt_wifi/os/linux/rt_main_dev.c
++++ b/mt_wifi/os/linux/rt_main_dev.c
+@@ -59,1 +59,6 @@
+-MODULE_PARM_DESC(be14_link_stats_abi, "Read-only counters scoped to an accepted peer");
++MODULE_PARM_DESC(be14_link_stats_abi, "Read-only counters scoped to an accepted peer");
++#if defined(MT7990) && defined(HWIFI_SUPPORT)
++static unsigned int be14_uplink_abi = 1;
++module_param_cb(be14_uplink_abi, &be14_identity_abi_ops, &be14_uplink_abi, 0444);
++MODULE_PARM_DESC(be14_uplink_abi, "Read-only recent station IPv4 observations");
++#endif
+--- a/mt_wifi/ap/ap_cfg.c
++++ b/mt_wifi/ap/ap_cfg.c
+@@ -24814,1 +24814,3 @@
+-#define BE14_STATS_FLAG 0x4d33
++#define BE14_STATS_FLAG 0x4d33
++#define BE14_UPLINK_FLAG 0x4d35
++#define BE14_UPLINK_SIZE 13
+@@ -24872,1 +24874,1 @@
+-	bool stats;
++	bool stats, uplink;
+@@ -24884,1 +24886,4 @@
+-	stats = wrq->u.data.flags == BE14_STATS_FLAG;
++	uplink = wrq->u.data.flags == BE14_UPLINK_FLAG;
++	if (uplink && !capable(CAP_NET_ADMIN))
++		return -EPERM;
++	stats = uplink || wrq->u.data.flags == BE14_STATS_FLAG;
+@@ -24885,1 +24890,3 @@
+-	stride = stats ? BE14_STATS_ROW : BE14_ASSOC_ROW;
++	stride = stats ? BE14_STATS_ROW : BE14_ASSOC_ROW;
++	if (uplink)
++		stride += BE14_UPLINK_SIZE;
+@@ -24895,1 +24902,1 @@
+-	memcpy(buf, stats ? "BML3" : "BML2", 4);
++	memcpy(buf, uplink ? "BML4" : stats ? "BML3" : "BML2", 4);
+@@ -24966,1 +24973,5 @@
+-		}
++		}
++#if defined(MT7990) && defined(HWIFI_SUPPORT)
++		if (uplink && IS_MT7990(ad) && be14_native_peer(ap, e))
++			be14_read_ipv4(e, stamp, i, row + 12, row + BE14_STATS_ROW);
++#endif
+@@ -25129,1 +25140,2 @@
+-                            wrq->u.data.flags == BE14_STATS_FLAG)) {
++                            wrq->u.data.flags == BE14_STATS_FLAG ||
++                            wrq->u.data.flags == BE14_UPLINK_FLAG)) {

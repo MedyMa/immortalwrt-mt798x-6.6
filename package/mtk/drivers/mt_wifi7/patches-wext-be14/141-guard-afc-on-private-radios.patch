@@ -1,0 +1,332 @@
+Subject: [PATCH] quarantine expired and untrusted SP state on the radio worker
+
+--- a/mt_wifi/ap/ap_cfg.c
++++ b/mt_wifi/ap/ap_cfg.c
+@@ -2455,7 +2455,6 @@
+ #endif
+ #ifdef CONFIG_6G_AFC_SUPPORT
+-	{"AFCtest",		afc_test_mode},
+-	{"AFCBeaconBW",		afc_set_beacon_bw},
+-	{"afcparams",		afc_cmd_set_afc_params},
++	/* No test grants or raw power tables on the production WEXT path. */
++	{"AFCBeaconBW",		afc_set_beacon_bw},
+ 	{"afcevents",		set_afc_event},
+ 	{"AfcDeviceType",	set_afc_device_type},
+
+--- a/mt_wifi/ap/ap.c
++++ b/mt_wifi/ap/ap.c
+@@ -9449,4 +9449,16 @@
+ #ifdef CONFIG_6G_AFC_SUPPORT
+ 	if (WMODE_CAP_6G(wdev->PhyMode)) {
++		/* Never start SP-only service, even on a country change or SER
++		 * reopen. Coexistence may start with its ordinary LPI profile. */
++		if (READ_ONCE(pAd->afc_ctrl.stop_latched) ||
++		    pAd->CommonCfg.AfcDeviceType == AFC_STANDARD_POWER_DEVICE ||
++		    pAd->afc_ctrl.AfcStateMachine.CurrState == AFC_RUN) {
++			if (READ_ONCE(pAd->afc_ctrl.stop_latched))
++				atomic_inc(&pAd->afc_ctrl.stop_epoch);
++			wdev->state = 0;
++			return FALSE;
++		}
++		if (pAd->CommonCfg.AfcDeviceType == AFC_LP_SP_COEX)
++			pAd->CommonCfg.AfcDeviceType = AFC_NON_STANDARD_POWER_DEVICE;
+ 		afc_init(pAd, wdev);
+ 		afc_check_pre_cond(pAd, wdev);
+
+--- a/mt_wifi/common/afc.c
++++ b/mt_wifi/common/afc.c
+@@ -23,4 +23,15 @@
+ 
+ #ifdef CONFIG_6G_AFC_SUPPORT
++#include <linux/timekeeping.h>
++
++/* Admission requires atomic limits, a firmware-local cutoff and a
++ * queryable generation. Neither the July nor December 233 ABI has
++ * this contract. Do not accept an expiry integer as proof. */
++static bool afc_fw_has_lease(struct _RTMP_ADAPTER *ad)
++{
++	(void)ad;
++	return false;
++}
++
+ /*******************************************************************************
+  *    MACRO
+@@ -1917,8 +1928,9 @@
+ 		}
+ 	}
+-	if (DeviceType >= AFC_MAX_DEVICE_TYPE)
+-		MTWF_PRINT("Invalid afc device parameter, enter 1 for standard device else 0!\n");
+-	else
+-		pAd->CommonCfg.AfcDeviceType = (UINT8)DeviceType;
++	/* Runtime writes cannot promote an LPI BSS or clear a quarantine. */
++	if (DeviceType != AFC_NON_STANDARD_POWER_DEVICE ||
++	    READ_ONCE(pAd->afc_ctrl.stop_latched) || IS_AFC_RUN_STATE(pAd))
++		return FALSE;
++	pAd->CommonCfg.AfcDeviceType = AFC_NON_STANDARD_POWER_DEVICE;
+ 
+ 	return TRUE;
+@@ -2523,4 +2535,11 @@
+ 	UINT ifIndex = 0;
+ 	struct wifi_dev *wdev = NULL;
++	/* WEXT has no authenticated atomic firmware lease transaction.
++	 * Never promote a legacy daemon response to AFC_RUN. */
++	if (!pAd || !afc_data || !len || !IS_MT7990(pAd))
++		return NDIS_STATUS_FAILURE;
++	if (!afc_fw_has_lease(pAd))
++		return NDIS_STATUS_FAILURE;
++
+ 
+ 	if (!IS_AFC_ENABLED(pAd)) {
+@@ -3805,4 +3824,43 @@
+ }
+ 
++/* A restored RUN state is not proof of an installed grant. A firmware
++ * deadline must remain enforceable if Linux stalls. No released WEXT
++ * image has a documented lease query, so an unverifiable RUN is revoked
++ * immediately, even if its host clock expiry is in the future. */
++VOID afc_guard_tick(RTMP_ADAPTER *pAd)
++{
++	struct AFC_CTRL *ctrl = &pAd->afc_ctrl;
++	unsigned long now = jiffies;
++
++#ifdef WF_RESET_SUPPORT
++	if (PD_GET_WF_RESET_IN_PROGRESS(pAd->physical_dev))
++		return;
++#endif
++	if (READ_ONCE(ctrl->AfcStateMachine.CurrState) == AFC_RUN) {
++		UINT32 expiry = READ_ONCE(pAd->afc_response_data.expiry_time);
++
++		if (!READ_ONCE(ctrl->stop_latched) &&
++		    !READ_ONCE(pAd->afc_response_data.response_code) &&
++		    (u64)expiry > ktime_get_real_seconds() + 30 && afc_fw_has_lease(pAd))
++			return;
++		WRITE_ONCE(ctrl->stop_latched, TRUE);
++		atomic_inc(&ctrl->stop_epoch);
++		WRITE_ONCE(ctrl->AfcStateMachine.CurrState, AFC_HOLD);
++		WRITE_ONCE(ctrl->bAfcTimer, FALSE);
++		WRITE_ONCE(pAd->afc_response_data.response_code, AFC_NO_RESPONSE_FROM_SERVER);
++		WRITE_ONCE(pAd->afc_response_data.expiry_time, 0);
++		WRITE_ONCE(ctrl->stop_retry, now);
++	}
++	if (!READ_ONCE(ctrl->stop_latched) ||
++	    READ_ONCE(ctrl->ack_epoch) == (u32)atomic_read(&ctrl->stop_epoch) ||
++	    time_before(now, READ_ONCE(ctrl->stop_retry)))
++		return;
++	/* Retry lost requests, including a queue flushed by recovery. */
++	WRITE_ONCE(ctrl->stop_retry, now + 2 * HZ);
++	if (afc_queue_radio_stop(pAd) != NDIS_STATUS_SUCCESS)
++		MTWF_DBG(pAd, DBG_CAT_PROTO, CATPROTO_AFC, DBG_LVL_ERROR,
++			 "AFC stop not queued, radio remains quarantined\n");
++}
++
+ VOID afc_send_inquiry_event_timer(IN PRTMP_ADAPTER pAd)
+ {
+@@ -3812,6 +3870,8 @@
+ 	ifIndex = afc_get_6g_wdev(pAd);
+ 
+-	if (ifIndex != AFC_6G_WDEV_NOT_AVAILABLE) {
+-		wdev = pAd->wdev_list[ifIndex];
++	if (ifIndex != AFC_6G_WDEV_NOT_AVAILABLE && ifIndex < ARRAY_SIZE(pAd->wdev_list)) {
++		wdev = pAd->wdev_list[ifIndex];
++		if (!wdev || !WMODE_CAP_6G(wdev->PhyMode))
++			return;
+ 	} else {
+ 		MTWF_DBG(pAd, DBG_CAT_PROTO, CATPROTO_AFC, DBG_LVL_ERROR,
+@@ -3886,18 +3946,3 @@
+ }
+ 
+-VOID afc_disconnect_all_sta(RTMP_ADAPTER *pAd, UCHAR apidx)
+-{
+-	INT i;
+-	MAC_TABLE_ENTRY *pEntry;
+-
+-	APMlmeKickOutAllSta(pAd, apidx, REASON_DEAUTH_STA_LEAVING);
+-
+-	for (i = 0; VALID_UCAST_ENTRY_WCID(pAd, i); i++) {
+-		pEntry = entry_get(pAd, i);
+-
+-		if (pEntry && IS_ENTRY_CLIENT(pEntry))
+-			MacTableDeleteEntry(pAd, pEntry->wcid, pEntry->Addr);
+-	}
+-}
+-
+ VOID afc_set_wdev_to_hold(RTMP_ADAPTER *pAd, struct wifi_dev *wdev)
+@@ -3904,4 +3949,13 @@
+ {
+-	BCN_BUF_STRUCT *bcn_info = &wdev->bcn_buf;
++	BCN_BUF_STRUCT *bcn_info;
++
++	if (!wdev || !WMODE_CAP_6G(wdev->PhyMode))
++		return;
++	bcn_info = &wdev->bcn_buf;
++	if (IS_AFC_RUN_STATE(pAd)) {
++		WRITE_ONCE(pAd->afc_ctrl.stop_latched, TRUE);
++		afc_guard_tick(pAd);
++		return;
++	}
+ 
+ 	if (IS_AFC_HOLD_STATE(pAd)) {
+@@ -3911,8 +3965,4 @@
+ 	}
+ 
+-	if (wdev == NULL)
+-		return;
+-
+-	//afcTxStop(wdev);
+ 	pAd->afc_ctrl.AfcStateMachine.CurrState = AFC_HOLD;
+ 	if (pAd->CommonCfg.AfcDeviceType != AFC_LP_SP_COEX) {
+@@ -3934,10 +3984,10 @@
+ VOID afc_response_fail_update_to_hold(RTMP_ADAPTER *pAd, UINT ifIndex)
+ {
+-	struct wifi_dev *wdev = pAd->wdev_list[ifIndex];
+-
+-	if (pAd->CommonCfg.AfcDeviceType == AFC_STANDARD_POWER_DEVICE)
+-		afc_disconnect_all_sta(pAd, ifIndex);
+-
+-	afc_set_wdev_to_hold(pAd, wdev);
++	/* Do not deauthenticate unrelated BSSes. wdev_idx is not apidx. */
++	if (IS_AFC_RUN_STATE(pAd)) {
++		WRITE_ONCE(pAd->afc_ctrl.stop_latched, TRUE);
++		afc_guard_tick(pAd);
++	} else if (ifIndex < ARRAY_SIZE(pAd->wdev_list))
++		afc_set_wdev_to_hold(pAd, pAd->wdev_list[ifIndex]);
+ }
+ 
+@@ -3944,4 +3994,8 @@
+ VOID afc_update_state_to_disable(RTMP_ADAPTER *pAd)
+ {
++	if (IS_AFC_RUN_STATE(pAd) || READ_ONCE(pAd->afc_ctrl.stop_latched)) {
++		afc_guard_tick(pAd);
++		return;
++	}
+ 	pAd->afc_ctrl.AfcStateMachine.CurrState = AFC_DISABLE;
+ 	MTWF_DBG(pAd, DBG_CAT_PROTO, CATPROTO_AFC, DBG_LVL_ERROR,
+@@ -3952,9 +4006,14 @@
+ {
+ 	UINT16 u2ResponseCode = pAd->afc_response_data.response_code;
+-	struct wifi_dev *wdev = &pAd->ApCfg.MBSSID[ifIndex].wdev;
+-	BCN_BUF_STRUCT *bcn_info = &wdev->bcn_buf;
+-
+-	if (wdev == NULL)
+-		return;
++	struct wifi_dev *wdev;
++	BCN_BUF_STRUCT *bcn_info;
++
++	if (!afc_fw_has_lease(pAd) || READ_ONCE(pAd->afc_ctrl.stop_latched) ||
++	    ifIndex >= ARRAY_SIZE(pAd->wdev_list))
++		return;
++	wdev = pAd->wdev_list[ifIndex];
++	if (!wdev || !WMODE_CAP_6G(wdev->PhyMode))
++		return;
++	bcn_info = &wdev->bcn_buf;
+ 
+ 	if (u2ResponseCode == AFC_RESPONSE_TYPE_SUCCESS) {
+@@ -4103,4 +4162,7 @@
+ 		get_wdev_by_ioctl_idx_and_iftype(pAd, pObj->ioctl_if, pObj->ioctl_if_type);
+ 
++	/* No synthetic power grants, including direct in-driver calls. */
++	if (!afc_fw_has_lease(pAd))
++		return FALSE;
+ 	memset(pAd->afc_response_data.afc_txpwr_info, AFC_TXPWR_VAL_INVALID,
+ 						sizeof(struct AFC_TX_PWR_INFO) * BAND_6G_UNII_NUM);
+
+--- a/mt_wifi/common/mlme.c
++++ b/mt_wifi/common/mlme.c
+@@ -2628,13 +2628,8 @@
+ 
+ #ifdef CONFIG_6G_AFC_SUPPORT
+-{
+-	POS_COOKIE pObj_debug = (POS_COOKIE) pAd->OS_Cookie;
+-	UINT32 ifIndex_debug = pObj_debug->ioctl_if;
+-	struct wifi_dev *wdev_debug;
+-
+-	wdev_debug = &pAd->ApCfg.MBSSID[ifIndex_debug].wdev;
+-	if (WMODE_CAP_6G(wdev_debug->PhyMode))
+-		afc_send_inquiry_event_timer(pAd);
+-}
++	/* No ioctl cookie here. The last ioctl may be a different interface. */
++	afc_guard_tick(pAd);
++	if (READ_ONCE(pAd->afc_ctrl.bAfcTimer))
++		afc_send_inquiry_event_timer(pAd);
+ #endif /*CONFIG_6G_AFC_SUPPORT*/
+ 
+
+--- a/mt_wifi/hw_ctrl/hw_ctrl.c
++++ b/mt_wifi/hw_ctrl/hw_ctrl.c
+@@ -1126,4 +1126,6 @@
+ #endif /* CONFIG_CONNINFRA_SUPPORT */
+ 
++atomic_t be14_reset_epoch = ATOMIC_INIT(0);
++
+ NTSTATUS wf_reset_func(struct physical_device *device)
+ {
+@@ -1136,4 +1138,5 @@
+ 
+ 	PD_SET_WF_RESET_IN_PROGRESS(pAd->physical_dev, TRUE);
++	atomic_inc(&be14_reset_epoch);
+ 	for (band_idx = 0; band_idx < band_num; band_idx++) {
+ 		pAd = physical_device_get_mac_adapter_by_band(device, band_idx);
+@@ -1141,3 +1144,16 @@
+ 			continue;
++#ifdef CONFIG_6G_AFC_SUPPORT
++		/* A reset invalidates even a previously acknowledged stop. */
++		if (READ_ONCE(pAd->afc_ctrl.stop_latched) ||
++		    READ_ONCE(pAd->afc_ctrl.AfcStateMachine.CurrState) == AFC_RUN) {
++			atomic_inc(&pAd->afc_ctrl.stop_epoch);
++			WRITE_ONCE(pAd->afc_ctrl.stop_latched, TRUE);
++			WRITE_ONCE(pAd->afc_ctrl.stop_retry, jiffies);
++			WRITE_ONCE(pAd->afc_ctrl.AfcStateMachine.CurrState, AFC_HOLD);
++			WRITE_ONCE(pAd->afc_response_data.expiry_time, 0);
++			WRITE_ONCE(pAd->afc_response_data.response_code, AFC_NO_RESPONSE_FROM_SERVER);
++			WRITE_ONCE(pAd->afc_ctrl.bAfcTimer, FALSE);
++		}
++#endif
+ 
+ 		for (wdev_all = 0; wdev_all < WDEV_NUM_MAX; wdev_all++) {
+
+--- a/mt_wifi/hw_ctrl/hw_ctrl_cmd.c
++++ b/mt_wifi/hw_ctrl/hw_ctrl_cmd.c
+@@ -221,4 +221,23 @@
+ }
+ 
++#ifdef CONFIG_6G_AFC_SUPPORT
++/* Called from MLME timer context. The existing hardware worker owns the
++ * command copy, adapter lifetime, and the sleeping MCU transaction. */
++NDIS_STATUS afc_queue_radio_stop(RTMP_ADAPTER *pAd)
++{
++	HW_CTRL_TXD req = {0};
++	RADIO_ON_OFF_T off = {0};
++
++	off.ucDbdcIdx = hc_get_hw_band_idx(pAd);
++	if (off.ucDbdcIdx >= CFG_WIFI_RAM_BAND_NUM)
++		return NDIS_STATUS_FAILURE;
++	off.ucRadio = WIFI_RADIO_OFF;
++	off.stop_epoch = atomic_read(&pAd->afc_ctrl.stop_epoch);
++	HW_CTRL_TXD_BASIC(pAd, HWCMD_TYPE_RADIO, HWCMD_ID_RADIO_ON_OFF,
++			  sizeof(off), &off, req);
++	return HwCtrlEnqueueCmd(pAd, req);
++}
++#endif
++
+ VOID RTMP_FREE_RRO_SETBL(RTMP_ADAPTER *pAd, UINT16 seid)
+ {
+
+--- a/mt_wifi/include/afc.h
++++ b/mt_wifi/include/afc.h
+@@ -319,4 +319,9 @@
+ 	UINT8 u1AfcTimeCnt;
+ 	UINT8 u1FlagEirp20;
++	/* Only the owning adapter is quarantined. Never reset on BSS reopen. */
++	BOOLEAN stop_latched;
++	atomic_t stop_epoch;
++	UINT32 ack_epoch;
++	unsigned long stop_retry;
+ };
+ 
+@@ -384,4 +389,6 @@
+ VOID afc_send_daemon_stop_event(IN struct _RTMP_ADAPTER *pAd, IN struct wifi_dev *wdev);
+ VOID afc_send_inquiry_event_timer(IN struct _RTMP_ADAPTER *pAd);
++VOID afc_guard_tick(struct _RTMP_ADAPTER *pAd);
++NDIS_STATUS afc_queue_radio_stop(struct _RTMP_ADAPTER *pAd);
+ VOID afc_free_spectrum(void);
+ VOID afc_init(IN struct _RTMP_ADAPTER *pAd, IN struct wifi_dev *wdev);

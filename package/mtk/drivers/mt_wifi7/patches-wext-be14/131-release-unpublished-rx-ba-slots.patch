@@ -1,0 +1,131 @@
+Subject: [PATCH] mt_wifi7: return unpublished RX BA reservations on disconnect
+
+A station can lose its wdev or another link can bind the same TID while
+the recipient allocator drops its locks. Revalidate the attachment at
+publication. Release only this unpublished slot on failure and serialize
+map and bitmap updates with retirement under the existing lock order.
+
+--- a/mt_wifi/common/ba_action.c
++++ b/mt_wifi/common/ba_action.c
+@@ -2395,6 +2395,8 @@
+ 	BOOLEAN Status = TRUE;
+ 	bool retry_mlo = false;
+ 	bool retry_rx_ba = false;
++	bool reserved;
++	struct wifi_dev *wdev;
+ #ifdef DOT11_EHT_BE
+ 	struct mld_entry_t *mld_entry = NULL;
+ 	uint16_t mld_sta_idx = 0;
+@@ -2403,7 +2405,8 @@
+ 	if (tid >= NUM_OF_TID || !VALID_UCAST_ENTRY_WCID(pAd, wcid))
+ 		return FALSE;
+ 	pEntry = entry_get(pAd, wcid);
+-	if (!IS_VALID_ENTRY(pEntry)) {
++	wdev = pEntry ? READ_ONCE(pEntry->wdev) : NULL;
++	if (!IS_VALID_ENTRY(pEntry) || !wdev) {
+ 		MTWF_DBG(pAd, DBG_CAT_PROTO, CATPROTO_BA, DBG_LVL_ERROR,
+ 			"pEntry is INVALID\n");
+ 		return FALSE;
+@@ -2438,7 +2441,8 @@
+ 		Status = FALSE;
+ 		goto end;
+ 	}
+-	if (Idx == 0)
++	reserved = Idx == 0;
++	if (reserved)
+ 		pBAEntry = ba_alloc_rec_entry(pAd, &Idx);
+ 	else {
+ 		pBAEntry = &ba_ctl->BARecEntry[Idx];
+@@ -2535,8 +2539,30 @@
+ 	NdisReleaseSpinLock(&ba_ctl->BATabLock);
+ 
+ 	/* Start fill in parameters.*/
+-	if (pBAEntry != NULL && pEntry->wdev != NULL) {
++	if (pBAEntry != NULL) {
+ 		NdisAcquireSpinLock(&pBAEntry->RxReRingLock);
++		/* Allocation drops the table lock. Recheck the original
++		 * attachment and claim the TID only if it is still ours.
++		 */
++		NdisAcquireSpinLock(&ba_ctl->BATabLock);
++		if (!IS_VALID_ENTRY(pEntry) || READ_ONCE(pEntry->wdev) != wdev ||
++#ifdef DOT11_EHT_BE
++		    (!!IS_ENTRY_MLO(pEntry) != !!mld_entry) ||
++		    (mld_entry && rcu_dereference(pEntry->mld_entry) != mld_entry) ||
++#endif
++		    (reserved && (pBAEntry->REC_BA_Status != Recipient_USED ||
++				  ba_info->RecWcidArray[tid] != 0)) ||
++		    (!reserved && !ba_rec_session_matches(pBAEntry, pEntry, Idx, tid))) {
++			NdisReleaseSpinLock(&ba_ctl->BATabLock);
++			if (reserved && pBAEntry->REC_BA_Status == Recipient_USED) {
++				/* Not published. Never touch the previous owner's map. */
++				pBAEntry->pEntry = NULL;
++				ba_free_rec_entry_locked(pAd, Idx);
++			}
++			NdisReleaseSpinLock(&pBAEntry->RxReRingLock);
++			Status = FALSE;
++			goto end;
++		}
+ 
+ 		/* WO RRO case, !fASIC_CAP_HW_RRO && fASIC_CAP_BA_OFFLOAD */
+ 		if (!(cap->asic_caps & fASIC_CAP_HW_RRO) && (cap->asic_caps & fASIC_CAP_BA_OFFLOAD))
+@@ -2558,8 +2584,8 @@
+ 		update_last_in_sn(pBAEntry, (ba_start_seq - 1) & MAXSEQ);
+ 		pBAEntry->PreviousAmsduState = 0;
+ 		pBAEntry->pEntry = pEntry;
+-
+-		NdisAcquireSpinLock(&ba_ctl->BATabLock);
++		ba_info->RxBitmap |= (1 << tid);
++		WRITE_ONCE(ba_info->RecWcidArray[tid], Idx);
+ 
+ 		chip_do_extra_action(pAd, NULL, NULL,
+ 			CHIP_EXTRA_ACTION_ICV_ERR_INIT, (UINT8 *)pBAEntry, NULL);
+@@ -2581,10 +2607,6 @@
+ 		}
+ 		NdisReleaseSpinLock(&ba_ctl->BATabLock);
+ 
+-		/* Set Bitmap flag.*/
+-		ba_info->RxBitmap |= (1 << tid);
+-		ba_info->RecWcidArray[tid] = Idx;
+-
+ 		if (IS_BA_WAITING(pBAEntry)) {
+ 			NdisReleaseSpinLock(&pBAEntry->RxReRingLock);
+ 			goto end;
+@@ -2651,14 +2673,6 @@
+ 		info = mld ? &mld->ba_info : NULL;
+ 	}
+ #endif
+-	/* A detached slot must not clear the replacement's TID mapping. */
+-	if (info && ba->TID < NUM_OF_TID && info->RecWcidArray[ba->TID] == Idx) {
+-		info->RecWcidArray[ba->TID] = 0;
+-		info->RxBitmap &= ~(1 << ba->TID);
+-	}
+-#ifdef DOT11_EHT_BE
+-	mt_rcu_read_unlock();
+-#endif
+ 	ba->WaitWM = FALSE;
+ 	ba->Postpone_Action = 0;
+ 	ba->Session_id = 0;
+@@ -2668,8 +2682,12 @@
+ 		os_free_mem(ba->ba_rec_dbg);
+ 		ba->ba_rec_dbg = NULL;
+ 	}
+-	/* Publish the free slot only after finishing all per-entry work. */
++	/* Serialize bitmap and TID publication with competing allocations. */
+ 	NdisAcquireSpinLock(&ba_ctl->BATabLock);
++	if (info && ba->TID < NUM_OF_TID && info->RecWcidArray[ba->TID] == Idx) {
++		WRITE_ONCE(info->RecWcidArray[ba->TID], 0);
++		info->RxBitmap &= ~(1 << ba->TID);
++	}
+ #ifdef CONFIG_BA_REORDER_ARRAY_SUPPORT
+ 	release_ba_buf(ba_ctl, &ba_ctl->free_ba_buf[ba->reorder_buf_id]);
+ #endif
+@@ -2677,6 +2695,9 @@
+ 		ba_ctl->numAsRecipient--;
+ 	ba->REC_BA_Status = Recipient_NONE;
+ 	NdisReleaseSpinLock(&ba_ctl->BATabLock);
++#ifdef DOT11_EHT_BE
++	mt_rcu_read_unlock();
++#endif
+ }
+ 
+ #if defined(MT7990) && defined(DOT11_EHT_BE) && defined(CONFIG_AP_SUPPORT)

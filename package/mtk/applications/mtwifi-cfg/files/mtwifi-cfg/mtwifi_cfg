@@ -25,7 +25,21 @@ local defs = require "mtwifi_defs"
 local bandwidth = require "mtwifi_bandwidth"
 local uci = require "uci"
 
-local l1dat = l1parser.load_l1_profile(l1parser.L1_DAT_PATH)
+local removed_slot = os.getenv("MTWIFI_REMOVED_SLOT")
+local unclaimed = removed_slot and removed_slot ~= "" and {} or nil
+local owner_slot = os.getenv("MTWIFI_OWNER_SLOT")
+if owner_slot == "" then owner_slot = nil end
+local claimed = (unclaimed or owner_slot) and {} or nil
+local l1dat = l1parser.load_l1_profile(l1parser.L1_DAT_PATH, unclaimed, claimed)
+
+-- A radio may be removed and re-added before the old script exits. Require
+-- an actual UCI owner on the original physical slot, never a fallback alias.
+local function current_owner(devname, expected)
+    if not claimed or not claimed[devname] then return false end
+    local _, slots = l1parser.radio_order(l1dat)
+    local slot = slots and slots[rawget(l1dat.devname_ridx, devname)]
+    return slot and slot.card .. ":" .. slot.slot == expected
+end
 
 local function command_ok(command)
     local result = os.execute(command)
@@ -166,26 +180,90 @@ local function whnat_stage(changes, group, value, current_path, current_dats)
     return stage(group.path)
 end
 
-local function whnat_apply(group, value)
-    local applied, ok = {}, true
-    for vif in utils.read_pipe("ls /sys/class/net"):gmatch("[^\n]+") do
+-- DAT files describe the next probe. Only a successful runtime setter
+-- acknowledges an active interface. /var/run is cleared at boot.
+local function whnat_receipt(dev)
+    local name = dev.main_ifname
+    if name and name:match("^[%w_%-]+$") then
+        return "/var/run/mtwifi-whnat-" .. name
+    end
+end
+
+local function whnat_set(dev, vif, value, force)
+    local path = whnat_receipt(dev)
+    local index = tonumber(fs.readfile("/sys/class/net/" .. vif .. "/ifindex") or "")
+    -- A primary MT7990 netdev can keep its ifindex across LAN/Default.
+    -- A receipt for the old bridge cannot certify the reassociated peers.
+    local master = tonumber(fs.readfile("/sys/class/net/" .. vif .. "/master/ifindex") or "") or 0
+    local expected = os.getenv("MTWIFI_RECHECK_LINK")
+    if expected and (not index or master == 0 or expected ~= (index .. ":" .. master)) then return false end
+    local stamp = path and index and table.concat({dev.profile_path, vif, index, value, master}, " ")
+    if stamp and not force and fs.readfile(path) == stamp then return true end
+
+    -- Invalidate before iwpriv so an interruption cannot leave an old
+    -- acknowledgement usable if UCI subsequently switches back.
+    if path then os.remove(path) end
+    local quoted = "'" .. vif:gsub("'", "'\\''") .. "'"
+    if not command_ok("iwpriv " .. quoted .. " set whnat_en=" .. value) then
+        nixio.syslog("err", "mtwifi-cfg: WHNAT command failed on " .. vif)
+        return false
+    end
+    if stamp then
+        local current = tonumber(fs.readfile("/sys/class/net/" .. vif .. "/master/ifindex") or "") or 0
+        local current_index = tonumber(fs.readfile("/sys/class/net/" .. vif .. "/ifindex") or "")
+        -- A concurrent bridge claim invalidates the receipt, not the
+        -- successful setter. The post-claim pass will verify it again.
+        if current ~= master or current_index ~= index then return not expected end
+        if fs.writefile(path, stamp) ~= #stamp then os.remove(path) end
+    end
+    return true
+end
+
+local function whnat_apply(group, value, force)
+    local entries = fs.dir("/sys/class/net")
+    if not entries then return false end
+    local candidates = {}
+    for vif in entries do
         local dev = l1dat.ifname_ridx[vif]
-        if dev and group.profiles[dev.profile_path] and not applied[dev.profile_path] and
-            vif_status(vif) == "up" then
-            local quoted = "'" .. vif:gsub("'", "'\\''") .. "'"
-            local result = os.execute("iwpriv " .. quoted .. " set whnat_en=" .. value)
-            if result == true or result == 0 then
-                applied[dev.profile_path] = true
-            else
-                nixio.syslog("err", "mtwifi-cfg: WHNAT command failed on " .. vif)
-                ok = false
+        if dev and group.profiles[dev.profile_path] then
+            candidates[#candidates + 1] = vif
+        end
+    end
+    -- Prefer the main AP over a station or secondary BSS on the same band.
+    table.sort(candidates, function(a, b)
+        local ma = a == l1dat.ifname_ridx[a].main_ifname
+        local mb = b == l1dat.ifname_ridx[b].main_ifname
+        if ma ~= mb then return ma end
+        return a < b
+    end)
+    local applied, unknown, ok = {}, {}, true
+    for _, vif in ipairs(candidates) do
+        local dev = l1dat.ifname_ridx[vif]
+        local profile = dev.profile_path
+        if not applied[profile] then
+            local status = vif_status(vif)
+            if status == "up" then
+                -- Keep trying other bands even if a rollback setter fails.
+                if whnat_set(dev, vif, value, force) then
+                    applied[profile] = true
+                else
+                    ok = false
+                end
+            elseif not status and utils.exists("/sys/class/net/" .. vif) then
+                unknown[profile] = vif
             end
+        end
+    end
+    for profile, vif in pairs(unknown) do
+        if not applied[profile] then
+            nixio.syslog("err", "mtwifi-cfg: cannot read interface flags for " .. vif)
+            ok = false
         end
     end
     return ok
 end
 
-function mtwifi_cfg_whnat()
+function mtwifi_cfg_whnat(force)
     local changes, groups = {}, whnat_groups()
     for _, group in ipairs(groups) do
         group.value = whnat_value(group)
@@ -195,7 +273,7 @@ function mtwifi_cfg_whnat()
     end
     if not commit_profiles(changes) then return false end
     for i, group in ipairs(groups) do
-        if not whnat_apply(group, group.value) then
+        if not whnat_apply(group, group.value, force) then
             restore_profiles(changes)
             for j = 1, i do
                 local previous = groups[j].previous
@@ -226,19 +304,17 @@ function diff_cfg(cfg1, cfg2)
 end
 
 function vif_status(ifname)
-    local flags = tonumber(utils.read_pipe("cat /sys/class/net/"..ifname.."/flags 2>/dev/null")) or 0
+    local flags = tonumber(fs.readfile("/sys/class/net/" .. ifname .. "/flags") or "")
+    if not flags then return nil end
     if flags%2 == 1 then
         return "up"
     end
     return "down"
 end
 
-function is_dbdc_inited(ifname)
-    local mac = utils.trim(utils.read_pipe("cat /sys/class/net/"..ifname.."/address 2>/dev/null"))
-    if mac and mac ~= "00:00:00:00:00:00" then
-        return true
-    end
-    return false
+local function dbdc_initialized(ifname)
+    local mac = utils.trim(fs.readfile("/sys/class/net/" .. ifname .. "/address"))
+    return mac and mac:match("^%x%x:%x%x:%x%x:%x%x:%x%x:%x%x$") and mac ~= "00:00:00:00:00:00"
 end
 
 function ifup(ifname)
@@ -388,47 +464,98 @@ function __apcli_auto_connect(ifname)
     __exec_iwpriv_cmd(ifname, "ApCliAutoConnect", "3")
 end
 
-function mtwifi_up(devname, cfg, restore_vifs, is_dbdc)
-    nixio.syslog("info", "mtwifi-cfg: start "..devname)
-    local dev = l1dat.devname_ridx[devname]
-    if not dev then return false end
-
-    if is_dbdc then
-        local dbdc_main_dev = l1dat.devname_ridx[dev.INDEX .. "_1_1"]
-        if not dbdc_main_dev then return false end
-        local dbdc_main_ifname = dbdc_main_dev.main_ifname
-
-        if not is_dbdc_inited(dbdc_main_ifname) then
-            nixio.syslog("info", "mtwifi-cfg: dbdc card init...")
-            if not ifup(dbdc_main_ifname) then return false end
-            utils.sleep(1)
-            if not ifdown(dbdc_main_ifname) then return false end
-        end
-
-        if restore_vifs and devname ~= cfg.device then
-            -- restart ap vif
-            for _,vif in ipairs(restore_vifs) do
-                if vif_in_dev(vif, dev) and (not vif_is_apcli(vif, dev)) then
-                    nixio.syslog("info", "mtwifi-cfg: restore ap vif: "..vif)
-                    if not ifup(vif) then return false end
-                end
-            end
-            -- restart apcli vif
-            for _,vif in ipairs(restore_vifs) do
-                if vif_is_apcli(vif, dev) then
-                    nixio.syslog("info", "mtwifi-cfg: restore apcli vif: "..vif)
-                    if not ifup(vif) then return false end
-                    __apcli_auto_connect(vif)
-                end
-            end
-            return true
+local function ordered_radios(sibling)
+    local names, slots = l1parser.radio_order(l1dat)
+    if not names or not sibling then return names end
+    local radios = {}
+    local card = slots[sibling].card
+    for _, name in ipairs(names) do
+        if slots[l1dat.devname_ridx[name]].card == card then
+            radios[#radios + 1] = name
         end
     end
+    return radios
+end
 
+-- /proc/uptime is monotonic across wall clock adjustments. Bound the total
+-- sleep as well, even if procfs is temporarily unavailable.
+local function uptime_ms()
+    local seconds = tonumber((fs.readfile("/proc/uptime") or ""):match("^[%d.]+"))
+    if seconds then return math.floor(seconds * 1000 + 0.5) end
+end
+
+local function new_budget()
+    return { start = uptime_ms(), elapsed = 0 }
+end
+
+local function wait_for(budget, name, phase, ready)
+    while true do
+        local now = uptime_ms()
+        if now and budget.start then budget.elapsed = math.max(budget.elapsed, now - budget.start) end
+        local left = 15000 - budget.elapsed
+        if left >= 0 and ready(name) then
+            nixio.syslog("info", "mtwifi-cfg: " .. name .. " " .. phase .. " elapsed_ms=" .. budget.elapsed)
+            return true
+        end
+        if left <= 0 then
+            nixio.syslog("err", "mtwifi-cfg: " .. name .. " timeout=" .. phase .. " elapsed_ms=" .. budget.elapsed)
+            return false
+        end
+        local delay = math.min(100, left)
+        nixio.nanosleep(0, delay * 1000000)
+        budget.elapsed = budget.elapsed + delay
+    end
+end
+
+local function registered(name)
+    local index = tonumber(fs.readfile("/sys/class/net/" .. name .. "/ifindex") or "")
+    return index and index > 0 and vif_status(name) ~= nil
+end
+
+local function admin_up(name)
+    return vif_status(name) == "up"
+end
+
+local function start_vif(name, mode, budget)
+    if not name or not name:match("^[%w_%-]+$") then return false end
+    if budget and not wait_for(budget, name, "registered", registered) then return false end
+    if not ifup(name) then return false end
+    if budget and not wait_for(budget, name, "admin_up", admin_up) then return false end
+    if mode == "ap" then
+        -- WEXT asserts carrier in ndo_open, including during DFS CAC.
+        -- Neither carrier nor IFF_UP proves a client can associate.
+        local carrier = tonumber(fs.readfile("/sys/class/net/" .. name .. "/carrier") or "")
+        nixio.syslog("info", "mtwifi-cfg: " .. name .. " carrier=" .. (carrier or "unknown") ..
+            " ap_ready=unverified")
+    end
+    return true
+end
+
+-- Older DBDC drivers create sibling netdevices when the first interface
+-- opens. Never cycle a primary which was already up.
+local function init_dbdc(dev, budget)
+    local primary = l1dat.devname_ridx[dev.INDEX .. "_" .. dev.mainidx .. "_1"]
+    if not primary then return false end
+    local name = primary.main_ifname
+    if not wait_for(budget, name, "registered", registered) then return false end
+    if dbdc_initialized(name) then return true end
+    local running = admin_up(name)
+    if not running and not ifup(name) then return false end
+    local ok = wait_for(budget, name, "dbdc_initialized", dbdc_initialized)
+    if not running and not ifdown(name) then return false end
+    return ok
+end
+
+local function mtwifi_up(cfg, budget)
+    nixio.syslog("info", "mtwifi-cfg: start " .. cfg.device)
+    local dev = l1dat.devname_ridx[cfg.device]
+    local vifs = ordered_vifs(cfg)
     for _, mode in ipairs({"ap", "sta"}) do
-        for _, v in ipairs(ordered_vifs(cfg)) do
-            if v.config.mode == mode and not defs.disabled(v.config.disabled) and not ifup(v.mtwifi_ifname) then
-                return false
+        for _, v in ipairs(vifs) do
+            if v.config.mode == mode and not defs.disabled(v.config.disabled) then
+                if budget and v.mtwifi_ifname ~= dev.main_ifname and not registered(dev.main_ifname) and
+                    not wait_for(budget, dev.main_ifname, "registered", registered) then return false end
+                if not start_vif(v.mtwifi_ifname, mode, budget) then return false end
             end
         end
     end
@@ -457,20 +584,82 @@ local function stop_dot1x(dev)
     return true
 end
 
+-- Reconf still runs the normal netifd, authenticator and iwpriv hooks.
+-- Consume the handoff once, only for this exact set of reopened VIFs.
+local function resume_path(dev)
+    return "/var/run/mtwifi-reopened-" .. dev.main_ifname
+end
+
+local function vif_stamp(names)
+    local stamp = {}
+    for _, name in ipairs(names) do
+        local index = tonumber(fs.readfile("/sys/class/net/" .. name .. "/ifindex") or "")
+        if not index or index <= 0 or not admin_up(name) then return nil end
+        stamp[#stamp + 1] = name .. "=" .. index
+    end
+    table.sort(stamp)
+    return table.concat(stamp, " ")
+end
+
+local function consume_resume(dev, cfg)
+    local path = resume_path(dev)
+    local saved = fs.readfile(path)
+    if not saved or saved == "" or not os.remove(path) then return false end
+    local expected = {}
+    for _, vif in ipairs(ordered_vifs(cfg)) do
+        if not defs.disabled(vif.config.disabled) then expected[#expected + 1] = vif.mtwifi_ifname end
+    end
+    return saved == vif_stamp(expected)
+end
+
+local function reopen(dev, names, budget)
+    for _, sta in ipairs({false, true}) do
+        for _, name in ipairs(names) do
+            if vif_is_apcli(name, dev) == sta then
+                if not start_vif(name, sta and "sta" or "ap", budget) then return false end
+            end
+        end
+    end
+    local stamp = vif_stamp(names)
+    if not stamp then return false end
+    if fs.writefile(resume_path(dev), stamp) ~= #stamp then
+        os.remove(resume_path(dev))
+        nixio.syslog("warning", "mtwifi-cfg: cannot save reopened interfaces for " .. dev.main_ifname)
+    end
+    return true
+end
+
+local function active_vifs(dev)
+    local active = {}
+    local entries = fs.dir("/sys/class/net")
+    if not entries then return nil end
+    for vif in entries do
+        if vif_in_dev(vif, dev) then
+            local status = vif_status(vif)
+            if status == "up" then
+                active[#active + 1] = vif
+            elseif not status and utils.exists("/sys/class/net/" .. vif) then
+                nixio.syslog("err", "mtwifi-cfg: cannot read interface flags for " .. vif)
+                return nil
+            end
+        end
+    end
+    return active
+end
+
 function mtwifi_down(devname, cfg)
     nixio.syslog("info", "mtwifi-cfg: stop "..devname)
     local dev = l1dat.devname_ridx[devname]
     local reset_vifs = {}
-
-    if not dev then return reset_vifs, false end
-
-    local ok = stop_dot1x(dev)
-    local active = {}
-    for _, vif in ipairs(string.split(utils.read_pipe("ls /sys/class/net"), "\n")) do
-        if vif_in_dev(vif, dev) and vif_status(vif) == "up" then
-            active[#active + 1] = vif
-        end
-    end
+    local active = dev and active_vifs(dev)
+    if not active then return {}, false end
+    -- Finish collecting the radio state before stopping its authenticator.
+    if not stop_dot1x(dev) then return {}, false end
+    os.remove(resume_path(dev))
+    -- Closing and reopening the same netdev can preserve its ifindex.
+    local receipt = whnat_receipt(dev)
+    if receipt then os.remove(receipt) end
+    local ok = true
     -- Restore in primary-first order. Close secondary BSS and station devices
     -- before their primary interface tears down shared driver resources.
     table.sort(active, function(a, b)
@@ -487,8 +676,8 @@ function mtwifi_down(devname, cfg)
             ok = false
         end
     end
-    if not cfg or devname == cfg.device then return {}, ok end
-    return reset_vifs, ok
+    if not cfg or devname == cfg.device then return {}, ok, #active > 0 end
+    return reset_vifs, ok, #active > 0
 end
 
 local function vendor_module_order()
@@ -544,22 +733,70 @@ function mtwifi_reinstall(restore, order)
     return true
 end
 
-local function restart_other_radios(current)
+-- Only directly reopen a sibling whose active BSS/station slots still
+-- match UCI. Let netifd rebuild changed sets, including removed APs.
+local function enabled_radios()
+    local enabled = {}
+    local function disabled(value)
+        return defs.disabled(value) or value == "true" or value == "yes"
+    end
     local cursor = uci.cursor()
     cursor:foreach("wireless", "wifi-device", function(section)
         local name = section[".name"]
-        if name ~= current and section.type == "mtwifi" and l1dat.devname_ridx[name] and
-            tostring(section.disabled) ~= "1" and name:match("^[%w_]+$") then
-            local request = cjson.encode({ device = name })
-            local quoted = "'" .. request:gsub("'", "'\\''") .. "'"
-            local command = "(ubus call network.wireless down " .. quoted ..
-                "; ubus call network.wireless up " .. quoted .. ") </dev/null >/dev/null 2>&1 &"
-            if not command_ok(command) then
-                nixio.syslog("err", "mtwifi-cfg: could not restart sibling radio")
+        if section.type == "mtwifi" and not disabled(section.disabled) and name:match("^[%w_]+$") then
+            enabled[name] = {ap = 0, sta = 0}
+        end
+    end)
+    cursor:foreach("wireless", "wifi-iface", function(iface)
+        local mode = iface.mode
+        if mode ~= "ap" and mode ~= "sta" then return end
+        local devices = iface.device
+        if type(devices) == "string" then devices = devices:gsub("%s+", " "):split(" ") end
+        for _, name in ipairs(devices or {}) do
+            local radio = enabled[name]
+            if radio then
+                if disabled(iface.disabled) then radio.changed = true
+                else radio[mode] = radio[mode] + 1 end
             end
         end
     end)
     cursor:close()
+    return enabled
+end
+
+local function same_slots(dev, radio, names, configured)
+    if (radio.changed and not configured) or radio.ap + radio.sta ~= #names then return false end
+    local expected = {}
+    for i = 0, radio.ap - 1 do expected[dev.ext_ifname .. i] = true end
+    for i = 0, radio.sta - 1 do expected[dev.apcli_ifname .. i] = true end
+    for _, name in ipairs(names) do
+        if not expected[name] then return false end
+    end
+    return true
+end
+
+-- Submit requests in L1 order from one child. netifd serializes the
+-- handlers and cannot run any of them until this setup releases fd 9.
+local function restart_other_radios(radios, current, affected, enabled, resumed)
+    local requests = {}
+    for _, name in ipairs(radios) do
+        if name ~= current and affected[name] and enabled[name] then
+            local quoted = "'" .. cjson.encode({ device = name }) .. "'"
+            local function request(op)
+                requests[#requests + 1] = "ubus call network.wireless " .. op .. " " .. quoted
+            end
+            if resumed and resumed[name] then
+                request("reconf")
+            else
+                request("down")
+                request("up")
+            end
+        end
+    end
+    if #requests > 0 and not command_ok("(" .. table.concat(requests, "; ") ..
+        ") </dev/null >/dev/null 2>&1 9>&- &") then
+        nixio.syslog("err", "mtwifi-cfg: could not restart sibling radios")
+    end
 end
 
 function __exec_iwpriv_cmd(ifname, key, val)
@@ -611,6 +848,15 @@ local function set_chip_cfg(cfg, dats, init_whnat, changes)
     return true
 end
 
+local function mld_bool(value)
+    if value == true or value == 1 or value == "1" or value == "true" or value == "yes" or value == "on" then
+        return "1"
+    elseif value == false or value == 0 or value == "0" or value == "false" or value == "no" or value == "off" or value == nil or value == "" then
+        return "0"
+    end
+    return tostring(value)
+end
+
 local function mld_group(config)
     local value = config.mldgroup
 
@@ -622,17 +868,10 @@ local function mld_group(config)
         return group, true
     end
 
-    value = config.mlo
-    if value == nil then
-        -- New and unset AP configuration defaults to MLO disabled even when
-        -- a vendor profile template contains a nonzero MldGroup token.
-        return 0, true
-    elseif value == true or value == 1 or value == "1" then
-        return 1, true
-    elseif value == false or value == 0 or value == "0" then
-        return 0, true
-    end
-
+    -- Peer UCI fields may still use the legacy true/yes aliases.
+    value = mld_bool(config.mlo)
+    if value == "1" then return 1, true end
+    if value == "0" then return 0, true end
     return nil, false
 end
 
@@ -648,16 +887,7 @@ end
 
 local function mld_legacy_boolean(config)
     return (config.mldgroup == nil or config.mldgroup == "") and
-        (config.mlo == true or config.mlo == 1 or config.mlo == "1")
-end
-
-local function mld_bool(value)
-    if value == true or value == 1 or value == "1" or value == "true" or value == "yes" then
-        return "1"
-    elseif value == false or value == 0 or value == "0" or value == "false" or value == "no" or value == nil or value == "" then
-        return "0"
-    end
-    return tostring(value)
+        mld_bool(config.mlo) == "1"
 end
 
 local function mld_disabled(value)
@@ -672,25 +902,80 @@ local function mld_eht_mode(value)
     return type(value) == "string" and modes[value] == true
 end
 
-local function mld_writer_signature(iface)
+-- Radio-wide capabilities must agree on all links of the same chip.
+-- Save the exact original token list in the same atomic DAT transaction.
+local function apply_mlo_policy(cfg, dats, removed)
+    local options = {
+        {"eht_emlsr", "EHT_ApEmlsr_mr", "MloSavedMode", 1},
+        {"eht_eml_timeout", "EHT_ApEmlsr_mr_trans_to", "MloSavedTimeout", 10},
+        {"eht_eml_omn", "EHT_ApEmlsr_mr_OMN", "MloSavedOmn", 1},
+        {"eht_t2lm", "EHT_ApT2lmNegoSupport", "MloSavedMapping", 3}
+    }
+    for _, opt in ipairs(options) do
+        local value, key, saved = cfg[opt[1]], opt[2], opt[3]
+        if value ~= nil and value ~= "" then
+            value = tostring(value)
+            if not value:match("^%d+$") or tonumber(value) > opt[4]
+                or (opt[1] == "eht_t2lm" and value == "2")
+                or tostring(tonumber(value)) ~= value then return false end
+            if not dats[saved] then dats[saved] = dats[key] or "absent" end
+            local tokens = {}
+            for i = 1, dats.BssidNum do tokens[i] = value end
+            dats[key] = table.concat(tokens, ";")
+        elseif dats[saved] then
+            if dats[saved] == "absent" then
+                dats[key] = nil
+                table.insert(removed, key)
+            else
+                dats[key] = dats[saved]
+            end
+            dats[saved] = nil
+            table.insert(removed, saved)
+        end
+    end
+    return true
+end
+
+local function mld_writer_signature(iface, radio)
     local security = defs.security(iface)
     if not security then return nil end
     local signature = defs.security_signature(security)
     signature[#signature + 1] = tostring(iface.ssid or "")
+    for _, key in ipairs({"eht_emlsr", "eht_eml_timeout", "eht_eml_omn", "eht_t2lm"}) do
+        signature[#signature + 1] = tostring(radio[key] or "")
+    end
     return signature
 end
 
-local function add_mld_member(groups, group, signature, legacy_boolean)
+-- netifd reports a list, while UCI can store a space-separated string.
+-- Missing network data from an older driver is not proof of a split.
+local function mld_network(value)
+    local list, seen = {}, {}
+    for _, v in ipairs(type(value) == "table" and value or {value}) do
+        if type(v) == "string" then
+            for name in v:gmatch("%S+") do
+                if not seen[name] then
+                    list[#list + 1], seen[name] = name, true
+                end
+            end
+        end
+    end
+    table.sort(list)
+    if #list > 0 then return table.concat(list, " ") end
+end
+
+local function add_mld_member(groups, group, signature, legacy_boolean, network)
     if group and group > 0 and signature then
         local members = groups[group] or {}
-        members[#members + 1] = { signature = signature, legacy_boolean = legacy_boolean }
+        members[#members + 1] = { signature = signature, legacy_boolean = legacy_boolean,
+            network = mld_network(network) }
         groups[group] = members
     end
 end
 
 local function validate_mld_groups(cfg)
     local groups, affected, other_aps = {}, {}, {}
-    local disabled_legacy_groups = {}
+    local standalone = {}
     local cursor = uci.cursor()
     local current_device = cfg.device
     local current_device_type = cursor:get("wireless", current_device, "type")
@@ -725,7 +1010,11 @@ local function validate_mld_groups(cfg)
             local active = not radio_disabled and not mld_disabled(iface.disabled) and mld_eht_mode(htmode)
             if active and group and group > 0 then
                 affected[group] = true
-                add_mld_member(groups, group, mld_writer_signature(iface), mld_legacy_boolean(iface))
+                local network = iface.network
+                if network == nil and type(item.section) == "string" then
+                    network = cursor:get("wireless", item.section, "network")
+                end
+                add_mld_member(groups, group, mld_writer_signature(iface, config), mld_legacy_boolean(iface), network)
             end
         end
     end
@@ -755,7 +1044,10 @@ local function validate_mld_groups(cfg)
                 if not mld_disabled(iface.disabled) then
                     local group, valid = mld_group_with_profile(iface, profile, slot)
                     if valid and group and affected[group] then
-                        add_mld_member(groups, group, mld_writer_signature(iface), mld_legacy_boolean(iface))
+                        if not defs.allows_mlo(iface.phymode) then
+                            return false, nil, "PHY_MODE_MLO_CONFLICT"
+                        end
+                        add_mld_member(groups, group, mld_writer_signature(iface, cursor:get_all("wireless", device) or {}), mld_legacy_boolean(iface), iface.network)
                     end
                 end
             end
@@ -772,25 +1064,34 @@ local function validate_mld_groups(cfg)
                     mismatch = true
                 end
             end
+            local network, split = nil, false
             for _, member in ipairs(members) do
                 if not member.legacy_boolean then legacy_only = false end
+                if member.network then
+                    if network and network ~= member.network then split = true end
+                    network = member.network
+                end
             end
             if mismatch and legacy_only then
                 -- Keep independent AP names/security, but never advertise an
                 -- inconsistent legacy group as one MLD. Explicit managed
                 -- numeric groups retain the strict validation below.
-                disabled_legacy_groups[group] = true
+                standalone[group] = true
             elseif mismatch then
                 return false
+            elseif split then
+                -- A partial native bridge migration must not couple LAN and
+                -- WAN. Leave the UCI group intact for the next coherent setup.
+                standalone[group] = true
             end
         end
     end
 
-    if next(disabled_legacy_groups) then
-        nixio.syslog("warning", "mtwifi-cfg: disabling inconsistent legacy MLO groups; independent AP settings are preserved")
+    if next(standalone) then
+        nixio.syslog("warning", "mtwifi-cfg: using independent APs for inconsistent MLO groups")
     end
 
-    return true, disabled_legacy_groups
+    return true, standalone
 end
 
 local function valid_eht_restricted_twt(value)
@@ -861,8 +1162,21 @@ local function validate_vifs(cfg, dev)
                 config[field] = nil
             end
         end
-        local maclist = ""
+        local maclist, bawinsize = "", nil
+        local mode_id, family
+        if mode == "ap" then
+            local cap = config.phymode
+            if disabled then cap = nil end
+            mode_id, family = bandwidth.bss_mode(cfg.config, cap)
+            if not mode_id then return nil, "INVALID_PHY_MODE" end
+        end
         if mode == "ap" and not disabled then
+            if config.phymode ~= nil and config.phymode ~= "" then
+                local group, valid = mld_group(config)
+                if not valid or (group and group > 0 and family ~= "EHT") then
+                    return nil, "PHY_MODE_MLO_CONFLICT"
+                end
+            end
             for field in pairs(defs.iwpriv_ap_cfgs) do
                 local value = config[field]
                 if value ~= nil and value ~= "" then
@@ -875,11 +1189,23 @@ local function validate_vifs(cfg, dev)
                     config[field] = nil
                 end
             end
+            local raw_bawin = config.bawinsize
+            if raw_bawin ~= nil and raw_bawin ~= "" then
+                if type(raw_bawin) ~= "number" and
+                    (type(raw_bawin) ~= "string" or not raw_bawin:match("^%d+$")) then
+                    return nil, "INVALID_BA_WIN_SIZE"
+                end
+                bawinsize = tonumber(raw_bawin)
+                if not bawinsize or bawinsize % 1 ~= 0 or bawinsize < 1 or bawinsize > 1024 then
+                    return nil, "INVALID_BA_WIN_SIZE"
+                end
+            end
             maclist = acl(config)
             if not maclist then return nil, "INVALID_ACL" end
         end
         if err and not disabled then return nil, err end
-        settings[v] = { security = err and defs.security({}) or security, ssid = ssid, maclist = maclist }
+        settings[v] = { security = err and defs.security({}) or security, ssid = ssid,
+            maclist = maclist, bawinsize = bawinsize, mode_id = mode_id, family = family }
     end
     return settings
 end
@@ -890,8 +1216,9 @@ function mtwifi_cfg_setup(argv)
         type(cfg.interfaces) ~= "table" or not l1dat then return false end
 
     local devname = cfg.device
-    local dev = l1dat.devname_ridx[devname]
-
+    if owner_slot and not current_owner(devname, owner_slot) then return false, 75 end
+    -- Only a configured owner can be the target in the ordered radio list.
+    local dev = rawget(l1dat.devname_ridx, devname)
     if not dev then return false end
 
     local device_band = l1parser.device_band(dev)
@@ -916,7 +1243,8 @@ function mtwifi_cfg_setup(argv)
     local vifs, vif_error = validate_vifs(cfg, dev)
     if not vifs then
         nixio.syslog("err", "mtwifi-cfg: " .. vif_error)
-        return false
+        -- Validation precedes profile writes and all radio operations.
+        return false, 75
     end
 
     local whnat = whnat_group(dev)
@@ -926,8 +1254,12 @@ function mtwifi_cfg_setup(argv)
         return false
     end
 
-    local valid_mld, disabled_legacy_groups = validate_mld_groups(cfg)
+    local valid_mld, standalone, mld_error = validate_mld_groups(cfg)
     if not valid_mld then
+        if mld_error then
+            nixio.syslog("err", "mtwifi-cfg: " .. mld_error)
+            return false, 75
+        end
         nixio.syslog("err", "mtwifi-cfg: MLO group requires matching SSID and security settings")
         return false
     end
@@ -991,7 +1323,8 @@ function mtwifi_cfg_setup(argv)
         dats.CountryCode = country
         dats[radio.band == "2g" and "CountryRegion" or "CountryRegionABand"] = region
     end
-    local bandwidth_ok, bandwidth_err, WirelessMode = bandwidth.apply(cfg.config, dats)
+    local bandwidth_ok, bandwidth_err, WirelessMode = bandwidth.apply(cfg.config, dats,
+        bssid_num > 0 and apcli_num == 0 and dev or nil)
     if not bandwidth_ok then
         nixio.syslog("err", "mtwifi-cfg: " .. bandwidth_err .. "!")
         return false
@@ -1024,6 +1357,7 @@ function mtwifi_cfg_setup(argv)
 
     -- setup apcli
     dats.ApCliEnable = 0
+    dats.ApCliWirelessMode = ""
     dats.ApCliSsid = ""
     dats.ApCliBssid = ""
     dats.MACRepeaterEn = 0
@@ -1041,6 +1375,9 @@ function mtwifi_cfg_setup(argv)
             local security = vifs[v].security
             local enabled = not defs.disabled(v.config.disabled)
             dats.ApCliEnable = enabled and 1 or 0
+            -- The profile parser initializes STA from BSS0 and then reads
+            -- ApCliWirelessMode. Never issue a runtime WirelessMode ioctl.
+            if enabled then dats.ApCliWirelessMode = WirelessMode end
             dats.ApCliSsid = vifs[v].ssid
             dats.ApCliBssid = v.config.bssid or ""
             dats.MACRepeaterEn = enabled and defs.disabled(v.config.mac_repeater) and 1 or 0
@@ -1117,6 +1454,10 @@ function mtwifi_cfg_setup(argv)
     -- profile token, while an explicit group is written in the AP loop below.
     local be14 = dev.INDEX == "MT7990"
     local removed_pp = {}
+    if be14 and not apply_mlo_policy(cfg.config, dats, removed_pp) then
+        nixio.syslog("err", "mtwifi-cfg: invalid EML or T2LM policy")
+        return false, 75
+    end
     for k,v in pairs(defs.vif_cfgs) do
         if be14 and (k:match("^PpOfdma") or k:match("^PpMuMimo")) then
             -- The BE14 firmware rejects PP MU overrides. Use normal MU controls.
@@ -1199,7 +1540,7 @@ function mtwifi_cfg_setup(argv)
                 set_dat(dats, apidx, "EHT_ApRestrictedTwt", cfg.config.eht_restricted_twt)
             end
             local group = mld_group(v.config)
-            if group and disabled_legacy_groups and disabled_legacy_groups[group] and mld_legacy_boolean(v.config) then
+            if group and standalone and standalone[group] then
                 group = 0
             end
             if group ~= nil then
@@ -1236,22 +1577,31 @@ function mtwifi_cfg_setup(argv)
             set_dat(dats, apidx, "RTSThreshold", v.config.rts)
             set_dat(dats, apidx, "FragThreshold",v.config.frag)
             set_dat(dats, apidx, "DtimPeriod",v.config.dtim_period)
-            set_dat(dats, apidx, "WirelessMode", WirelessMode)
+            local family = settings.family
+            set_dat(dats, apidx, "WirelessMode", settings.mode_id)
             set_dat(dats, apidx, "WNMEnable", v.config.bss_transition)
 
-            if is_be_mode(cfg) or is_ax_mode(cfg) then
-                local eht = is_be_mode(cfg)
-                local pp = eht and not be14
+            local max_bawin = family == "EHT" and 1024 or (family == "HE" and 256 or 64)
+            if family == "EHT" or family == "HE" then
+                local pp = family == "EHT" and not be14
                 local mimo = pp and "PpMuMimo" or "MuMimo"
                 local ofdma = pp and "PpOfdma" or "MuOfdma"
                 set_dat(dats, apidx, mimo .. "DlEnable", v.config.mumimo_dl or 0)
                 set_dat(dats, apidx, mimo .. "UlEnable", v.config.mumimo_ul or 0)
                 set_dat(dats, apidx, ofdma .. "DlEnable", v.config.ofdma_dl)
                 set_dat(dats, apidx, ofdma .. "UlEnable", v.config.ofdma_ul)
-                set_dat(dats, apidx, "HT_BAWinSize", eht and 1024 or 256)
-            else
-                set_dat(dats, apidx, "HT_BAWinSize", 64)
+            elseif settings.mode_id ~= WirelessMode then
+                -- Only clear this legacy slot. Missing HE/EHT OFDMA
+                -- options retain the initialized profile defaults.
+                for _, prefix in ipairs({"MuMimo", "MuOfdma", "PpMuMimo", "PpOfdma"}) do
+                    if dats[prefix .. "DlEnable"] ~= nil then
+                        set_dat(dats, apidx, prefix .. "DlEnable", 0)
+                        set_dat(dats, apidx, prefix .. "UlEnable", 0)
+                    end
+                end
             end
+            set_dat(dats, apidx, "HT_BAWinSize",
+                settings.bawinsize and math.min(settings.bawinsize, max_bawin) or max_bawin)
 
             local policy = ({ allow = 1, deny = 2 })[v.config.macfilter] or 0
             dats["AccessPolicy" .. (apidx - 1)] = policy
@@ -1327,107 +1677,238 @@ function mtwifi_cfg_setup(argv)
             return false
         end
     end
+    local is_dbdc = string.find(profile, "dbdc") ~= nil
+    local shared = reinstall_wifidrv or (is_dbdc and next(cfg_diff) ~= nil)
+    local siblings, enabled, primary, require_primary
+    if shared then
+        siblings = ordered_radios(dev)
+        if not siblings then return false end
+        enabled = enabled_radios()
+        primary = siblings[1]
+        local radio = enabled[primary]
+        require_primary = primary ~= devname and radio and radio.ap + radio.sta > 0
+        if require_primary then
+            local first = l1dat.devname_ridx[primary]
+            local live = active_vifs(first)
+            if not live then return false, 75 end
+            -- Do this before DAT publication, ifdown and module removal. A
+            -- registered netdev is not a configured AP/STA. Give up fd 9
+            -- and the handler queue so netifd can actually run the primary.
+            if not same_slots(first, radio, live, cfg.mtwifi_primary == primary) then
+                nixio.syslog("notice", "mtwifi-cfg: " .. devname .. " needs setup of " .. primary)
+                return false, 77
+            end
+        end
+    end
     if not stage_profile(changes, profile, dats) then return false end
     changes[profile].removed = removed_pp
     if not commit_profiles(changes) then return false end
-    local is_dbdc = string.find(profile, "dbdc") ~= nil
-    local function recover()
-        local _, stopped = mtwifi_down(devname)
+    local restart, later, reopened
+    local function recover(start_attempted)
+        local incomplete = false
+        -- A failed sibling teardown can precede the target in reverse
+        -- order. Never close an untouched primary during rollback.
+        if later then
+            for i = #later, 1, -1 do
+                reopened[later[i]] = nil
+                local _, stopped = mtwifi_down(later[i])
+                if not stopped then
+                    nixio.syslog("err", "mtwifi-cfg: could not unwind " .. later[i])
+                    start_attempted, incomplete = false, true
+                    break
+                end
+            end
+        end
+        if start_attempted then
+            local _, stopped = mtwifi_down(devname)
+            if not stopped then
+                incomplete = true
+                nixio.syslog("err", "mtwifi-cfg: wireless cleanup failed")
+            end
+        end
         if not restore_profile() then nixio.syslog("err", "mtwifi-cfg: profile recovery failed") end
-        if not stopped then nixio.syslog("err", "mtwifi-cfg: wireless cleanup failed") end
-        return false
+        -- Never dispatch a down/up for a sibling still in use, or allow
+        -- netifd to stop its parent as ordinary failed-setup cleanup.
+        if restart then restart(incomplete) end
+        return false, incomplete and 78 or nil
     end
 
-    if reinstall_wifidrv then
-        for name in pairs(l1dat.devname_ridx) do
-            local _, stopped = mtwifi_down(name)
-            if not stopped then
-                recover()
-                restart_other_radios(devname)
-                return false
+    if shared then
+        -- Only unloading mt_wifi affects every card. A legacy DBDC update
+        -- is local to the physical card, even on a board with identical chips.
+        local radios = reinstall_wifidrv and ordered_radios() or siblings
+        local affected, restore = {}, {}
+        reopened, later = {}, {}
+        restart = function(incomplete)
+            if incomplete then
+                for _, name in ipairs(siblings) do affected[name] = nil end
             end
+            restart_other_radios(radios, devname, affected, enabled, reopened)
         end
-        if not mtwifi_reinstall(restore_profile, module_order) then
-            restart_other_radios(devname)
+        local touched = false
+        for i = #radios, 1, -1 do
+            local name = radios[i]
+            if name == devname then touched = true end
+            local vifs, stopped, active = mtwifi_down(name, cfg)
+            -- A deferred sibling is owned by netifd. Its handler resumes
+            -- only after our successful UP notification and process exit.
+            if active and not (primary == devname and cfg.mtwifi_waiters and cfg.mtwifi_waiters[name]) then
+                affected[name] = true
+            end
+            if not stopped then
+                recover(false)
+                -- netifd normally tears down the target after a failed
+                -- setup. Tell it when this target was never touched.
+                return false, not touched and 75 or nil
+            end
+            restore[name] = vifs
+        end
+        if require_primary and not same_slots(l1dat.devname_ridx[primary], enabled[primary],
+            restore[primary], cfg.mtwifi_primary == primary) then
+            return recover(false)
+        end
+
+        if reinstall_wifidrv and not mtwifi_reinstall(restore_profile, module_order) then
+            restart()
             return false
         end
-        local started = mtwifi_up(devname, cfg, nil, is_dbdc)
-        if not started then recover() end
-        restart_other_radios(devname)
-        if not started then return false end
-    elseif is_dbdc and next(cfg_diff) ~= nil then
-        local restore_vifs = {}
-        local siblings = {}
-        for name, radio in pairs(l1dat.devname_ridx) do
-            if radio.INDEX == dev.INDEX and radio.mainidx == dev.mainidx then
-                siblings[#siblings + 1] = name
+        local budget = new_budget()
+        local attempted = false
+        local function start_card()
+            if is_dbdc and not init_dbdc(dev, budget) then return false end
+            for _, name in ipairs(siblings) do
+                if name == devname then
+                    attempted = true
+                    if not mtwifi_up(cfg, budget) then return false end
+                elseif affected[name] and enabled[name] then
+                    local peer = l1dat.devname_ridx[name]
+                    if same_slots(peer, enabled[name], restore[name],
+                        name == primary and cfg.mtwifi_primary == name) then
+                        if attempted then later[#later + 1] = name end
+                        if not reopen(peer, restore[name], budget) then return false end
+                        reopened[name] = true
+                    end
+                end
             end
+            return attempted
         end
-        table.sort(siblings)
-        local stopped = true
-        for _, name in ipairs(siblings) do
-            local vifs, ok = mtwifi_down(name, cfg)
-            for _, vif in ipairs(vifs) do restore_vifs[#restore_vifs + 1] = vif end
-            if not ok then
-                stopped = false
-                break
-            end
-        end
-        local started = stopped and mtwifi_up(devname, cfg, nil, true)
-        if not started then recover() end
-        for _, name in ipairs(siblings) do
-            if name ~= devname and not mtwifi_up(name, cfg, restore_vifs, true) then
-                nixio.syslog("err", "mtwifi-cfg: could not restore " .. name)
-            end
-        end
-        if not started then return false end
-    else
+        if not start_card() then return recover(attempted) end
+    elseif not consume_resume(dev, cfg) or next(cfg_diff) ~= nil then
         local _, stopped = mtwifi_down(devname)
-        if not stopped or not mtwifi_up(devname, cfg, nil, is_dbdc) then return recover() end
+        if not stopped then return recover(false) end
+        local budget = is_dbdc and new_budget() or nil
+        if is_dbdc and not init_dbdc(dev, budget) then return recover(false) end
+        if not mtwifi_up(cfg, budget) then return recover(true) end
     end
 
     if ownip then
         if not dev.main_ifname:match("^[%w_]+$") or not dev.ext_ifname:match("^[%w_]+$") or
-            not command_ok("/usr/bin/8021xd -i " .. dev.main_ifname .. " -p " .. dev.ext_ifname) then
+            not command_ok("/usr/bin/8021xd -i " .. dev.main_ifname .. " -p " .. dev.ext_ifname .. " 9>&-") then
             nixio.syslog("err", "mtwifi-cfg: RADIUS authenticator failed to start")
-            return recover()
+            return recover(true)
         end
     end
     mtwifi_cfg_iwpriv_hook(cfg)
     if whnat and not whnat_apply(whnat, whnat_enabled) then
-        recover()
+        local _, reason = recover(true)
         local before = load_profile(whnat.path)
         if before and (before.WHNAT == "0" or before.WHNAT == "1") then whnat_apply(whnat, before.WHNAT) end
-        return false
+        return false, reason
+    end
+    if restart then restart() end
+    return true
+end
+
+-- A deleted UCI alias may have vanished from the new L1 name map.
+-- Match netifd's saved physical slot, never a guessed interface name.
+local function removed_radio(devname, retired)
+    local names, slots = l1parser.radio_order(l1dat)
+    if not names then return nil end
+    for _, name in ipairs(names) do
+        local dev = l1dat.devname_ridx[name]
+        local slot = slots[dev]
+        if slot.card .. ":" .. slot.slot == retired and unclaimed[name] and
+            (not l1dat.devname_ridx[devname] or l1dat.devname_ridx[devname] == dev) then
+            return name
+        end
+    end
+end
+
+function mtwifi_cfg_down(devname, unwind)
+    if not l1dat then return false end
+    if owner_slot and (unclaimed or not current_owner(devname, owner_slot)) then return false end
+    if unclaimed then
+        if current_owner(devname, removed_slot) then return false, 79 end
+        devname = removed_radio(devname, removed_slot)
+        if not devname then return false end
+    end
+    if devname then
+        if unwind then
+            local dev = rawget(l1dat.devname_ridx, devname)
+            local siblings = dev and ordered_radios(dev)
+            if not siblings then return false end
+            -- An explicit retry is not permission to stop a live parent.
+            -- The normal reverse-order down handlers own these siblings.
+            for i = #siblings, 1, -1 do
+                if siblings[i] == devname then break end
+                local active = active_vifs(l1dat.devname_ridx[siblings[i]])
+                if not active or #active > 0 then return false end
+            end
+        end
+        local _, stopped = mtwifi_down(devname)
+        return stopped
+    end
+    local radios = ordered_radios()
+    if not radios then return false end
+    for i = #radios, 1, -1 do
+        local _, stopped = mtwifi_down(radios[i])
+        if not stopped then return false end
     end
     return true
 end
 
-function mtwifi_cfg_down(devname)
-    if not l1dat then return false end
-    if devname then
-        local _, stopped = mtwifi_down(devname)
-        return stopped
-    end
-    local ok = true
-    for name in pairs(l1dat.devname_ridx) do
-        local _, stopped = mtwifi_down(name)
-        if not stopped then ok = false end
-    end
-    return ok
-end
-
 local action = {
-    ["whnat"] = function()
-        if not mtwifi_cfg_whnat() then os.exit(1) end
+    ["whnat-bridge"] = function(vif)
+        -- netifd has claimed the bridge. Reconcile only this live primary,
+        -- under the setup lock, without touching profiles or cycling WHNAT.
+        local dev = vif and l1dat.ifname_ridx[vif]
+        if not dev or vif ~= dev.main_ifname then os.exit(1) end
+        local radio = os.getenv("MTWIFI_RECHECK_RADIO")
+        if radio and (not owner_slot or not current_owner(radio, owner_slot)
+            or rawget(l1dat.devname_ridx, radio) ~= dev) then
+            return
+        end
+        local group = whnat_group(dev)
+        if not group then return end
+        local value = whnat_value(group)
+        if not value then os.exit(1) end
+        if value == "1" and (vif_status(vif) ~= "up" or not whnat_set(dev, vif, value)) then
+            os.exit(1)
+        end
+    end,
+    ["whnat"] = function(mode)
+        if not mtwifi_cfg_whnat(mode == "force") then os.exit(1) end
+    end,
+    ["unwind"] = function(devname)
+        if not devname then os.exit(1) end
+        local ok, reason = mtwifi_cfg_down(devname, true)
+        if not ok then os.exit(reason or 1) end
     end,
     ["down"] = function(devname)
-        if not mtwifi_cfg_down(devname) then os.exit(1) end
+        local ok, reason = mtwifi_cfg_down(devname)
+        if not ok then os.exit(reason or 1) end
     end,
 
     ["setup"] = function()
         local argv = io.read()
-        if not argv or not mtwifi_cfg_setup(argv) then os.exit(1) end
+        if not argv then os.exit(1) end
+        -- If the setup aborted during rollback, its radio state is unknown.
+        local completed, ok, reason = pcall(mtwifi_cfg_setup, argv)
+        if not completed then
+            nixio.syslog("err", "mtwifi-cfg: unexpected setup error, ordered cleanup required")
+            os.exit(78)
+        end
+        if not ok then os.exit(reason or 1) end
     end
 }
 

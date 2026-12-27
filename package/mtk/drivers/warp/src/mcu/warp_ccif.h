@@ -28,7 +28,7 @@ struct ccif_ring_ctrl {
 
 struct ccif_entry {
 	unsigned long base_addr;
-	u8 irq;
+	unsigned int irq;
 	struct ccif_ring_ctrl *tx_ring;
 	struct ccif_ring_ctrl *rx_ring;
 };

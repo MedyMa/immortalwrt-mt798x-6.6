@@ -1,0 +1,21 @@
+--- a/mt_wifi/common/cmm_cfg.c
++++ b/mt_wifi/common/cmm_cfg.c
+@@ -2123,0 +2124,18 @@
++#if defined(MT7990) && defined(HWIFI_SUPPORT) && defined(CONFIG_6G_SUPPORT) && \
++	defined(WIFI_UNIFIED_COMMAND) && defined(CFG_SUPPORT_FALCON_PP)
++			/* SIOCGIWRATE is the AP maximum when no station rate is
++			 * available. Wait for firmware to publish the active DSCB,
++			 * not just the requested puncturing profile. */
++			if (wdev->wdev_type == WDEV_TYPE_AP && BW == EHT_BW_320 &&
++			    wlan_operate_get_ch_band(wdev) == CMD_CH_BAND_6G &&
++			    Antenna && Antenna <= 4 &&
++			    wlan_config_get_eht_dscb_enable(wdev)) {
++				UINT16 mask = wlan_config_get_eht_dis_subch_bitmap(wdev);
++
++				/* 3 x 996 tones, MCS 13, GI 0.8 us. Round down
++				 * to whole Mbit/s as in the EHT rate table. */
++				if ((mask == 0xf000 || mask == 0x000f) &&
++				    mask == pAd->CommonCfg.punctured_bitmap)
++					pRate->BitRate = (UINT64)(2940 * 100 * Antenna / 136) * 1000000;
++			}
++#endif

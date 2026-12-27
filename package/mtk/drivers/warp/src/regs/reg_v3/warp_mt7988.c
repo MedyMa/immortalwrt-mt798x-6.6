@@ -97,6 +97,10 @@ warp_wo_reset(u8 wed_idx)
 		warp_dbg(WARP_DBG_ERR, "%s(): wrong wed_idx=%d!\n", __func__, wed_idx);
 	}
 
+	if (!addr) {
+		warp_dbg(WARP_DBG_ERR, "WO reset mapping failed\n");
+		return;
+	}
 	value = readl((void *)addr);
 	value |= WOCPU_WO_MCUSYS_RESET_MASK;
 	writel(value, (void *)addr);
@@ -305,7 +309,7 @@ warp_fwdl_write_start_address(struct warp_fwdl_ctrl *ctrl, u32 addr, u8 wed_idx)
 void
 warp_fwdl_get_wo_heartbeat(struct warp_fwdl_ctrl *ctrl, u32 *hb_val, u8 wed_idx)
 {
-	fwdl_io_read32(ctrl, WOX_MCU_CFG_LS_WOX_COM_REG0_OFFSET, hb_val);
+	warp_fwdl_boot_io(ctrl, WOX_MCU_CFG_LS_WOX_COM_REG0_OFFSET, hb_val, false);
 }
 #endif /* WED_RX_HW_RRO_2_0 */
 
@@ -330,6 +334,8 @@ warp_bus_set_cpu_mask(int idx, bool enable)
 	void *addr;
 
 	addr = ioremap(mask_addr, 4);
+	if (!addr)
+		return -ENOMEM;
 	value = readl(addr);
 
 	if (enable)

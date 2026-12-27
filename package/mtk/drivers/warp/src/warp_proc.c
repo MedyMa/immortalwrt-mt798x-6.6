@@ -31,6 +31,7 @@
 #include "mcu/warp_woif.h"
 #include "mcu/warp_wo.h"
 #include "warp_meminfo_list.h"
+#include "warp_wdma_format.h"
 
 #if LINUX_VERSION_CODE >= KERNEL_VERSION(5,6,0)
 #define HAVE_PROC_OPS
@@ -119,10 +120,7 @@ warp_hal_cr_handle(
 		break;
 #ifdef WED_RX_HW_RRO_2_0
 	case WHNAT_CR_WOCPU:
-		if (is_write)
-			fwdl_io_write32(fwdl_ctrl, addr, *cr_value);
-		else
-			fwdl_io_read32(fwdl_ctrl, addr, cr_value);
+		warp_fwdl_boot_io(fwdl_ctrl, addr, cr_value, is_write);
 		break;
 #endif
 	default:
@@ -142,6 +140,9 @@ wdma_proc_show(struct seq_file *seq, void *v)
 	seq_printf(seq, "wdma: %p\n", wdma);
 	seq_puts(seq, "WDMA_PROC_BASIC\t: echo 0 > wdma\n");
 	seq_puts(seq, "WDMA_PROC_RX_CELL\t: echo 1 [ringid] [idx] > wdma\n");
+#if defined(CONFIG_WARP_V3) && defined(WED_HW_RX_SUPPORT)
+	warp_wdma_format(seq, wdma);
+#endif
 
 	return 0;
 }

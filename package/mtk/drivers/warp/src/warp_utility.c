@@ -18,6 +18,9 @@
 #include "warp_utility.h"
 #include "warp_meminfo_list.h"
 #include "warp.h"
+#if defined(CONFIG_MTK_WDMA_SHADOW) && defined(CONFIG_WARP_V3)
+#include <linux/mtk_wdma_shadow.h>
+#endif
 
 
 static char warp_log_level = WARP_DBG_ERR;
@@ -63,6 +66,13 @@ warp_dma_buf_free(struct platform_device *dev, struct warp_dma_buf *dma_buf)
 }
 #endif	/* WED_MEM_LEAK_DBG */
 
+#if defined(CONFIG_MTK_WDMA_SHADOW) && defined(CONFIG_WARP_V3)
+	if (mtk_shadow_defer(&dev->dev, dma_buf->alloc_va,
+			     dma_buf->alloc_pa, dma_buf->alloc_size)) {
+		memset(dma_buf, 0, sizeof(*dma_buf));
+		return;
+	}
+#endif
 	memset(dma_buf->alloc_va, 0, dma_buf->alloc_size);
 	dma_free_coherent(&dev->dev, dma_buf->alloc_size, dma_buf->alloc_va,
 			  dma_buf->alloc_pa);

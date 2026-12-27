@@ -1,0 +1,240 @@
+Subject: [PATCH] add opt-in firmware and read-only EMLMR snapshots
+
+--- a/mt_wifi/chip/mt7990/mt7990_dbg.c
++++ b/mt_wifi/chip/mt7990/mt7990_dbg.c
+@@ -2201,4 +2201,41 @@
+ }
+ 
++/* Diagnostic only. Never write WDUCR to switch banks, never access
++ * UWTBL or key memory. Refuse stale or unstable peer mappings. */
++u8 be14_eml_dw29(RTMP_ADAPTER *pAd, u16 idx, const u8 *peer);
++u8 be14_eml_dw29(RTMP_ADAPTER *pAd, u16 idx, const u8 *peer)
++{
++	u32 group, first = 0;
++	int pass;
++
++	if (!IS_MT7990(pAd) || !pAd->hdev_ctrl || !VALID_UCAST_ENTRY_WCID(pAd, idx) ||
++	    !RTMP_TEST_FLAG(pAd, fRTMP_ADAPTER_START_UP) ||
++	    RTMP_TEST_FLAG(pAd, fRTMP_ADAPTER_NIC_NOT_EXIST | fRTMP_ADAPTER_HALT_IN_PROGRESS))
++		return 0xff;
++#ifdef WF_RESET_SUPPORT
++	if (PD_GET_WF_RESET_IN_PROGRESS(pAd->physical_dev))
++		return 0xff;
++#endif
++	group = idx >> 7;
++	for (pass = 0; pass < 2; pass++) {
++		u32 lo, hi, value;
++
++		if (IO_R_32(WF_WTBLON_TOP_WDUCR_ADDR) != group)
++			return 0xff;
++		hi = IO_R_32(LWTBL_IDX2BASE(idx, 0));
++		lo = IO_R_32(LWTBL_IDX2BASE(idx, 1));
++		value = IO_R_32(LWTBL_IDX2BASE(idx, 29));
++		if (value == ~0U || IO_R_32(WF_WTBLON_TOP_WDUCR_ADDR) != group ||
++		    (hi & 0xffff) != (peer[4] | (peer[5] << 8)) ||
++		    lo != (peer[0] | (peer[1] << 8) | (peer[2] << 16) | ((u32)peer[3] << 24)) ||
++		    (pass && first != value))
++			return 0xff;
++		first = value;
++	}
++	return (!!(first & WF_LWTBL_EMLMR0_MASK)) |
++	       ((!!(first & WF_LWTBL_EMLMR1_MASK)) << 1) |
++	       ((!!(first & WF_LWTBL_EMLMR2_MASK)) << 2);
++}
++
+ UINT32
+ halWtblWriteRaw(
+
+--- a/mt_wifi/ap/ap_cfg.c
++++ b/mt_wifi/ap/ap_cfg.c
+@@ -24951,2 +24951,45 @@
+ #define BE14_POLICY_FLAG 0x4d3e
++#include "os/hwifi_main.h"
++#define BE14_POLICY_V2_FLAG 0x4d3f
++#define BE14_EML_FLAG 0x4d40
++extern u8 be14_eml_dw29(RTMP_ADAPTER *pAd, u16 idx, const u8 *peer);
++
++static u64 be14_cookie(void);
++#ifdef WF_RESET_SUPPORT
++extern atomic_t be14_reset_epoch;
++#endif
++
++static void be14_fw_date(PRTMP_ADAPTER ad, int cpu, u8 *dst)
++{
++	char version[16] = {}, build[16] = {}, detail[128] = {};
++	unsigned int i;
++
++	hwifi_get_fw_info(ad, cpu, version, build, detail);
++	for (i = 0; i < 8; i++)
++		if (build[i] < '0' || build[i] > '9')
++			return;
++	memcpy(dst, build, 8);
++}
++
++static void be14_fw_snapshot(PRTMP_ADAPTER ad, u8 *out)
++{
++	u64 cookie = be14_cookie();
++	int i;
++
++#ifdef WF_RESET_SUPPORT
++	cookie ^= (u32)atomic_read(&be14_reset_epoch);
++#endif
++	for (i = 0; i < 8; i++)
++		out[132 + i] = cookie >> (8 * i);
++	be14_fw_date(ad, WM_CPU, out + 114);
++	be14_fw_date(ad, WA_CPU, out + 122);
++#ifdef CONFIG_6G_AFC_SUPPORT
++	out[130] = READ_ONCE(ad->afc_ctrl.stop_latched) ?
++		(READ_ONCE(ad->afc_ctrl.ack_epoch) == (u32)atomic_read(&ad->afc_ctrl.stop_epoch) ? 2 : 1) : 0;
++#endif
++	/* No MR execution contract in the current STA_REC command set.
++	 * Never infer it from peer caps, WTBL fields or firmware age. */
++	out[131] = 0;
++}
++
+ /* BWP1 is diagnostic only. Never use a cached response as authority to
+@@ -24991,4 +25034,6 @@
+ {
+-	u8 buf[114] = { 'B', 'W', 'P', '1' }, check[114] = { 'B', 'W', 'P', '1' };
++	u8 buf[140] = { 'B', 'W', 'P', '1' }, check[140] = { 'B', 'W', 'P', '1' };
++	bool extended = wrq->u.data.flags == BE14_POLICY_V2_FLAG;
++	unsigned int len = extended ? sizeof(buf) : 114;
+ 
+ 	if (!capable(CAP_NET_ADMIN))
+@@ -24999,13 +25044,23 @@
+ 		return RTMP_IO_EFAULT;
+-	if (wrq->u.data.length < sizeof(buf))
+-		return RTMP_IO_E2BIG;
+-	be14_read_policy(ad, ap, buf);
+-	smp_rmb();
+-	be14_read_policy(ad, ap, check);
+-	if (memcmp(buf, check, sizeof(buf)))
+-		return RTMP_IO_EAGAIN;
+-	if (copy_to_user(wrq->u.data.pointer, buf, sizeof(buf)))
+-		return RTMP_IO_EFAULT;
+-	wrq->u.data.length = sizeof(buf);
++#ifdef WF_RESET_SUPPORT
++	if (PD_GET_WF_RESET_IN_PROGRESS(ad->physical_dev))
++		return RTMP_IO_EAGAIN;
++#endif
++	if (wrq->u.data.length < len)
++		return RTMP_IO_E2BIG;
++	be14_read_policy(ad, ap, buf);
++	if (extended) {
++		buf[3] = check[3] = '2';
++		be14_fw_snapshot(ad, buf);
++	}
++	smp_rmb();
++	be14_read_policy(ad, ap, check);
++	if (extended)
++		be14_fw_snapshot(ad, check);
++	if (memcmp(buf, check, len))
++		return RTMP_IO_EAGAIN;
++	if (copy_to_user(wrq->u.data.pointer, buf, len))
++		return RTMP_IO_EFAULT;
++	wrq->u.data.length = len;
+ 	return NDIS_STATUS_SUCCESS;
+ }
+@@ -25102,3 +25157,8 @@
+ {
+ 	bool stats, uplink, air, mpdu, dual, inform6, details;
++#if defined(MT7990) && defined(HWIFI_SUPPORT)
++	bool extended = wrq && wrq->u.data.flags == BE14_EML_FLAG;
++#else
++	bool extended = false;
++#endif
+ 	UINT stride, cap;
+@@ -25115,3 +25175,3 @@
+ 	inform6 = wrq->u.data.flags == BE14_INFORM6_FLAG;
+-	details = wrq->u.data.flags == BE14_DETAILS_FLAG;
++	details = extended || wrq->u.data.flags == BE14_DETAILS_FLAG;
+ 	dual = inform6 || wrq->u.data.flags == BE14_DUAL_FLAG;
+@@ -25124,3 +25184,3 @@
+ 	if (details)
+-		stride += BE14_DETAILS_SIZE;
++		stride += BE14_DETAILS_SIZE + (extended ? 3 : 0);
+ 	if (mpdu)
+@@ -25143,3 +25203,3 @@
+ 		return RTMP_IO_ENOMEM;
+-	memcpy(buf, details ? "BML9" : inform6 ? "BML8" : dual ? "BML7" : mpdu ? "BML6" : air ? "BML5" :
++	memcpy(buf, extended ? "BMLA" : details ? "BML9" : inform6 ? "BML8" : dual ? "BML7" : mpdu ? "BML6" : air ? "BML5" :
+ 	       uplink ? "BML4" : stats ? "BML3" : "BML2", 4);
+@@ -25188,3 +25248,10 @@
+ 			if (details && !be14_mlo_details(e, m, ticket, row + BE14_ASSOC_ROW))
+ 				continue;
++			if (extended) {
++				u16 caps = READ_ONCE(m->eml_cap);
++
++				row[47] = GET_DOT11BE_ML_BASIC_CMM_EML_CAP_EMLMR_DELAY(caps);
++				row[48] = e->wcid;
++				row[49] = e->wcid >> 8;
++			}
+ 			COPY_MAC_ADDR(row + 12, m->addr);
+@@ -25282,4 +25349,43 @@
+ 	mt_rcu_read_unlock();
+ 	NdisReleaseSpinLock(ad->MacTabLock);
++#if defined(MT7990) && defined(HWIFI_SUPPORT)
++	if (extended && ret == NDIS_STATUS_SUCCESS) {
++		UINT offset, budget = 16;
++
++		/* MMIO is strictly outside MacTabLock and RCU. The two WCID
++		 * staging bytes are never exposed to the caller. */
++		for (offset = 12; offset + stride <= used; offset += stride) {
++			UCHAR *row = buf + offset;
++			u16 idx = row[48] | (row[49] << 8);
++			MAC_TABLE_ENTRY *entry;
++			u64 stamp;
++			u8 bitmap;
++
++			row[48] = row[49] = 0;
++			if (row[18] != 2)
++				continue;
++			row[48] = 0xff;
++			if (!budget || !(row[38] & BIT(1)))
++				continue;
++			budget--;
++			bitmap = be14_eml_dw29(ad, idx, row + 6);
++			if (bitmap == 0xff)
++				continue;
++			NdisAcquireSpinLock(ad->MacTabLock);
++			entry = entry_get(ad, idx);
++			if (entry && entry->wdev == ap && IS_ENTRY_CLIENT(entry) &&
++			    entry->Sst == SST_ASSOC && MAC_ADDR_EQUAL(entry->Addr, row + 6)) {
++				u8 identity[16];
++
++				stamp = atomic64_read_acquire(&entry->be14_assoc_stamp);
++				be14_store_le64(identity, stamp >> 2);
++				be14_store_le64(identity + 8, READ_ONCE(entry->be14_group_token));
++				if ((stamp & 3) == 2 && !memcmp(identity, row + 19, 16))
++					row[48] = bitmap;
++			}
++			NdisReleaseSpinLock(ad->MacTabLock);
++		}
++	}
++#endif
+ 	if (ret == NDIS_STATUS_SUCCESS) {
+ 		if (copy_to_user(wrq->u.data.pointer, buf, used))
+@@ -25409,3 +25515,4 @@
+ #if defined(MT7990) && defined(HWIFI_SUPPORT)
+-                if (wrq && wrq->u.data.flags == BE14_POLICY_FLAG) {
++                if (wrq && (wrq->u.data.flags == BE14_POLICY_FLAG ||
++                            wrq->u.data.flags == BE14_POLICY_V2_FLAG)) {
+                         Status = be14_policy_snapshot(pAd, wrq, pData);
+@@ -25416,3 +25523,6 @@
+                             wrq->u.data.flags == BE14_INFORM6_FLAG ||
+                             wrq->u.data.flags == BE14_DETAILS_FLAG ||
++#if defined(MT7990) && defined(HWIFI_SUPPORT)
++                            wrq->u.data.flags == BE14_EML_FLAG ||
++#endif
+                             wrq->u.data.flags == BE14_DUAL_FLAG ||
+
+--- a/mt_wifi/os/linux/rt_main_dev.c
++++ b/mt_wifi/os/linux/rt_main_dev.c
+@@ -84,2 +84,7 @@
+ MODULE_PARM_DESC(be14_policy_abi, "Read-only BWP1 AP EML and AFC policy");
++#if defined(MT7990) && defined(HWIFI_SUPPORT)
++static unsigned int be14_eml_diag_abi = 1;
++module_param_cb(be14_eml_diag_abi, &be14_identity_abi_ops, &be14_eml_diag_abi, 0444);
++MODULE_PARM_DESC(be14_eml_diag_abi, "Read-only BWP2 and BMLA diagnostics");
++#endif
+ static unsigned int be14_uplink_abi = 1;

@@ -1,0 +1,147 @@
+Subject: [PATCH] hwifi: keep Connac3 v7 TX feedback on the owning station
+
+Decode the initial and subsequent pairs identically. Follow the v7
+pair-extension rule used by mt76 mt7996_mac_tx_free(). Consume only
+the reported MSDU count and keep the original status semantics.
+
+--- a/wlan_hwifi/chips/bmac_connac.c
++++ b/wlan_hwifi/chips/bmac_connac.c
+@@ -241,47 +241,41 @@
+ }
+ 
+ static void
+-bmac_tx_free_notify_v7(struct mtk_bus_trans *trans, void *free_ptr)
++bmac_tx_free_notify_v7(struct mtk_bus_trans *trans, struct sk_buff *skb)
+ {
+ 	struct mtk_hw_dev *dev = to_hw_dev(trans);
+-	struct bmac_tx_free_v7 *free = (struct bmac_tx_free_v7 *)free_ptr;
++	const __le32 *event = (const __le32 *)skb->data;
+ 	struct mtk_tx_status tx_sts = {0};
+-	u16 msdu_cnt = 0, dw_idx = 0;
++	u16 msdu_cnt, dw_idx, words;
+ 	u16 wcid = 0, qid = 0, stat = 0;
+ 	u16 i = 0;
+-	u32 rx_bytes = 0;
+-
+-	// DW0
+-	msdu_cnt = GET_FIELD(WF_TX_FREE_DONE_EVENT_MSDU_ID_COUNT, le32_to_cpu(free->dw0));
+-	rx_bytes = GET_FIELD(WF_TX_FREE_DONE_EVENT_RX_BYTE_COUNT, le32_to_cpu(free->dw0));
+-
+-	mtk_dbg_dump(MTK_RX, "TX_FREE_DONE ", (void *)free, rx_bytes);
+-
+-	rx_bytes -= sizeof(u32);
+-
+-	// DW1
+-	rx_bytes -= sizeof(u32);
+-
+-	// DW2
+-	qid = GET_FIELD(WF_TX_FREE_DONE_EVENT_QID, le32_to_cpu(free->dw2));
+-	wcid = GET_FIELD(WF_TX_FREE_DONE_EVENT_WLAN_ID, le32_to_cpu(free->dw2));
+-	rx_bytes -= sizeof(u32);
+-
+-	// DW3
+-	rx_bytes -= sizeof(u32);
+-
+-	// TOKEN
+-	for (dw_idx = 0; i < msdu_cnt && rx_bytes; rx_bytes -= sizeof(u32), dw_idx++) {
++	u32 rx_bytes;
++
++	msdu_cnt = GET_FIELD(WF_TX_FREE_DONE_EVENT_MSDU_ID_COUNT, le32_to_cpu(event[0]));
++	rx_bytes = GET_FIELD(WF_TX_FREE_DONE_EVENT_RX_BYTE_COUNT, le32_to_cpu(event[0]));
++	if (unlikely(rx_bytes < 2 * sizeof(*event) || rx_bytes > skb_headlen(skb) ||
++		     rx_bytes % sizeof(*event))) {
++		dbg_bus_free_notify_err_inc(trans);
++		return;
++	}
++	mtk_dbg_dump(MTK_RX, "TX_FREE_DONE ", skb->data, rx_bytes);
++	words = rx_bytes / sizeof(*event);
++
++	/* Walk every pair, including the first one at DW2. In v7 the
++	 * optional second P word extends the preceding pair. It does
++	 * not contain another WLAN ID or queue number.
++	 */
++	for (dw_idx = 2; i < msdu_cnt && dw_idx < words; dw_idx++) {
+ 		bool is_msdu_dw = true;
+ 		u16 token = 0;
+ 
+-		if (GET_FIELD(WF_TX_FREE_DONE_EVENT_H4, le32_to_cpu(free->token[dw_idx])) ||
+-			GET_FIELD(WF_TX_FREE_DONE_EVENT_P4, le32_to_cpu(free->token[dw_idx])))
++		if (GET_FIELD(WF_TX_FREE_DONE_EVENT_H4, le32_to_cpu(event[dw_idx])) ||
++			GET_FIELD(WF_TX_FREE_DONE_EVENT_P4, le32_to_cpu(event[dw_idx])))
+ 			is_msdu_dw = false;
+ 
+ 		if (is_msdu_dw) {
+ 			token = GET_FIELD(WF_TX_FREE_DONE_EVENT_MSDU_ID0,
+-					le32_to_cpu(free->token[dw_idx]));
++					le32_to_cpu(event[dw_idx]));
+ 
+ 			if (token != WF_TX_FREE_DONE_EVENT_MSDU_ID0_MASK) {
+ 				i++;
+@@ -289,33 +283,36 @@
+ 			}
+ 
+ 			token = GET_FIELD(WF_TX_FREE_DONE_EVENT_MSDU_ID1,
+-					le32_to_cpu(free->token[dw_idx]));
+-
+-			if (token != WF_TX_FREE_DONE_EVENT_MSDU_ID0_MASK) {
++					le32_to_cpu(event[dw_idx]));
++
++			if (i < msdu_cnt && token != WF_TX_FREE_DONE_EVENT_MSDU_ID0_MASK) {
+ 				i++;
+ 				mtk_hwifi_free_tx(dev, token, wcid);
+ 			}
+ 		} else {
+-			if (GET_FIELD(WF_TX_FREE_DONE_EVENT_P4, le32_to_cpu(free->token[dw_idx]))) {
++			if (GET_FIELD(WF_TX_FREE_DONE_EVENT_P4, le32_to_cpu(event[dw_idx]))) {
+ 				qid = GET_FIELD(WF_TX_FREE_DONE_EVENT_QID,
+-						le32_to_cpu(free->token[dw_idx]));
++						le32_to_cpu(event[dw_idx]));
+ 				wcid = GET_FIELD(WF_TX_FREE_DONE_EVENT_WLAN_ID,
+-						le32_to_cpu(free->token[dw_idx]));
++						le32_to_cpu(event[dw_idx]));
++				if (dw_idx + 1 < words &&
++				    GET_FIELD(WF_TX_FREE_DONE_EVENT_P4, le32_to_cpu(event[dw_idx + 1])))
++					dw_idx++;
+ 			} else {
+ 				stat = GET_FIELD(WF_TX_FREE_DONE_EVENT_STAT,
+-						le32_to_cpu(free->token[dw_idx]));
++						le32_to_cpu(event[dw_idx]));
+ 				if (stat <= 0x1) {
+ 					tx_sts.wcid = wcid;
+ 					tx_sts.qid = qid;
+ 					tx_sts.stat = stat;
+ 					tx_sts.cnt = GET_FIELD(WF_TX_FREE_DONE_EVENT_TX_COUNT,
+-							le32_to_cpu(free->token[dw_idx]));
++							le32_to_cpu(event[dw_idx]));
+ 					tx_sts.air_latency =
+ 						GET_FIELD(WF_TX_FREE_DONE_EVENT_AIR_DELAY,
+-						le32_to_cpu(free->token[dw_idx]));
++						le32_to_cpu(event[dw_idx]));
+ 					tx_sts.mac_latency =
+ 						GET_FIELD(WF_TX_FREE_DONE_EVENT_TRANSMIT_DELAY,
+-						le32_to_cpu(free->token[dw_idx]));
++						le32_to_cpu(event[dw_idx]));
+ 					mtk_hwifi_tx_status(dev, wcid, &tx_sts);
+ 				}
+ 			}
+@@ -336,6 +333,11 @@
+ 	struct bmac_tx_free_v0 *free = (struct bmac_tx_free_v0 *)skb->data;
+ 	u8 ver = 0;
+ 
++	if (unlikely(skb_headlen(skb) < sizeof(*free))) {
++		dbg_bus_free_notify_err_inc(trans);
++		dev_kfree_skb(skb);
++		return;
++	}
+ 	ver = GET_FIELD(WF_TX_FREE_DONE_EVENT_VER, le32_to_cpu(free->dw1));
+ 
+ 	switch (ver) {
+@@ -356,7 +358,7 @@
+ 		bmac_tx_free_notify_v4(trans, (void *)free);
+ 		break;
+ 	case FREE_NOTIFY_VERSION_7:
+-		bmac_tx_free_notify_v7(trans, (void *)free);
++		bmac_tx_free_notify_v7(trans, skb);
+ 		break;
+ 	default:
+ 		dev_err(dev->dev, "%s(): rx wrong free notify version: %d\n",

@@ -1,0 +1,161 @@
+--- a/mt_wifi/common/fsm/ap_mgmt_assoc.c
++++ b/mt_wifi/common/fsm/ap_mgmt_assoc.c
+@@ -942,7 +942,8 @@
+ 
+ struct be14_attempt {
+ 	MAC_TABLE_ENTRY *entry;
+-	u64 prior, pending;
++	struct wifi_dev *ap;
++	u64 allocation, prior, pending;
+ 	UCHAR link[MAC_ADDR_LEN], bssid[MAC_ADDR_LEN], expected_owner[MAC_ADDR_LEN];
+ };
+ 
+@@ -964,23 +965,41 @@
+ 	    (MAC_ADDR_EQUAL(e->wdev->if_addr, hdr->Addr1) ||
+ 	     MAC_ADDR_EQUAL(e->wdev->bssid, hdr->Addr1))) {
+ 		t->entry = e;
++		t->ap = e->wdev;
++		t->allocation = e->be14_allocation;
+ 		t->prior = atomic64_read(&e->be14_assoc_stamp);
+ 
+ 	}
+ 	NdisReleaseSpinLock(ad->MacTabLock);
+ }
+ 
+-static void be14_start_verified(struct be14_attempt *t)
++static void be14_start_verified(PRTMP_ADAPTER ad, struct be14_attempt *t)
+ {
+-	u64 pending;
+-	if (!t->entry || !t->prior)
++	MAC_TABLE_ENTRY *e = t->entry;
++	u64 observed_stamp, next;
++
++	if (!e || !t->prior || !t->allocation)
+ 		return;
+-	pending = be14_next_stamp();
+-	if (pending && (u64)atomic64_cmpxchg(&t->entry->be14_assoc_stamp,
+-	    t->prior, pending) == t->prior)
+-		t->pending = pending;
+-	else
+-		be14_new_binding(t->entry); /* overlapping decisions: neither proves continuity */
++	NdisAcquireSpinLock(ad->MacTabLock);
++	if (e->be14_allocation != t->allocation || !IS_ENTRY_CLIENT(e) ||
++	    e->pAd != ad || !t->ap || e->wdev != t->ap ||
++	    t->ap->wdev_type != WDEV_TYPE_AP ||
++	    !MAC_ADDR_EQUAL(e->Addr, t->link) ||
++	    !MAC_ADDR_EQUAL(t->ap->bssid, t->bssid))
++		goto done;
++	observed_stamp = atomic64_read(&e->be14_assoc_stamp);
++	if (!observed_stamp)
++		goto done; /* teardown tombstone */
++	next = be14_next_stamp();
++	/* The MLD publisher runs in a different lock domain. Never retry a
++	 * failed CAS against a later occupant or transaction. On overlapping
++	 * same-occupant decisions, including a competitor already accepted
++	 * while this request was parsing, cancel only the observed value. */
++	if ((u64)atomic64_cmpxchg(&e->be14_assoc_stamp, observed_stamp, next) == observed_stamp &&
++	    observed_stamp == t->prior)
++		t->pending = next;
++done:
++	NdisReleaseSpinLock(ad->MacTabLock);
+ }
+ 
+ static void be14_accept(PRTMP_ADAPTER ad, MAC_TABLE_ENTRY *e,
+@@ -1072,25 +1091,50 @@
+ #endif
+ 	INT remain_ie_len = 0;
+ 
++#ifdef DOT11_EHT_BE
++	/* No ticket: serialize lookup with station slot reset, without
++	 * changing which entry the vendor parser subsequently receives. */
++	if (!ticket)
++		NdisAcquireSpinLock(pAd->MacTabLock);
++#endif
+ 	pEntry = MacTableLookup(pAd, &Fr->Hdr.Addr2[0]);
+ #ifdef DOT11_EHT_BE
+-	/* Public entry is used by an independently scheduled hostapd state
+-	 * machine. Without a request ticket never borrow a WEXT verdict. */
+-	if (!ticket && pEntry)
+-		be14_new_binding(pEntry);
++	if (!ticket) {
++		if (pEntry && IS_ENTRY_CLIENT(pEntry) && pEntry->pAd == pAd &&
++		    pEntry->wdev && pEntry->wdev->wdev_type == WDEV_TYPE_AP &&
++		    MAC_ADDR_EQUAL(pEntry->wdev->bssid, Fr->Hdr.Addr3) &&
++		    (MAC_ADDR_EQUAL(pEntry->wdev->if_addr, Fr->Hdr.Addr1) ||
++		     MAC_ADDR_EQUAL(pEntry->wdev->bssid, Fr->Hdr.Addr1)))
++			be14_new_binding(pEntry);
++		NdisReleaseSpinLock(pAd->MacTabLock);
++	}
+ #endif
+ 
+ #ifdef DOT11R_FT_SUPPORT
+ 	pFtCfg = &(pAd->ApCfg.MBSSID[apidx].wdev.FtCfg);
+ 
+ 	if (pFtCfg && pFtCfg->FtCapFlag.FtOverDs && !pEntry) {
++#ifdef DOT11_EHT_BE
++		/* A failed link lookup may fall back to the previously known MLD.
++		 * Keep that lookup and its in-place rekey in one allocation domain. */
++		NdisAcquireSpinLock(pAd->MacTabLock);
++#endif
+ 		pEntry = MacTableLookup(pAd, &pFtCfg->sta_mld_addr[0]);
+ 		if (pEntry) {
+ #ifdef DOT11_EHT_BE
+-			/* FT rewrites the lookup key in place: do not retain prior proof. */
++			/* Preserve the vendor's FT migration even when metadata cannot
++			 * prove which AP/receiver was addressed. Never export old proof
++			 * for a renamed entry; only strict matches earn a new ticket. */
+ 			u64 fresh = be14_new_binding(pEntry);
+-			if (ticket && fresh && !ticket->entry) {
++			if (ticket && fresh && !ticket->entry &&
++			    IS_ENTRY_CLIENT(pEntry) && pEntry->pAd == pAd &&
++			    pEntry->wdev && pEntry->wdev->wdev_type == WDEV_TYPE_AP &&
++			    MAC_ADDR_EQUAL(pEntry->wdev->bssid, Fr->Hdr.Addr3) &&
++			    (MAC_ADDR_EQUAL(pEntry->wdev->if_addr, Fr->Hdr.Addr1) ||
++			     MAC_ADDR_EQUAL(pEntry->wdev->bssid, Fr->Hdr.Addr1))) {
+ 				ticket->entry = pEntry;
++				ticket->ap = pEntry->wdev;
++				ticket->allocation = pEntry->be14_allocation;
+ 				ticket->prior = fresh;
+ 			}
+ #endif
+@@ -1098,6 +1142,9 @@
+ 			pFtCfg->update_sta_mac = TRUE;
+ 			pEntry->Sst = SST_ASSOC;
+ 		}
++#ifdef DOT11_EHT_BE
++		NdisReleaseSpinLock(pAd->MacTabLock);
++#endif
+ 	}
+ #endif /* DOT11R_FT_SUPPORT */
+ 
+@@ -1978,7 +2025,7 @@
+ 	if (!PeerAssocReqMloCapSanity(pAd, isReassoc, Elem->Msg,
+ 			Elem->MsgLen, ie_list, is_mlo_setup_link))
+ 		goto LabelOK;
+-	be14_start_verified(&be14_attempt);
++	be14_start_verified(pAd, &be14_attempt);
+ #endif /* DOT11_EHT_BE */
+ 
+ 	if (isReassoc) {
+--- a/mt_wifi/common/mgmt/mgmt_entrytb.c
++++ b/mt_wifi/common/mgmt/mgmt_entrytb.c
+@@ -941,7 +941,8 @@
+ 	UINT8 i;
+ #ifdef DOT11_EHT_BE
+ 	/* Held under MacTabLock during AP allocation: kill all former tokens. */
+-	atomic64_set(&pEntry->be14_assoc_stamp, be14_next_stamp());
++	pEntry->be14_allocation = be14_next_stamp();
++	atomic64_set(&pEntry->be14_assoc_stamp, pEntry->be14_allocation);
+ #endif
+ 	MTWF_DBG(pAd, DBG_CAT_MLME, CATMLME_WTBL, DBG_LVL_DEBUG,
+ 		"(caller:%pS)======\n", OS_TRACE);
+--- a/mt_wifi/include/common/mgmt/mgmt_entrytb.h
++++ b/mt_wifi/include/common/mgmt/mgmt_entrytb.h
+@@ -237,6 +237,7 @@
+ #ifdef DOT11_EHT_BE
+ 	/* Telemetry only. Exclude these from the EntryType-onwards reset memset. */
+ 	atomic64_t be14_assoc_stamp;
++	u64 be14_allocation; /* MacTabLock, unchanged until WCID reset */
+ 	u64 be14_group_token; /* MacTabLock; globally unique, never a WCID */
+ 	UCHAR be14_published_owner[MAC_ADDR_LEN]; /* MLD writer lock only */
+ 	UCHAR be14_assoc_owner[MAC_ADDR_LEN]; /* MacTabLock */

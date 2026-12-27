@@ -19,6 +19,7 @@
 #include <linux/init.h>
 #include <linux/module.h>
 #include "warp.h"
+#include "warp_tx_diag.h"
 #include "warp_proc.h"
 #include "warp_hw.h"
 #include "wed.h"
@@ -30,6 +31,7 @@
 /*wo interface*/
 #include "mcu/warp_woif.h"
 #include "mcu/warp_wo.h"
+#include "warp_shadow.h"
 
 /*
 * extern functions from other files
@@ -480,8 +482,10 @@ warp_probe(struct platform_device *pdev)
 	ret = woif_init(warp, bus);
 	if (ret < 0) {
 		warp_dbg(WARP_DBG_INF, "%s(): WO FM DL failed!\n", __func__);
-		warp_fwdl_get_wo_heartbeat(&warp->woif.fwdl_ctrl, &heart_beat, warp->idx);
-		warp_dbg(WARP_DBG_ERR, "%s()wo heartbeat: 0x%x!\n", __func__, heart_beat);
+		if (warp->woif.fwdl_ctrl.boot_setting.base_addr) {
+			warp_fwdl_get_wo_heartbeat(&warp->woif.fwdl_ctrl, &heart_beat, warp->idx);
+			warp_dbg(WARP_DBG_ERR, "%s()wo heartbeat: 0x%x!\n", __func__, heart_beat);
+		}
 		/* dump WO PC LR log for 2 times*/
 		warp_dbg(WARP_DBG_ERR, "%s()======WO PC LR dump======\n", __func__);
 		for (i = 0; i < 2; i++) {
@@ -561,12 +565,23 @@ warp_remove(struct platform_device *pdev)
 	hw = &wifi->hw;
 
 	/* Drain diagnostic readers while their WED/WDMA storage is still live. */
+#if defined(CONFIG_MTK_WDMA_SHADOW) && defined(CONFIG_WARP_V3)
+	WRITE_ONCE(warp->wed.shadow_stage, WED_SHADOW_OFF);
+	mtk_shadow_offline(warp->idx);
+#endif
 	warp_entry_proc_quiesce(warp);
 	/* Stop the monitor before clearing IRQ, Wi-Fi or WDMA resources. */
 	wed_ser_exit(wed);
 	warp->initialized = false;
 	if (wifi->ops->set_attach)
 		wifi->ops->set_attach(wifi->hw.priv, false);
+
+	/* Drain WO callbacks before releasing their Wi-Fi and WDMA state. */
+#ifdef WED_RX_HW_RRO_2_0
+	wo_proc_exit(warp);
+	wo_exep_proc_exit(warp);
+	woif_exit(&warp->woif);
+#endif
 
 	/*free irq*/
 	wifi_chip_set_irq(wifi, WIFI_FREE_IRQ, wed->irq);
@@ -584,11 +599,6 @@ warp_remove(struct platform_device *pdev)
 	/*remove wed related setting*/
 #ifdef WED_RX_D_SUPPORT
 	rxbm_proc_exit(warp, wed);
-#endif
-#ifdef WED_RX_HW_RRO_2_0
-	wo_proc_exit(warp);
-	wo_exep_proc_exit(warp);
-	woif_exit(&warp->woif);
 #endif
 	wed_entry_proc_exit(warp, wed);
 	wed_exit(pdev, wed);
@@ -921,7 +931,7 @@ warp_cr_search(struct warp_entry *entry, u32 cr)
 /*
 *
 */
-static void
+static int
 warp_wpdma_ring_init_hw(struct wed_entry *wed, struct wifi_entry *wifi)
 {
 #if defined(WED_RX_HW_RRO_3_0) || defined(WED_RX_HW_RRO_3_1)
@@ -969,7 +979,9 @@ warp_wpdma_ring_init_hw(struct wed_entry *wed, struct wifi_entry *wifi)
 #ifdef WED_RX_HW_RRO_2_0
 	warp_rx_rro_init_hw(wed, wifi);
 #endif
-	warp_rx_route_qm_init_hw(wed, wifi);
+	return warp_rx_route_qm_init_hw(wed, wifi);
+#else
+	return 0;
 #endif
 }
 
@@ -1235,8 +1247,13 @@ warp_ring_init(void *priv_data)
 	struct wifi_entry *wifi = NULL;
 	struct warp_bus *bus = warp_bus_get();
 
+#ifdef CONFIG_WARP_V3
+	if (!check_and_update_warp(&warp, &wed, &wdma, &wifi, priv_data))
+		return -ENODEV;
+#else
 	if (check_and_update_warp(&warp, &wed, &wdma, &wifi, priv_data) == false)
 		goto end;
+#endif
 
 #ifdef WED_INTER_AGENT_SUPPORT
 	warp_dbg(WARP_DBG_INF, "%s(): wed:%p, wdma:%p, wifi:%p\n", __func__, wed, wdma,
@@ -1244,6 +1261,10 @@ warp_ring_init(void *priv_data)
 
 	warp_dbg(WARP_DBG_INF, "%s(): set warp %p hw setting,idx=%d\n", __func__, warp,
 		 warp->idx);
+#if defined(CONFIG_MTK_WDMA_SHADOW) && defined(CONFIG_WARP_V3)
+	WRITE_ONCE(wed->shadow_stage, WED_SHADOW_PREPARING);
+	mtk_shadow_offline(warp->idx);
+#endif
 	/*hw setting for wdma enable*/
 	warp_wdma_ring_init_hw(wed, wdma);
 	/*initial wed*/
@@ -1284,7 +1305,9 @@ warp_ring_init(void *priv_data)
 	}
 #endif /* WED_DYNAMIC_RXBM_SUPPORT */
 	/*hw setting for wed enable*/
-	warp_wpdma_ring_init_hw(wed, wifi);
+	ret = warp_wpdma_ring_init_hw(wed, wifi);
+	if (ret)
+		goto end;
 	/*enable wed interrupt*/
 	warp_int_ctrl_hw(wed, wifi, wdma, ALL_INT_AGENT,
 			true, bus->pcie_ints_offset, warp->idx);
@@ -1300,13 +1323,28 @@ warp_ring_init(void *priv_data)
 #endif
 
 #ifdef WED_HIF_TXD_SUPPORT
+#ifdef CONFIG_WARP_V3
+	ret = hif_txd_init(wed);
+	if (ret)
+		goto end;
+#else
 	hif_txd_init(wed);
+#endif
 	hif_txd_init_hw(wed, wifi);
 #endif
 #ifdef WED_PAO_SUPPORT
 	warp_pao_init_hw(wed, wifi);
 #endif
+#if defined(CONFIG_MTK_WDMA_SHADOW) && defined(CONFIG_WARP_V3)
+	cmpxchg(&wed->shadow_stage, WED_SHADOW_PREPARING, WED_SHADOW_PREPARED);
+#endif
 end:
+#ifdef CONFIG_WARP_V3
+	/* The failed bus has no START flag. Its normal stop path will
+	 * skip it, so tear down any partial allocations here. */
+	if (ret)
+		warp_ring_exit(priv_data);
+#endif
 	return ret;
 }
 EXPORT_SYMBOL(warp_ring_init);
@@ -1329,6 +1367,10 @@ warp_ring_exit(void *priv_data)
 
 
 
+#if defined(CONFIG_MTK_WDMA_SHADOW) && defined(CONFIG_WARP_V3)
+	WRITE_ONCE(warp->wed.shadow_stage, WED_SHADOW_OFF);
+	mtk_shadow_offline(warp->idx);
+#endif
 	/*Reset Ring and HW setting*/
 	warp_eint_ctrl_hw(wed, false);
 	warp_int_ctrl_hw(wed, wifi, wdma, ALL_INT_AGENT,
@@ -1362,9 +1404,34 @@ end:
 }
 EXPORT_SYMBOL(warp_ring_exit);
 
-/*
-*
-*/
+DEFINE_PER_CPU(struct warp_tx_events, warp_tx_stats);
+
+static int warp_tx_stats_get(char *buf, const struct kernel_param *kp)
+{
+	struct warp_tx_events total = {};
+	int cpu, len = 0;
+
+	for_each_possible_cpu(cpu) {
+		const struct warp_tx_events *e = &per_cpu(warp_tx_stats, cpu);
+
+#define WARP_TX_SUM(name) total.name += READ_ONCE(e->name);
+		WARP_TX_EVENTS(WARP_TX_SUM)
+#undef WARP_TX_SUM
+	}
+#define WARP_TX_SHOW(name) \
+	len += scnprintf(buf + len, PAGE_SIZE - len, #name "=%llu\n", \
+			 (unsigned long long)total.name);
+	WARP_TX_EVENTS(WARP_TX_SHOW)
+#undef WARP_TX_SHOW
+	return len;
+}
+
+static const struct kernel_param_ops warp_tx_stats_ops = {
+	.get = warp_tx_stats_get,
+};
+module_param_cb(tx_events, &warp_tx_stats_ops, NULL, 0400);
+MODULE_PARM_DESC(tx_events, "Cumulative WARP TX decisions across all radios");
+
 int
 warp_wlan_tx(void *priv_data, unsigned char *tx_info)
 {
@@ -1373,19 +1440,29 @@ warp_wlan_tx(void *priv_data, unsigned char *tx_info)
 
 	warp = warp_entry_get_by_privdata(priv_data);
 
-	if (!warp)
+	if (!warp) {
+		warp_tx_count(no_device);
 		return 0;
+	}
 
-	if (wifi_hw_tx_allow(&warp->wifi, tx_info) == false)
+	if (wifi_hw_tx_allow(&warp->wifi, tx_info) == false) {
+		warp_tx_count(hw_disallowed);
 		return 0;
+	}
 
 #ifdef WED_HW_TX_SUPPORT
 	{
 		u32 wdma_rx_port = warp->wdma.wdma_rx_port;
 
-		if (warp->cfg.hw_tx_en)
+		if (warp->cfg.hw_tx_en) {
+			warp_tx_count(submitted);
 			ret = wifi_tx_tuple_add(&warp->wifi, warp->idx, tx_info, wdma_rx_port);
+		} else {
+			warp_tx_count(tx_disabled);
+		}
 	}
+#else
+	warp_tx_count(tx_unbuilt);
 #endif /*WED_HW_TX_SUPPORT*/
 
 	return ret;
@@ -1452,6 +1529,13 @@ warp_dma_handler(void *priv_data, int dma_cfg)
 		return;
 
 	warp_dbg(WARP_DBG_LOU, "%s(): Set DMA =%d\n", __func__, dma_cfg);
+#if defined(CONFIG_MTK_WDMA_SHADOW) && defined(CONFIG_WARP_V3)
+	if (dma_cfg == WARP_DMA_DISABLE || dma_cfg == WARP_DMA_TX_DISABLE ||
+	    dma_cfg == WARP_DMA_RX_DISABLE) {
+		WRITE_ONCE(warp->wed.shadow_stage, WED_SHADOW_OFF);
+		mtk_shadow_offline(warp->idx);
+	}
+#endif
 	warp_dma_ctrl_hw(&warp->wed, dma_cfg);
 #endif
 }
@@ -1469,6 +1553,13 @@ warp_dma_handler_after_fwdl(void *priv_data, int dma_cfg)
 
 	warp_dbg(WARP_DBG_LOU, "%s(): Set DMA =%d after FWDL\n", __func__, dma_cfg);
 	warp_dma_ctrl_hw_after_fwdl(&warp->wed, dma_cfg);
+#if defined(CONFIG_MTK_WDMA_SHADOW) && defined(CONFIG_WARP_V3)
+	/* Registration is the final step after WFDMA, WDMA and the
+	 * post-FWDL RRO check. A reset may revoke the rings concurrently. */
+	if (dma_cfg == WARP_DMA_TXRX &&
+	    READ_ONCE(warp->wed.shadow_stage) == WED_SHADOW_READY)
+		warp_shadow_online(warp);
+#endif
 #endif
 }
 EXPORT_SYMBOL(warp_dma_handler_after_fwdl);
@@ -1550,6 +1641,10 @@ warp_suspend_handler(void *priv_data)
 	if (!warp)
 		return;
 
+#if defined(CONFIG_MTK_WDMA_SHADOW) && defined(CONFIG_WARP_V3)
+	WRITE_ONCE(warp->wed.shadow_stage, WED_SHADOW_OFF);
+	mtk_shadow_offline(warp->idx);
+#endif
 	warp_woctrl_enter_state(warp, WO_STATE_GATING);
 #endif
 }

@@ -56,6 +56,38 @@ function l1dat_parser.token_get(str, n, v)
     return tmp[tonumber(n)] or v
 end
 
+-- One L1 row describes a physical card. A third band can have a second
+-- compatibility row for the two-band parser. Join it only on an exact
+-- interface/profile pair, never by chipset, UCI name or channel frequency.
+function l1dat_parser.radio_order(devs)
+    local slots, names = {}, {}
+    for card, row in ipairs(devs) do
+        for slot, ifname in ipairs(l1dat_parser.__cfg2list(row.main_ifname)) do
+            local dev = devs.ifname_ridx[ifname]
+            if dev and dev.INDEX == row.INDEX and dev.main_ifname == ifname then
+                local own = dev.mainidx == row.mainidx
+                local alias = slot > l1dat_parser.MAX_NUM_DBDC_BAND and
+                    row.init_path and row.init_path ~= "" and
+                    dev.profile_path == l1dat_parser.token_get(row.profile_path, slot)
+                if alias or (own and not slots[dev]) then
+                    slots[dev] = { card = card, slot = slot }
+                end
+            end
+        end
+    end
+    for name, dev in pairs(devs.devname_ridx) do
+        if not slots[dev] then return nil end
+        names[#names + 1] = name
+    end
+    table.sort(names, function(a, b)
+        local x, y = slots[devs.devname_ridx[a]], slots[devs.devname_ridx[b]]
+        if x.card ~= y.card then return x.card < y.card end
+        if x.slot ~= y.slot then return x.slot < y.slot end
+        return a < b
+    end)
+    return names, slots
+end
+
 function l1dat_parser.whnat_groups(devs)
     local groups, seen = {}, {}
     for _, entry in ipairs(devs) do
@@ -195,7 +227,7 @@ end
 --   3. devs.devname_ridx[devname] similar to devs.ifnameridx, but use devname.
 --      devname = INDEX#_value.mainidx(.subidx)
 -- Using *_ridx do not need to handle name=k1;k2 case of DBDC card.
-function l1dat_parser.load_l1_profile(path)
+function l1dat_parser.load_l1_profile(path, unclaimed, claimed)
     local devs = setmetatable({}, {__index=
                      function(tbl, key)
                            --local util = require("luci.util")
@@ -351,6 +383,8 @@ function l1dat_parser.load_l1_profile(path)
         local cursor = uci.cursor()
         local physical = devs[dridx]
         local names, canonical, ambiguous, blocked, mapped = {}, {}, {}, {}, {}
+        -- foreach returns false for a valid package with no radios too.
+        local listed = (unclaimed or claimed) and cursor:load("wireless")
         cursor:foreach("wireless", "wifi-device", function(section)
             if section.type ~= "mtwifi" then return end
             local by_name = physical[section[".name"]]
@@ -379,6 +413,11 @@ function l1dat_parser.load_l1_profile(path)
             -- Conflicting aliases without a canonical owner must not create
             -- a new default AP beside the saved configuration.
             if owner and not blocked[dev] then
+                -- A deleted UCI alias can only be retired on an unowned slot.
+                if unclaimed and listed and not names[dev] then unclaimed[name] = true end
+                if claimed and listed and not ambiguous[dev] and names[dev] == owner then
+                    claimed[owner] = true
+                end
                 mapped[owner] = dev
                 aliases[name] = dev
             end

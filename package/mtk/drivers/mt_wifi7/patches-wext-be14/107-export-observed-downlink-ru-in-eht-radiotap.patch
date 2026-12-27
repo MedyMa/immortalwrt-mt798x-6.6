@@ -1,0 +1,198 @@
+Subject: [PATCH] mt_wifi7: describe the captured EHT OFDMA user in radiotap
+
+Do not label every U-SIG as having a bad CRC. Identify the captured
+user, encode zero-based NSS and expose measured EHT RU/MRU size for a
+valid downlink allocation. Do not declare a primary 80 position or RU
+index. This is for an independent receiver, not the AP's TX rate table.
+
+--- a/mt_wifi/include/sniffer/radiotap.h
++++ b/mt_wifi/include/sniffer/radiotap.h
+@@ -275,7 +275,12 @@
+ #define IEEE80211_RADIOTAP_TLV_EHT			34
+ #define IEEE80211_RADIOTAP_TLV_USIG			33
+ #define IEEE80211_RADIOTAP_TLV_VENDOR		30
+-#define IEEE80211_RADIOTAP_TLV_EHT_KNOWN			0x000000be
++#define IEEE80211_RADIOTAP_TLV_EHT_KNOWN			0x000000b6
++#define BE14_EHT_KNOWN_RU_SIZE				BIT(22)
++#define BE14_EHT_USER_STA_ID_KNOWN			BIT(0)
++#define BE14_EHT_USER_NSS_KNOWN				BIT(4)
++#define BE14_EHT_USER_BF_KNOWN				BIT(5)
++#define BE14_EHT_DATA_FOR_USER				BIT(7)
+ #define IEEE80211_RADIOTAP_TLV_EHT_SPATIAL_REUSE_MASK	0x00000078
+ #define IEEE80211_RADIOTAP_TLV_EHT_SPATIAL_REUSE_SHFT	3
+ #define IEEE80211_RADIOTAP_TLV_EHT_GI_MASK			0x00000180
+@@ -292,7 +297,7 @@
+ #define IEEE80211_RADIOTAP_TLV_EHT_RU_ALLOC_PS160_SHFT		0
+ #define IEEE80211_RADIOTAP_TLV_EHT_RU_ALLOC_B0_B7_MASK		0x000001fe
+ #define IEEE80211_RADIOTAP_TLV_EHT_RU_ALLOC_B0_B7_SHFT		1
+-#define IEEE80211_RADIOTAP_TLV_EHT_USER_INFO_KNOWN		0x0000003f
++#define IEEE80211_RADIOTAP_TLV_EHT_USER_INFO_KNOWN		0x00000006
+ #define IEEE80211_RADIOTAP_TLV_EHT_USER_INFO_STA_ID_MASK	0x0007ff00
+ #define IEEE80211_RADIOTAP_TLV_EHT_USER_INFO_STA_ID_SHFT	8
+ #define IEEE80211_RADIOTAP_TLV_EHT_USER_INFO_CODING_MASK	0x00080000
+@@ -303,7 +308,7 @@
+ #define IEEE80211_RADIOTAP_TLV_EHT_USER_INFO_NSS_SHFT		24
+ #define IEEE80211_RADIOTAP_TLV_EHT_USER_INFO_BF_MASK		0x20000000
+ #define IEEE80211_RADIOTAP_TLV_EHT_USER_INFO_BF_SHFT		29
+-#define IEEE80211_RADIOTAP_TLV_USIG_KNOWN			0x0000003f
++#define IEEE80211_RADIOTAP_TLV_USIG_KNOWN			0x0000001f
+ #define IEEE80211_RADIOTAP_TLV_USIG_PHY_VER_ID_MASK	0x00007000
+ #define IEEE80211_RADIOTAP_TLV_USIG_PHY_VER_ID_SHFT	12
+ #define IEEE80211_RADIOTAP_TLV_USIG_BW_MASK			0x00038000
+--- a/mt_wifi/common/sniffer_radiotap.c
++++ b/mt_wifi/common/sniffer_radiotap.c
+@@ -1288,6 +1288,47 @@
+ 	vendor->ucSubType = p_radiotap_info->ucSubNamespace;
+ }
+ 
++/* Captured EHT OFDMA user only. Map the P-RXV PS160:B7..B0 value
++ * to radiotap data[1] size, never a full-width or location estimate.
++ * See IEEE 802.11be Table 9-53a and radiotap.org/fields/EHT.html.
++ */
++static int be14_captured_ru_size(const struct IEEE80211_RADIOTAP_INFO *info)
++{
++	static const uint8_t last[] = {
++		36, 52, 60, 64, 66, 67, 68, 69, 81, 89, 93, 95, 99, 103, 104, 106
++	};
++	static const uint8_t min_bw[] = {
++		0, 0, 0, 0, 1, 2, 3, 4, 2, 2, 2, 3, 3, 4, 4, 4
++	};
++	unsigned int ru = info->u2RuAllocation, idx = (ru >> 1) & 127;
++	unsigned int bw = info->ucFrMode, i;
++
++	if (info->ucSubNamespace != 3 || info->ucRxMode != MODE_EHT_MU ||
++	    info->u2UlDl || info->ucPpduTypeComp || info->ucFcsErr ||
++	    !info->u2VhtPartialAid || info->u2VhtPartialAid > 2007 ||
++	    info->ucSTBC || info->u2DataDcm || !info->ucLDPC ||
++	    !info->ucNsts || info->ucNsts > 4 || info->ucMcs > 13 ||
++	    info->ucShortGI > 2 || bw > 5 || !ru || ru > 511 || info->ucRfBand > BAND2 ||
++	    (info->ucRfBand == BAND0 && bw > 1) ||
++	    (info->ucRfBand == BAND1 && bw > 3) ||
++	    (bw < 4 && (ru & 256)) || (bw < 3 && (ru & 1)) || idx == 18)
++		return -1;
++
++	/* Only the first 20/40 MHz sub-block can be addressed here. */
++	if (bw < 2 && ((idx <= 36 && idx >= (9U << bw)) ||
++	    (idx >= 37 && idx <= 52 && idx >= 37 + (4U << bw)) ||
++	    (idx >= 53 && idx <= 60 && idx >= 53 + (2U << bw)) ||
++	    (idx >= 61 && idx <= 64 && idx >= 61 + (1U << bw)) ||
++	    (idx >= 65 && idx <= 66 && idx != 65)))
++		return -1;
++
++	for (i = 0; i < ARRAY_SIZE(last); i++) {
++		if (idx <= last[i])
++			return bw >= min_bw[i] ? (int)i : -1;
++	}
++	return -1;
++}
++
+ static void radiotap_fill_tlv_eht(
+ 	struct IEEE80211_RADIOTAP_INFO *p_radiotap_info, uint8_t *p_data)
+ {
+@@ -1296,11 +1337,16 @@
+ 	uint32_t u4Data0 = 0;
+ 	uint32_t u4Data8 = 0;
+ 	uint32_t u4UserInfo0 = 0;
++	int size = be14_captured_ru_size(p_radiotap_info);
+ 
+ 	eht->u2Type = IEEE80211_RADIOTAP_TLV_EHT;
+ 	eht->u2Length = sizeof(struct TLV_EHT) - 4;
+ 
+ 	u4Known = IEEE80211_RADIOTAP_TLV_EHT_KNOWN;
++	if (size >= 0) {
++		u4Known |= BE14_EHT_KNOWN_RU_SIZE;
++		eht->au4Data[1] = cpu2le32(size);
++	}
+ 
+ 	u4Data0 = (IEEE80211_RADIOTAP_TLV_EHT_SPATIAL_REUSE_MASK &
+ 		(p_radiotap_info->u2SpatialReuse1 <<
+@@ -1327,7 +1373,21 @@
+ 		(p_radiotap_info->u2RuAllocation <<
+ 		IEEE80211_RADIOTAP_TLV_EHT_RU_ALLOC_B0_B7_SHFT));
+ 
+-	u4UserInfo0 = IEEE80211_RADIOTAP_TLV_EHT_USER_INFO_KNOWN;
++	/* The one user element describes the received payload. NSS is
++	 * zero-based. Do not report NSS in place of a spatial config.
++	 */
++	u4UserInfo0 = IEEE80211_RADIOTAP_TLV_EHT_USER_INFO_KNOWN |
++		BE14_EHT_DATA_FOR_USER;
++	if (p_radiotap_info->ucRxMode == MODE_EHT_MU &&
++	    p_radiotap_info->u2VhtPartialAid &&
++	    p_radiotap_info->u2VhtPartialAid <= 2007)
++		u4UserInfo0 |= BE14_EHT_USER_STA_ID_KNOWN;
++	if (!p_radiotap_info->ucSTBC && p_radiotap_info->ucNsts &&
++	    p_radiotap_info->ucNsts <= 16 && p_radiotap_info->ucPpduTypeComp < 2) {
++		u4UserInfo0 |= BE14_EHT_USER_NSS_KNOWN | BE14_EHT_USER_BF_KNOWN;
++		u4UserInfo0 |= (p_radiotap_info->ucNsts - 1) <<
++			IEEE80211_RADIOTAP_TLV_EHT_USER_INFO_NSS_SHFT;
++	}
+ 	u4UserInfo0 |= (IEEE80211_RADIOTAP_TLV_EHT_USER_INFO_STA_ID_MASK &
+ 		(p_radiotap_info->u2VhtPartialAid <<
+ 		IEEE80211_RADIOTAP_TLV_EHT_USER_INFO_STA_ID_SHFT));
+@@ -1337,17 +1397,14 @@
+ 	u4UserInfo0 |= (IEEE80211_RADIOTAP_TLV_EHT_USER_INFO_MCS_MASK &
+ 		(p_radiotap_info->ucMcs <<
+ 		IEEE80211_RADIOTAP_TLV_EHT_USER_INFO_MCS_SHFT));
+-	u4UserInfo0 |= (IEEE80211_RADIOTAP_TLV_EHT_USER_INFO_NSS_MASK &
+-		(p_radiotap_info->ucNsts <<
+-		IEEE80211_RADIOTAP_TLV_EHT_USER_INFO_NSS_SHFT));
+ 	u4UserInfo0 |= (IEEE80211_RADIOTAP_TLV_EHT_USER_INFO_BF_MASK &
+ 		(p_radiotap_info->ucBeamFormed <<
+ 		IEEE80211_RADIOTAP_TLV_EHT_USER_INFO_BF_SHFT));
+ 
+-	eht->u4Known = u4Known;
+-	eht->au4Data[0] = u4Data0;
+-	eht->au4Data[8] = u4Data8;
+-	eht->au4UserInfo[0] = u4UserInfo0;
++	eht->u4Known = cpu2le32(u4Known);
++	eht->au4Data[0] = cpu2le32(u4Data0);
++	eht->au4Data[8] = cpu2le32(u4Data8);
++	eht->au4UserInfo[0] = cpu2le32(u4UserInfo0);
+ }
+ 
+ static void radiotap_fill_tlv_usig(
+@@ -1361,6 +1418,7 @@
+ 	usig->u2Type = IEEE80211_RADIOTAP_TLV_USIG;
+ 	usig->u2Length = sizeof(struct TLV_USIG) - 4;
+ 
++	/* Bit 5 means bad U-SIG CRC. It is not a known bit. */
+ 	u4Comm = IEEE80211_RADIOTAP_TLV_USIG_KNOWN;
+ 	u4Comm |= (IEEE80211_RADIOTAP_TLV_USIG_BW_MASK &
+ 		(p_radiotap_info->ucFrMode <<
+@@ -1372,7 +1430,7 @@
+ 		(p_radiotap_info->u2BssClr <<
+ 		IEEE80211_RADIOTAP_TLV_USIG_BSS_COLOR_SHFT));
+ 	u4Comm |= (IEEE80211_RADIOTAP_TLV_USIG_TXOP_MASK &
+-		(p_radiotap_info->u2Txop <<
++		((uint32_t)p_radiotap_info->u2Txop <<
+ 		IEEE80211_RADIOTAP_TLV_USIG_TXOP_SHFT));
+ 
+ 	u4Value = (IEEE80211_RADIOTAP_TLV_USIG_PPDU_TYPE_COMP_MASK &
+@@ -1388,10 +1446,14 @@
+ 	u4Mask = IEEE80211_RADIOTAP_TLV_USIG_PPDU_TYPE_COMP_MASK;
+ 	u4Mask |= IEEE80211_RADIOTAP_TLV_USIG_EHT_SIG_MCS_MASK;
+ 	u4Mask |= IEEE80211_RADIOTAP_TLV_USIG_EHT_SIG_SYM_MASK;
+-
+-	usig->u4Comm = u4Comm;
+-	usig->u4Value = u4Value;
+-	usig->u4Mask = u4Mask;
++	if (p_radiotap_info->ucRxMode == MODE_EHT_TB) {
++		u4Mask = IEEE80211_RADIOTAP_TLV_USIG_PPDU_TYPE_COMP_MASK;
++		u4Value &= u4Mask;
++	}
++
++	usig->u4Comm = cpu2le32(u4Comm);
++	usig->u4Value = cpu2le32(u4Value);
++	usig->u4Mask = cpu2le32(u4Mask);
+ }
+ 
+ static VOID radiotap_fill_he_mu(struct IEEE80211_RADIOTAP_INFO *p_radiotap_info, PUINT8 p_data)
+@@ -1712,7 +1774,7 @@
+ 	if (p_radiotap_info->ucFcsErr)
+ 		flags |= IEEE80211_RADIOTAP_F_BADFCS;
+ 
+-	if (p_radiotap_info->ucShortGI)
++	if (p_radiotap_info->ucShortGI && p_radiotap_info->ucRxMode < MODE_EHT_ER_SU)
+ 		flags |= IEEE80211_RADIOTAP_F_SHORTGI;
+ 
+ 	p_flags->ucFlags = flags;

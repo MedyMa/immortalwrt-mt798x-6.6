@@ -1,0 +1,14 @@
+--- a/iwinfo_cli.c
++++ b/iwinfo_cli.c
+@@ -863,6 +863,5 @@
+-		printf("%s  %s / %s (SNR %d)  %d ms ago\n",
+-			format_bssid(e->mac),
+-			format_signal(e->signal),
+-			format_noise(e->noise),
+-			(e->signal - e->noise),
+-			e->inactive);
++		printf("%s  %s / %s", format_bssid(e->mac),
++			format_signal(e->signal), format_noise(e->noise));
++		if (e->signal && e->noise)
++			printf(" (SNR %d)", e->signal - e->noise);
++		printf("  %d ms ago\n", e->inactive);

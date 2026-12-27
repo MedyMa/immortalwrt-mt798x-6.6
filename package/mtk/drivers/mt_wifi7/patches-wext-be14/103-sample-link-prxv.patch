@@ -1,0 +1,200 @@
+--- a/mt_wifi/include/eht.h
++++ b/mt_wifi/include/eht.h
+@@ -225,6 +225,9 @@
+ /* For AP handle multi-link discovery & setup */
+ struct _MAC_TABLE_ENTRY;
+ u64 be14_next_stamp(void);
++#if defined(MT7990) && defined(HWIFI_SUPPORT)
++u32 be14_recent_rx(struct _MAC_TABLE_ENTRY *peer, u64 stamp, u16 id);
++#endif
+ bool be14_group_alive(unsigned int idx, u64 token);
+ void be14_group_claim(unsigned int idx, u64 token);
+ void be14_group_publish(unsigned int idx, u64 token);
+--- a/mt_wifi/common/cmm_data.c
++++ b/mt_wifi/common/cmm_data.c
+@@ -6312,1 +6312,152 @@
+-NDIS_STATUS rx_packet_process(
++#if defined(MT7990) && defined(HWIFI_SUPPORT) && defined(DOT11_EHT_BE)
++/*
++ * The host sees an arbitrary subset of uplink data when WED/RRO is
++ * enabled. Only publish one complete recent P-RXV, never a free-standing
++ * allocation to be joined to a separate MCU sample. The BE14 association
++ * generation is global across adapters. No changes to shared station ABI.
++ */
++struct be14_rx_vector {
++	atomic_t busy;
++	u64 stamp, received;
++	u32 word;
++	u8 ta[MAC_ADDR_LEN], band;
++};
++
++static struct be14_rx_vector be14_vectors[MT7990_MT_WTBL_SIZE];
++
++/* Connac3 RX group 3, DW20 and DW22 (wf_rx_descriptor_besra.h). */
++static u32 be14_rx_word(u32 v0, u32 v2)
++{
++	u32 mode = (v2 >> 11) & 15, bw = v2 & 7, gi = (v2 >> 3) & 3;
++	u32 mcs = v0 & 127, nsts = (v0 >> 7) & 15, ru = (v0 >> 22) & 511;
++
++	if ((mode != MODE_EHT_TB && mode != MODE_EHT_MU) ||
++	    !ru || mcs > 13 || nsts > 3 || gi > 2 || bw > 5 ||
++	    (v2 & (BIT(5) | BIT(9) | BIT(10))) || !(v0 & BIT(12)))
++		return 0;
++
++	/* Opt-in format only. 0b101 in bits 31..29 identifies a complete RX vector.
++	 * Bits 28..20 are PS160:B7..B0; low bits keep the WEXT layout. */
++	if (bw >= 4)
++		bw = BAND_WIDTH_320;
++	return 0xa0000000U | (ru << 20) | (mode << 16) | (gi << 11) |
++		(bw << 7) | BIT(6) | (nsts << 4) | mcs;
++}
++
++static u32 be14_group3(const u8 *data, size_t span, u8 band)
++{
++	const __le32 *dw = (const __le32 *)data;
++	u32 groups, off, d1, length;
++
++	if (span < 32 || !IS_ALIGNED((unsigned long)data, sizeof(u32)) ||
++	    le32_to_cpu(dw[0]) >> 27 != 2)
++		return 0;
++	length = le32_to_cpu(dw[0]) & 0xffff;
++	d1 = le32_to_cpu(dw[1]);
++	groups = (d1 >> 16) & 31;
++	if (!(groups & BIT(2)) || ((d1 >> 27) & 3) != band ||
++	    (groups & BIT(4)))
++		return 0;
++	/* Group 4 precedes 1, 2, 3. Each present group occupies 16 bytes. */
++	off = 8 + 4 * hweight32(groups & 0xb);
++	if (span < (off + 4) * sizeof(*dw) || length <= span)
++		return 0;
++	return be14_rx_word(le32_to_cpu(dw[off]), le32_to_cpu(dw[off + 2]));
++}
++
++static void be14_record_rx(RTMP_ADAPTER *ad, struct _RX_BLK *rx)
++{
++	struct sk_buff *skb = RTPKT_TO_OSPKT(rx->pRxPacket);
++	struct be14_rx_vector *v;
++	MAC_TABLE_ENTRY *peer;
++	u16 id = rx->link_wcid;
++	u64 stamp, now;
++	u32 word = 0;
++	const u8 *d = rx->rmac_info, *ta;
++
++	if (!id || id >= ARRAY_SIZE(be14_vectors) || !IS_MT7990(ad) || !rx->pRxInfo ||
++	    !VALID_UCAST_ENTRY_WCID(ad, id) || !rx->pRxInfo->U2M || !rx->pRxInfo->DATA ||
++	    rx->pRxInfo->NULLDATA || rx->pRxInfo->Crc || rx->pRxInfo->CipherErr || rx->ErrFlags ||
++	    rx->DeAmsduFail || !rx->sec_mode || !skb || !rx->FC || rx->link_band >= 3 ||
++	    RX_BLK_TEST_FLAG(rx, fRX_ICV_ERR) || RX_BLK_TEST_FLAG(rx, fRX_TKIP_MIC_ERR) ||
++	    RX_BLK_TEST_FLAG(rx, fRX_CM) || RX_BLK_TEST_FLAG(rx, fRX_CLM))
++		return;
++	peer = entry_get(ad, id);
++	if (!peer)
++		return;
++	stamp = atomic64_read_acquire(&peer->be14_assoc_stamp);
++	if ((stamp & 3) != 2 || !(stamp >> 2))
++		return;
++	/* The hardware redirects MLO to the setup WCID. Group 4 carries
++	 * the peer address for translated data. Never use Ethernet SA. */
++	if (RX_BLK_TEST_FLAG(rx, fRX_HDR_TRANS)) {
++		if (!d || d < skb->head || d > skb->data || skb->data - d < 48 ||
++		    rx->FC != d + 32 ||
++		    !(d[6] & BIT(3)))
++			return;
++	} else if (rx->FC != skb->data || rx->DataSize < 24 || skb_headlen(skb) < 24) {
++		return;
++	}
++	if ((rx->FC[1] & 0x43) != 0x41)
++		return;
++	ta = rx->FC + (RX_BLK_TEST_FLAG(rx, fRX_HDR_TRANS) ? 2 : 10);
++	now = get_jiffies_64();
++	if (d && d >= skb->head && d <= skb->data)
++		word = be14_group3(d, skb->data - d, rx->link_band);
++	v = &be14_vectors[id];
++	if (atomic_cmpxchg(&v->busy, 0, 1))
++		return;
++	if (stamp == atomic64_read(&peer->be14_assoc_stamp) &&
++	    (stamp != v->stamp || now >= v->received)) {
++		v->stamp = stamp;
++		v->received = now;
++		v->word = word;
++		v->band = rx->link_band;
++		memcpy(v->ta, ta, MAC_ADDR_LEN);
++	}
++	atomic_set_release(&v->busy, 0);
++}
++
++/* Called with MacTabLock held. Validate the captured transmitter and
++ * band here, not by dereferencing mutable MLD state on the RX path. */
++u32 be14_recent_rx(struct _MAC_TABLE_ENTRY *peer, u64 stamp, u16 id)
++{
++	struct be14_rx_vector *v;
++	struct mld_entry_t *m;
++	unsigned int i;
++	u32 word = 0;
++	u8 band;
++
++	if (!id || id >= ARRAY_SIZE(be14_vectors) || (stamp & 3) != 2 || !(stamp >> 2) ||
++	    !IS_ENTRY_CLIENT(peer) || peer->Sst != SST_ASSOC || !peer->wdev ||
++	    peer->wcid != id || !peer->mlo.mlo_en || !peer->wdev->sys_handle)
++		return 0;
++	band = HcGetBandByWdev(peer->wdev);
++	mt_rcu_read_lock();
++	m = rcu_dereference(peer->mld_entry);
++	if (!m || !READ_ONCE(m->valid) ||
++	    !be14_group_alive(m->mld_sta_idx, peer->be14_group_token) ||
++	    memcmp(peer->be14_assoc_owner, m->addr, MAC_ADDR_LEN))
++		goto out;
++	for (i = 0; i < MLD_LINK_MAX; i++)
++		if (READ_ONCE(m->link_entry[i]) == peer)
++			break;
++	if (i == MLD_LINK_MAX)
++		goto out;
++	v = &be14_vectors[id];
++	if (atomic_cmpxchg(&v->busy, 0, 1))
++		goto out;
++	if (v->stamp == stamp && v->band == band && get_jiffies_64() - v->received < HZ &&
++	    (!memcmp(v->ta, peer->Addr, MAC_ADDR_LEN) ||
++	     !memcmp(v->ta, peer->be14_assoc_owner, MAC_ADDR_LEN)) &&
++	    be14_group_alive(m->mld_sta_idx, peer->be14_group_token) &&
++	    atomic64_read(&peer->be14_assoc_stamp) == stamp)
++		word = v->word;
++	atomic_set_release(&v->busy, 0);
++out:
++	mt_rcu_read_unlock();
++	return word;
++}
++#endif
++
++NDIS_STATUS rx_packet_process(
+@@ -6437,1 +6588,4 @@
+-		if (RX_BLK_TEST_FLAG(pRxBlk, fRX_HDR_TRANS)) {
++#if defined(MT7990) && defined(HWIFI_SUPPORT) && defined(DOT11_EHT_BE)
++		be14_record_rx(pAd, pRxBlk);
++#endif
++		if (RX_BLK_TEST_FLAG(pRxBlk, fRX_HDR_TRANS)) {
+--- a/mt_wifi/common/cmm_info.c
++++ b/mt_wifi/common/cmm_info.c
+@@ -7771,1 +7771,4 @@
+-			if (pMacTab->Num >= ARRAY_SIZE(pMacTab->Entry))
++#if defined(MT7990) && defined(HWIFI_SUPPORT) && defined(DOT11_EHT_BE)
++			u64 rx_stamp = atomic64_read_acquire(&pEntry->be14_assoc_stamp);
++#endif
++			if (pMacTab->Num >= ARRAY_SIZE(pMacTab->Entry))
+@@ -7794,1 +7797,16 @@
+-			pDst->LastRxRate.word = RTMPGetLastRxRate(pAd, pEntry);
++			pDst->LastRxRate.word = RTMPGetLastRxRate(pAd, pEntry);
++#if defined(MT7990) && defined(HWIFI_SUPPORT) && defined(DOT11_EHT_BE)
++			/* Only opt-in readers understand the P-RXV marker. Require
++			 * agreement with the firmware, but use the whole vector. */
++			if (wrq->u.data.flags == 0x4d34 && IS_MT7990(pAd) && (rx_stamp & 3) == 2) {
++				u32 vector = 0;
++
++				NdisAcquireSpinLock(pAd->MacTabLock);
++				if (pEntry->pAd == pAd && MAC_ADDR_EQUAL(pDst->Addr, pEntry->Addr))
++					vector = be14_recent_rx(pEntry, rx_stamp, i);
++				NdisReleaseSpinLock(pAd->MacTabLock);
++
++				if (vector && (vector & 0xfffff) == pDst->LastRxRate.word)
++					pDst->LastRxRate.word = vector;
++			}
++#endif

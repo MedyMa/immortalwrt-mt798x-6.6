@@ -611,7 +611,12 @@ wed_dma_ctrl(struct wed_entry *wed, u8 txrx)
 #endif
 		}
 #endif
+#ifdef CONFIG_MTK_WDMA_SHADOW
+		if (!wifi_legacy_rx_ring_rdy_ck_en(wed, wifi))
+			cmpxchg(&wed->shadow_stage, WED_SHADOW_PREPARED, WED_SHADOW_RX_READY);
+#else
 		wifi_legacy_rx_ring_rdy_ck_en(wed, wifi);
+#endif
 #endif
 		break;
 	default:
@@ -658,7 +663,12 @@ wed_dma_ctrl_after_fwdl(struct wed_entry *wed, u8 txrx)
 	}
 
 #endif
+#ifdef CONFIG_MTK_WDMA_SHADOW
+		if (!wifi_rro_rx_ring_rdy_ck_en(wed, wifi) && txrx == WARP_DMA_TXRX)
+			cmpxchg(&wed->shadow_stage, WED_SHADOW_WDMA_READY, WED_SHADOW_READY);
+#else
 		wifi_rro_rx_ring_rdy_ck_en(wed, wifi);
+#endif
 #endif
 		break;
 	default:
@@ -3015,6 +3025,10 @@ warp_dma_ctrl_hw(struct wed_entry *wed, u8 txrx)
 	wdma_pref_ctrl(wdma, txrx);
 	wdma_dma_ctrl(wdma, txrx);
 	wdma_wrbk_ctrl(wdma, txrx);
+#ifdef CONFIG_MTK_WDMA_SHADOW
+	if (txrx == WARP_DMA_TXRX)
+		cmpxchg(&wed->shadow_stage, WED_SHADOW_RX_READY, WED_SHADOW_WDMA_READY);
+#endif
 #endif
 }
 
@@ -4354,19 +4368,18 @@ warp_rx_route_qm_init_hw(struct wed_entry *wed, struct wifi_entry *wifi)
 {
 	struct warp_entry *warp = (struct warp_entry *)wed->warp;
 	struct wdma_entry *wdma = &warp->wdma;
-	u32 value;
+	u32 value, retry;
+	const u32 mask = BIT(WED_MOD_RST_FLD_RX_ROUTE_QM);
 
-	/* Reset RX_ROUTE_QM */
-	value = (1 << WED_MOD_RST_FLD_RX_ROUTE_QM);
-	warp_io_write32(wed, WED_MOD_RST, value);
-
-	do {
+	warp_io_write32(wed, WED_MOD_RST, mask);
+	for (retry = 0; retry < WED_POLL_MAX; retry++) {
 		udelay(100);
 		warp_io_read32(wed, WED_MOD_RST, &value);
-
-		if (!(value & WED_MOD_RST_FLD_RX_ROUTE_QM))
+		if (!(value & mask))
 			break;
-	} while (1);
+	}
+	if (value & mask)
+		return -ETIMEDOUT;
 
 	/* Configure RX_ROUTE_QM */
 	warp_io_read32(wed, WED_RTQM_ENQ_CFG0, &value);
@@ -4468,6 +4481,10 @@ warp_reset_hw(struct wed_entry *wed, u32 reset_type)
 	struct warp_entry *warp = wed->warp;
 	struct wdma_entry *wdma = &warp->wdma;
 
+#ifdef CONFIG_MTK_WDMA_SHADOW
+	WRITE_ONCE(wed->shadow_stage, WED_SHADOW_OFF);
+	mtk_shadow_offline(warp->idx);
+#endif
 	switch (reset_type) {
 	case WARP_RESET_IDX_ONLY:
 

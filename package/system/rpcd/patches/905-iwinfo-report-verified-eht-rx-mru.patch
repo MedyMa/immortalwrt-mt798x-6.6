@@ -1,0 +1,7 @@
+--- a/iwinfo.c
++++ b/iwinfo.c
+@@ -478,2 +478,4 @@
+ 	blobmsg_add_u32(&buf, "mhz", r->mhz_hi * 256 + r->mhz);
++	if (r->is_eht && r->is_eht_rx_mru_3x996 && r->rate && r->mhz_hi == 1 && r->mhz == 64)
++		blobmsg_add_u32(&buf, "allocation_mhz", 240);
+ 	blobmsg_add_u32(&buf, "rate", r->rate);

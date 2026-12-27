@@ -1,0 +1,55 @@
+--- a/iwinfo_nl80211.c
++++ b/iwinfo_nl80211.c
+@@ -31,4 +31,5 @@
+ 
+ #include "iwinfo_nl80211.h"
++#include "mtk_phy.h"
+ 
+ #define min(x, y) ((x) < (y)) ? (x) : (y)
+@@ -3748,4 +3749,32 @@
+ }
+ 
++/* Called only by the section-to-wiphy entry point. Leave probe and
++ * ordinary nl80211 queries unchanged. For mtwifi an explicit path/MAC
++ * cannot fall back to a same-named, potentially unrelated wiphy. */
++static int nl80211_lookup_mtwifi(const char *section, char *buf, int *idx)
++{
++	struct uci_section *s = iwinfo_uci_get_radio(section, "mtwifi");
++	const char *path, *mac;
++	int handled = 0;
++
++	if (!s)
++		goto out;
++	handled = 1;
++	path = uci_lookup_option_string(uci_ctx, s, "path");
++	mac = uci_lookup_option_string(uci_ctx, s, "macaddr");
++	if ((path && *path) || (mac && *mac)) {
++		*idx = (path && *path) ? nl80211_phy_idx_from_path(path) : -1;
++		if (*idx < 0 && mac && *mac)
++			*idx = nl80211_phy_idx_from_macaddr(mac);
++	} else {
++		*idx = -1;
++		if (!mtk_configured_wiphy(uci_lookup_option_string(uci_ctx, s, "phy"), buf))
++			handled = 2;
++	}
++out:
++	iwinfo_uci_free();
++	return handled;
++}
++
+ static int nl80211_lookup_phyname(const char *section, char *buf)
+ {
+@@ -3757,6 +3786,11 @@
+ 	else if (!strncmp(section, "macaddr=", 8))
+ 		idx = nl80211_phy_idx_from_macaddr(section + 8);
+-	else
+-		idx = nl80211_phy_idx_from_uci(section);
++	else {
++		int handled = nl80211_lookup_mtwifi(section, buf, &idx);
++		if (handled == 2)
++			return 0;
++		if (!handled)
++			idx = nl80211_phy_idx_from_uci(section);
++	}
+ 
+ 	if (idx < 0)
