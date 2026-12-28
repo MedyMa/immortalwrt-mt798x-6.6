@@ -26,6 +26,7 @@
 #define NPU_MCAST_BSS_TBL_IDX_MAX	(48)
 #define NPU_MCAST_BSS_VLAN_ID_MAX	(8191)
 #define NPU_MCAST_BSS_PRIORITY_MAX	(7)
+#define NPU_MCAST_CLIENT_VLAN_ID_MAX	(4094)
 
 #define NPU_MCAST_BSS_EN		BIT(NPU_MCAST_BSS_EN_BIT)
 #define NPU_MCAST_BSS_VLAN_EN		BIT(NPU_MCAST_BSS_VLAN_EN_BIT)
@@ -46,6 +47,14 @@ struct npu_mcast_addr {
 
 struct npu_mcast_client_params {
 	u8 daddr[ETH_ALEN]; /* 6B */
+	struct {
+		u16 match_id : 12;
+		u16 tx_id_is_dup : 1;
+		u16 rsv : 3; /* 2B */
+		u16 tx_id : 12;
+		u16 tx_cfi : 1;
+		u16 tx_priority : 3; /* 2B */
+	} vlan;
 	union {
 		struct {
 			u16 bssid : 7;
@@ -61,7 +70,7 @@ struct npu_mcast_client_params {
 	u16 grp_idx : 7;
 	u16 m2u_en : 1; /* 1B */
 	u16 dest : 4;
-} __packed; /* 14B */
+} __packed; /* 18B */
 
 struct npu_mcast_client {
 	/*
@@ -74,14 +83,14 @@ struct npu_mcast_client {
 };
 
 struct npu_mcast_grp_params {
-	struct npu_mcast_client_params clients[NPU_MCAST_CLIENT_MAX]; /* 14B * 10 */
+	struct npu_mcast_client_params clients[NPU_MCAST_CLIENT_MAX]; /* 18B * 10 */
 	struct npu_mcast_addr src; /* 16B */
 	struct npu_mcast_addr dst; /* 16B */
 	u16 client_num; /* 2B */
 	u16 pqid : 8;
 	u16 addr_type : 1;
 	u16 fwd_pkt2cpu : 1; /* 1B TODO: remove */
-} __packed __aligned(4); /* 176B */
+} __packed __aligned(4); /* 216B */
 
 struct npu_mcast_grp {
 	struct npu_mcast_grp_params params;

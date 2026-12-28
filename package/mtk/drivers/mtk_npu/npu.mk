@@ -11,6 +11,7 @@ NPU_KERNEL_PKGS+= \
 ifneq ($(filter y m,$(CONFIG_PACKAGE_kmod-npu)),)
 EXTRA_KCONFIG+= \
 	CONFIG_MTK_NPU_SUPPORT=$(CONFIG_MTK_NPU_SUPPORT) \
+	CONFIG_MTK_NPU_MIRROR_BUNDLE=$(CONFIG_MTK_NPU_MIRROR_BUNDLE) \
 	CONFIG_MTK_NPU_SECURE_FW=$(CONFIG_MTK_NPU_SECURE_FW) \
 	CONFIG_MTK_NPU_THERMAL=$(CONFIG_MTK_NPU_THERMAL) \
 	CONFIG_MTK_NPU_MEM_TEST=$(CONFIG_MTK_NPU_MEM_TEST) \
@@ -93,6 +94,7 @@ define KernelPackage/npu-autoload
   SUBMENU:=Drivers
   TITLE:= MediaTek Network Processor Unit Kernel Driver Auto Load
   AUTOLOAD:=$(call AutoLoad,70,npu)
+  MODPARAMS:=$(if $(and $(filter y,$(CONFIG_MTK_NPU_MIRROR_BUNDLE)),$(filter y,$(CONFIG_PACKAGE_dpdk))),mirror_fw=1 rx_observer=1)
   KCONFIG:=
   DEPENDS:= \
 	kmod-npu \

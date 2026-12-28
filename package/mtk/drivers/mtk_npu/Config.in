@@ -60,12 +60,30 @@ config MTK_NPU_24_10_DPDK_BACKEND
 	  Select the vendor's customized DPDK MAC-filter mode instead of the
 	  router tunnel/HNAT backend. This does not provide a full userspace
 	  DPDK packet-processing stack. The two firmware modes cannot coexist.
+	  Rules and port selections are staged in RAM. Explicitly write 1 to
+	  npu/net/dpdk/mac_filter_enable only after configuring both. Disable
+	  filtering before editing live rules. MCU resets leave filtering off.
 
 config MTK_NPU_SECURE_FW
 	bool "NPU Secure Firmware Load"
 	default n
 	help
 	  Enable NPU secure firmware load
+
+config MTK_NPU_MIRROR_BUNDLE
+	bool "Bundle optional MT7988 ReBB CX0 mirror classifier"
+	depends on MTK_NPU_REBB_SUPPORT && !MTK_NPU_SECURE_FW && !MTK_NPU_DPDK
+	depends on !MTK_NPU_24_10_DPDK_BACKEND
+	default n
+	help
+	  Install a separate classifier image alongside the factory ReBB pair.
+	  With DPDK built in, BPI-R4 requests the combined CX0 and RX
+	  image at cold boot. Only an open observation window arms RX.
+	  Missing or invalid images fall back to CX0 only, then stock ReBB.
+	  The first boot only policy consumes the request before the first
+	  firmware load of this module instance. A subsequent full recovery
+	  selects stock firmware. Never retry the extension automatically.
+	  A warm state change alone does not select another firmware image.
 
 config MTK_NPU_MEM_TEST
 	bool "NPU Memory Test"

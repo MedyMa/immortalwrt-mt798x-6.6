@@ -36,13 +36,10 @@
 验证 ARM64 `vmlinux`、HNAT、SFP/Aquantia、PCE 与含 HNAT/组播/隧道的 NPU 模块。
 没有生成完整固件。
 
-```sh
-python3 scripts/tests/mtk-accounting-selftest.py --kernel-tree /path/to/prepared/linux-6.6.159
-python3 scripts/tests/mtk-telemetry-selftest.py --jshn-bin /path/to/host/jshn --jshn-shell /path/to/jshn.sh
-```
-
-宿主测试执行实际函数和解析器，验证 IPv4 碰撞、空槽、状态变化、字节及包数反复清零、
-64 位数值、五核报告及并发日志守卫。它们不能模拟或证明 MMIO、DMA 顺序和实机性能。
+历史宿主测试覆盖 IPv4 碰撞、空槽、状态变化、字节及包数反复清零、64 位数值、
+五核报告及并发日志守卫。复测时可从提交
+[`af5acd051cd`](https://github.com/MedyMa/immortalwrt-mt798x-6.6/tree/af5acd051cd34668537381714bf093c4777b5468/scripts/tests)
+提取对应脚本至临时工作树。宿主测试无法验证 MMIO、DMA 顺序和实机性能。
 
 ## 实机验收边界
 

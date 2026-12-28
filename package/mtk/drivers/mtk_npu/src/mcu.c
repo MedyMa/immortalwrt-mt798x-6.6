@@ -24,6 +24,7 @@
 #include <pce/pce.h>
 
 #include "npu/firmware.h"
+#include "npu/mirror.h"
 #include "npu/internal.h"
 #include "npu/logger.h"
 #include "npu/mbox.h"
@@ -100,6 +101,7 @@ struct mcu_ctrl {
 	wait_queue_head_t mcu_ctrl_wait_act;
 	wait_queue_head_t mcu_state_wait_done;
 	bool mcu_bring_up_done;
+	bool mirror_attempted;
 	bool state_trans_fail;
 	u32 pending_act;
 
@@ -393,6 +395,7 @@ static void mcu_power_off(void)
 		return;
 
 	/* Fence all five cores before removing their clocks or firmware state. */
+	mtk_npu_mirror_offline();
 	mtk_npu_fw_stop_default_cores();
 	mtk_npu_pptp_seq_suspend_stalled();
 	mtk_npu_mbox_irq_disable();
@@ -473,6 +476,17 @@ static inline int mcu_state_wait_complete(void (*state_complete_cb)(void))
 
 	if (mcu.state_trans_fail)
 		return -EINVAL;
+
+	if (state_complete_cb && mtk_npu_fw_mirror_capable()) {
+		ret = mtk_npu_mirror_selftest();
+		if (ret) {
+			NPU_ERR("CX0 mirror self-test failed: %d\n", ret);
+			return ret;
+		}
+		if (READ_ONCE(mcu.state_trans_fail) || READ_ONCE(mcu.stopping) ||
+		    kthread_should_stop())
+			return -ESHUTDOWN;
+	}
 
 	mcu.ctrl_msg.msg1 = mcu.ctrl_done_cmd;
 
@@ -586,7 +600,7 @@ static int mtk_npu_mcu_state_init_enter(struct mcu_state *state)
 	mcu.ctrl_done = 0;
 	mcu_state_prepare_wait(MCU_CMD_TYPE_INIT_DONE);
 
-	ret = mtk_npu_fw_bring_up_default_cores();
+	ret = mtk_npu_fw_bring_up_default_cores(&mcu.mirror_attempted);
 	if (ret) {
 		NPU_ERR("bring up NPU cores failed: %d\n", ret);
 		goto out;
@@ -924,10 +938,14 @@ state_trans_end:
 static int mtk_npu_mcu_state_transition(u32 mcu_act)
 {
 	int ret = 0;
+	bool reloaded = mcu.cur_state->state == MCU_STATE_TYPE_INIT;
 
 	mcu.next_state = mcu.cur_state->state_trans(mcu_act, mcu.cur_state);
 	if (IS_ERR(mcu.next_state))
 		return PTR_ERR(mcu.next_state);
+
+	if (mcu.cur_state->state == MCU_STATE_TYPE_FREERUN)
+		mtk_npu_mirror_offline();
 
 	/* skip mcu_state leave if current MCU_ACT has failure */
 	if (unlikely(mcu_act == MCU_ACT_ABNORMAL))
@@ -947,6 +965,8 @@ skip_state_leave:
 	mcu_state_trans_start();
 
 	ret = mtk_npu_mcu_state_enter();
+	if (!ret && mcu.cur_state->state == MCU_STATE_TYPE_FREERUN)
+		mtk_npu_mirror_online(reloaded, clk_get_rate(mcu.offload_clk));
 	if (ret)
 		goto state_trans_end;
 
@@ -1142,8 +1162,8 @@ static int mcu_ctrl_task(void *data)
 
 bool mtk_npu_mcu_alive(void)
 {
-	return !READ_ONCE(mcu.stopping) && mcu.mcu_bring_up_done &&
-	       !mcu.in_reset && !mcu.state_trans_fail;
+	return !READ_ONCE(mcu.stopping) && READ_ONCE(mcu.mcu_bring_up_done) &&
+	       !READ_ONCE(mcu.in_reset) && !READ_ONCE(mcu.state_trans_fail);
 }
 EXPORT_SYMBOL(mtk_npu_mcu_alive);
 
@@ -1467,22 +1487,19 @@ static int mtk_npu_mcu_cold_boot(void)
 	mcu_ctrl_issue_pending_act(MCU_ACT_INIT);
 	ret = mtk_npu_mcu_wait_done(MCU_CMD_TYPE_INIT_DONE);
 
-	if (ret && !READ_ONCE(mcu.stopping))
-		schedule_work(&mcu.recover_work);
+	/* The probe owner tears down the whole attempt synchronously. */
 	mutex_unlock(&mcu.mcu_ctrl_lock);
-	if (!ret)
-		return ret;
-
-	NPU_ERR("cold boot failed: %d\n", ret);
-
 	return ret;
 }
 
+static void mtk_npu_mcu_reset_state(void);
+
 int mtk_npu_mcu_bring_up(struct platform_device *pdev)
 {
-	int ret = 0;
+	bool retried = false;
+	bool retry;
+	int ret;
 
-	WRITE_ONCE(mcu.stopping, false);
 	pm_runtime_enable(&pdev->dev);
 
 	ret = mtk_npu_mcu_register_mbox();
@@ -1491,6 +1508,8 @@ int mtk_npu_mcu_bring_up(struct platform_device *pdev)
 		goto runtime_disable;
 	}
 
+retry_boot:
+	WRITE_ONCE(mcu.stopping, false);
 	mcu.mcu_ctrl_thread = kthread_run(mcu_ctrl_task, NULL, "mcu mcu ctrl task");
 	if (IS_ERR(mcu.mcu_ctrl_thread)) {
 		ret = PTR_ERR(mcu.mcu_ctrl_thread);
@@ -1499,19 +1518,33 @@ int mtk_npu_mcu_bring_up(struct platform_device *pdev)
 	}
 
 	ret = mtk_npu_mcu_cold_boot();
-	if (ret) {
-		NPU_ERR("cold boot failed: %d\n", ret);
-		goto err_stop_mcu_ctrl_thread;
-	}
+	if (!ret)
+		return 0;
 
-	return ret;
-
-err_stop_mcu_ctrl_thread:
+	NPU_ERR("cold boot failed: %d\n", ret);
 	mtk_npu_mcu_stop_recovery();
 	kthread_stop(mcu.mcu_ctrl_thread);
 	del_timer_sync(&mcu.mcu_ctrl_timer);
+
+	/* Only a selected extension that failed before INIT completion may
+	 * retry. The firmware selector consumed the opt-in on the first try.
+	 */
+	retry = !retried && mcu.mirror_attempted && !mcu.mcu_bring_up_done &&
+		mcu.cur_state == &mcu_states[MCU_STATE_TYPE_INIT] &&
+		(ret == -EINVAL || ret == -ETIME);
+	if (mcu.powered && mcu.mcu_bring_up_done) {
+		mtk_pce_disable();
+		if (mtk_npu_net_dev_disable())
+			NPU_WARN("network stop failed after late INIT\n");
+	}
 	mcu_power_off();
 	mtk_npu_fw_clean_up();
+	if (retry) {
+		retried = true;
+		NPU_WARN("CX0 mirror boot failed, retrying stock firmware once\n");
+		mtk_npu_mcu_reset_state();
+		goto retry_boot;
+	}
 
 err_unregister_mbox:
 	mtk_npu_mcu_unregister_mbox();
@@ -1667,6 +1700,7 @@ static void mtk_npu_mcu_reset_state(void)
 	mcu.netsys_fe_ser = false;
 	mcu.shuting_down = false;
 	mcu.mem_verified = false;
+	mcu.mirror_attempted = false;
 	mcu.powered = false;
 	mcu.pending_act = 0;
 	mcu.ctrl_done = 0;

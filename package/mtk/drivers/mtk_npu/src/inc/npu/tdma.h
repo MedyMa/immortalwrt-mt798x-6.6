@@ -14,6 +14,9 @@
 /* TDMA */
 #define TDMA_BASE				(0x6000)
 
+#define TDMA_TX_BASE_0				(0x000)
+#define TDMA_TX_MAX_CNT_0			(0x004)
+#define TDMA_TX_DTX_IDX_0			(0x00C)
 #define TDMA_TX_CTX_IDX_0			(0x008)
 #define TDMA_RX_MAX_CNT_X(idx)			(0x104 + ((idx) * 0x10))
 #define TDMA_RX_CRX_IDX_X(idx)			(0x108 + ((idx) * 0x10))
@@ -100,5 +103,18 @@
 #define TDMA_RING_NUM				(4)
 #define TDMA_RING_NUM_MOD			(TDMA_RING_NUM - 1)
 
+#define TDMA_RX_BASE_X(idx) (0x100 + 0x10 * (idx))
+/* Pinned ReBB f195e6c, native RX only. Each per-core block includes
+ * vendor state after its 52 descriptors. Never derive an MMIO pointer
+ * from a live register or reuse this layout for the dedicated rings.
+ */
+#define TDMA_REBB_RX_STRIDE 0x3640U
+#define TDMA_REBB_RX_BASE(i) (0x09818000U + (i) * TDMA_REBB_RX_STRIDE)
+struct mtk_tdma_rx_cursor {
+	u32 crx[TDMA_RING_NUM];
+	u32 drx[TDMA_RING_NUM];
+};
+
+bool mtk_npu_tdma_rx_layout(struct mtk_tdma_rx_cursor *cursor);
 int mtk_npu_tdma_init(struct platform_device *pdev);
 #endif /* _NPU_TDMA_H_ */

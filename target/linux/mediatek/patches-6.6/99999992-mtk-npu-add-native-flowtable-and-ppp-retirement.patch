@@ -958,15 +958,15 @@ diff --git a/net/l2tp/l2tp_core.c b/net/l2tp/l2tp_core.c
 +++ b/net/l2tp/l2tp_core.c
 @@ -697,6 +697,10 @@
  		 */
- 		if (!session->lns_mode && !session->send_seq) {
+ 		if (!session->lns_mode && !READ_ONCE(session->send_seq)) {
  			trace_session_seqnum_lns_enable(session);
 +#if IS_ENABLED(CONFIG_MTK_PPP_TUNNEL_INFO)
 +			if (session->offload_invalidate)
 +				session->offload_invalidate(session);
 +#endif
- 			session->send_seq = 1;
- 			l2tp_session_set_header_len(session, tunnel->version);
+ 			WRITE_ONCE(session->send_seq, true);
  		}
+ 	} else {
 diff --git a/net/l2tp/l2tp_core.h b/net/l2tp/l2tp_core.h
 --- a/net/l2tp/l2tp_core.h
 +++ b/net/l2tp/l2tp_core.h

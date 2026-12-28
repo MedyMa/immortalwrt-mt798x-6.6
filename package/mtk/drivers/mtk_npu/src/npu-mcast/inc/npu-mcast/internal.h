@@ -16,6 +16,7 @@ struct npu_mcast_dev {
 };
 
 extern struct npu_mcast_dev nmcast;
+bool mtk_npu_mcast_fw_compatible(void);
 
 #define NPU_DBG(fmt, ...)		dev_dbg(nmcast.dev, "mcast: " fmt, ##__VA_ARGS__)
 #define NPU_INFO(fmt, ...)		dev_info(nmcast.dev, "mcast: " fmt, ##__VA_ARGS__)

@@ -19,28 +19,22 @@ struct npu_mac_filter {
 	DECLARE_BITMAP(used, NPU_DPDK_MAC_FILTER_NUM);
 	DECLARE_HASHTABLE(ht, NPU_DPDK_MAC_FILTER_MAP_BIT);
 	u32 table_ofs;
-	u16 ports_configured;
 	u16 ports_enabled;
 	bool enabled;
-	bool dirty;
+	bool uncertain;
 };
 
 static struct npu_mac_filter npu_mf;
-static int __mtk_npu_dpdk_mac_filter_restore(void);
+static int mac_filter_disable_locked(void);
 
-/* A timeout can follow a committed firmware update. Preserve host ownership
- * and reconcile the complete desired table before the next mutation.
+/* Disabled filters are host-only. Never modify a live table or expose
+ * a partially programmed set of rules to forwarding traffic.
  */
-static int npu_dpdk_mac_filter_result(int ret)
+static int mac_filter_edit_locked(void)
 {
-	if (ret)
-		npu_mf.dirty = true;
-	return ret;
-}
-
-static int npu_dpdk_mac_filter_reconcile(void)
-{
-	return npu_mf.dirty ? __mtk_npu_dpdk_mac_filter_restore() : 0;
+	if (npu_mf.enabled)
+		return -EBUSY;
+	return npu_mf.uncertain ? mac_filter_disable_locked() : 0;
 }
 
 static inline int npu_dpdk_mac_addr_fw_update(u32 idx)
@@ -52,7 +46,7 @@ static inline int npu_dpdk_mac_addr_fw_update(u32 idx)
 		.arg[1] = idx,
 	};
 
-	return npu_dpdk_mac_filter_result(mtk_npu_net_send_cmd_mgmt(&cmd));
+	return mtk_npu_net_send_cmd_mgmt(&cmd);
 }
 
 static inline int npu_dpdk_mac_addr_fw_invalidate(u32 idx)
@@ -65,7 +59,7 @@ static inline int npu_dpdk_mac_addr_fw_invalidate(u32 idx)
 		.arg[1] = idx,
 	};
 
-	return npu_dpdk_mac_filter_result(mtk_npu_net_send_cmd_offload_no_wait(&cmd));
+	return mtk_npu_net_send_cmd_offload_no_wait(&cmd);
 }
 
 static inline int npu_dpdk_mac_addr_fw_delete(u32 idx)
@@ -78,7 +72,7 @@ static inline int npu_dpdk_mac_addr_fw_delete(u32 idx)
 		.arg[1] = idx,
 	};
 
-	return npu_dpdk_mac_filter_result(mtk_npu_net_send_cmd_mgmt(&cmd));
+	return mtk_npu_net_send_cmd_mgmt(&cmd);
 }
 
 static inline void npu_dpdk_mac_addr_fw_write(struct npu_dpdk_mac_addr *mac, u32 idx)
@@ -93,18 +87,6 @@ static inline void npu_dpdk_mac_addr_fw_write(struct npu_dpdk_mac_addr *mac, u32
 		writel(*(u32 *)((uintptr_t)mac + i),
 		       ndpdk.base + npu_mf.table_ofs + ofs + i);
 	}
-}
-
-static inline void npu_dpdk_mac_addr_fw_clear(u32 idx)
-{
-	u32 ofs = sizeof(struct npu_dpdk_mac_addr) * idx;
-	u32 i;
-
-	if (idx >= NPU_DPDK_MAC_FILTER_NUM)
-		return;
-
-	for (i = 0; i < sizeof(struct npu_dpdk_mac_addr); i += 4)
-		writel(0, ndpdk.base + npu_mf.table_ofs + ofs + i);
 }
 
 static inline u32 npu_dpdk_mac_hash(struct npu_dpdk_mac_addr *mac)
@@ -132,32 +114,9 @@ static struct npu_dpdk_mf_entry *mtk_npu_dpdk_mac_filter_entry_find(struct npu_d
 	return ERR_PTR(-ENOENT);
 }
 
-static int mtk_npu_dpdk_mac_filter_entry_update(struct npu_dpdk_mf_entry *entry,
-						struct npu_dpdk_mac_addr *new_mac)
-{
-	struct npu_dpdk_mac_addr orig_mac;
-	int ret = 0;
-
-	memcpy(&orig_mac, &entry->mac, sizeof(orig_mac));
-	memcpy(&entry->mac, new_mac, sizeof(entry->mac));
-
-	npu_dpdk_mac_addr_fw_write(&entry->mac, entry->idx);
-
-	ret = npu_dpdk_mac_addr_fw_update(entry->idx);
-	if (ret) {
-		NPU_NOTICE("Mac filter entry update failed in firmware.\n");
-		memcpy(&entry->mac, &orig_mac, sizeof(entry->mac));
-		npu_dpdk_mac_addr_fw_write(&entry->mac, entry->idx);
-		return ret;
-	}
-
-	return npu_dpdk_mac_addr_fw_invalidate(entry->idx);
-}
-
 static int __mtk_npu_dpdk_mac_filter_entry_insert(struct npu_dpdk_mac_addr *mac)
 {
 	struct npu_dpdk_mf_entry *entry;
-	int ret = 0;
 	u32 i;
 
 	i = find_first_zero_bit(npu_mf.used, NPU_DPDK_MAC_FILTER_NUM);
@@ -167,22 +126,13 @@ static int __mtk_npu_dpdk_mac_filter_entry_insert(struct npu_dpdk_mac_addr *mac)
 		return -ENOMEM;
 	}
 
-	npu_dpdk_mac_addr_fw_write(mac, i);
-
-	ret = npu_dpdk_mac_addr_fw_update(i);
-	if (ret) {
-		NPU_NOTICE("mac filter entry: %pM update failed in firmware\n", mac->addr);
-		npu_dpdk_mac_addr_fw_clear(i);
-		return ret;
-	}
-
 	entry = &npu_mf.table[i];
 	entry->idx = i;
 	memcpy(&entry->mac, mac, sizeof(entry->mac));
 	INIT_HLIST_NODE(&entry->node);
 	hash_add(npu_mf.ht, &entry->node, npu_dpdk_mac_hash(&entry->mac));
 	set_bit(i, npu_mf.used);
-	return npu_dpdk_mac_addr_fw_invalidate(i);
+	return 0;
 }
 
 int mtk_npu_dpdk_mac_filter_entry_insert(struct npu_dpdk_mac_addr *mac)
@@ -197,7 +147,7 @@ int mtk_npu_dpdk_mac_filter_entry_insert(struct npu_dpdk_mac_addr *mac)
 	mac->flag |= MAC_FILTER_FLAG_EN;
 
 	mutex_lock(&npu_mf.lock);
-	ret = npu_dpdk_mac_filter_reconcile();
+	ret = mac_filter_edit_locked();
 	if (ret)
 		goto unlock;
 
@@ -211,7 +161,7 @@ int mtk_npu_dpdk_mac_filter_entry_insert(struct npu_dpdk_mac_addr *mac)
 
 		/* MAC exists with different flags, merge new flags in */
 		mac->flag |= entry->mac.flag;
-		ret = mtk_npu_dpdk_mac_filter_entry_update(entry, mac);
+		entry->mac = *mac;
 		goto unlock;
 	}
 
@@ -223,25 +173,11 @@ unlock:
 	return ret;
 }
 
-static int __mtk_npu_dpdk_mac_filter_entry_delete(struct npu_dpdk_mf_entry *entry)
+static void __mtk_npu_dpdk_mac_filter_entry_delete(struct npu_dpdk_mf_entry *entry)
 {
-	int ret = 0;
-
-	ret = npu_dpdk_mac_addr_fw_delete(entry->idx);
-	if (ret) {
-		NPU_INFO("mac filter entry delete failed in firmware\n");
-		return ret;
-	}
-
-	ret = npu_dpdk_mac_addr_fw_invalidate(entry->idx);
-
-	npu_dpdk_mac_addr_fw_clear(entry->idx);
-
 	clear_bit(entry->idx, npu_mf.used);
 	hash_del(&entry->node);
-	memset(entry, 0, sizeof(struct npu_dpdk_mf_entry));
-
-	return ret;
+	memset(entry, 0, sizeof(*entry));
 }
 
 int mtk_npu_dpdk_mac_filter_entry_delete(struct npu_dpdk_mac_addr *mac)
@@ -258,7 +194,7 @@ int mtk_npu_dpdk_mac_filter_entry_delete(struct npu_dpdk_mac_addr *mac)
 		return 0;
 
 	mutex_lock(&npu_mf.lock);
-	ret = npu_dpdk_mac_filter_reconcile();
+	ret = mac_filter_edit_locked();
 	if (ret)
 		goto unlock;
 
@@ -274,13 +210,13 @@ int mtk_npu_dpdk_mac_filter_entry_delete(struct npu_dpdk_mac_addr *mac)
 
 	mac->flag = (entry->mac.flag & ~port);
 	if (mac->flag != MAC_FILTER_FLAG_EN) {
-		/* Other flags still active, just update FW */
-		ret = mtk_npu_dpdk_mac_filter_entry_update(entry, mac);
+		/* Keep the remaining port bits */
+		entry->mac = *mac;
 		goto unlock;
 	}
 
 	/* No active flags remain, remove entry entirely */
-	ret = __mtk_npu_dpdk_mac_filter_entry_delete(entry);
+	__mtk_npu_dpdk_mac_filter_entry_delete(entry);
 
 unlock:
 	mutex_unlock(&npu_mf.lock);
@@ -304,7 +240,7 @@ static int mtk_npu_dpdk_mac_filter_entry_clear_mcast(const u8 port_id)
 		return 0;
 
 	mutex_lock(&npu_mf.lock);
-	ret = npu_dpdk_mac_filter_reconcile();
+	ret = mac_filter_edit_locked();
 	if (ret)
 		goto unlock;
 
@@ -323,17 +259,13 @@ static int mtk_npu_dpdk_mac_filter_entry_clear_mcast(const u8 port_id)
 		tmp.flag &= ~port;
 
 		if (tmp.flag != MAC_FILTER_FLAG_EN) {
-			/* Other flags still active, just update FW */
-			ret = mtk_npu_dpdk_mac_filter_entry_update(entry, &tmp);
-			if (ret)
-				break;
+			/* Keep the remaining port bits */
+			entry->mac = tmp;
 			continue;
 		}
 
 		/* No active flags remain, remove entry entirely */
-		ret = __mtk_npu_dpdk_mac_filter_entry_delete(entry);
-		if (ret)
-			break;
+		__mtk_npu_dpdk_mac_filter_entry_delete(entry);
 	}
 
 unlock:
@@ -345,24 +277,14 @@ unlock:
 static int mtk_npu_dpdk_mac_filter_entry_clear_all(void)
 {
 	int ret = 0;
-	u32 i;
 
 	mutex_lock(&npu_mf.lock);
-	ret = npu_dpdk_mac_filter_reconcile();
-	if (ret)
-		goto unlock;
-
-	ret = npu_dpdk_mac_addr_fw_delete(NPU_DPDK_MAC_FILTER_NUM);
-	if (ret) {
-		NPU_INFO("Mac filter entries clear failed in firmware.\n");
-		goto unlock;
+	if (npu_mf.enabled || npu_mf.uncertain) {
+		ret = mac_filter_disable_locked();
+		if (ret)
+			goto unlock;
 	}
-
-	ret = npu_dpdk_mac_addr_fw_invalidate(NPU_DPDK_MAC_FILTER_NUM);
-
-	for (i = 0; i < NPU_DPDK_MAC_FILTER_NUM; ++i)
-		npu_dpdk_mac_addr_fw_clear(i);
-
+	npu_mf.ports_enabled = 0;
 	hash_init(npu_mf.ht);
 	bitmap_zero(npu_mf.used, NPU_DPDK_MAC_FILTER_NUM);
 	memset(npu_mf.table, 0, sizeof(npu_mf.table));
@@ -467,21 +389,18 @@ static int __mtk_npu_dpdk_mac_filter_enable(bool en)
 		.arg[1] = en,
 	};
 
-	return npu_dpdk_mac_filter_result(mtk_npu_net_send_cmd_all_no_wait(&cmd));
+	return mtk_npu_net_send_cmd_all_no_wait(&cmd);
 }
 
-int mtk_npu_dpdk_mac_filter_enable(bool en)
+static int mtk_npu_dpdk_enable(bool en)
 {
-	int ret;
+	struct net_cmd cmd = {
+		.type = NPU_NET_CMD_TYPE_DPDK,
+		.sub_type = NPU_DPDK_NET_CMD_SET_EN,
+		.arg[0] = en,
+	};
 
-	mutex_lock(&npu_mf.lock);
-	ret = npu_dpdk_mac_filter_reconcile();
-	if (!ret)
-		ret = __mtk_npu_dpdk_mac_filter_enable(en);
-	if (!ret)
-		npu_mf.enabled = en;
-	mutex_unlock(&npu_mf.lock);
-	return ret;
+	return mtk_npu_net_send_cmd_all_no_wait(&cmd);
 }
 
 static int mtk_npu_dpdk_mac_filter_port_en(u8 port, bool en)
@@ -497,37 +416,31 @@ static int mtk_npu_dpdk_mac_filter_port_en(u8 port, bool en)
 	if (port > MAC_FILTER_LAN_PORT_NUM)
 		return -EINVAL;
 
-	return npu_dpdk_mac_filter_result(mtk_npu_net_send_cmd_all_no_wait(&cmd));
+	return mtk_npu_net_send_cmd_all_no_wait(&cmd);
 }
 
 int mtk_npu_dpdk_mac_filter_config(const struct npu_dpdk_mf_cfg *cfg)
 {
 	int ret;
 
-	if (!cfg)
+	if (!cfg || cfg->cfg_type != NPU_MF_CONFIG_PORT ||
+	    cfg->port.enable > 1 || cfg->port.id > MAC_FILTER_LAN_PORT_NUM)
 		return -EINVAL;
 
-	switch (cfg->cfg_type) {
-	case NPU_MF_CONFIG_PORT:
-		if (cfg->port.enable > 1 || cfg->port.id > MAC_FILTER_LAN_PORT_NUM)
-			return -EINVAL;
-		mutex_lock(&npu_mf.lock);
-		ret = npu_dpdk_mac_filter_reconcile();
-		if (!ret)
-			ret = mtk_npu_dpdk_mac_filter_port_en(cfg->port.id, cfg->port.enable);
-		if (!ret) {
-			npu_mf.ports_configured |= BIT(cfg->port.id);
-			if (cfg->port.enable)
-				npu_mf.ports_enabled |= BIT(cfg->port.id);
-			else
-				npu_mf.ports_enabled &= ~BIT(cfg->port.id);
-		}
-		mutex_unlock(&npu_mf.lock);
-		return ret;
-	default:
-		return -EINVAL;
+	mutex_lock(&npu_mf.lock);
+	/* A port stop must never leave the previously selected ports live. */
+	if (!cfg->port.enable && (npu_mf.enabled || npu_mf.uncertain))
+		ret = mac_filter_disable_locked();
+	else
+		ret = mac_filter_edit_locked();
+	if (!ret) {
+		if (cfg->port.enable)
+			npu_mf.ports_enabled |= BIT(cfg->port.id);
+		else
+			npu_mf.ports_enabled &= ~BIT(cfg->port.id);
 	}
-
+	mutex_unlock(&npu_mf.lock);
+	return ret;
 }
 
 static int mtk_npu_dpdk_mac_filter_is_table_available(struct npu_dpdk_mf_query *query)
@@ -580,86 +493,113 @@ int mtk_npu_dpdk_mac_filter_drop_pkt_count(u32 *count)
 	return 0;
 }
 
-int mtk_npu_dpdk_mac_filter_init(void)
+void mtk_npu_dpdk_mac_filter_init(void)
 {
-	int ret;
-
 	mutex_init(&npu_mf.lock);
 	bitmap_zero(npu_mf.used, NPU_DPDK_MAC_FILTER_NUM);
 	hash_init(npu_mf.ht);
 	memset(npu_mf.table, 0, sizeof(npu_mf.table));
-	npu_mf.ports_configured = 0;
 	npu_mf.ports_enabled = 0;
 	npu_mf.enabled = false;
-	npu_mf.dirty = false;
-
-	ret = mtk_npu_dpdk_mac_filter_base_addr_init();
-	if (ret) {
-		NPU_NOTICE("dpdk mac filter base addr set failed: %d\n", ret);
-		return ret;
-	}
-
-	ret = mtk_npu_dpdk_mac_filter_enable(true);
-	if (ret) {
-		NPU_NOTICE("dpdk mac filter set failed: %d\n", ret);
-		return ret;
-	}
-
-	return ret;
+	npu_mf.uncertain = false;
 }
 
-static int __mtk_npu_dpdk_mac_filter_restore(void)
+/* Both commands are broadcasts without a firmware acknowledgement. Even
+ * after a partial send, attempt both stops. Never replay on a stop path.
+ */
+static int mac_filter_disable_locked(void)
+{
+	int backend, filter;
+
+	lockdep_assert_held(&npu_mf.lock);
+	npu_mf.enabled = false;
+	backend = mtk_npu_dpdk_enable(false);
+	filter = __mtk_npu_dpdk_mac_filter_enable(false);
+	npu_mf.uncertain = backend || filter;
+	if (npu_mf.uncertain)
+		NPU_ERR("could not disable backend/filter: %d/%d\n", backend, filter);
+	return backend ?: filter;
+}
+
+void mtk_npu_dpdk_mac_filter_deactivate(void)
+{
+	mutex_lock(&npu_mf.lock);
+	mac_filter_disable_locked();
+	mutex_unlock(&npu_mf.lock);
+}
+
+/* Report the requested state, not a fabricated hardware acknowledgement. */
+int mtk_npu_dpdk_mac_filter_enabled(void)
+{
+	int state;
+
+	mutex_lock(&npu_mf.lock);
+	state = npu_mf.uncertain ? -EIO : npu_mf.enabled;
+	mutex_unlock(&npu_mf.lock);
+	return state;
+}
+
+static int mac_filter_apply_locked(void)
 {
 	unsigned long i;
+	u16 covered = 0;
 	int ret;
 
-	npu_mf.dirty = true;
+	lockdep_assert_held(&npu_mf.lock);
+	if (npu_mf.enabled)
+		return 0;
+	if (!npu_mf.ports_enabled)
+		return -EINVAL;
+	for_each_set_bit(i, npu_mf.used, NPU_DPDK_MAC_FILTER_NUM)
+		covered |= npu_mf.table[i].mac.flag;
+	if (npu_mf.ports_enabled & ~covered)
+		return -ENOENT;
+
+	ret = mac_filter_disable_locked();
+	if (ret)
+		return ret;
 	ret = mtk_npu_dpdk_mac_filter_base_addr_init();
 	if (ret)
-		goto out;
-	ret = __mtk_npu_dpdk_mac_filter_enable(false);
-	if (ret)
-		goto out;
+		return ret;
 	ret = npu_dpdk_mac_addr_fw_delete(NPU_DPDK_MAC_FILTER_NUM);
 	if (ret)
-		goto out;
+		return ret;
 	for_each_set_bit(i, npu_mf.used, NPU_DPDK_MAC_FILTER_NUM) {
-		npu_dpdk_mac_addr_fw_write(&npu_mf.table[i].mac, i);
+		struct npu_dpdk_mac_addr mac = npu_mf.table[i].mac;
+
+		mac.flag &= npu_mf.ports_enabled | MAC_FILTER_FLAG_EN;
+		if (mac.flag == MAC_FILTER_FLAG_EN)
+			continue;
+		npu_dpdk_mac_addr_fw_write(&mac, i);
 		ret = npu_dpdk_mac_addr_fw_update(i);
 		if (ret)
-			goto out;
+			return ret;
 	}
+	/* Explicitly disable every unselected port, including after rebind. */
 	for (i = 0; i <= MAC_FILTER_LAN_PORT_NUM; i++) {
-		if (!(npu_mf.ports_configured & BIT(i)))
-			continue;
 		ret = mtk_npu_dpdk_mac_filter_port_en(i, npu_mf.ports_enabled & BIT(i));
 		if (ret)
-			goto out;
+			return ret;
 	}
-	/* Flush per-core caches after replay, then restore the saved enable bit. */
 	ret = npu_dpdk_mac_addr_fw_invalidate(NPU_DPDK_MAC_FILTER_NUM);
+	if (ret)
+		return ret;
+	ret = mtk_npu_dpdk_enable(true);
 	if (!ret)
-		ret = __mtk_npu_dpdk_mac_filter_enable(npu_mf.enabled);
-	if (!ret)
-		npu_mf.dirty = false;
-out:
+		ret = __mtk_npu_dpdk_mac_filter_enable(true);
+	if (ret)
+		mac_filter_disable_locked();
+	else
+		npu_mf.enabled = true;
 	return ret;
 }
 
-/* Called with the adapter write gate held before data forwarding resumes. */
-int mtk_npu_dpdk_mac_filter_restore(void)
+int mtk_npu_dpdk_mac_filter_enable(bool en)
 {
 	int ret;
 
 	mutex_lock(&npu_mf.lock);
-	ret = __mtk_npu_dpdk_mac_filter_restore();
+	ret = en ? mac_filter_apply_locked() : mac_filter_disable_locked();
 	mutex_unlock(&npu_mf.lock);
 	return ret;
-}
-
-void mtk_npu_dpdk_mac_filter_deinit(void)
-{
-	mtk_npu_dpdk_mac_filter_enable(false);
-
-	mtk_npu_dpdk_mac_filter_entry_clear_all();
 }

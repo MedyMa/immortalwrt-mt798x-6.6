@@ -98,7 +98,7 @@ struct trm_hw_config {
 	int (*trm_hw_dump)(void *dst, u32 ofs, u32 len);
 };
 
-int mtk_trm_cpu_utilization(enum core_id core, u32 *cpu_utilization);
+int mtk_trm_cpu_utilization_milli(enum core_id core, u32 *cpu_utilization);
 int mtk_trm_dump(u32 dump_rsn);
 int mtk_trm_cfg_setup(char *name, u32 offset, u32 size, u8 enable);
 int mtk_npu_trm_init(struct platform_device *pdev);

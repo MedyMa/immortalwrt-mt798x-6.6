@@ -77,6 +77,10 @@ int mtk_npu_mcast_start(struct platform_device *pdev, void __iomem *base)
 
 	if (!pdev || !base)
 		return -EINVAL;
+	if (!mtk_npu_mcast_fw_compatible()) {
+		dev_warn(&pdev->dev, "unknown ReBB multicast ABI, leaving multicast in software\n");
+		return 0;
+	}
 	mutex_lock(&mcast_lifecycle);
 	mutex_lock(&mcast_state_lock);
 	if (mcast_state != MCAST_DOWN) {

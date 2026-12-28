@@ -67,7 +67,13 @@ npu-$(CONFIG_PROC_FS) += npu-mcast/procfs.o
 npu-$(CONFIG_SYSFS) += npu-mcast/sysfs.o
 endif
 
+ifeq ($(CONFIG_MTK_UNICAST_BUILD),y)
+obj-m += mtk-wdma-copy.o
+mtk-wdma-copy-y := unicast.o
+mtk-wdma-copy-$(CONFIG_MTK_WDMA_SHADOW) += wdma-shadow.o
+else
 obj-m += npu.o
+endif
 
 ccflags-y += -I$(src)/inc
 ccflags-y += -I$(src)/protocol/inc
@@ -110,7 +116,7 @@ npu-$(CONFIG_MTK_NPU_PPTP) += protocol/tunnel/pptp/pptp.o
 npu-$(CONFIG_MTK_NPU_PPTP) += protocol/tunnel/pptp/pptp_seq.o
 npu-$(CONFIG_MTK_NPU_VXLAN) += protocol/tunnel/vxlan/vxlan.o
 
-npu-$(CONFIG_PROC_FS) += procfs.o
+npu-$(CONFIG_PROC_FS) += procfs.o mirror.o
 npu-$(CONFIG_SYSFS) += sysfs.o
 npu-$(CONFIG_SYSFS) += sysfs-net.o
 

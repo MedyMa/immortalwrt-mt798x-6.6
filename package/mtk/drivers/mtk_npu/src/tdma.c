@@ -75,6 +75,34 @@ static inline u32 tdma_read(u32 reg)
 	return readl(tdma.base + reg);
 }
 
+/* The observer only supports the cold-boot BPI-R4 ReBB layout. */
+bool mtk_npu_tdma_rx_layout(struct mtk_tdma_rx_cursor *cursor)
+{
+	const u32 mode = RX_DMA_EN | LB_MODE;
+	unsigned int i;
+
+	/* Require native RX at both ends of the snapshot. The LB_MODE
+	 * check also excludes an all-ones MMIO read. Busy bits can vary.
+	 */
+	if (!cursor || !tdma.base || (tdma_read(TDMA_GLO_CFG0) & mode) != RX_DMA_EN)
+		return false;
+	for (i = 0; i < TDMA_RING_NUM; ++i) {
+		if (tdma_read(TDMA_RX_BASE_X(i)) != TDMA_REBB_RX_BASE(i) ||
+		    tdma_read(TDMA_RX_MAX_CNT_X(i)) != 52)
+			return false;
+		cursor->crx[i] = tdma_read(TDMA_RX_CRX_IDX_X(i));
+		cursor->drx[i] = tdma_read(TDMA_RX_DRX_IDX_X(i));
+		if (cursor->crx[i] >= 52 || cursor->drx[i] >= 52)
+			return false;
+	}
+	/* Cursors may advance during sampling. Ring ownership cannot. */
+	for (i = 0; i < TDMA_RING_NUM; ++i)
+		if (tdma_read(TDMA_RX_BASE_X(i)) != TDMA_REBB_RX_BASE(i) ||
+		    tdma_read(TDMA_RX_MAX_CNT_X(i)) != 52)
+			return false;
+	return (tdma_read(TDMA_GLO_CFG0) & mode) == RX_DMA_EN;
+}
+
 static int tdma_trm_hw_dump(void *dst, u32 start_addr, u32 len)
 {
 	u32 ofs;
@@ -356,20 +384,13 @@ static int mtk_npu_tdma_dts_init(void)
 		return -ENODEV;
 	}
 
-	if (of_address_to_resource(fe_mem, 0, &res))
+	ret = of_address_to_resource(fe_mem, 0, &res);
+	of_node_put(fe_mem);
+	if (ret || resource_size(&res) < TDMA_BASE + TDMA_BASE_LEN)
 		return -ENXIO;
 
-	/* map FE address */
-	tdma.base = devm_ioremap(npu.dev, res.start, resource_size(&res));
-	if (!tdma.base)
-		return -ENOMEM;
-
-	/* shift FE address to TDMA base */
-	tdma.base += TDMA_BASE;
-
-	of_node_put(fe_mem);
-
-	return ret;
+	tdma.base = devm_ioremap(npu.dev, res.start + TDMA_BASE, TDMA_BASE_LEN);
+	return tdma.base ? 0 : -ENOMEM;
 }
 
 static int mtk_npu_tdma_dev_init(void)

@@ -721,7 +721,7 @@
 +++ b/net/l2tp/l2tp_ppp.c
 @@ -149,6 +149,7 @@
  	if (tunnel->version != 2 || tunnel->encap != L2TP_ENCAPTYPE_UDP ||
- 	    session->send_seq || session->recv_seq)
+ 	    READ_ONCE(session->send_seq) || session->recv_seq)
  		return -EOPNOTSUPP;
 +	info->kind = PPP_TUNNEL_L2TP;
  	info->version = 2;
@@ -752,6 +752,6 @@
 +				break;
 +		}
 +#endif
- 		session->send_seq = !!val;
+ 		WRITE_ONCE(session->send_seq, !!val);
  		{
  			struct pppox_sock *po = pppox_sk(sk);

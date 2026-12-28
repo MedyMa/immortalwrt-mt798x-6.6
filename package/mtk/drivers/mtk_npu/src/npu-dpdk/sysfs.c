@@ -13,7 +13,21 @@
 
 static struct kset *net_kset;
 
-static ssize_t dpdk_mac_filter_enable_store(struct device *dev, struct device_attribute *attr,
+static ssize_t dpdk_mac_filter_enable_show(struct kobject *kobj,
+					    struct kobj_attribute *attr, char *buf)
+{
+	int ret = mtk_npu_dpdk_access_begin();
+
+	if (ret)
+		return ret;
+	ret = mtk_npu_dpdk_mac_filter_enabled();
+	mtk_npu_dpdk_access_end();
+	if (ret < 0)
+		return ret;
+	return sysfs_emit(buf, "%d\n", ret);
+}
+
+static ssize_t dpdk_mac_filter_enable_store(struct kobject *kobj, struct kobj_attribute *attr,
 		const char *buf, size_t count)
 {
 	u32 val;
@@ -32,8 +46,8 @@ static ssize_t dpdk_mac_filter_enable_store(struct device *dev, struct device_at
 	return ret ? ret : count;
 }
 
-static ssize_t dpdk_mac_filter_drop_pkt_show(struct device *dev,
-                                           struct device_attribute *attr, char *buf)
+static ssize_t dpdk_mac_filter_drop_pkt_show(struct kobject *kobj,
+					     struct kobj_attribute *attr, char *buf)
 {
 	u32 count;
 	int ret;
@@ -49,12 +63,14 @@ static ssize_t dpdk_mac_filter_drop_pkt_show(struct device *dev,
 	return scnprintf(buf, PAGE_SIZE, "MAC filter drop packets: %u\n", count);
 }
 
-static NPU_DEV_ATTR_WO(dpdk, mac_filter_enable);
-static NPU_DEV_ATTR_RO(dpdk, mac_filter_drop_pkt);
+static struct kobj_attribute filter_enable =
+	__ATTR(mac_filter_enable, 0600, dpdk_mac_filter_enable_show, dpdk_mac_filter_enable_store);
+static struct kobj_attribute filter_drops =
+	__ATTR(mac_filter_drop_pkt, 0444, dpdk_mac_filter_drop_pkt_show, NULL);
 
 static struct attribute *dpdk_attributes[] = {
-	&dev_attr_dpdk_mac_filter_enable.attr,
-	&dev_attr_dpdk_mac_filter_drop_pkt.attr,
+	&filter_enable.attr,
+	&filter_drops.attr,
 	NULL,
 };
 
