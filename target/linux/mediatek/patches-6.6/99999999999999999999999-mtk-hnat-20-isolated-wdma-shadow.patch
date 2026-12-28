@@ -1,0 +1,27 @@
+--- a/drivers/net/ethernet/mediatek/Kconfig
++++ b/drivers/net/ethernet/mediatek/Kconfig
+@@ -64,6 +64,14 @@
+ 	  Enable the HNAT side of the standalone TOPS image. Requires the
+ 	  exclusive copy driver. Disabled for normal firmware.
+ 
++config MTK_WDMA_SHADOW
++	bool "MT7988 isolated WDMA descriptor observer"
++	depends on MTK_HNAT_WDMA_COPY && NET_MEDIATEK_SOC=y && ARM64 && ARM64_4K_PAGES
++	default n
++	help
++	  Publish WARP DMA buffer lifetimes and a read-only view of WED TX
++	  rings to the isolated BPI-R4 test driver. No forwarding changes.
++
+ config NET_MEDIATEK_NPU_FLOW
+ 	bool "MediaTek NPU support for native Linux flowtables"
+ 	depends on NET_MEDIATEK_SOC && NF_FLOW_TABLE && INET && PPP
+--- a/drivers/net/ethernet/mediatek/Makefile
++++ b/drivers/net/ethernet/mediatek/Makefile
+@@ -9,6 +9,7 @@
+ ifdef CONFIG_DEBUG_FS
+ mtk_eth-$(CONFIG_NET_MEDIATEK_SOC_WED) += mtk_wed_debugfs.o
+ endif
++mtk_eth-$(CONFIG_MTK_WDMA_SHADOW) += mtk_wdma_shadow.o
+ obj-$(CONFIG_NET_MEDIATEK_SOC_WED) += mtk_wed_ops.o
+ obj-$(CONFIG_NET_MEDIATEK_STAR_EMAC) += mtk_star_emac.o
+ obj-$(CONFIG_NET_MEDIATEK_HNAT) += mtk_hnat/

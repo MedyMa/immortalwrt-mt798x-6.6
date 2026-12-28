@@ -1432,6 +1432,7 @@ int nf_hnat_netevent_handler(struct notifier_block *unused, unsigned long event,
 			     void *ptr);
 uint32_t foe_dump_pkt(struct sk_buff *skb);
 uint32_t hnat_cpu_reason_cnt(struct sk_buff *skb);
+int hnat_toggle_hook(bool enable);
 int hnat_enable_hook(void);
 int hnat_disable_hook(void);
 void hnat_cache_ebl(int enable);

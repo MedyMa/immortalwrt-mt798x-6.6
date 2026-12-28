@@ -1,0 +1,165 @@
+--- a/drivers/net/ethernet/mediatek/mtk_hnat/hnat_unicast.h
++++ b/drivers/net/ethernet/mediatek/mtk_hnat/hnat_unicast.h
+@@ -1,7 +1,7 @@
+ /* SPDX-License-Identifier: GPL-2.0-only */
+ /* Included by hnat_account.c only in the exclusive MT7988 image.
+- * No direct map register writes. Change only TPORT 0 -> 5 in an
++ * No direct map register writes. Change only TPORT 0 -> 5 in a
+- * owner-checked new binding; do not redirect DP or reuse a tunnel ID.
++ * verified binding; do not redirect DP or reuse a tunnel ID.
+  */
+ #define WDMA_UNICAST_ABI 0x57444301u
+ static bool unicast_live;
+@@ -121,6 +121,102 @@
+ 	hnat_cache_invalidate(ppe);
+ }
+ 
++/* One opt-in pass, driven by advancing TOPS heartbeats. The admin mutex
++ * protects this cursor against reset, policy changes and withdrawal. */
++static u32 scan_ppe, scan_slot;
++
++static bool unicast_existing(struct mtk_hnat *h, u32 ppe, u32 slot)
++{
++	struct hnat_account_ppe *p = &h->account->ppe[ppe];
++	struct hnat_slot *s = &p->slots[slot];
++	struct foe_entry *e = &h->foe_table_cpu[ppe][slot];
++	struct foe_entry *identity;
++	u32 info, off, policy = READ_ONCE(h->passwall_policy);
++	u8 *ctrl, *shadow;
++
++	lockdep_assert_held(&h->entry_lock);
++	lockdep_assert_held(&p->lock);
++	if (!READ_ONCE(unicast_live) || p->paused || p->clearing || p->quarantined ||
++	    s->unicast || s->detached || s->prepared || s->bridge_prepared ||
++	    s->ps_seen || policy == U32_MAX || !READ_ONCE(h->nf_stat_en) ||
++	    READ_ONCE(h->account->stopping))
++		return false;
++	info = READ_ONCE(e->ipv4_hnapt.info_blk1);
++	dma_rmb();
++	if (((info >> 28) & 3) != BIND || !unicast_eligible(e, s))
++		return false;
++	if (s->owner) {
++		struct hnat_owner *o = s->owner;
++
++		/* A historical skb mark cannot be recovered from conntrack.
++		 * Do not promote routed connections under an active guard. */
++		if (s->bridge || !owner_matches(h, ppe, slot) || !nf_ct_is_confirmed(o->ct) ||
++		    (policy && (o->routed || passwall_skip(policy, o->ct, 0))))
++			return false;
++		identity = &o->identity;
++	} else if (bridge_matches(h, ppe, slot)) {
++		identity = &s->bridge->identity;
++	} else {
++		return false;
++	}
++	off = (IS_IPV4_HNAPT(e) ? sizeof(struct hnat_ipv4_hnapt) :
++		sizeof(struct hnat_ipv6_5t_route)) - 2;
++	ctrl = (u8 *)e + off;
++	shadow = (u8 *)identity + off;
++	/* Hardware ages independently. Require the same BIND, complete
++	 * immutable identity and adjacent control bits. Never replay a FOE. */
++	if (((info ^ identity->ipv4_hnapt.info_blk1) & GENMASK(31, 8)) ||
++	    (*shadow & 15) || !account_identity(identity, e))
++		return false;
++	dma_rmb();
++	if (((info ^ READ_ONCE(e->ipv4_hnapt.info_blk1)) & GENMASK(31, 8)) ||
++	    READ_ONCE(*ctrl) != *shadow ||
++	    (s->owner && nf_ct_is_dying(s->owner->ct)))
++		return false;
++	WRITE_ONCE(*ctrl, (u8)(*shadow | 5));
++	*shadow |= 5;
++	s->unicast = true;
++	atomic64_inc(&unicast_bindings);
++	dma_wmb();
++	return true;
++}
++
++static void unicast_scan(struct mtk_hnat *h)
++{
++	struct hnat_account_ppe *p;
++	u32 end, i;
++	bool changed = false;
++
++	lockdep_assert_held(&account_admin_mutex);
++	if (scan_ppe >= h->account->ppe_num || !account_valid(h, scan_ppe, scan_slot))
++		return;
++	p = &h->account->ppe[scan_ppe];
++	end = min(min(h->foe_etry_num, h->account->slot_count), scan_slot + 128u);
++	if (!spin_trylock_bh(&h->entry_lock))
++		return;
++	if (!spin_trylock(&p->lock))
++		goto unlock;
++	if (p->paused || p->clearing || p->quarantined)
++		goto release;
++	for (i = 0; scan_slot < end && i < 8; ++scan_slot) {
++		if (!test_bit(scan_slot, p->poll_active))
++			continue;
++		++i;
++		if (unicast_existing(h, scan_ppe, scan_slot))
++			changed = true;
++	}
++	if (changed)
++		hnat_cache_invalidate(scan_ppe);
++	if (scan_slot >= min(h->foe_etry_num, h->account->slot_count)) {
++		scan_ppe++;
++		scan_slot = 0;
++	}
++release:
++	spin_unlock(&p->lock);
++unlock:
++	spin_unlock_bh(&h->entry_lock);
++}
++
+ /* The API holds entry_lock across the snapshot and the setter. Restore
+  * the base transport first so QoS, VLAN and Wi-Fi updates keep precedence. */
+ void hnat_unicast_detach(struct mtk_hnat *h, u32 ppe, u32 slot)
+@@ -132,6 +228,7 @@
+ 		return;
+ 	p = &h->account->ppe[ppe];
+ 	spin_lock_bh(&p->lock);
++	p->slots[slot].detached = true;
+ 	unicast_restore(h, ppe, slot);
+ 	spin_unlock_bh(&p->lock);
+ }
+@@ -167,7 +264,7 @@
+ 	struct mtk_hnat *h;
+ 	int ret = -ENODEV;
+ 
+-	if (abi != WDMA_UNICAST_ABI || enable < -1 || enable > 1 || !bindings)
++	if (abi != WDMA_UNICAST_ABI || enable < -2 || enable > 1 || !bindings)
+ 		return -EINVAL;
+ 	mutex_lock(&account_admin_mutex);
+ 	if (!hnat_external_callback_enter())
+@@ -183,10 +280,13 @@
+ 			ret = -EBUSY;
+ 			goto put;
+ 		}
++		scan_ppe = scan_slot = 0;
+ 		atomic64_set(&unicast_bindings, 0);
+ 		smp_store_release(&unicast_live, true);
+ 	} else if (!READ_ONCE(unicast_live)) {
+ 		goto put;
++	} else if (enable == -2) {
++		unicast_scan(h);
+ 	}
+ 	*bindings = atomic64_read(&unicast_bindings);
+ 	ret = 0;
+--- a/drivers/net/ethernet/mediatek/mtk_hnat/hnat_account.c
++++ b/drivers/net/ethernet/mediatek/mtk_hnat/hnat_account.c
+@@ -78,7 +78,7 @@
+ 	struct hnat_accounting pending_ct;
+ 	bool bridge_prepared, ps_seen;
+ #ifdef CONFIG_MTK_HNAT_WDMA_COPY
+-	bool unicast;
++	bool unicast, detached;
+ #endif
+ 	bool prepared;	/* includes a WHNAT prefill without a CT owner */
+ 	u64 generation;
+@@ -311,6 +311,7 @@
+ 	struct hnat_accounting d = hnat_ledger_take(&s->pending);
+ 
+ #ifdef CONFIG_MTK_HNAT_WDMA_COPY
++	s->detached = false;
+ 	if (s->unicast)
+ 		unicast_restore(p->h, p - p->h->account->ppe, s - p->slots);
+ #endif

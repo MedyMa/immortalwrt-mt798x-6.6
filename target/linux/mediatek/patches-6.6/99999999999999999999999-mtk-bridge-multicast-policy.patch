@@ -1,0 +1,68 @@
+Subject: [PATCH] mediatek: mirror bridge port multicast conversion policy for NETSYS v3
+
+--- a/include/linux/netdevice.h
++++ b/include/linux/netdevice.h
+@@ -2122,6 +2122,7 @@
+  *
+  *	@threaded:	napi threaded mode is enabled
+  *
++ *	@br_mcast_to_ucast: bridge port multicast conversion policy (NETSYS v3)
+  *	@net_notifier_list:	List of per-net netdev notifier block
+  *				that follow this device when it is moved
+  *				to another network namespace.
+@@ -2496,6 +2497,10 @@
+ 	bool			proto_down;
+ 	unsigned		wol_enabled:1;
+ 	unsigned		threaded:1;
++#ifdef CONFIG_MEDIATEK_NETSYS_V3
++#define NETDEV_HAS_BR_MCAST_TO_UCAST 1
++	bool			br_mcast_to_ucast;
++#endif
+ 
+ 	struct list_head	net_notifier_list;
+ 
+--- a/net/bridge/br_if.c
++++ b/net/bridge/br_if.c
+@@ -362,6 +362,9 @@
+ 
+ 	netdev_upper_dev_unlink(dev, br->dev);
+ 
++#ifdef CONFIG_MEDIATEK_NETSYS_V3
++	WRITE_ONCE(dev->br_mcast_to_ucast, false);
++#endif
+ 	dev->priv_flags &= ~IFF_BRIDGE_PORT;
+ 
+ 	netdev_rx_handler_unregister(dev);
+@@ -631,6 +634,9 @@
+ 	if (err)
+ 		goto err4;
+ 
++#ifdef CONFIG_MEDIATEK_NETSYS_V3
++	WRITE_ONCE(dev->br_mcast_to_ucast, false);
++#endif
+ 	dev->priv_flags |= IFF_BRIDGE_PORT;
+ 
+ 	err = netdev_master_upper_dev_link(dev, br->dev, NULL, NULL, extack);
+@@ -711,6 +717,9 @@
+ 	nbp_update_port_count(br);
+ 	netdev_upper_dev_unlink(dev, br->dev);
+ err5:
++#ifdef CONFIG_MEDIATEK_NETSYS_V3
++	WRITE_ONCE(dev->br_mcast_to_ucast, false);
++#endif
+ 	dev->priv_flags &= ~IFF_BRIDGE_PORT;
+ 	netdev_rx_handler_unregister(dev);
+ err4:
+@@ -761,6 +770,12 @@
+ {
+ 	struct net_bridge *br = p->br;
+ 
++#ifdef CONFIG_MEDIATEK_NETSYS_V3
++	/* Both rtnetlink and sysfs reach here after switchdev accepts the change. */
++	if (mask & BR_MULTICAST_TO_UNICAST)
++		WRITE_ONCE(p->dev->br_mcast_to_ucast,
++			   !!(p->flags & BR_MULTICAST_TO_UNICAST));
++#endif
+ 	if (mask & BR_AUTO_MASK)
+ 		nbp_update_port_count(br);
+ 

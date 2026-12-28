@@ -1,0 +1,38 @@
+Subject: [PATCH] net: mediatek: verify bridge unicast egress before HNAT binding
+
+Extend the stacked VLAN FDB check to plain frames. Use the physical
+bridge output for br_netfilter packets identified by the PassWall
+routing classification. Leave ambiguous copies to software forwarding.
+
+--- a/drivers/net/ethernet/mediatek/mtk_hnat/hnat_nf_hook.c
++++ b/drivers/net/ethernet/mediatek/mtk_hnat/hnat_nf_hook.c
+@@ -4880,11 +4880,24 @@ static unsigned int mtk_hnat_nf_post_routing(
+ #endif
+ 	if (!hnat_parse_frame(skb, &frame))
+ 		return hnat_diag_skip(skb, HNAT_DIAG_VLAN_POLICY);
+-	if (!fn && skb_hnat_reason(skb) == HIT_UNBIND_RATE_REACH &&
+-	    (frame.vlans.count || frame.pppoe_sid || is_vlan_dev(out)) &&
+-	    netif_is_bridge_port(out) && is_unicast_ether_addr(eth_hdr(skb)->h_dest) &&
+-	    !hnat_bridge_egress(out, eth_hdr(skb)->h_dest, &frame.vlans))
+-		return hnat_diag_skip(skb, HNAT_DIAG_VLAN_POLICY);
++	/* A flooded unicast copy is not proof of the egress port, even
++	 * without a VLAN tag or PPPoE header. With br_netfilter the IP hook
++	 * can see the bridge master instead of the physical output port.
++	 */
++	if ((!fn || !frame.routed) && skb_hnat_reason(skb) == HIT_UNBIND_RATE_REACH &&
++	    is_unicast_ether_addr(eth_hdr(skb)->h_dest)) {
++		const struct net_device *port = out;
++
++#if IS_ENABLED(CONFIG_BRIDGE_NETFILTER)
++		if (fn)
++			port = nf_bridge_get_physoutdev(skb);
++#endif
++		if (!port || !netif_is_bridge_port(port) ||
++		    !hnat_bridge_egress(port, eth_hdr(skb)->h_dest, &frame.vlans)) {
++			hnat_mark_unbindable(skb);
++			return hnat_diag_skip(skb, HNAT_DIAG_VLAN_POLICY);
++		}
++	}
+ 	hw_path.vlans = frame.vlans;
+ 	if (out->netdev_ops->ndo_flow_offload_check) {
+ 		if (fn && !(hw_path.flags & BIT(DEV_PATH_ETHERNET)) &&

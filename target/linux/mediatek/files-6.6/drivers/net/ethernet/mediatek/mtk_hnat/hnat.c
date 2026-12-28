@@ -371,13 +371,12 @@ static int mtk_get_wdma_rx_port(u32 wdma_idx)
 
 static int mtk_set_wdma_pse_port_state_body(u32 wdma_idx, bool up)
 {
-        int port;
-        port = mtk_get_wdma_rx_port(wdma_idx);
-        if (port < 0)
-                return -EINVAL;
-        cr_set_field(hnat_priv->fe_base + MTK_FE_GLO_CFG(port),
-                     MTK_FE_LINK_DOWN1((u32)port), !up);
-        return 0;
+	int port = mtk_get_wdma_rx_port(wdma_idx);
+
+	if (port < 0)
+		return -EINVAL;
+	mtk_pse_port_enable(hnat_priv->fe_base, port, up);
+	return 0;
 }
 
 static int mtk_set_wdma_pse_port_state(u32 wdma_idx, bool up)
@@ -987,7 +986,7 @@ static int __hnat_enable_hook(void)
 {
 	int i;
 
-	if (hook_toggle)
+	if (READ_ONCE(hook_toggle))
 		return 0;
 	for (i = 0; i < CFG_PPE_NUM; i++)
 		hnat_account_resume(hnat_priv, i);
@@ -998,11 +997,10 @@ static int __hnat_enable_hook(void)
 	if (hnat_register_nf_hooks()) {
 		hnat_external_callbacks_stop();
 		ra_sw_nat_hook_rx = NULL;
-		ra_sw_nat_hook_tx = NULL;
+		WRITE_ONCE(ra_sw_nat_hook_tx, NULL);
 		synchronize_net();
 		for (i = 0; i < CFG_PPE_NUM; i++)
 			hnat_account_pause(hnat_priv, i);
-		hook_toggle = 0;
 		return -1;
 	}
 	/* register hook functions used by WHNAT module.
@@ -1012,7 +1010,7 @@ static int __hnat_enable_hook(void)
 			(hnat_priv->data->version == MTK_HNAT_V2 ||
 			 hnat_priv->data->version == MTK_HNAT_V3) ?
 			 mtk_sw_nat_hook_rx : NULL;
-		ra_sw_nat_hook_tx = mtk_sw_nat_hook_tx;
+		smp_store_release(&ra_sw_nat_hook_tx, &mtk_sw_nat_hook_tx);
 		ppe_dev_register_hook = mtk_ppe_dev_register_hook;
 		ppe_dev_unregister_hook = mtk_ppe_dev_unregister_hook;
 		ra_sw_nat_clear_bind_entries = foe_clear_all_bind_entries;
@@ -1023,7 +1021,11 @@ static int __hnat_enable_hook(void)
 
 	ppe_del_entry_by_mac = entry_delete_by_mac;
 	hnat_external_callbacks_start();
-	hook_toggle = 1;
+	/* Drain packets which may have missed the bridge pre-routing checks
+	 * while the hook set was being installed.
+	 */
+	synchronize_net();
+	WRITE_ONCE(hook_toggle, 1);
 
 	return 0;
 }
@@ -1037,19 +1039,33 @@ int hnat_enable_hook(void)
 	return err;
 }
 
+/* Called under the admin lock or during probe unwind before publication.
+ * Stop new binds first. Let in-flight binds finish before pausing accounting
+ * or invalidating any entries, including during a warm reset.
+ */
+static void hnat_unpublish_hooks(void)
+{
+	bool registered = READ_ONCE(hook_toggle);
+
+	WRITE_ONCE(hook_toggle, 0);
+	hnat_external_callbacks_stop();
+	WRITE_ONCE(ra_sw_nat_hook_tx, NULL);
+	ra_sw_nat_hook_rx = NULL;
+	if (registered)
+		hnat_unregister_nf_hooks();
+	synchronize_net();
+	/* XLAT candidates refer to the old FOE table. Both NF users have drained. */
+	memset(headroom, 0, sizeof(headroom));
+}
+
 static int __hnat_disable_hook(void)
 {
 	int i, hash_index;
 	struct foe_entry *entry;
 
-	if (!hook_toggle)
+	if (!READ_ONCE(hook_toggle))
 		return 0;
-	hnat_external_callbacks_stop();
-	ra_sw_nat_hook_tx = NULL;
-	ra_sw_nat_hook_rx = NULL;
-	if (hook_toggle)
-		hnat_unregister_nf_hooks();
-	synchronize_net(); /* wait networking users of the cleared raw hooks */
+	hnat_unpublish_hooks();
 	for (i = 0; i < CFG_PPE_NUM; i++)
 		hnat_account_pause(hnat_priv, i);
 
@@ -1076,7 +1092,6 @@ static int __hnat_disable_hook(void)
 	hnat_cache_ebl(1);
 
 	mod_timer(&hnat_priv->hnat_sma_build_entry_timer, jiffies + 3 * HZ);
-	hook_toggle = 0;
 
 	return 0;
 }
@@ -1090,23 +1105,37 @@ int hnat_disable_hook(void)
 	return err;
 }
 
+/* Wait out warm reset. A repeated request must not touch the PPPQ shapers. */
+int hnat_toggle_hook(bool enable)
+{
+	int err = 0;
+	u32 id;
+
+	hnat_account_admin_lock();
+	if (READ_ONCE(hook_toggle) == enable)
+		goto out;
+
+	err = enable ? __hnat_enable_hook() : __hnat_disable_hook();
+	if (!err && IS_PPPQ_MODE) {
+		for (id = 0; id < MAX_PPPQ_PORT_NUM; id++)
+			hnat_qos_shaper_ebl(id, enable);
+	}
+out:
+	hnat_account_admin_unlock();
+	return err;
+}
+
 static int __hnat_warm_init(void)
 {
 	u32 foe_table_sz, foe_mib_tb_sz, ppe_id = 0;
-	bool was_enabled = hook_toggle;
+	bool was_enabled = READ_ONCE(hook_toggle);
 	bool had_netevent = hnat_netevent_registered;
 	int err = 0;
 
 	/* Paused accounting permits conditional clears. Drain their process
 	 * and NF producers before the table-wide reset outside PPE locks.
 	 */
-	hnat_external_callbacks_stop();
-	ra_sw_nat_hook_tx = NULL;
-	ra_sw_nat_hook_rx = NULL;
-	if (was_enabled)
-		hnat_unregister_nf_hooks();
-	synchronize_net();
-	hook_toggle = 0;
+	hnat_unpublish_hooks();
 
 	if (had_netevent) {
 		unregister_netevent_notifier(&nf_hnat_netevent_nb);
@@ -1391,13 +1420,7 @@ err_out:
 		unregister_netevent_notifier(&nf_hnat_netevent_nb);
 		hnat_netevent_registered = false;
 	}
-	hnat_external_callbacks_stop();
-	ra_sw_nat_hook_rx = NULL;
-	ra_sw_nat_hook_tx = NULL;
-	if (hook_toggle)
-		hnat_unregister_nf_hooks();
-	synchronize_net();
-	hook_toggle = 0;
+	hnat_unpublish_hooks();
 	hnat_account_cleanup(hnat_priv);
 	for (i = 0; i < CFG_PPE_NUM; i++)
 		hnat_stop(i);

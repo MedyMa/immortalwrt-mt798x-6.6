@@ -1,0 +1,35 @@
+Subject: [PATCH] mediatek: report HNAT polling state to Traffic on 6.6
+
+Traffic requires the poll summary before accepting a cumulative PPE
+snapshot. Match the 6.12 interface even when there are no CT owners.
+Bridge slots share the poll budget but have their own byte ledger.
+Use only the existing locked snapshots, without another MIB read.
+
+--- a/drivers/net/ethernet/mediatek/mtk_hnat/hnat_account.c
++++ b/drivers/net/ethernet/mediatek/mtk_hnat/hnat_account.c
+@@ -2389,7 +2389,9 @@
+ int hnat_account_show(struct seq_file *m, void *unused)
+ {
+ 	struct mtk_hnat *h = m->private;
+-	u32 ppe;
++	u32 ppe, total_active = 0, total_bridge = 0;
++	u64 nominal_round_ms;
++
+ 	seq_printf(m, "experimental_enabled=%u\n", hnat_account_enabled(h));
+ 	if (!hnat_account_enabled(h))
+ 		return 0;
+@@ -2480,6 +2482,14 @@
+ 		seq_printf(m, "ppe=%u bridge_bytes=%llu bridge_packets=%llu bridge_active=%u bridge_stale=%llu bridge_nomem=%llu\n",
+ 			   ppe, snap.bridge.bytes, snap.bridge.packets, snap.bridge_active,
+ 			   snap.bridge_stale, snap.bridge_nomem);
++		total_active += active;
++		total_bridge += snap.bridge_active;
+ 	}
++	nominal_round_ms = (u64)DIV_ROUND_UP(total_active, account_poll_budget) *
++		account_poll_interval_ms;
++	seq_printf(m, "poll_active_owned_slots_total=%u poll_nominal_round_ms=%llu poll_enabled=%u\n",
++		   total_active - min(total_active, total_bridge), nominal_round_ms,
++		   !!account_poll_interval_ms && !!READ_ONCE(h->nf_stat_en));
++	seq_puts(m, "poll_freshness=nominal_round_is_not_a_deadline; time_budget_contention_and_keepalive_change_sample_gaps\n");
+ 	return 0;
+ }

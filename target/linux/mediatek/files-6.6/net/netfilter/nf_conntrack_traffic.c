@@ -2,6 +2,8 @@
 /* Bounded final CT snapshots for a passive traffic collector in init_net.
  * No packet hook, counter reset or hardware register access is added here.
  */
+#include <linux/atomic.h>
+#include <linux/fs.h>
 #include <linux/jiffies.h>
 #include <linux/ktime.h>
 #include <linux/proc_fs.h>
@@ -24,6 +26,9 @@ struct ct_closed_entry {
 	u64 id, sequence, monotonic_ms;
 	u32 status;
 	u16 zone;
+#ifdef CONFIG_NF_HNAT_CT_SOURCES
+	struct nf_ct_sources src;
+#endif
 };
 
 struct ct_closed_snapshot {
@@ -33,6 +38,10 @@ struct ct_closed_snapshot {
 
 static DEFINE_SPINLOCK(ct_closed_lock);
 static struct ct_closed_snapshot ct_closed;
+/* One reusable buffer, never shared by live readers. Its sequence tracks
+ * the copied slots only. Each collector still owns its own commit cursor.
+ */
+static struct ct_closed_snapshot *ct_closed_spare;
 static unsigned long ct_closed_watch_until;
 
 void nf_ct_acct_record_destroy(const struct nf_conn *ct)
@@ -55,8 +64,13 @@ void nf_ct_acct_record_destroy(const struct nf_conn *ct)
 		return;
 	for (dir = 0; dir < IP_CT_DIR_MAX; dir++) {
 		record.tuple[dir] = ct->tuplehash[dir].tuple;
+#ifndef CONFIG_NF_HNAT_CT_SOURCES
 		nf_ct_acct_read_totals(acct, dir, &record.packets[dir], &record.bytes[dir]);
+#endif
 	}
+#ifdef CONFIG_NF_HNAT_CT_SOURCES
+	nf_ct_source_snapshot(acct, record.packets, record.bytes, &record.src);
+#endif
 	record.id = acct->total->id;
 	record.zone = nf_ct_zone_id(nf_ct_zone(ct), IP_CT_DIR_ORIGINAL);
 	record.status = ct->status;
@@ -79,33 +93,99 @@ static void ct_closed_tuple_show(struct seq_file *s,
 			   ntohs(tuple->dst.u.all));
 }
 
-static int ct_closed_show(struct seq_file *s, void *unused)
+/* Both views use the same immutable per-open snapshot. Emit one record
+ * per iteration so a short read does not format the entire ring or retry
+ * it as a single growing seq_file record. The normal ABI stays oldest first.
+ */
+static void *ct_closed_start(struct seq_file *s, loff_t *pos)
 {
-	const struct ct_closed_snapshot *snap = s->private;
-	u64 first = snap->sequence > CT_CLOSED_CAPACITY ?
-		    snap->sequence - CT_CLOSED_CAPACITY + 1 : 1;
+	struct ct_closed_snapshot *snap = s->private;
+	u64 count = min_t(u64, snap->sequence, CT_CLOSED_CAPACITY);
 	u64 seq;
 
-	seq_printf(s, "schema=1 sequence=%llu capacity=%u scope=init_net unit=ct_lifetime gaps=%llu\n",
-		   snap->sequence, CT_CLOSED_CAPACITY, snap->gaps);
-	for (seq = first; seq <= snap->sequence; seq++) {
-		const struct ct_closed_entry *r = &snap->entries[(seq - 1) % CT_CLOSED_CAPACITY];
-		u8 proto = r->tuple[0].dst.protonum;
-		const char *name = proto == IPPROTO_TCP ? "tcp" :
-				   proto == IPPROTO_UDP ? "udp" : "unknown";
+	if (!*pos)
+		return SEQ_START_TOKEN;
+	if ((u64)*pos > count)
+		return NULL;
+	if (pde_data(file_inode(s->file)))
+		seq = snap->sequence - *pos + 1;
+	else
+		seq = snap->sequence - count + *pos;
+	return &snap->entries[(seq - 1) % CT_CLOSED_CAPACITY];
+}
 
-		seq_printf(s, "%s %u %s %u 0 CLOSED ",
-			   r->tuple[0].src.l3num == NFPROTO_IPV4 ? "ipv4" : "ipv6",
-			   r->tuple[0].src.l3num, name, proto);
-		ct_closed_tuple_show(s, &r->tuple[0]);
-		ct_closed_tuple_show(s, &r->tuple[1]);
-		seq_printf(s, "traffic_id=%llu packets_total=%llu bytes_total=%llu "
-			   "packets_total=%llu bytes_total=%llu zone=%u "
-			   "closed_seq=%llu closed_mono_ms=%llu\n",
-			   r->id, r->packets[0], r->bytes[0], r->packets[1], r->bytes[1],
-			   r->zone, r->sequence, r->monotonic_ms);
+static void *ct_closed_next(struct seq_file *s, void *v, loff_t *pos)
+{
+	++*pos;
+	return ct_closed_start(s, pos);
+}
+
+static void ct_closed_stop(struct seq_file *s, void *v)
+{
+}
+
+static int ct_closed_show(struct seq_file *s, void *v)
+{
+	const struct ct_closed_snapshot *snap = s->private;
+	const struct ct_closed_entry *r = v;
+	const char *name;
+	u8 proto;
+
+	if (v == SEQ_START_TOKEN) {
+		seq_printf(s, "schema=1 sequence=%llu capacity=%u scope=init_net unit=ct_lifetime gaps=%llu%s\n",
+			   snap->sequence, CT_CLOSED_CAPACITY, snap->gaps,
+			   pde_data(file_inode(s->file)) ? " order=desc" : "");
+		return 0;
 	}
+	proto = r->tuple[0].dst.protonum;
+	name = proto == IPPROTO_TCP ? "tcp" :
+	       proto == IPPROTO_UDP ? "udp" : "unknown";
+
+	seq_printf(s, "%s %u %s %u 0 CLOSED ",
+		   r->tuple[0].src.l3num == NFPROTO_IPV4 ? "ipv4" : "ipv6",
+		   r->tuple[0].src.l3num, name, proto);
+	ct_closed_tuple_show(s, &r->tuple[0]);
+	ct_closed_tuple_show(s, &r->tuple[1]);
+#ifdef CONFIG_NF_HNAT_CT_SOURCES
+	nf_ct_source_print(s, &r->src);
+#endif
+	seq_printf(s, "traffic_id=%llu packets_total=%llu bytes_total=%llu "
+		   "packets_total=%llu bytes_total=%llu zone=%u "
+		   "closed_seq=%llu closed_mono_ms=%llu\n",
+		   r->id, r->packets[0], r->bytes[0], r->packets[1], r->bytes[1],
+		   r->zone, r->sequence, r->monotonic_ms);
 	return 0;
+}
+
+static const struct seq_operations ct_closed_seq_ops = {
+	.start = ct_closed_start,
+	.next = ct_closed_next,
+	.stop = ct_closed_stop,
+	.show = ct_closed_show,
+};
+
+/* Each close replaces exactly one slot. A previously returned snapshot
+ * already has all unchanged slots, even if the last reader stopped early.
+ * A cold reader or a full wrap can still require the whole ring.
+ */
+static void ct_closed_refresh(struct ct_closed_snapshot *snap)
+{
+	unsigned int changed, start, first;
+
+	lockdep_assert_held(&ct_closed_lock);
+	changed = min_t(u64, ct_closed.sequence - snap->sequence, CT_CLOSED_CAPACITY);
+	if (changed) {
+		start = changed == CT_CLOSED_CAPACITY ? 0 :
+			snap->sequence % CT_CLOSED_CAPACITY;
+		first = min(changed, CT_CLOSED_CAPACITY - start);
+		memcpy(&snap->entries[start], &ct_closed.entries[start],
+		       first * sizeof(snap->entries[0]));
+		if (changed > first)
+			memcpy(snap->entries, ct_closed.entries,
+			       (changed - first) * sizeof(snap->entries[0]));
+	}
+	snap->sequence = ct_closed.sequence;
+	snap->gaps = ct_closed.gaps;
 }
 
 static int ct_closed_open(struct inode *inode, struct file *file)
@@ -113,27 +193,38 @@ static int ct_closed_open(struct inode *inode, struct file *file)
 	struct ct_closed_snapshot *snap;
 	int err;
 
-	snap = kvzalloc(sizeof(*snap), GFP_KERNEL);
-	if (!snap)
-		return -ENOMEM;
+	snap = xchg(&ct_closed_spare, NULL);
+	if (!snap) {
+		snap = kvmalloc(sizeof(*snap), GFP_KERNEL);
+		if (!snap)
+			return -ENOMEM;
+		snap->sequence = 0;
+	}
 	spin_lock_bh(&ct_closed_lock);
 	if (ct_closed_watch_until && time_after(jiffies, ct_closed_watch_until))
 		ct_closed.gaps++;
 	WRITE_ONCE(ct_closed_watch_until, jiffies + CT_CLOSED_WATCH);
-	memcpy(snap, &ct_closed, sizeof(*snap));
+	ct_closed_refresh(snap);
 	spin_unlock_bh(&ct_closed_lock);
-	err = single_open(file, ct_closed_show, snap);
+	err = seq_open(file, &ct_closed_seq_ops);
 	if (err)
 		kvfree(snap);
+	else
+		((struct seq_file *)file->private_data)->private = snap;
 	return err;
 }
 
 static int ct_closed_release(struct inode *inode, struct file *file)
 {
 	struct seq_file *seq = file->private_data;
+	struct ct_closed_snapshot *snap = seq->private;
 
-	kvfree(seq->private);
-	return single_release(inode, file);
+	/* Only a completed read handle can return its private copy. A second
+	 * reader may finish out of order, so always refresh by sequence.
+	 */
+	seq->private = NULL;
+	kvfree(xchg(&ct_closed_spare, snap));
+	return seq_release(inode, file);
 }
 
 static const struct proc_ops ct_closed_ops = {
@@ -145,16 +236,23 @@ static const struct proc_ops ct_closed_ops = {
 
 void nf_ct_acct_closed_init(struct net *net)
 {
-	if (net == &init_net &&
-	    !proc_create("nf_conntrack_closed", 0400, net->proc_net, &ct_closed_ops))
+	if (net != &init_net)
+		return;
+	if (!proc_create("nf_conntrack_closed", 0400, net->proc_net, &ct_closed_ops))
 		pr_warn("conntrack: final traffic snapshot unavailable\n");
+	/* Non-NULL data selects newest first. No reader owns a shared cursor. */
+	if (!proc_create_data("nf_conntrack_closed_recent", 0400, net->proc_net,
+			      &ct_closed_ops, &ct_closed))
+		pr_warn("conntrack: recent traffic snapshot unavailable\n");
 }
 
 void nf_ct_acct_closed_fini(struct net *net)
 {
 	if (net == &init_net) {
 		WRITE_ONCE(ct_closed_watch_until, 0);
+		remove_proc_entry("nf_conntrack_closed_recent", net->proc_net);
 		remove_proc_entry("nf_conntrack_closed", net->proc_net);
+		kvfree(xchg(&ct_closed_spare, NULL));
 	}
 }
 #endif

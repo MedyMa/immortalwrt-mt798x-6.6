@@ -1,0 +1,436 @@
+--- a/drivers/net/ethernet/mediatek/mtk_hnat/hnat_diag.h
++++ b/drivers/net/ethernet/mediatek/mtk_hnat/hnat_diag.h
+@@ -47,6 +47,9 @@
+ 	hnat_diag_note_at(s, r, e, p, t, g, c, __func__, __LINE__)
+ #define hnat_diag_fail(s, r) (hnat_diag_note(s, r, 0, 0, -1, 0, -1), -1)
+ #define hnat_diag_skip(s, r) (hnat_diag_note(s, r, 0, 0, -1, 0, -1), 0)
++#if defined(CONFIG_MEDIATEK_NETSYS_V3)
++void hnat_diag_copy(struct sk_buff *skb);
++#endif
+ void hnat_diag_create(struct dentry *root);
+ void hnat_diag_remove(void);
+ bool hnat_diag_npu_entry(const struct foe_entry *entry);
+--- a/drivers/net/ethernet/mediatek/mtk_hnat/hnat_diag.c
++++ b/drivers/net/ethernet/mediatek/mtk_hnat/hnat_diag.c
+@@ -391,6 +391,381 @@
+ DEFINE_SHOW_ATTRIBUTE(hnat_diag);
+ static struct dentry *diag_file;
+ 
++/* Observe only PPE-generated duplicates while a privileged reader owns
++ * the sampling window. Never access clear-on-read MIBs or change skb/FOE.
++ * This is a system-wide subset of offloaded traffic, not a byte ledger. */
++#if defined(CONFIG_MEDIATEK_NETSYS_V3)
++struct copy_window {
++	u32 observed, keepalive, sampled, qdma, wdma, both, ipv4, ipv6, unmatched;
++};
++static DEFINE_SPINLOCK(copy_lock);
++static struct file *copy_owner;
++static unsigned long copy_deadline;
++static struct copy_window copies;
++static struct dentry *copy_file;
++
++static bool wdma_port(unsigned int port)
++{
++	return port == NR_WDMA0_PORT || port == NR_WDMA1_PORT || port == NR_WDMA2_PORT;
++}
++
++/* CPU-visible ingress only. Each slot holds the EtherType and a stripped
++ * VLAN protocol (no addresses, tag IDs, skb or packet ownership). */
++#define PATH_MAX_SAMPLES 128
++/* Keep an independent quota for PPE-generated Wi-Fi copies. A busy
++ * unbound ingress must not starve already offloaded flows. Combine
++ * the two at seal time, without a second mailbox request. */
++#define WIFI_MAX_SAMPLES 32
++struct wifi_window {
++	u32 count, from, to, both, ipv4, tagged, sampled;
++	__be16 l2[WIFI_MAX_SAMPLES][2];
++};
++static struct wifi_window wifi;
++struct path_window {
++	u32 count, qdma, wdma, ipv4, ipv6, tagged;
++	__be16 l2[PATH_MAX_SAMPLES][2];
++	u8 port[PATH_MAX_SAMPLES];
++};
++static struct path_window paths;
++static struct file *path_owner;
++static bool path_full;
++static struct dentry *path_file;
++static unsigned long path_deadline;
++static DEFINE_SPINLOCK(path_lock);
++extern int mtk_npu_mirror_l2_v1(const __be16 (*l2)[2], u32 count);
++
++/* Called only after a stable, bound FOE entry and complete tuple match.
++ * copy_lock -> path_lock is try-only. Neither lock protects an NPU call. */
++static void wifi_sample(const struct sk_buff *skb, bool from, bool to, bool sampled)
++{
++	__be16 outer = 0;
++	unsigned int i;
++
++	if (!skb->dev || !net_eq(dev_net(skb->dev), &init_net))
++		return;
++	if (skb_vlan_tag_present(skb)) {
++		outer = skb->vlan_proto;
++		if (!eth_type_vlan(outer))
++			return;
++	}
++	if (!spin_trylock_bh(&path_lock))
++		return;
++	if (!path_owner || wifi.count >= WIFI_MAX_SAMPLES ||
++	    time_after_eq(jiffies, path_deadline))
++		goto out;
++	i = wifi.count++;
++	wifi.l2[i][0] = outer;
++	wifi.l2[i][1] = skb->protocol;
++	wifi.from += from;
++	wifi.to += to;
++	wifi.both += from && to;
++	wifi.ipv4 += skb->protocol == htons(ETH_P_IP);
++	wifi.tagged += !!outer;
++	wifi.sampled += sampled;
++out:
++	spin_unlock_bh(&path_lock);
++}
++
++static void path_sample(const struct sk_buff *skb, u32 reason)
++{
++	u32 port = skb_hnat_sport(skb);
++	__be16 outer = 0;
++	unsigned int i;
++
++	/* Exclude synthetic packets, exceptions and ambiguous owners. */
++	if ((reason != UN_HIT && reason != HIT_UNBIND && reason != HIT_UNBIND_RATE_REACH) ||
++	    (port != NR_QDMA_PORT && !wdma_port(port)) ||
++	    (skb->protocol != htons(ETH_P_IP) && skb->protocol != htons(ETH_P_IPV6)) ||
++	    !skb->dev || !net_eq(dev_net(skb->dev), &init_net))
++		return;
++	if (skb_vlan_tag_present(skb)) {
++		outer = skb->vlan_proto;
++		if (!eth_type_vlan(outer))
++			return;
++	}
++	if (!spin_trylock_bh(&path_lock))
++		return;
++	if (!path_owner || paths.count >= PATH_MAX_SAMPLES || time_after_eq(jiffies, path_deadline))
++		goto out;
++	i = paths.count++;
++	paths.port[i] = port;
++	paths.l2[i][0] = outer;
++	paths.l2[i][1] = skb->protocol;
++	paths.qdma += port == NR_QDMA_PORT;
++	paths.wdma += wdma_port(port);
++	paths.ipv4 += skb->protocol == htons(ETH_P_IP);
++	paths.ipv6 += skb->protocol == htons(ETH_P_IPV6);
++	paths.tagged += !!outer;
++	if (paths.count == PATH_MAX_SAMPLES)
++		WRITE_ONCE(path_full, true);
++out:
++	spin_unlock_bh(&path_lock);
++}
++
++static int path_show(struct seq_file *s, void *unused)
++{
++	typeof(&mtk_npu_mirror_l2_v1) submit;
++	struct path_window w;
++	struct wifi_window hw;
++	u32 i, start, total;
++	u32 verified = 0;
++
++	spin_lock_bh(&path_lock);
++	if (s->file != path_owner || time_after_eq(jiffies, path_deadline)) {
++		spin_unlock_bh(&path_lock);
++		return -ENODATA;
++	}
++	w = paths;
++	hw = wifi;
++	WRITE_ONCE(path_owner, NULL);
++	spin_unlock_bh(&path_lock);
++
++	/* One non-retrying submission in reader context. No softirq waits,
++	 * autoload, module dependency or NPU call while holding path_lock. */
++	/* Keep the full 128-entry ingress capacity when no Wi-Fi copies
++	 * arrived. Correct the ingress counters for any displaced slots. */
++	start = min_t(u32, w.count, PATH_MAX_SAMPLES - hw.count);
++	for (i = start; i < w.count; i++) {
++		w.ipv4 -= w.l2[i][1] == htons(ETH_P_IP);
++		w.ipv6 -= w.l2[i][1] == htons(ETH_P_IPV6);
++		w.tagged -= !!w.l2[i][0];
++		w.qdma -= w.port[i] == NR_QDMA_PORT;
++		w.wdma -= wdma_port(w.port[i]);
++	}
++	w.count = start;
++	memcpy(&w.l2[start], hw.l2, hw.count * sizeof(hw.l2[0]));
++	total = start + hw.count;
++	if (total) {
++		submit = symbol_get(mtk_npu_mirror_l2_v1);
++		if (submit) {
++			if (!submit(w.l2, total))
++				verified = total;
++			symbol_put(mtk_npu_mirror_l2_v1);
++		}
++	}
++	seq_puts(s, "# path-l2-v2 frames qdma wdma ipv4 ipv6 tagged verified wifi from_wdma to_wdma both wifi_ipv4 wifi_tagged wifi_sampled wifi_verified\n");
++	seq_printf(s, "%u %u %u %u %u %u %u %u %u %u %u %u %u %u %u\n",
++		   w.count, w.qdma, w.wdma, w.ipv4, w.ipv6, w.tagged,
++		   verified ? w.count : 0, hw.count, hw.from, hw.to, hw.both,
++		   hw.ipv4, hw.tagged, hw.sampled, verified ? hw.count : 0);
++	return 0;
++}
++
++static int path_open_window(struct inode *inode, struct file *file)
++{
++	int ret;
++
++	if (!capable(CAP_NET_ADMIN))
++		return -EPERM;
++	ret = single_open(file, path_show, NULL);
++	if (ret)
++		return ret;
++	spin_lock_bh(&path_lock);
++	if (path_owner && time_before(jiffies, path_deadline)) {
++		ret = -EBUSY;
++	} else {
++		memset(&paths, 0, sizeof(paths));
++		memset(&wifi, 0, sizeof(wifi));
++		path_deadline = jiffies + 5 * HZ;
++		WRITE_ONCE(path_full, false);
++		WRITE_ONCE(path_owner, file);
++	}
++	spin_unlock_bh(&path_lock);
++	if (ret)
++		single_release(inode, file);
++	return ret;
++}
++
++static int path_release_window(struct inode *inode, struct file *file)
++{
++	spin_lock_bh(&path_lock);
++	if (file == path_owner)
++		WRITE_ONCE(path_owner, NULL);
++	spin_unlock_bh(&path_lock);
++	return single_release(inode, file);
++}
++
++static const struct file_operations path_fops = {
++	.owner = THIS_MODULE,
++	.open = path_open_window,
++	.read = seq_read,
++	.release = path_release_window,
++};
++
++/* Validate a complete transport header before assigning a live FOE owner. */
++static bool copy_ports(const struct sk_buff *skb, int off, unsigned int len,
++		       u8 proto, u16 sport, u16 dport)
++{
++	u8 buf[20], *h;
++	unsigned int minlen = proto == IPPROTO_TCP ? 20 : 8;
++	unsigned int n;
++
++	if (len < minlen || off > skb->len || len > skb->len - off)
++		return false;
++	h = skb_header_pointer(skb, off, minlen, buf);
++	if (!h || ((h[0] << 8) | h[1]) != sport || ((h[2] << 8) | h[3]) != dport)
++		return false;
++	if (proto == IPPROTO_TCP) {
++		n = (h[12] >> 4) * 4;
++		return n >= 20 && n <= len;
++	}
++	n = (h[4] << 8) | h[5];
++	return n >= 8 && n <= len;
++}
++
++static bool copy_tuple(const struct sk_buff *skb, const struct foe_entry *e,
++		       u32 *dp, u32 *tport)
++{
++	const struct hnat_ipv6_5t_route *v6 = &e->ipv6_5t_route;
++	const struct hnat_ipv4_hnapt *v4 = &e->ipv4_hnapt;
++	struct ipv6hdr ip6, *h6;
++	struct iphdr ip4, *h4;
++	u8 proto = e->bfib1.udp ? IPPROTO_UDP : IPPROTO_TCP;
++	int off = skb_network_offset(skb);
++
++	if (off < 0 || off > 256)
++		return false;
++	if (IS_IPV4_HNAPT(e) && skb->protocol == htons(ETH_P_IP)) {
++		h4 = skb_header_pointer(skb, off, sizeof(ip4), &ip4);
++		if (!h4 || h4->version != 4 || h4->ihl < 5 || h4->protocol != proto ||
++		    (ntohs(h4->frag_off) & 0x3fff) ||
++		    ntohs(h4->tot_len) < h4->ihl * 4 ||
++		    ntohl(h4->saddr) != v4->sip || ntohl(h4->daddr) != v4->dip)
++			return false;
++		if (!copy_ports(skb, off + h4->ihl * 4, ntohs(h4->tot_len) - h4->ihl * 4,
++				proto, v4->sport, v4->dport))
++			return false;
++		*dp = v4->iblk2.dp;
++		*tport = v4->tport_id;
++		return true;
++	}
++	if (!IS_IPV6_5T_ROUTE(e) || skb->protocol != htons(ETH_P_IPV6))
++		return false;
++	h6 = skb_header_pointer(skb, off, sizeof(ip6), &ip6);
++	if (!h6 || h6->version != 6 || h6->nexthdr != proto ||
++	    ntohl(h6->saddr.s6_addr32[0]) != v6->ipv6_sip0 ||
++	    ntohl(h6->saddr.s6_addr32[1]) != v6->ipv6_sip1 ||
++	    ntohl(h6->saddr.s6_addr32[2]) != v6->ipv6_sip2 ||
++	    ntohl(h6->saddr.s6_addr32[3]) != v6->ipv6_sip3 ||
++	    ntohl(h6->daddr.s6_addr32[0]) != v6->ipv6_dip0 ||
++	    ntohl(h6->daddr.s6_addr32[1]) != v6->ipv6_dip1 ||
++	    ntohl(h6->daddr.s6_addr32[2]) != v6->ipv6_dip2 ||
++	    ntohl(h6->daddr.s6_addr32[3]) != v6->ipv6_dip3)
++		return false;
++	if (!copy_ports(skb, off + sizeof(ip6), ntohs(h6->payload_len),
++			proto, v6->sport, v6->dport))
++		return false;
++	*dp = v6->iblk2.dp;
++	*tport = v6->tport_id;
++	return true;
++}
++
++void hnat_diag_copy(struct sk_buff *skb)
++{
++	struct foe_entry e, *live;
++	u32 dp, tport, reason;
++	bool qdma, wdma;
++
++	if ((!READ_ONCE(copy_owner) && !READ_ONCE(path_owner)) || !is_magic_tag_valid(skb))
++		return;
++	reason = skb_hnat_reason(skb);
++	if (READ_ONCE(path_owner) && !READ_ONCE(path_full))
++		path_sample(skb, reason);
++	if (!READ_ONCE(copy_owner) || (reason != HIT_BIND_KEEPALIVE_DUP_OLD_HDR && reason != HIT_BIND_PACKET_SAMPLING) ||
++	    !skb_hnat_is_hashed(skb) || !spin_trylock_bh(&copy_lock))
++		return;
++	if (!copy_owner || time_after_eq(jiffies, copy_deadline) || copies.observed >= 4096)
++		goto out;
++	copies.observed++;
++	if (reason == HIT_BIND_KEEPALIVE_DUP_OLD_HDR)
++		copies.keepalive++;
++	else
++		copies.sampled++;
++	/* A reused slot must never attribute a copy to a different flow.
++	 * Snapshot the DMA table without stalling a writer, then recheck. */
++	live = &hnat_priv->foe_table_cpu[skb_hnat_ppe(skb)][skb_hnat_entry(skb)];
++	memcpy(&e, live, sizeof(e));
++	dma_rmb();
++	if (e.bfib1.state != BIND || !copy_tuple(skb, &e, &dp, &tport) ||
++	    memcmp(&e, live, sizeof(e))) {
++		copies.unmatched++;
++		goto out;
++	}
++	qdma = e.bfib1.sp == NR_QDMA_PORT || dp == NR_QDMA_PORT ||
++		tport == 1 || tport == 5;
++	wdma = wdma_port(e.bfib1.sp) || wdma_port(dp);
++	copies.qdma += qdma;
++	copies.wdma += wdma;
++	copies.both += qdma && wdma;
++	if (wdma && READ_ONCE(path_owner))
++		wifi_sample(skb, wdma_port(e.bfib1.sp), wdma_port(dp),
++			    reason == HIT_BIND_PACKET_SAMPLING);
++	if (IS_IPV4_HNAPT(&e))
++		copies.ipv4++;
++	else
++		copies.ipv6++;
++out:
++	spin_unlock_bh(&copy_lock);
++}
++
++static int copy_show(struct seq_file *s, void *unused)
++{
++	struct copy_window c;
++
++	spin_lock_bh(&copy_lock);
++	if (s->file != copy_owner || time_after_eq(jiffies, copy_deadline)) {
++		spin_unlock_bh(&copy_lock);
++		return -ENODATA;
++	}
++	c = copies;
++	WRITE_ONCE(copy_owner, NULL);
++	spin_unlock_bh(&copy_lock);
++	seq_puts(s, "# ppe-copy-v1 observed keepalive sampled qdma wdma both ipv4 ipv6 unmatched\n");
++	seq_printf(s, "%u %u %u %u %u %u %u %u %u\n", c.observed, c.keepalive,
++		   c.sampled, c.qdma, c.wdma, c.both, c.ipv4, c.ipv6, c.unmatched);
++	return 0;
++}
++
++static int copy_open(struct inode *inode, struct file *file)
++{
++	int ret;
++
++	if (!capable(CAP_NET_ADMIN))
++		return -EPERM;
++	ret = single_open(file, copy_show, NULL);
++	if (ret)
++		return ret;
++	spin_lock_bh(&copy_lock);
++	if (copy_owner && time_before(jiffies, copy_deadline)) {
++		ret = -EBUSY;
++	} else {
++		memset(&copies, 0, sizeof(copies));
++		copy_deadline = jiffies + 5 * HZ;
++		WRITE_ONCE(copy_owner, file);
++	}
++	spin_unlock_bh(&copy_lock);
++	if (ret)
++		single_release(inode, file);
++	return ret;
++}
++
++static int copy_release(struct inode *inode, struct file *file)
++{
++	spin_lock_bh(&copy_lock);
++	if (file == copy_owner)
++		WRITE_ONCE(copy_owner, NULL);
++	spin_unlock_bh(&copy_lock);
++	return single_release(inode, file);
++}
++
++static const struct file_operations copy_fops = {
++	.owner = THIS_MODULE,
++	.open = copy_open,
++	.read = seq_read,
++	.release = copy_release,
++};
++#endif
++
+ void hnat_diag_create(struct dentry *root)
+ {
+ 	unsigned long flags;
+@@ -399,11 +774,27 @@
+ 	memset(diag_rows, 0, sizeof(diag_rows));
+ 	WRITE_ONCE(diag_has_rows, false);
+ 	spin_unlock_irqrestore(&diag_lock, flags);
++#if defined(CONFIG_MEDIATEK_NETSYS_V3)
++	path_file = debugfs_create_file("mirror_paths", 0400, root, NULL, &path_fops);
++	copy_file = debugfs_create_file("mirror_copies", 0400, root, NULL, &copy_fops);
++#endif
+ 	diag_file = debugfs_create_file("flow_diagnostics", 0400, root, NULL, &hnat_diag_fops);
+ }
+ 
+ void hnat_diag_remove(void)
+ {
++#if defined(CONFIG_MEDIATEK_NETSYS_V3)
++	debugfs_remove(path_file);
++	path_file = NULL;
++	spin_lock_bh(&path_lock);
++	WRITE_ONCE(path_owner, NULL);
++	spin_unlock_bh(&path_lock);
++	debugfs_remove(copy_file);
++	copy_file = NULL;
++	spin_lock_bh(&copy_lock);
++	WRITE_ONCE(copy_owner, NULL);
++	spin_unlock_bh(&copy_lock);
++#endif
+ 	debugfs_remove(diag_file);
+ 	diag_file = NULL;
+ }
+--- a/drivers/net/ethernet/mediatek/mtk_hnat/hnat_nf_hook.c
++++ b/drivers/net/ethernet/mediatek/mtk_hnat/hnat_nf_hook.c
+@@ -1465,6 +1465,9 @@
+  */
+ static void mtk_hnat_account_mark_keepalive(struct sk_buff *skb)
+ {
++#if defined(CONFIG_MEDIATEK_NETSYS_V3)
++	hnat_diag_copy(skb);
++#endif
+ #ifdef CONFIG_NF_HNAT_PACKET_ACCOUNTING
+ 	if (hnat_account_enabled(hnat_priv) && IS_SPACE_AVAILABLE_HEAD(skb) &&
+ 	    is_magic_tag_valid(skb) &&

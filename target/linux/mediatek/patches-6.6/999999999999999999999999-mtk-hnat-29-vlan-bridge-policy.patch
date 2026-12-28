@@ -1,0 +1,314 @@
+Subject: [PATCH] mediatek: authorize single-tag Wi-Fi bridge offload per VID
+
+Require an explicit upper bridge alias and verify the real VLAN device,
+both FDBs and the wire path. Keep tracked IPv4 and IPv6 bridge owners
+subject to the PassWall veto. Recheck the pinned VID on delayed Wi-Fi TX.
+
+After removing the alias, userspace writes 1 to vlan_bridge_retire.
+Drain earlier readers and use the existing PPE retirement and cache
+invalidation path without overwriting the system PassWall policy.
+
+--- a/drivers/net/ethernet/mediatek/mtk_hnat/hnat.h
++++ b/drivers/net/ethernet/mediatek/mtk_hnat/hnat.h
+@@ -868,6 +868,8 @@
+  */
+ struct hnat_whnat_pin {
+ 	int bridge, port, ingress;
++	int vlan_bridge_wire;
++	u16 vlan_bridge_vid;
+ 	__be16 protocol;
+ 	u8 smac[ETH_ALEN];
+ 	u8 dmac[ETH_ALEN];
+@@ -1018,6 +1020,7 @@
+ 	bool dscp_en;
+ 	bool macvlan_support;
+ 	u32 passwall_policy, passwall_retired;
++	bool vlan_bridge_retiring;
+ 	/* Postrouting observations, not packets or bytes. */
+ 	atomic64_t v6_learning[MAX_PPE_NUM], v6_reached[MAX_PPE_NUM];
+ 	atomic64_t v6_br_learning[MAX_PPE_NUM], v6_br_reached[MAX_PPE_NUM];
+--- a/drivers/net/ethernet/mediatek/mtk_hnat/hnat_account.h
++++ b/drivers/net/ethernet/mediatek/mtk_hnat/hnat_account.h
+@@ -14,6 +14,8 @@
+ enum hnat_bind_path {
+ 	HNAT_PATH_OTHER,
+ 	HNAT_PATH_ROUTED,
++	HNAT_PATH_VLAN_BRIDGE4,
++	HNAT_PATH_VLAN_BRIDGE6,
+ 	HNAT_PATH_BRIDGE6,
+ };
+ void hnat_bridge6_rx_show(struct seq_file *m);
+--- a/drivers/net/ethernet/mediatek/mtk_hnat/hnat_account.c
++++ b/drivers/net/ethernet/mediatek/mtk_hnat/hnat_account.c
+@@ -69,7 +69,7 @@
+ 	struct foe_entry identity;
+ 	unsigned int dir;
+ 	unsigned long seen;
+-	bool prefill, routed, bridge6;
++	bool prefill, routed, bridge6, vlan_bridge;
+ };
+ struct hnat_slot {
+ 	struct bridge_sample *bridge;
+@@ -877,7 +877,7 @@
+ 	const struct nf_conntrack_tuple *tuple;
+ 	const struct hnat_info_blk2 *ib;
+ 
+-	if (!o || !o->ct || !o->routed || o->bridge6 || o->prefill ||
++	if (!o || !o->ct || !o->routed || o->bridge6 || o->vlan_bridge || o->prefill ||
+ 	    o->net != &init_net || o->zone.id ||
+ 	    o->rx_cookie || o->tx_cookie || nf_ct_is_dying(o->ct) ||
+ 	    e->bfib1.sta || e->bfib1.ps || e->bfib1.psn || e->bfib1.mc ||
+@@ -1173,11 +1173,12 @@
+ 	struct hnat_accounting d;
+ 	enum ip_conntrack_info info = saved_info;
+ 	struct nf_conn *ct = skb ? nf_ct_get(skb, &info) : saved_ct;
+-	bool bridge6 = path == HNAT_PATH_BRIDGE6;
++	bool bridge6 = path == HNAT_PATH_BRIDGE6 || path == HNAT_PATH_VLAN_BRIDGE6;
++	bool vlan_bridge = path == HNAT_PATH_VLAN_BRIDGE4 || path == HNAT_PATH_VLAN_BRIDGE6;
+ 	/* Tracked bridges share the PassWall veto and retirement rules,
+ 	 * but are not routed packet-sampling candidates.
+ 	 */
+-	bool routed = path == HNAT_PATH_ROUTED || (bridge6 && ct);
++	bool routed = path == HNAT_PATH_ROUTED || vlan_bridge || (bridge6 && ct);
+ 	u64 rx_cookie = hnat_pppoe_ingress(skb);
+ 	struct foe_entry *foe;
+ 	int err;
+@@ -1212,6 +1213,7 @@
+ 			o->prefill = prefill;
+ 			o->routed = routed && passwall_candidate(entry);
+ 			o->bridge6 = bridge6;
++			o->vlan_bridge = vlan_bridge;
+ 			o->seen = jiffies;
+ 			owner_get_vifs(o, skb, out);
+ 			o->rx_cookie = rx_cookie;
+@@ -1244,7 +1246,12 @@
+ 		return true; /* reset, stop, or a manual write racing a Wi-Fi prefill */
+ 	}
+ 	/* Do not downgrade a tracked bridge to an ownerless Wi-Fi prefill. */
+-	if (bridge6 && ct && !o) {
++	if ((bridge6 && ct && !o) ||
++	    (vlan_bridge && (!o || !o->routed || READ_ONCE(h->vlan_bridge_retiring))) ||
++	    (confirm && s->owner && s->owner->vlan_bridge &&
++	     (!passwall_candidate(entry) || READ_ONCE(h->vlan_bridge_retiring)))) {
++		if (o)
++			call_rcu(&o->rcu, owner_free);
+ 		p->untracked++;
+ 		spin_unlock_bh(&p->lock);
+ 		return true;
+@@ -2222,7 +2229,7 @@
+  * owners in both directions, even those that previously had no mark.
+  * This is not a conntrack flush. Unrelated L2 and tunnel owners stay live.
+  */
+-static unsigned int passwall_retire(struct mtk_hnat *h, u32 ppe)
++static unsigned int passwall_retire(struct mtk_hnat *h, u32 ppe, bool vlan_bridge_only)
+ {
+ 	struct hnat_account_ppe *p = &h->account->ppe[ppe];
+ 	unsigned int slot, retired = 0;
+@@ -2238,6 +2245,7 @@
+ 		spin_lock(&p->lock);
+ 		o = s->owner;
+ 		if (p->paused || p->clearing || !o || !o->routed ||
++		    (vlan_bridge_only && !o->vlan_bridge) ||
+ 		    (nf_ct_protonum(o->ct) != IPPROTO_TCP &&
+ 		     nf_ct_protonum(o->ct) != IPPROTO_UDP))
+ 			goto next;
+@@ -2288,7 +2296,7 @@
+ 		WRITE_ONCE(h->passwall_policy, U32_MAX);
+ 		synchronize_net();
+ 		for (ppe = 0; ppe < h->account->ppe_num; ppe++)
+-			count += passwall_retire(h, ppe);
++			count += passwall_retire(h, ppe, false);
+ 		WRITE_ONCE(h->passwall_retired, count);
+ 	}
+ 	WRITE_ONCE(h->passwall_policy, (u32)value);
+@@ -2297,10 +2305,37 @@
+ }
+ DEFINE_DEBUGFS_ATTRIBUTE(passwall_fops, passwall_get, passwall_set, "%llu\n");
+ 
++/* The service withdraws the upper alias first. Fence both initial binds
++ * and queued confirmations while retiring the corresponding owner class.
++ * Reuse the PassWall lock order, generation checks and PPE cache flush.
++ */
++static int hnat_vlan_bridge_retire(void *data, u64 value)
++{
++	struct mtk_hnat *h = data;
++	u32 ppe;
++
++	if (!capable(CAP_NET_ADMIN))
++		return -EPERM;
++	if (value != 1)
++		return -EINVAL;
++	if (!hnat_account_enabled(h))
++		return -EOPNOTSUPP;
++	hnat_account_admin_lock();
++	WRITE_ONCE(h->vlan_bridge_retiring, true);
++	synchronize_net();
++	for (ppe = 0; ppe < h->account->ppe_num; ppe++)
++		passwall_retire(h, ppe, true);
++	WRITE_ONCE(h->vlan_bridge_retiring, false);
++	hnat_account_admin_unlock();
++	return 0;
++}
++DEFINE_DEBUGFS_ATTRIBUTE(hnat_vlan_bridge_fops, NULL, hnat_vlan_bridge_retire, "%llu\n");
++
+ void hnat_passwall_init(struct mtk_hnat *h)
+ {
+ 	if (IS_ERR_OR_NULL(h->root) || !hnat_account_enabled(h))
+ 		return;
++	debugfs_create_file("vlan_bridge_retire", 0200, h->root, h, &hnat_vlan_bridge_fops);
+ 	debugfs_create_file("passwall", 0600, h->root, h, &passwall_fops);
+ 	debugfs_create_u32("passwall_retired", 0400, h->root, &h->passwall_retired);
+ }
+--- a/drivers/net/ethernet/mediatek/mtk_hnat/hnat_nf_hook.c
++++ b/drivers/net/ethernet/mediatek/mtk_hnat/hnat_nf_hook.c
+@@ -994,6 +994,13 @@
+ static inline void hnat_set_iif(const struct nf_hook_state *state,
+ 				struct sk_buff *skb, int val)
+ {
++#if IS_ENABLED(CONFIG_BRIDGE_NETFILTER)
++	/* Preserve the physical input on br_netfilter's logical bridge pass,
++	 * including bridges whose names do not start with "br".
++	 */
++	if (netif_is_bridge_master(state->in) && nf_bridge_info_get(skb))
++		return;
++#endif
+ 	if (IS_WHNAT(state->in) && FROM_WED(skb)) {
+ 		return;
+ 	} else if (IS_WHNAT(state->in)) {
+@@ -1128,6 +1135,7 @@
+ struct hnat_frame {
+ 	bool routed;
+ 	bool bridge6;
++	bool vlan_bridge;
+ 	struct flow_offload_vlan_stack vlans;
+ 	__be16 protocol;
+ 	u16 pppoe_sid;
+@@ -1140,6 +1148,8 @@
+ {
+ 	if (tunnel_prefill)
+ 		return HNAT_PATH_OTHER;
++	if (frame->vlan_bridge)
++		return frame->bridge6 ? HNAT_PATH_VLAN_BRIDGE6 : HNAT_PATH_VLAN_BRIDGE4;
+ 	if (frame->bridge6)
+ 		return HNAT_PATH_BRIDGE6;
+ 	return frame->routed ? HNAT_PATH_ROUTED : HNAT_PATH_OTHER;
+@@ -1790,6 +1800,7 @@
+ 
+ static bool hnat_bridge_egress(const struct net_device *out, const u8 *dest,
+ 			       const struct flow_offload_vlan_stack *vlans);
++#include "hnat_vlan_bridge.h"
+ 
+ /* Native unicast only. Retain the original logical port, not a guessed
+  * radio name, link ID or station WCID. Also pin the resolved neighbour
+@@ -1855,7 +1866,11 @@
+ #endif
+ 
+ 		valid = in && in != port && netif_running(br) && netif_running(in) &&
+-			netif_is_bridge_port(in) && !is_vlan_dev(in) && !is_vlan_dev(port) &&
++			netif_is_bridge_port(in) && !is_vlan_dev(port) &&
++			(pin->vlan_bridge_wire ?
++			 (is_vlan_dev(in) && vlan_dev_vlan_id(in) == pin->vlan_bridge_vid &&
++			  hnat_vlan_bridge_lower(in, pin->smac) == pin->vlan_bridge_wire) :
++			 !is_vlan_dev(in)) &&
+ 			netdev_master_upper_dev_get_rcu(in) == br &&
+ 			ingress == pin->ingress && is_valid_ether_addr(pin->smac) &&
+ 			ether_addr_equal(pin->smac, eth_hdr(skb)->h_source) &&
+@@ -3594,6 +3609,11 @@
+ 		hw_path->flags |= BIT(DEV_PATH_PPPOE);
+ 		hw_path->pppoe_sid = frame->pppoe_sid;
+ 	}
++	if (frame->vlan_bridge &&
++	    (mape || tunnel_prefill || !hnat_vlan_bridge_output(hw_path, eth, skb->dev) ||
++	     (frame->protocol == htons(ETH_P_IPV6) ? !frame->bridge6 :
++	      frame->protocol != htons(ETH_P_IP) || !IS_IPV4_HNAPT(&entry))))
++		return hnat_diag_skip(skb, HNAT_DIAG_VLAN_POLICY);
+ 	if (!hnat_fill_vlans(&entry, &hw_path->vlans))
+ 		return hnat_diag_skip(skb, HNAT_DIAG_VLAN_POLICY);
+ 	if (mape && hw_path->vlans.count && (IS_GMAC1_MODE || IS_WAN(dev)))
+@@ -3846,6 +3866,8 @@
+ 		 * Save its identity separately from the no-CT sharing decision.
+ 		 * Check both FDB entries outside the locks at WARP completion.
+ 		 */
++		if (frame->vlan_bridge && !pin.port)
++			return hnat_diag_skip(skb, HNAT_DIAG_VLAN_POLICY);
+ 		if (pin.port && (frame->bridge6 || (!frame->routed && IS_IPV4_GRP(&entry)))) {
+ 			pin.ingress = skb->skb_iif;
+ #if IS_ENABLED(CONFIG_BRIDGE_NETFILTER)
+@@ -3855,6 +3877,8 @@
+ 			if (pin.ingress <= 0 || pin.ingress == pin.port)
+ 				return hnat_diag_skip(skb, HNAT_DIAG_VLAN_POLICY);
+ 			ether_addr_copy(pin.smac, eth->h_source);
++			if (!hnat_vlan_bridge_pin(&pin, frame->vlan_bridge))
++				return hnat_diag_skip(skb, HNAT_DIAG_VLAN_POLICY);
+ 		}
+ 		if (pin.port && !frame->routed && !ct && ctinfo != IP_CT_UNTRACKED && !empty_key &&
+ 		    !hw_path->pppoe_cookie &&
+@@ -5694,6 +5718,11 @@
+ 			hnat_mark_unbindable(skb);
+ 			return hnat_diag_skip(skb, HNAT_DIAG_VLAN_POLICY);
+ 		}
++		/* The lower traversal may still carry a bridge route. */
++		if (hnat_vlan_bridge_lower_pass(port, &frame.vlans)) {
++			hnat_mark_unbindable(skb);
++			return hnat_diag_skip(skb, HNAT_DIAG_VLAN_POLICY);
++		}
+ 		if (!frame.routed && skb_hnat_reason(skb) == HIT_UNBIND_RATE_REACH) {
+ 			struct net_device *in, *master;
+ 			int iif = skb->skb_iif;
+@@ -5704,14 +5733,15 @@
+ #endif
+ 			in = dev_get_by_index_rcu(dev_net(port), iif);
+ 			master = netdev_master_upper_dev_get_rcu((struct net_device *)port);
+-			/* A VLAN upper enslaved to another bridge can strip the
+-			 * ingress tag before this hook, or add it after this hook.
+-			 * A Wi-Fi shadow only pins a native, same-bridge pair.
+-			 * Decline learning, never the software forwarding verdict.
+-			 */
+-			if ((is_vlan_dev(port) && netif_is_bridge_master(vlan_dev_real_dev(port))) ||
++			/* Only the upper bridge may authorize this VID. */
++			if (is_vlan_dev(port) || (in && is_vlan_dev(in)))
++				frame.vlan_bridge = hnat_vlan_bridge_pair(skb, in, port, &frame) &&
++						    mtk_hnat_accel_type(skb);
++			if ((!frame.vlan_bridge &&
++			     (hnat_vlan_bridge_stacked(port) || hnat_vlan_bridge_stacked(in))) ||
+ 			    ((IS_WHNAT(port) || (in && IS_WHNAT(in))) &&
+-			     (!in || in == port || is_vlan_dev(in) || is_vlan_dev(port) ||
++			     (!in || in == port ||
++			      (!frame.vlan_bridge && (is_vlan_dev(in) || is_vlan_dev(port))) ||
+ 			      frame.vlans.count || !netif_is_bridge_port(in) ||
+ 			      !master || !netif_is_bridge_master(master) || br_vlan_enabled(master) ||
+ 			      netdev_master_upper_dev_get_rcu(in) != master ||
+@@ -5723,6 +5753,24 @@
+ 			whnat_event(skb, fdb_ok);
+ 			if (IS_WHNAT(port))
+ 				whnat_event(skb, fdb_wifi);
++			/* The IPv4 hook may see the bridge master's fake route
++			 * after the L2 hook. Never look up a gateway on that route
++			 * or publish another copy of an existing prefill.
++			 */
++			if (frame.vlan_bridge && fn && frame.protocol == htons(ETH_P_IP)) {
++				struct foe_entry *candidate;
++
++				if (fn != hnat_ipv4_get_nexthop || port != skb->dev ||
++				    master != out || !skb_dst(skb) ||
++				    !(skb_dst(skb)->flags & DST_FAKE_RTABLE))
++					return hnat_diag_skip(skb, HNAT_DIAG_VLAN_POLICY);
++				candidate = &hnat_priv->foe_table_cpu[skb_hnat_ppe(skb)][skb_hnat_entry(skb)];
++				if (is_hnat_info_filled(skb) || entry_hnat_is_bound(candidate))
++					return 0;
++				out = route_out = skb->dev;
++				hw_path.dev = hw_path.virt_dev = skb->dev;
++				fn = NULL;
++			}
+ 		}
+ #if defined(CONFIG_MEDIATEK_NETSYS_V3)
+ 		/* Keep VLAN, PPPoE, TOPS and translated traffic on their existing
+@@ -5733,7 +5781,7 @@
+ 			     (skb_dst(skb)->flags & DST_FAKE_RTABLE)))) {
+ 			u32 ppe = skb_hnat_ppe(skb);
+ 			bool native = !frame.vlans.count && !frame.pppoe_sid &&
+-				      !is_vlan_dev(port) && !skb_hnat_is_pppoe(skb) &&
++				      (frame.vlan_bridge || !is_vlan_dev(port)) && !skb_hnat_is_pppoe(skb) &&
+ 				      !skb->encapsulation && !skb_hnat_tops(skb) &&
+ 				      !mtk_npu_rx_meta_find(skb);
+ 
