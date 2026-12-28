@@ -24,7 +24,9 @@ define Package/autocore-arm
   DEPENDS:=@(arm||aarch64) \
     +TARGET_bcm27xx:bcm27xx-userland \
     +TARGET_bcm53xx:nvram \
-    +(TARGET_mediatek||TARGET_mvebu):mhz
+    +TARGET_mvebu:mhz \
+    +TARGET_mediatek:wireless-tools \
+    +TARGET_mediatek:coreutils-timeout
   VARIANT:=arm
 endef
 

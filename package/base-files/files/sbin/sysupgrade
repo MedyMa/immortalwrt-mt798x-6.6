@@ -184,7 +184,7 @@ build_list_of_backup_overlay_files() {
 		local conffiles=$1.conffiles
 		local keepfiles=$1.keepfiles
 
-		list_conffiles | cut -f2 -d ' ' | sort -u > "$conffiles"
+		list_conffiles | awk '{ print $1 }' | sort -u > "$conffiles"
 
 		# backup files from /etc/sysupgrade.conf and /lib/upgrade/keep.d, but
 		# ignore those aready controlled by opkg conffiles
@@ -262,16 +262,23 @@ create_backup_archive() {
 
 	v "Saving config files..."
 	[ "$VERBOSE" -gt 1 ] && TAR_V="v" || TAR_V=""
-	sed -i -e 's,^/,,' "$CONFFILES"
+	# Do not append stale copies of the members generated below.
+	sed -i -e 's,^/,,' -e '\,^etc/uci-defaults/10_disable_services$,d' "$CONFFILES" || return 1
+	if [ "$SAVE_INSTALLED_PKGS" -eq 1 ]; then
+		sed -i '\,^etc/backup/installed_packages\.txt$,d' "$CONFFILES" || return 1
+	fi
 	set -o pipefail
 	{
 		local ret=0
 
 		if [ $ret -eq 0 ]; then
 			for service in /etc/init.d/*; do
-				if ! $service enabled; then
-				disabled="$disabled$service disable\n"
-				fi
+				[ -f "$service" ] && [ -x "$service" ] || continue
+				# Only rc.common status 1 means disabled. Ignore failed probes.
+				"$service" enabled >/dev/null 2>&1 || {
+					[ "$?" -eq 1 ] || continue
+					disabled="$disabled$service disable\n"
+				}
 			done
 			disabled="$disabled\nexit 0"
 			tar_print_member "/etc/uci-defaults/10_disable_services" "$(echo -e $disabled)" || ret=1
@@ -312,7 +319,9 @@ create_backup_archive() {
 
 if [ $CONF_BACKUP_LIST -eq 1 ]; then
 	run_hooks "$CONFFILES" $sysupgrade_init_conffiles
-	[ "$SAVE_INSTALLED_PKGS" -eq 1 ] && echo ${INSTALLED_PACKAGES} >> "$CONFFILES"
+	if [ "$SAVE_INSTALLED_PKGS" -eq 1 ] && ! grep -Fxq "$INSTALLED_PACKAGES" "$CONFFILES"; then
+		echo "$INSTALLED_PACKAGES" >> "$CONFFILES"
+	fi
 	cat "$CONFFILES"
 	rm -f "$CONFFILES"
 	exit 0
