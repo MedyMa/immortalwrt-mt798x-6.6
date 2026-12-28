@@ -755,6 +755,13 @@ HWPAL_DMAResource_Alloc(
         AlignTo = HWPAL_DMAResource_DCache_Alignment_Get();
     }
 
+    // A streaming mapping must not share a DMA cache line with a
+    // neighbouring allocation. ARM64 can require more than L1_CACHE_BYTES.
+    if (ActualProperties.fCached &&
+        RequestedPropertiesExt.BankType != HWPAL_DMARESOURCE_BANK_STATIC_FIXED_ADDR &&
+        (unsigned int)dma_get_cache_alignment() > AlignTo)
+        AlignTo = dma_get_cache_alignment();
+
     ActualProperties.Alignment  = AlignTo;
 
     // Hide the allocated size from the caller, since (s)he is not
@@ -859,7 +866,15 @@ HWPAL_DMAResource_Alloc(
 
             // Option 2: Non-fixed dynamic address buffer allocation
 
-            // Align if required
+            // Bound both the rounded payload and leading alignment slack
+            // even when the optional DDK argument checks are compiled out.
+            if (!AlignTo || !RequestedProperties.Size ||
+                AlignTo > HWPAL_DMAResource_MaxAlignment_Get() ||
+                RequestedProperties.Size > UINT_MAX - 2 * AlignTo)
+            {
+                DMAResource_DestroyRecord(Handle);
+                return -1;
+            }
             n = DMAResourceLib_AlignForAddress(
                  DMAResourceLib_AlignForSize(RequestedProperties.Size,
                  AlignTo),
@@ -928,11 +943,15 @@ HWPAL_DMAResource_Alloc(
 #else
 
 #ifndef HWPAL_DMARESOURCE_ALLOC_CACHE_COHERENT
-            DMAAddr = dma_map_single(DMADevice_p, AlignedAddr_p, n,
-                                     DMA_BIDIRECTIONAL);
+            // n includes leading alignment slack. Map only the padded
+            // payload at the aligned address, and unmap that exact range.
+            Rec_p->BufferSize = DMAResourceLib_AlignForSize(
+                                        ActualProperties.Size, AlignTo);
+            DMAAddr = dma_map_single(DMADevice_p, AlignedAddr_p,
+                                     Rec_p->BufferSize, DMA_BIDIRECTIONAL);
             if (dma_mapping_error(DMADevice_p, DMAAddr))
             {
-                kfree(AlignedAddr_p);
+                kfree(UnalignedAddr_p);
 
                 DMAResource_DestroyRecord(Handle);
 
@@ -954,6 +973,11 @@ HWPAL_DMAResource_Alloc(
 #ifdef HWPAL_DMARESOURCE_ALLOC_CACHE_COHERENT
                 dma_free_coherent(DMADevice_p, n, UnalignedAddr_p, DMAAddr);
 #else
+#ifndef HWPAL_DMARESOURCE_MINIMUM_CACHE_CONTROL
+                // The DDK reserves address zero even if Linux mapped it.
+                dma_unmap_single(DMADevice_p, DMAAddr, Rec_p->BufferSize,
+                                 DMA_BIDIRECTIONAL);
+#endif
                 kfree(UnalignedAddr_p);
 #endif
 
@@ -976,6 +1000,12 @@ HWPAL_DMAResource_Alloc(
                      (void*)(DMAAddr - HWPAL_DMARESOURCE_BANK_STATIC_OFFSET));
 #endif // HWPAL_TRACE_DMARESOURCE_BUF
 
+#if !defined(HWPAL_DMARESOURCE_ALLOC_CACHE_COHERENT) && \
+    !defined(HWPAL_DMARESOURCE_MINIMUM_CACHE_CONTROL)
+            // DMABuf_Alloc returns CPU ownership until PEC's first PreDMA.
+            dma_sync_single_for_cpu(DMADevice_p, DMAAddr, Rec_p->BufferSize,
+                                    DMA_BIDIRECTIONAL);
+#endif
             DMAAddr -= HWPAL_DMARESOURCE_BANK_STATIC_OFFSET;
         }
 
@@ -1176,7 +1206,10 @@ HWPAL_DMAResource_Release(
                                    Rec_p->BufferSize);
             }
             else
-                kfree(Pair_p->Address_p);
+            {
+                // Unmap may invalidate a CPU wipe or copy bounce data back.
+                kfree_sensitive(Pair_p->Address_p);
+            }
 #endif
         }
 
@@ -1714,8 +1747,8 @@ HWPAL_DMAResource_CheckAndRegister(
                                      DMA_BIDIRECTIONAL);
             if (dma_mapping_error(DMADevice_p, DMAAddr))
             {
-                if (DMAAddr)
-                    kfree(AddrPair.Address_p);
+                // Registration borrows the host allocation.
+                DMAResource_DestroyRecord(Handle);
 
                 LOG_WARN(
                     "HWPAL_DMAResource_CheckAndRegister: "
@@ -1805,6 +1838,11 @@ HWPAL_DMAResource_CheckAndRegister(
 
         if (0 == DMAAddr)
         {
+#ifndef HWPAL_DMARESOURCE_MINIMUM_CACHE_CONTROL
+            if (AllocatorRef == 'k')
+                dma_unmap_single(DMADevice_p, HWPAL_DMARESOURCE_BANK_STATIC_OFFSET,
+                                 ActualProperties.Size, DMA_BIDIRECTIONAL);
+#endif
             DMAResource_DestroyRecord(Handle);
             LOG_CRIT("HWPAL_DMAResource_CheckAndRegister: "
                      "Failed to obtain DMA address for host address 0x%p, "

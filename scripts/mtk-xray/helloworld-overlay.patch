@@ -1,0 +1,13 @@
+--- a/tools/eip93/overlay.py
++++ b/tools/eip93/overlay.py
+@@ -32,4 +32,10 @@
+ for name in ['eip93_linux_arm64.go','eip93_stub.go','eip93_linux_arm64_test.go']:
+     dst=out/name;dst.write_text((Path(__file__).parent/name).read_text())
+     replacements[str(source/name)]=str(dst)
++# Go accepts only one effective -overlay. Keep both package-local mappings.
++mtk = json.loads((out.parent/'mtk-overlay.json').read_text())['Replace']
++if replacements.keys() & mtk.keys():
++    raise SystemExit('Overlapping Xray Go overlays')
++replacements.update(mtk)
++
+ (out/'overlay.json').write_text(json.dumps({'Replace':replacements},indent=2)+'\n')

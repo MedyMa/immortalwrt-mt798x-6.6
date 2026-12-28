@@ -105,8 +105,6 @@ typedef struct
 /*----------------------------------------------------------------------------
  * Local variables
  */
-static struct clk *gateclk;
-
 static const struct of_device_id LKM_DT_IDTable[] =
 {
     { .compatible = LKM_PLATFORM_DEVICE_NAME, },
@@ -124,137 +122,53 @@ static int
 LKM_Probe(
         struct platform_device * Platform_Device_p)
 {
-    int i;
-    LKM_Admin_t * p = &LKM_Admin;
-    struct resource * rsc_p = NULL;
+    LKM_Admin_t *p = &LKM_Admin;
+    struct platform_device *pdev = Platform_Device_p;
+    struct resource *res;
+    struct clk *clk;
+    void __iomem *base = NULL;
+    int irq[LKM_PLATFORM_IRQ_COUNT], i, j;
 
-    LOG_INFO(LKM_LOG_PREFIX "%s: entered\n", __func__);
-
-    if (Platform_Device_p == NULL)
-    {
-        LOG_CRIT(LKM_LOG_PREFIX
-                 "%s: failed, missing platform device\n",
-                 __func__);
+    if (!pdev || !of_device_is_compatible(pdev->dev.of_node, LKM_PLATFORM_DEVICE_NAME))
         return -ENODEV;
-    }
+    if (p->Platform_Device_p)
+        return -EBUSY;
 
-    if (of_device_is_compatible(Platform_Device_p->dev.of_node, LKM_PLATFORM_DEVICE_NAME))
-    {
-        LOG_INFO(LKM_LOG_PREFIX
-                 "%s: found requested device %s\n",
-                 __func__,
-                 LKM_PLATFORM_DEVICE_NAME);
-    }
-    else
-    {
-        LOG_CRIT(LKM_LOG_PREFIX
-                 "%s: device %s not supported\n",
-                 __func__,
-                 LKM_PLATFORM_DEVICE_NAME);
-        return -ENODEV;
-    }
-
-    // remember the device reference
-    p->Platform_Device_p = Platform_Device_p;
-
+    res = platform_get_resource(pdev, IORESOURCE_MEM, p->ResId);
+    /* Cover clock controls and the DDK BOARD_CTRL window through 0x102fff. */
+    if (!res || res->end < res->start || resource_size(res) < 0x103000)
+        return -EINVAL;
     if (p->fRetainMap)
     {
-        // get platform device physical address
-        // Exported under GPL
-        rsc_p = platform_get_resource(Platform_Device_p,
-                                      IORESOURCE_MEM,
-                                      p->ResId);
-
-        // device tree specific for this OF device
-        // only 32-bit physical addresses are supported
-        if(rsc_p)
-        {
-            LOG_INFO(LKM_LOG_PREFIX
-                     "%s: mem start=%08x, end=%08x, flags=%08x\n",
-                     __func__,
-                     (unsigned int)rsc_p->start,
-                     (unsigned int)rsc_p->end,
-                     (unsigned int)rsc_p->flags);
-        }
-        else
-        {
-            LOG_CRIT(LKM_LOG_PREFIX
-                     "%s: memory resource id %d not found\n",
-                     __func__,
-                     p->ResId);
-            return -ENODEV;
-        }
-
-        p->PhysBaseAddr      = rsc_p->start;
-        p->ResByteCount      = rsc_p->end - rsc_p->start + 1;
-
-        // now map the chip into kernel memory
-        // so we can access the EIP static resources
-
-        // note: ioremap is uncached by default
-        p->MappedBaseAddr_p = ioremap(p->PhysBaseAddr, p->ResByteCount);
-        if (p->MappedBaseAddr_p == NULL)
-        {
-            LOG_CRIT(LKM_LOG_PREFIX
-                     "%s: failed to ioremap platform driver %s, "
-                     "resource id %d, phys addr 0x%p, size %ul\n",
-                     __func__,
-                     p->Platform_Driver.driver.name,
-                     p->ResId,
-                     (void*)p->PhysBaseAddr,
-                     (unsigned int)p->ResByteCount);
-            return -ENODEV;
-        }
-
-        LOG_INFO(LKM_LOG_PREFIX
-                 "%s: Mapped platform driver %s addr %p, phys addr 0x%p, "
-                 "sizeof(resource_size_t)=%d\n resource id=%d, size=%ul\n",
-                 __func__,
-                 p->Platform_Driver.driver.name,
-                 p->MappedBaseAddr_p,
-                 (void*)p->PhysBaseAddr,
-                 (int)sizeof(resource_size_t),
-                 p->ResId,
-                 (unsigned int)p->ResByteCount);
+        base = devm_ioremap_resource(&pdev->dev, res);
+        if (IS_ERR(base))
+            return PTR_ERR(base);
     }
 
-    // Optional device clock control functionality,
-    // only required when the device clock needs to be enabled via the kernel
-    gateclk = clk_get(&Platform_Device_p->dev, NULL);
-    if (!IS_ERR(gateclk))
-    {
-        // Exported under GPL
-        clk_prepare_enable(gateclk);
-        LOG_INFO("%s: clk_prepare_enable() successful\n", __func__);
-    }
-    else
-    {
-        // Not all devices support it
-        LOG_INFO("%s: clk_get() could not obtain clock\n", __func__);
-    }
+    clk = devm_clk_get_optional_enabled(&pdev->dev, NULL);
+    if (IS_ERR(clk))
+        return PTR_ERR(clk);
 
     for (i = 0; i < LKM_PLATFORM_IRQ_COUNT; i++)
     {
-        int IrqNr, IrqIndex;
+        int index = LKM_PLATFORM_IRQ_COUNT > 1 ? i : LKM_PLATFORM_IRQ_IDX;
 
-        IrqIndex = LKM_PLATFORM_IRQ_COUNT > 1 ? i : LKM_PLATFORM_IRQ_IDX;
-
-        // Exported under GPL
-        IrqNr = platform_get_irq(Platform_Device_p, IrqIndex);
-        if (IrqNr < 0)
-        {
-            LOG_INFO(LKM_LOG_PREFIX "%s: failed to get IRQ for index %d\n",
-                     __func__,
-                     IrqIndex);
-            return -ENODEV;
-        }
-        else
-            p->VirtIrqNr[i] = IrqNr;
+        irq[i] = platform_get_irq(pdev, index);
+        if (irq[i] <= 0)
+            return irq[i] ?: -EINVAL;
+        /* All handlers share a dev_id, so each ring needs a distinct IRQ. */
+        for (j = 0; j < i; j++)
+            if (irq[j] == irq[i])
+                return -EINVAL;
     }
 
-    LOG_INFO(LKM_LOG_PREFIX "%s: left\n", __func__);
-
-    // return 0 to indicate "we decided to take ownership"
+    /* Driver registration alone does not imply successful device binding.
+     * Publish only after all resources are ready. Devres unwinds failures. */
+    p->PhysBaseAddr = res->start;
+    p->ResByteCount = resource_size(res);
+    p->MappedBaseAddr_p = base;
+    memcpy(p->VirtIrqNr, irq, sizeof(irq));
+    p->Platform_Device_p = pdev;
     return 0;
 }
 
@@ -269,33 +183,14 @@ LKM_Remove_new(
 {
     LKM_Admin_t * p = &LKM_Admin;
 
-    LOG_INFO(LKM_LOG_PREFIX "%s: entered\n", __func__);
-
     if (p->Platform_Device_p != Platform_Device_p)
-    {
-        LOG_CRIT(LKM_LOG_PREFIX
-                 "%s: failed, missing or wrong platform device\n",
-                 __func__);
-    }
+        return;
 
-    LOG_INFO(LKM_LOG_PREFIX
-             "%s: mapped base addr=%p\n", __func__, p->MappedBaseAddr_p);
-
-    // Optional device clock control functionality
-    if (!IS_ERR(gateclk))
-    {
-        // Exported under GPL
-        clk_disable_unprepare(gateclk);
-        clk_put(gateclk);
-    }
-
-    if (p->MappedBaseAddr_p && p->fRetainMap)
-    {
-        iounmap(p->MappedBaseAddr_p);
-        p->MappedBaseAddr_p = NULL;
-    }
-
-    LOG_INFO(LKM_LOG_PREFIX "%s: left\n", __func__);
+    p->Platform_Device_p = NULL;
+    p->MappedBaseAddr_p = NULL;
+    p->PhysBaseAddr = 0;
+    p->ResByteCount = 0;
+    memset(p->VirtIrqNr, 0, sizeof(p->VirtIrqNr));
 }
 
 #if KERNEL_VERSION(6, 1, 30) > LINUX_VERSION_CODE
@@ -351,6 +246,8 @@ LKM_Init(
 #endif
     p->Platform_Driver.driver.name            = InitData_p->DriverName_p;
     p->Platform_Driver.driver.owner           = THIS_MODULE;
+    p->Platform_Driver.driver.probe_type = PROBE_FORCE_SYNCHRONOUS;
+    p->Platform_Driver.prevent_deferred_probe = true;
     p->Platform_Driver.driver.suppress_bind_attrs = true;
     p->Platform_Driver.driver.pm              = InitData_p->PM_p;
     p->Platform_Driver.driver.of_match_table  = LKM_DT_IDTable;

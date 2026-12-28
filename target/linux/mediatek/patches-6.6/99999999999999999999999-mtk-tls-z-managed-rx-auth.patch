@@ -1,0 +1,50 @@
+Subject: [PATCH] tls: stop at rejected managed RX records after draining verified data
+
+A short read may leave the failed record ready in the parser even though
+sk_err was set. Decrypting it again on each read overcounts rejections.
+Remember the first rejection per managed RX socket. The synchronous
+managed path can have earlier authenticated records queued by MSG_PEEK.
+Check only when about to process a new record, after all three readers
+have had access to the authenticated prefix. Keep async_wait.err and
+generic TLS error handling unchanged.
+
+---
+--- a/include/net/tls.h
++++ b/include/net/tls.h
+@@ -190,6 +190,7 @@
+ 	/* Private, per-socket preference. Never inherited from other sockets. */
+ 	TLS_MTK_MANAGED_TX = 3,
+ 	TLS_MTK_MANAGED_RX = 4,
++	TLS_MTK_RX_AUTH_FAILED = 5,
+ };
+ 
+ struct cipher_context {
+--- a/net/tls/tls_sw.c
++++ b/net/tls/tls_sw.c
+@@ -1419,6 +1419,12 @@
+ 	int ret = 0;
+ 	long timeo;
+ 
++	/* A previous MSG_PEEK may still have verified data on rx_list.
++	 * Only refuse new records once the caller has processed that list.
++	 */
++	if (unlikely(test_bit(TLS_MTK_RX_AUTH_FAILED, &tls_ctx->flags)))
++		return -EBADMSG;
++
+ 	timeo = sock_rcvtimeo(sk, nonblock);
+ 
+ 	while (!tls_strp_msg_ready(ctx)) {
+@@ -1858,8 +1864,12 @@
+ 	err = tls_decrypt_device(sk, msg, tls_ctx, darg);
+ 	if (!err)
+ 		err = tls_decrypt_sw(sk, tls_ctx, msg, darg);
+-	if (err < 0)
++	if (err < 0) {
++		if (err == -EBADMSG &&
++		    test_bit(TLS_MTK_MANAGED_RX, &tls_ctx->flags))
++			set_bit(TLS_MTK_RX_AUTH_FAILED, &tls_ctx->flags);
+ 		return err;
++	}
+ 
+ 	rxm = strp_msg(darg->skb);
+ 	rxm->offset += prot->prepend_size;

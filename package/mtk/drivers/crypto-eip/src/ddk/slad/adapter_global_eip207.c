@@ -200,6 +200,9 @@ GlobalControl207Lib_Firmware_Load(bool fVerbose)
     IFPP_Handle = Adapter_Firmware_Acquire(FIRMWARE_EIP207_IFPP_NAME,
                                            &IFPP_Firmware.Image_p,
                                            &IFPP_Firmware.ImageWordCount);
+    OPUE_Handle = OFPP_Handle = Adapter_Firmware_NULL;
+    if (!IPUE_Handle || !IFPP_Handle)
+        goto missing;
     if ((EIP97_SupportedFuncs_Get() & BIT_1) != 0)
     {
         OPUE_Handle = Adapter_Firmware_Acquire(FIRMWARE_EIP207_OPUE_NAME,
@@ -208,11 +211,8 @@ GlobalControl207Lib_Firmware_Load(bool fVerbose)
         OFPP_Handle = Adapter_Firmware_Acquire(FIRMWARE_EIP207_OFPP_NAME,
                                                &OFPP_Firmware.Image_p,
                                                &OFPP_Firmware.ImageWordCount);
-    }
-    else
-    {
-        OPUE_Handle = Adapter_Firmware_NULL;
-        OFPP_Handle = Adapter_Firmware_NULL;
+        if (!OPUE_Handle || !OFPP_Handle)
+            goto missing;
     }
 
     LOG_INFO("\n\t\t\t\t EIP207_Global_Firmware_Load \n");
@@ -263,6 +263,18 @@ GlobalControl207Lib_Firmware_Load(bool fVerbose)
                  (int)(OFPP_Firmware.ImageWordCount * sizeof(uint32_t)));
     }
     return 0;
+
+missing:
+    /* Never submit a partially acquired image set to the hardware. */
+    if (IPUE_Handle)
+        Adapter_Firmware_Release(IPUE_Handle);
+    if (IFPP_Handle)
+        Adapter_Firmware_Release(IFPP_Handle);
+    if (OPUE_Handle)
+        Adapter_Firmware_Release(OPUE_Handle);
+    if (OFPP_Handle)
+        Adapter_Firmware_Release(OFPP_Handle);
+    return -1;
 }
 
 #ifdef ADAPTER_GLOBAL_RPM_EIP207_DEVICE_ID

@@ -21,6 +21,7 @@
 #include <pce/cls.h>
 #include <pce/pce.h>
 #include "crypto-eip/crypto-eip.h"
+#include "crypto-eip/lookaside-gcm.h"
 #include "crypto-eip/ddk-wrapper.h"
 #include "crypto-eip/internal.h"
 #include "crypto-eip/debugfs.h"
@@ -112,6 +113,7 @@ static int mtk_crypto_netdev_event(struct notifier_block *nb,
                                 break;
                 if (i == MTK_MAX_DEVS)
                         return NOTIFY_DONE;
+                mtk_gcm_reset();
                 /* FE recovery calls mtk_stop directly, without NETDEV_DOWN.
                  * Do not reuse a transform after its FE tables were reset.
                  */
@@ -124,8 +126,10 @@ static int mtk_crypto_netdev_event(struct notifier_block *nb,
         if (event != NETDEV_UNREGISTER)
                 return NOTIFY_DONE;
         for (i = 0; i < MTK_MAX_DEVS; i++)
-                if (offload_devs[i] == dev)
+                if (offload_devs[i] == dev) {
+                        mtk_gcm_reset();
                         WRITE_ONCE(offload_available[i], false);
+                }
         spin_lock_bh(&list->lock);
         list_for_each_entry(params, &list->list, node) {
                 if (params->xs->xso.dev == dev) {
@@ -245,9 +249,8 @@ err:
         return ret;
 }
 
-static void mtk_crypto_hw_deinit(void)
+static void mtk_crypto_restore_clocks(void)
 {
-        mtk_ddk_pec_deinit();
         writel(saved_clock_force[0], mcrypto.crypto_base + EIP197_FORCE_CLK_ON);
         writel(saved_clock_force[1], mcrypto.crypto_base + EIP197_FORCE_CLK_ON2);
 }
@@ -289,6 +292,7 @@ static int __init mtk_crypto_eip_init(void)
                         WRITE_ONCE(offload_available[i], false);
         rtnl_unlock();
         mtk_crypto_debugfs_init();
+        mtk_gcm_start();
         CRYPTO_INFO("EIP inline ready; XFRM offload remains opt-in per SA\n");
         return 0;
 err_cls:
@@ -298,10 +302,9 @@ err_notifier:
 err_nf:
         mtk_crypto_unregister_nf_hooks();
 err_hw:
-        mtk_crypto_hw_deinit();
+        mtk_ddk_pec_deinit();
 err_maps:
-        writel(saved_clock_force[0], mcrypto.crypto_base + EIP197_FORCE_CLK_ON);
-        writel(saved_clock_force[1], mcrypto.crypto_base + EIP197_FORCE_CLK_ON2);
+        mtk_crypto_restore_clocks();
         mtk_crypto_dts_deinit();
         return ret < 0 ? ret : -EIO;
 }
@@ -310,6 +313,7 @@ static void __exit mtk_crypto_eip_exit(void)
 {
         unsigned int i;
 
+        mtk_gcm_stop();
         /* Live states hold a module reference, so this is reached only after
          * XFRM state_free has fenced and retired every hardware context.
          */
@@ -323,7 +327,8 @@ static void __exit mtk_crypto_eip_exit(void)
         mtk_pce_unregister_cls_notifier(&mtk_crypto_cls_notifier);
         mtk_crypto_debugfs_exit();
         mtk_crypto_unregister_nf_hooks();
-        mtk_crypto_hw_deinit();
+        mtk_ddk_pec_deinit();
+        mtk_crypto_restore_clocks();
         mtk_crypto_dts_deinit();
 }
 

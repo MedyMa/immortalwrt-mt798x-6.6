@@ -1656,6 +1656,9 @@ UMDevXS_SMBuf_Init(void)
                  __func__,
                  (long long unsigned int)UMDEVXS_SMBUF_ADDR_MASK);
 
+        if (!DMADevice_p)
+            return -ENODEV;
+
         // Set DMA mask wider, so the DMA API will not try to bounce
         res = UMDEVXS_SMBUF_SET_MASK(DMADevice_p,
                                      UMDEVXS_SMBUF_ADDR_MASK);
@@ -1665,7 +1668,7 @@ UMDevXS_SMBuf_Init(void)
                      "host does not support DMA address mask 0x%016Lx\n",
                      __func__,
                      (long long unsigned int)UMDEVXS_SMBUF_ADDR_MASK);
-            return false;
+            return res;
         }
     }
 

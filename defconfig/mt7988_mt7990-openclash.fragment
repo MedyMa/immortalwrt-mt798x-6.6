@@ -1,0 +1,10 @@
+# Overlay on mt7988_mt7990.config or on the optional PassWall profile.
+CONFIG_SDK=y
+CONFIG_PACKAGE_luci-app-openclash=y
+CONFIG_PACKAGE_mihomo-eip197=y
+CONFIG_PACKAGE_luci-app-eip197=y
+CONFIG_PACKAGE_kmod-crypto-eip=y
+CONFIG_PACKAGE_kmod-crypto-eip-inline=y
+# CONFIG_PACKAGE_kmod-crypto-eip-autoload is not set
+# CONFIG_PACKAGE_kmod-crypto-hw-safexcel is not set
+CONFIG_PACKAGE_kmod-tls=y

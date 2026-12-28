@@ -92,12 +92,17 @@ EXPORT_SYMBOL(UMDevXS_Device_SetPrivileged);
 
 #ifndef UMDEVXS_REMOVE_INTERRUPT
 static int UMDevXS_LKM_nIRQ;
+static unsigned int installed_irqs;
 #endif
 
 
 /*----------------------------------------------------------------------------
  * UMDevXS_module_exit
  */
+static struct {
+    bool pci, of, chr, buffers, shared, kernel;
+} ready;
+
 static void
 UMDevXS_module_exit(void);
 
@@ -123,12 +128,14 @@ UMDevXS_module_init(void)
     Status = UMDevXS_PCIDev_Init();
     if (Status < 0)
         goto error_exit;
+    ready.pci = true;
 #endif
 
 #ifndef UMDEVXS_REMOVE_DEVICE_OF
     Status = UMDevXS_OFDev_Init();
     if (Status < 0)
         goto error_exit;
+    ready.of = true;
 #endif
 
 #ifndef UMDEVXS_REMOVE_INTERRUPT
@@ -138,17 +145,20 @@ UMDevXS_module_init(void)
 
         UMDevXS_LKM_nIRQ = Status;
 
-        if (DeviceCount == 1)
-            UMDevXS_Interrupt_Init(UMDevXS_LKM_nIRQ);
-        else
-            for (i = 0; i < DeviceCount; i++)
-                UMDevXS_Interrupt_Init(i);
+        for (i = 0; i < DeviceCount; i++)
+        {
+            Status = UMDevXS_Interrupt_Init(DeviceCount == 1 ? UMDevXS_LKM_nIRQ : (int)i);
+            if (Status < 0)
+                goto error_exit;
+            installed_irqs++;
+        }
     }
 #endif
 
     Status = UMDevXS_ChrDev_Init();
     if (Status < 0)
         goto error_exit;
+    ready.chr = true;
 
 #ifndef UMDEVXS_REMOVE_DMABUF
     if (!BufAdmin_Init(UMDEVXS_DMARESOURCE_HANDLES_MAX, NULL, 0))
@@ -156,18 +166,21 @@ UMDevXS_module_init(void)
         Status = -ENOMEM;
         goto error_exit;
     }
+    ready.buffers = true;
 #endif
 
 #ifndef UMDEVXS_REMOVE_SMBUF
     Status = UMDevXS_SMBuf_Init();
     if (Status < 0)
-        return Status;
+        goto error_exit;
+    ready.shared = true;
 #endif
 
 #ifdef UMDEVXS_ENABLE_KERNEL_SUPPORT
     Status = SHDevXS_Init();
     if (Status < 0)
         goto error_exit;
+    ready.kernel = true;
 #endif
     return 0;
 
@@ -187,39 +200,36 @@ UMDevXS_module_exit(void)
              "unloading driver\n");
 
 #ifdef UMDEVXS_ENABLE_KERNEL_SUPPORT
-    SHDevXS_UnInit();
+    if (ready.kernel)
+        SHDevXS_UnInit();
 #endif
-
 #ifndef UMDEVXS_REMOVE_SMBUF
-    UMDevXS_SMBuf_UnInit();
+    if (ready.shared)
+        UMDevXS_SMBuf_UnInit();
 #endif
-
+#ifndef UMDEVXS_REMOVE_DMABUF
+    if (ready.buffers)
+        BufAdmin_UnInit();
+#endif
+    if (ready.chr)
+        UMDevXS_ChrDev_UnInit();
 #ifndef UMDEVXS_REMOVE_INTERRUPT
+    while (installed_irqs)
     {
-        const unsigned int DeviceCount = UMDEVXS_INTERRUPT_IC_DEVICE_COUNT;
-        unsigned int i;
-
-        if (DeviceCount == 1)
-            UMDevXS_Interrupt_UnInit(UMDevXS_LKM_nIRQ);
-        else
-            for (i = 0; i < DeviceCount; i++)
-                UMDevXS_Interrupt_UnInit(i);
+        installed_irqs--;
+        UMDevXS_Interrupt_UnInit(UMDEVXS_INTERRUPT_IC_DEVICE_COUNT == 1 ?
+                                 UMDevXS_LKM_nIRQ : (int)installed_irqs);
     }
 #endif
-
-#ifndef UMDEVXS_REMOVE_PCI
-    UMDevXS_PCIDev_UnInit();
-#endif
-
 #ifndef UMDEVXS_REMOVE_DEVICE_OF
-    UMDevXS_OFDev_UnInit();
+    if (ready.of)
+        UMDevXS_OFDev_UnInit();
 #endif
-
-    UMDevXS_ChrDev_UnInit();
-
-#ifndef UMDEVXS_REMOVE_DMABUF
-    BufAdmin_UnInit();
+#ifndef UMDEVXS_REMOVE_PCI
+    if (ready.pci)
+        UMDevXS_PCIDev_UnInit();
 #endif
+    memset(&ready, 0, sizeof(ready));
 }
 
 module_init(UMDevXS_module_init);
