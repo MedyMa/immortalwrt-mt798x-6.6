@@ -3,8 +3,11 @@
 local json, uci, ubus = require("cjson"), require("uci"), require("ubus")
 local l1, defs = require("l1dat_parser"), require("mtwifi_defs")
 local fs = require("nixio.fs")
-local discover_models = dofile("/usr/lib/be14-ucg/client_models.lua")
-local multi_user = dofile("/usr/lib/be14-ucg/multi_user.lua")
+local multi_user
+local function mu()
+    if not multi_user then multi_user = dofile("/usr/lib/be14-ucg/multi_user.lua") end
+    return multi_user
+end
 local fields = {"ssid", "encryption", "key", "ieee80211w", "hidden", "isolate"}
 local policy_fields = {"bss_transition", "uapsd", "dtim_period", "wpa_group_rekey", "macfilter", "maclist",
     "macfile", "sae_anti_clogging", "sae_sync", "beacon_ap_name", "prefer_5ghz"}
@@ -13,6 +16,18 @@ local req = json.decode(io.read("*a"))
 local cursor = uci.cursor(nil, arg[1])
 local config = assert(cursor:get_all("be14_ucg", "main"))
 local automatic = config.auto_provision == "1"
+-- Optional, read-only. An absent or disabled bridge plugin leaves normal
+-- adoption, WLAN provisioning and the LAN census untouched.
+local tagged
+if req.op == "snapshot" then
+    local ok, p = pcall(cursor.get_all, cursor, "vlan_bridge", "policy")
+    if ok and type(p) == "table" and p.enabled == "1" and type(p.network) == "string"
+        and p.network:match("^[a-zA-Z][%w_]*$") and p.network ~= "lan" and p.network ~= "wan"
+        and type(p.bridge) == "string" and p.bridge:match("^[a-zA-Z][%w_%-]*$")
+        and type(p.vid) == "string" and type(p.gateway) == "string" then
+        tagged = {network=p.network, bridge=p.bridge, vid=tonumber(p.vid), gateway=p.gateway}
+    end
+end
 assert(config.enabled == "1" or req.op == "overview" or req.op == "stage_direct", "agent disabled")
 
 local function call(obj, method, data)
@@ -65,9 +80,23 @@ end
 local codes = { ["2g"] = "ng", ["5g"] = "na", ["6g"] = "6e" }
 local radio_names = { ng = "wifi0", na = "wifi1", ["6e"] = "wifi2" }
 
+-- netifd status is observation, not configuration. A failed query, a
+-- missing radio, or an incomplete interface inventory is not a down radio
+-- or an empty association list.
+local function iface_disabled(value)
+    -- netifd also accepts the common UCI spellings beyond mtwifi_defs' "1".
+    local text = type(value) == "string" and value:lower()
+    return defs.disabled(value) or text == "true" or text == "yes" or text == "on"
+end
+
+-- The agent can also run alongside pre-r43 wireless packages.
+local function allows_mlo(cap)
+    return cap == nil or cap == "" or (type(cap) == "string" and cap:upper() == "EHT")
+end
+
 local function controller_mlo(c)
     return c.be14_ucg_managed == "1" and type(c.be14_ucg_mlo) == "string" and c.be14_ucg_mlo ~= ""
-        and c.mldgroup == "1" and not defs.disabled(c.mlo)
+        and c.mldgroup == "1" and not iface_disabled(c.mlo)
 end
 
 local function group_reserved()
@@ -123,7 +152,7 @@ local function dbm(value)
     if type(value) ~= "number" then return end
     -- rpcd serializes dBm in a 32-bit ubus integer.
     if value >= 2^31 then value = value - 2^32 end
-    if value < 0 and value >= -127 then return value end
+    if value % 1 == 0 and value < 0 and value >= -128 then return value end
 end
 
 local function label(value)
@@ -138,12 +167,43 @@ local function identities()
     return hosts
 end
 
+-- A per-direction rate sample, not a station capability or negotiated maximum.
+local phy_codes = {ht={4, "is_11n"}, vht={5, "is_11ac"}, he={6, "is_11ax"}, eht={7, "is_11be"}}
+-- Network 11.1.61 decodes the station chwidth as TOTAL MHz; code 4 is
+-- 240 MHz, not split 80+80. There is no split-layout inform code.
+local channel_width_code = {[20]=0, [40]=1, [80]=2, [160]=3, [240]=4, [320]=5}
+local other_width = {[1]=true, [2]=true, [4]=true, [5]=true, [8]=true, [10]=true, [16]=true}
+local function sampled_width(stats)
+    local mhz, layout = stats.mhz, stats.width_layout
+    if not (channel_width_code[mhz] or other_width[mhz]) then return end
+    if mhz ~= 160 then return mhz, tostring(mhz) end
+    -- Generic rates can fold split 80+80 into 160. Only retain explicit
+    -- directional metadata; the AP configuration is never station evidence.
+    if layout == "160" or layout == "80+80" then return mhz, layout end
+    return mhz
+end
+local function sampled_phy(stats)
+    -- The driver decodes the mode independently of rate/MCS/NSS validity.
+    -- A missing bitrate must not erase a known mode, including at MCS 0.
+    local code
+    for field, mode in pairs(phy_codes) do
+        if stats[field] == true or stats[field] == 1 then
+            if code then return nil, true end
+            code = mode
+        end
+    end
+    return code
+end
+
 local function station_table(stations, hosts, ap)
     local rows, seen = {}, {}
     for _, sta in ipairs(stations) do
         local mac = type(sta.mac) == "string" and sta.mac:lower() or ""
+        -- Preserve duplicate evidence for InformIdentity.finish(). Picking
+        -- the first row can attach a stale PHY sample to the current peer.
         if mac:match("^%x%x:%x%x:%x%x:%x%x:%x%x:%x%x$") and mac ~= "00:00:00:00:00:00"
-            and tonumber(mac:sub(1, 2), 16) % 2 == 0 and not seen[mac] then
+            and tonumber(mac:sub(1, 2), 16) % 2 == 0
+            and (req.op == "snapshot" or req.op == "overview" or not seen[mac]) then
             seen[mac] = true
             local host = hosts[mac] or {}
             local override = label(cursor:get("be14_ucg", "client_" .. mac:gsub(":", ""), "model"))
@@ -151,31 +211,127 @@ local function station_table(stations, hosts, ap)
                 uptime=sta.connected_time, signal=dbm(sta.signal), noise=dbm(sta.noise),
                 ip=(host.ipaddrs or {})[1], hostname=label(host.name),
                 device_name=override, model_source=override and "manual"}
+            if req.op == "snapshot" and (ap.standalone or ap.lan_primary or ap.vlan_primary)
+                and ap.inform_binding == "local"
+                and type(sta.inactive) == "number" and type(row.uptime) == "number"
+                and sta.inactive >= 0 and sta.inactive <= row.uptime * 1000 then
+                ap.local_idle = ap.local_idle or {}
+                ap.local_idle[mac] = math.floor(sta.inactive / 1000)
+            end
             if #(host.ip6addrs or {}) > 0 then row.ipv6 = host.ip6addrs end
-            if row.signal and row.noise then row.rssi = row.signal - row.noise end
+            -- Older iwinfo versions may wrap an out-of-range noise floor
+            -- or report signal == noise when the SNR query failed.
+            if row.signal and row.signal <= -127 then row.signal = nil end
+            if ap.identity_network and type(sta.noise) == "number" and sta.noise > 0 and sta.noise <= 127
+                and type(sta.tx) == "table" and sta.tx.bytes == 0 and sta.tx.rate == 0 and sta.tx.mhz == 0 then
+                row.signal = nil
+            end
+            if row.signal and row.noise and row.signal > row.noise then
+                row.rssi = row.signal - row.noise
+            else
+                row.noise = nil
+            end
+            local widths = {}
             for _, dir in ipairs({"rx", "tx"}) do
                 local stats = sta[dir] or {}
                 row[dir .. "_bytes"] = stats.bytes
                 row[dir .. "_packets"] = stats.packets
-                if stats.mcs then row[dir .. "_mcs"] = stats.mcs end
-                if stats.nss and stats.nss > 0 then row[dir .. "_nss"] = stats.nss end
-                local modern = false
-                for phy, flag in pairs({ht="is_11n", vht="is_11ac", he="is_11ax", eht="is_11be"}) do
-                    if stats[phy] == true or stats[phy] == 1 then
-                        row[flag], modern = true, true
-                    end
+                local mode, contradictory = sampled_phy(stats)
+                -- MTK clears rate, NSS and MCS together on an invalid HE/EHT
+                -- tuple. A real MCS 0 can still be present without a bitrate.
+                local unknown = req.op == "snapshot" and mode and mode[1] >= 6
+                    and stats.nss == 0 and stats.rate == 0 and stats.mcs == 0
+                if stats.mcs and not unknown then row[dir .. "_mcs"] = stats.mcs end
+                if type(stats.nss) == "number" and stats.nss > 0 then row[dir .. "_nss"] = stats.nss end
+                if mode then
+                    row[mode[2]] = true
+                    if req.op == "overview" then row[dir .. "_wifi"] = mode[1] end
                 end
                 -- rpcd emits zero without a PHY sample. Older WEXT tables
                 -- can also decode an empty rate word as legacy CCK 1 Mbit/s.
                 local rate = stats.rate
-                if type(rate) == "number" and rate > 0 and (ap.radio == "ng" or modern or rate ~= 1000) then
+                if not contradictory and type(rate) == "number" and rate > 0 and rate % 1 == 0
+                    and (ap.radio == "ng" or mode or rate ~= 1000) then
                     row[dir .. "_rate"] = rate
+                elseif req.op == "overview" and not contradictory and rate == 0 then
+                    local issue = stats.rate_issue
+                    if issue == "invalid_cck" and not mode then
+                        row[dir .. "_rate_issue"] = issue
+                    elseif (issue == "mu_no_ru" or issue == "tb_no_ru") and mode and mode[1] >= 6 then
+                        row[dir .. "_rate_issue"] = issue
+                    end
+                end
+                -- A tagged PHY sample can carry a real width without usable
+                -- kbps (e.g. MU lacking RU size or EHT DUP). An untagged
+                -- zero WEXT word and genuine 1 Mbps CCK are indistinguishable.
+                if not contradictory and (mode or (row[dir .. "_rate"] and rate ~= 1000)) then
+                    local mhz, layout = sampled_width(stats)
+                    widths[dir] = mhz
+                    if req.op == "overview" then
+                        row[dir .. "_width_mhz"], row[dir .. "_width_layout"] = mhz, layout
+                        if dir == "rx" and mode and mode[1] == 7 and mhz == 320
+                            and stats.allocation_mhz == 240 and row.rx_rate then
+                            row.rx_allocation_mhz = 240
+                        end
+                    end
                 end
             end
+            -- Network accepts one width and stream count per link. Only
+            -- publish a common value supported by both directional samples.
+            if widths.rx and widths.rx == widths.tx then row.chwidth = channel_width_code[widths.rx] end
+            if row.rx_rate and row.tx_rate and row.rx_nss == row.tx_nss then row.nss = row.rx_nss end
             rows[#rows+1] = row
         end
     end
     return rows
+end
+
+-- Only try once, inside the identity census. A second query may see
+-- an accepted uplink vector or a decodable SU transmission. Never
+-- combine an allocation with another sample's MCS, width or streams.
+local function missing_ru(sample)
+    if type(sample) ~= "table" or sample.rate ~= 0 then return false end
+    local mode = sampled_phy(sample)
+    return mode and mode[1] == 7 and
+        (sample.rate_issue == "mu_no_ru" or sample.rate_issue == "tb_no_ru")
+end
+
+local function retry_rates(ap, stations)
+    if not ap.identity_network or #stations == 0 then return end
+    local by_mac, needed = {}, false
+    for _, sta in ipairs(stations) do
+        if type(sta.mac) ~= "string" or by_mac[sta.mac] then return end
+        by_mac[sta.mac] = sta
+        needed = needed or missing_ru(sta.rx) or missing_ru(sta.tx)
+    end
+    if not needed then return end
+    local ok, reply = pcall(call, "iwinfo", "assoclist", {device=ap.name})
+    local fresh = ok and type(reply) == "table" and reply.results
+    if type(fresh) ~= "table" or #fresh ~= #stations then return end
+    local seen = {}
+    for _, sta in ipairs(fresh) do
+        if type(sta) ~= "table" then return end
+        local old = by_mac[sta.mac]
+        if not old or seen[sta.mac] or type(old.connected_time) ~= "number" or
+            type(sta.connected_time) ~= "number" or sta.connected_time < old.connected_time or
+            sta.connected_time > old.connected_time + 1 then return end
+        seen[sta.mac] = true
+    end
+    for _, sta in ipairs(fresh) do
+        local old = by_mac[sta.mac]
+        for _, dir in ipairs({"rx", "tx"}) do
+            local sample = sta[dir]
+            if missing_ru(old[dir]) and type(sample) == "table" and not sample.rate_issue and
+                type(sample.rate) == "number" and sample.rate > 0 and sample.rate <= 2147483647 and
+                sample.rate % 1 == 0 then
+                local mode = sampled_phy(sample)
+                if mode and mode[1] == 7 then
+                    sample.bytes, sample.packets = old[dir].bytes, old[dir].packets
+                    old[dir] = sample
+                end
+            end
+        end
+    end
 end
 
 -- A driver assigns AP indices in UCI order. Insert or enable only after the last
@@ -203,7 +359,7 @@ local function secondary_slots(name, code, dev, radio, live)
         local network = c.network
         if type(network) == "table" and #network == 1 then network = network[1] end
         if not c[".anonymous"] and not c.be14_direct and (network == nil or type(network) == "string") and
-                (c.mldgroup == nil or c.mldgroup == "0" or controller_mlo(c)) and not defs.disabled(c.mlo) then
+                (c.mldgroup == nil or c.mldgroup == "0" or controller_mlo(c)) and not iface_disabled(c.mlo) then
             local owned = c.be14_ucg_managed == "1"
             local running = live[section]
             local prior = previous_networks[section]
@@ -257,43 +413,211 @@ local function address_services(net, iface, dev)
     return conflicts
 end
 
+-- This classification is intentionally narrower than all supported WLANs. A
+-- configured enterprise/dynamic, ambiguous, or unapplied network is not a
+-- static cross-VAP identity domain. Never return keys or RADIUS attributes.
+local fixed_security = {
+    sae=true, ["sae+ccmp"]=true, ["sae+gcmp"]=true, ["sae+ccmp256"]=true, ["sae+gcmp256"]=true,
+    ["sae-mixed"]=true, ["sae-mixed+ccmp"]=true, psk2=true, ["psk2+ccmp"]=true, ["psk2+aes"]=true,
+    owe=true, ["owe+ccmp"]=true,
+}
+local function fixed_network(cfg, applied, ordinary)
+    if type(cfg) ~= "table" or type(applied) ~= "table" or cfg.encryption ~= applied.encryption
+        or not (fixed_security[cfg.encryption] or (ordinary and cfg.encryption == "none")) then return end
+    local function one(s)
+        for k, v in pairs(s) do
+            if type(k) == "string" and (k:lower():find("vlan", 1, true) or k:lower():find("radius", 1, true)
+                or k == "auth_server" or k == "auth_servers" or k == "wpa_psk_file" or k == "wpa_psk_radius"
+                or k == "hostapd_options" or k == "hostapd_bss_options" or k == "psk_file" or k == "sae_password" or k == "sae_password_file" or k == "ppsk"
+                or k == "per_sta_vif" or k == "wds" or k == "mwds" or k == "mac_repeater") then
+                -- For inform, accept the same explicit disabled state as L3
+                -- only when netifd independently confirms the boolean.
+                local off = (ordinary or req.op == "snapshot") and k == "mac_repeater"
+                    and v == "false" and applied[k] == false
+                if not off and v ~= "0" and v ~= 0 and v ~= false and v ~= "" then return end
+            end
+        end
+        local n = s.network
+        if type(n) == "table" and #n == 1 then n = n[1] end
+        if type(n) == "string" and n:match("^[%w_%-]+$") then return n end
+    end
+    local a, b = one(cfg), one(applied)
+    if a and a == b then return a end
+end
+
+-- Cache per snapshot only. A network status outage is not evidence that
+-- the BSS went away. Never authorize addresses with a configured device.
+local function network_evidence(name)
+    local ok, state = pcall(bus.call, bus, "network.interface." .. name, "status", {})
+    if not ok or state == nil then state = {} end
+    if type(state) ~= "table" or (next(state) and state.up ~= true)
+        or (state.pending ~= nil and state.pending ~= false)
+        or (state.disabled ~= nil and state.disabled ~= false)
+        or (state.available ~= nil and state.available ~= true) then return false end
+
+    local device = state.device
+    if req.op == "snapshot" then
+        local read, configured = pcall(cursor.get, cursor, "network", name, "device")
+        local known, disabled = pcall(cursor.get, cursor, "network", name, "disabled")
+        if not read or not known or iface_disabled(disabled) then return false end
+        -- A previous L3 device may linger across migration to another bridge.
+        -- Resolve contradictions before considering *either* kind of proof.
+        if device ~= nil and configured ~= nil and device ~= configured then return false end
+        if device == nil then device = configured end
+        if device ~= nil and state.l3_device ~= nil and device ~= state.l3_device then return false end
+    end
+    -- A protocol-less bridge can still carry live client frames. Require
+    -- the running device, never just the configured name, for this path.
+    if tagged and name == tagged.network then
+        if state.up ~= true or state.device ~= tagged.bridge then return false end
+        if state.proto == "none" and not state.l3_device then return {address=state.device} end
+    end
+    if state.l3_device ~= nil then
+        if type(state.l3_device) ~= "string" or state.l3_device == "" then return false end
+        return {address=state.l3_device}
+    end
+    if req.op ~= "snapshot" or type(device) ~= "string" or not device:match("^[%w_.-]+$") then return false end
+    return {bridge=device}
+end
+
+local function known_non_ap(mode)
+    return mode == "sta" or mode == "mesh" or mode == "adhoc" or mode == "monitor" or mode == "wds"
+end
+
+local function radio_inventory(status, name, prefix)
+    local raw = type(status) == "table" and status[name]
+    if type(raw) ~= "table" or type(raw.up) ~= "boolean" then return {}, {}, true end
+    local radio = {up=raw.up, config=type(raw.config) == "table" and raw.config or nil,
+        pending=raw.pending, setup_failed=raw.setup_failed, retry_setup_failed=raw.retry_setup_failed,
+        teardown_failed=raw.teardown_failed}
+    local uncertain = (raw.pending ~= nil and raw.pending ~= false) or (raw.setup_failed ~= nil and raw.setup_failed ~= false)
+        or (raw.retry_setup_failed ~= nil and raw.retry_setup_failed ~= false)
+        or (raw.teardown_failed ~= nil and raw.teardown_failed ~= false)
+    if not radio.up then
+        -- netifd reports up=false even while cleanup or setup is unfinished.
+        if uncertain then radio.up = nil end
+        return radio, {}, uncertain
+    end
+    local live, blocked, names, list = {}, {}, {}, raw.interfaces
+    if type(list) ~= "table" then return radio, live, true end
+    local entries, last = 0, 0
+    for idx, vif in pairs(list) do
+        entries = entries + 1
+        if type(idx) == "number" and idx > last then last = idx end
+        if type(idx) ~= "number" or idx < 1 or idx % 1 ~= 0 or type(vif) ~= "table" then
+            uncertain = true
+        else
+            local mode = type(vif.config) == "table" and vif.config.mode
+            if known_non_ap(mode) then
+                -- STA/mesh/etc. sections are outside the AP inventory whether
+                -- or not netifd assigned them an interface name.
+            elseif type(vif.ifname) ~= "string" or vif.ifname == "" then
+                -- An AP or unclassified section without an ifname may be a
+                -- missing BSS, so the association list is incomplete.
+                uncertain = true
+            elseif vif.ifname:match("^" .. prefix .. "%d+$") then
+                local section = vif.section
+                if type(section) ~= "string" or section == "" then
+                    uncertain = true
+                elseif blocked[section] or live[section] or names[vif.ifname] then
+                    uncertain = true
+                    blocked[section], live[section] = true, nil
+                    local other = names[vif.ifname]
+                    if other then blocked[other], live[other] = true, nil end
+                    names[vif.ifname] = section
+                elseif vif.config ~= nil and type(vif.config) ~= "table" then
+                    uncertain = true
+                    blocked[section] = true
+                else
+                    live[section], names[vif.ifname] = vif, section
+                end
+            else
+                -- A named but unexpected interface can still be an AP. Do
+                -- not silently treat it as an empty, complete AP inventory.
+                uncertain = true
+            end
+        end
+    end
+    return radio, live, uncertain or entries ~= last
+end
+
 local function snapshot()
     local profile = assert(l1.load_l1_profile(l1.L1_DAT_PATH))
     local status = call("network.wireless", "status")
+    local measuring = (req.op == "overview" or req.op == "snapshot") and req.stations ~= false
+    local vap_inventory_incomplete = false
     local radios, aps, bindings, candidates = {}, {}, {}, {}
     local slots, other_ssids, direct_radios = {}, {}, {}
     local mlo_members = {}
-    local hosts
+    local hosts, need_models
+    local networks = {}
     local owned = selected()
     local stale_mlo = {}
-    local mlo_busy = automatic and group_reserved() or false
+    -- This boot only. Never reconstruct a group just detached by S18
+    -- from the restored schedule or an immediate controller replay.
+    local recovered = automatic and config.wlan_id and config.wlan_id ~= ""
+        and fs.readfile("/var/run/be14-ucg-mlo-recovered") == config.wlan_id .. "\n"
+    local mlo_busy = automatic and (recovered or group_reserved()) or false
     for name, dev in pairs(profile.devname_ridx) do
         local band = l1.device_band(dev)
         local code = codes[band]
         if dev.INDEX == "MT7990" and code then
             assert(not radios[code], "ambiguous BE14 radio")
-            local radio = status[name] or {}
-            local row = { name = radio_names[code], radio = code, up = radio.up == true,
+            local radio, live, incomplete, up
+            if measuring then
+                radio, live, incomplete = radio_inventory(status, name, dev.ext_ifname)
+                up = radio.up
+            else
+                -- Leave the configuration/provisioning snapshot contract unchanged.
+                radio, live = status[name] or {}, {}
+                up = radio.up == true
+                for _, vif in ipairs(radio.interfaces or {}) do
+                    if radio.up and vif.ifname and vif.ifname:match("^" .. dev.ext_ifname .. "%d+$") then
+                        live[vif.section] = vif
+                    end
+                end
+            end
+            local row = { name = radio_names[code], radio = code, up = up,
+                incomplete_associations = incomplete or nil,
                 ifname = dev.main_ifname, applied_htmode = (radio.config or {}).htmode }
+            -- Older LuCI consumers index up directly. Keep explicit null only
+            -- in the local overview, never label an unreadable radio down.
+            if req.op == "overview" and row.up == nil then row.up = json.null end
+            if type(row.applied_htmode) ~= "string" then row.applied_htmode = nil end
             local eht = (row.applied_htmode or ""):match("^EHT") ~= nil
             radios[code] = row
             local main = radio.up and call("iwinfo", "info", {device=dev.main_ifname}) or {}
             row.channel, row.tx_power = main.channel, main.txpower
             row.frequency, row.country = main.frequency, main.country
             row.live_htmode = main.htmode
-            local live = {}
-            for _, v in ipairs(radio.interfaces or {}) do
-                if radio.up and v.ifname and v.ifname:match("^" .. dev.ext_ifname .. "%d+$") then
-                    live[v.section] = v
-                end
-            end
+            local unseen = {}
+            for section in pairs(live) do unseen[section] = true end
             local dat, mu_profile
             local function radio_profile()
                 if dat == nil then dat = fs.readfile(dev.profile_path) or false end
                 return dat or nil
             end
             if req.op == "overview" and req.radio_details and next(live) then
-                mu_profile = multi_user.profile(radio_profile(), row.applied_htmode)
+                local profile = radio_profile()
+                mu_profile = mu().profile(profile, row.applied_htmode)
+                -- Report only the configured edge mask, never infer active
+                -- subchannels from the nominal 320 MHz operating width.
+                if code == "6e" and profile and (row.applied_htmode or ""):match("^EHT320") then
+                    local value = ("\n" .. profile):match("\nEht240Bitmap=(%d+)\r?\n")
+                    if value == "61440" or value == "15" then
+                        row.puncture_config = tonumber(value)
+                    end
+                end
+                if eht then
+                    local policy = {}
+                    for _, key in ipairs({"eht_emlsr", "eht_eml_timeout", "eht_eml_omn", "eht_t2lm"}) do
+                        local value = tonumber(radio.config[key])
+                        if value and value >= 0 and value % 1 == 0 and
+                           (value <= 1 or (key == "eht_eml_timeout" and value <= 10) or
+                            (key == "eht_t2lm" and value == 3)) then policy[key] = value end
+                    end
+                    if next(policy) then row.mlo_policy = policy end
+                end
             end
             local options, new, managed = {}, nil, {}
             if automatic or req.op == "overview" then
@@ -303,36 +627,59 @@ local function snapshot()
                 for _, option in pairs(options) do slots[#slots+1] = option end
             end
             cursor:foreach("wireless", "wifi-iface", function(c)
-                if c.device ~= name or c.mode ~= "ap" then return end
-                local section = c[".name"]
-                local legacy_group = (c.mldgroup == nil or c.mldgroup == "") and defs.disabled(c.mlo)
-                if automatic and (c.mldgroup == "1" or legacy_group) then
+                if c.mode ~= "ap" then return end
+                local section, device = c[".name"], c.device
+                -- netifd also accepts list device. Only observe an unbound local
+                -- singleton. Never broaden slot selection or provisioning.
+                local listed = type(device) == "table"
+                if listed then
+                    if not measuring or req.direct or device[1] ~= name or next(device) ~= 1
+                        or next(device, 1) ~= nil or owned[section] or previous_networks[section]
+                        or c.be14_ucg_managed or c.be14_ucg_mlo or c.be14_ucg_scheduled then return end
+                    local current = live[section]
+                    if current and (not current.config or current.config.mode ~= "ap") then return end
+                elseif device ~= name then return end
+                local legacy_group = (c.mldgroup == nil or c.mldgroup == "") and iface_disabled(c.mlo)
+                if not listed and automatic and (c.mldgroup == "1" or legacy_group) then
                     if not (controller_mlo(c) and managed[section]) then
                         mlo_busy = true
                     elseif not owned[section] then
                         stale_mlo[section] = c.be14_ucg_mlo
                     end
                 end
-                if req.op == "overview" and live[section] and live[section].ifname ~= dev.main_ifname
+                if not listed and req.op == "overview" and live[section] and live[section].ifname ~= dev.main_ifname
                     and section:match("^be14_ucg_[%w_]+$") and c.mldgroup == "0"
-                    and not defs.disabled(c.mlo) and not defs.disabled(c.disabled) then
+                    and not iface_disabled(c.mlo) and not defs.disabled(c.disabled) then
                     candidates[#candidates+1] = {section=section, band=code}
                 end
                 local vif = live[section]
+                unseen[section] = nil
+                if measuring and radio.up and not vif and not iface_disabled(c.disabled) then row.incomplete_associations = true end
                 local iface = vif and vif.ifname
-                local info = iface and call("iwinfo", "info", {device=iface}) or {}
+                -- A complete main BSS reading already belongs to this radio
+                -- snapshot. Retry incomplete reads and keep provisioning and
+                -- secondary BSS checks independent of the primary.
+                local info
+                if measuring and not req.direct and iface and iface == dev.main_ifname
+                    and main.bssid and main.ssid and main.ssid ~= "" and main.channel
+                    and main.ssid == c.ssid and vif.config and main.ssid == vif.config.ssid then
+                    info = main
+                else
+                    info = iface and call("iwinfo", "info", {device=iface}) or {}
+                end
                 local observed = iface and info.ssid and info.ssid ~= "" and info.ssid or nil
                 row.channel = row.channel or info.channel
                 row.tx_power = row.tx_power or info.txpower
                 row.frequency = row.frequency or info.frequency
                 row.country = row.country or info.country
                 row.live_htmode = row.live_htmode or info.htmode
-                if c.ssid and not defs.disabled(c.disabled) and not (automatic and owned[section]) then
+                if not listed and c.ssid and not defs.disabled(c.disabled) and not (automatic and owned[section]) then
                     other_ssids[c.ssid] = true
                     if observed then other_ssids[observed] = true end
                 end
-                if owned[section] then
-                    assert(automatic or (c.mldgroup == "0" and not defs.disabled(c.mlo) and not defs.disabled(c.disabled)),
+                local bound = owned[section]
+                if bound then
+                    assert(automatic or (c.mldgroup == "0" and not iface_disabled(c.mlo) and not defs.disabled(c.disabled)),
                         "bind an enabled independent test AP with mldgroup 0")
                     assert(not bindings[code], "multiple AP bindings on one band")
                     local applied = {}
@@ -361,12 +708,16 @@ local function snapshot()
                         bindings[code].mldgroup = c.mldgroup
                         bindings[code].be14_ucg_mlo = c.be14_ucg_mlo
                         bindings[code].be14_ucg_scheduled = c.be14_ucg_scheduled
-                        bindings[code].mlo_capable = eht and not defs.disabled(c.wds) and not defs.disabled(c.mwds)
-                            and not defs.disabled(c.mac_repeater)
+                        -- The AP ceiling can be lower than the radio's EHT mode.
+                        bindings[code].mlo_capable = eht and allows_mlo(c.phymode)
+                            and allows_mlo(vif and vif.config and vif.config.phymode)
+                            and not iface_disabled(c.wds) and not iface_disabled(c.mwds)
+                            and not iface_disabled(c.mac_repeater)
                         local applied_group = vif and vif.config and vif.config.mldgroup
                         if applied_group ~= nil then applied.mldgroup = tostring(applied_group) end
-                        if c.be14_ucg_managed == "1" and iface then
-                            bindings[code].profile_group = profile_group(dev, iface, radio_profile())
+                        if c.be14_ucg_managed == "1" and iface and c.ssid and not radio.pending
+                            and not radio.setup_failed and not radio.retry_setup_failed and not radio.teardown_failed then
+                            bindings[code].profile_group = profile_group(dev, iface, radio_profile(), c.ssid)
                         end
                         local master = iface and fs.readlink("/sys/class/net/" .. iface .. "/master")
                         bindings[code].master = master and master:match("([^/]+)$")
@@ -379,12 +730,86 @@ local function snapshot()
                     local ap = {section=section, name=iface, radio=code, radio_name=row.name,
                         essid=observed, bssid=info.bssid:lower(), channel=info.channel,
                         tx_power=info.txpower or row.tx_power, up=true}
+                    if (req.op == "snapshot" or req.op == "overview") and req.stations ~= false and not radio.pending and not radio.setup_failed
+                        and not radio.retry_setup_failed and vif and vif.config
+                        and c.ssid == observed and vif.config.ssid == observed then
+                        local group = profile_group(dev, iface, radio_profile(), observed)
+                        if group == "1" and allows_mlo(c.phymode) and allows_mlo(vif.config.phymode) then
+                            ap.identity_network = fixed_network(c, vif.config)
+                        end
+                        local n = not radio.teardown_failed and fixed_network(c, vif.config, true)
+                        -- A catalogue match cannot prove ownership during a
+                        -- change between local and managed APs of one name.
+                        if req.op == "snapshot" and n and not iface_disabled(c.disabled)
+                            and not iface_disabled(vif.config.disabled) then
+                            local applied = vif.config.mldgroup
+                            if applied == nil and iface_disabled(vif.config.mlo) then applied = 1 end
+                            -- Legacy flags still require netifd and DAT confirmation.
+                            local grouped = group == "1" and ap.identity_network and eht
+                                and (c.mldgroup == "1" or legacy_group) and tostring(applied) == "1"
+                            if bound and (not automatic or (c.be14_ucg_managed == "1" and n == provision_net)) then
+                                if grouped and controller_mlo(c) and c.be14_ucg_mlo == config.wlan_id then
+                                    ap.inform_binding, ap.inform_mlo = config.wlan_id, c.encryption
+                                elseif group == "0" and not c.be14_ucg_mlo and not legacy_group
+                                    and (not c.mldgroup or c.mldgroup == "0")
+                                    and (applied == nil or tostring(applied) == "0") then
+                                    ap.inform_binding = config.wlan_id
+                                end
+                            elseif not bound and not c.be14_ucg_managed and not c.be14_ucg_mlo
+                                and not c.be14_ucg_scheduled and not previous_networks[section] then
+                                ap.inform_binding = "local"
+                                if grouped then ap.inform_mlo = c.encryption end
+                                -- Only an independently running standalone local AP can
+                                -- opt in to statistical association with a WLAN.
+                                local function off(v)
+                                    return v == nil or v == "0" or v == 0 or v == false or v == "false" or v == "no" or v == "off"
+                                end
+                                if group == "0" and off(c.mldgroup) and off(applied) and off(c.mlo)
+                                    and off(vif.config.mlo) and not c.be14_direct and vif.config.mode == "ap" then
+                                    ap.standalone = true
+                                end
+                                -- Read-only telemetry for legacy profiles that could
+                                -- not be migrated. Never claim a trial or a manual VLAN.
+                                if not automatic and iface == dev.main_ifname and not c.be14_direct
+                                    and (ap.standalone or grouped) and vif.config.mode == "ap"
+                                    and n == "wan" and c.be14_native == "lan" and not c.be14_native_trial then
+                                    ap.native_default = true
+                                    if not ap.channel and main.bssid == info.bssid and main.ssid == observed then
+                                        ap.channel = main.channel
+                                    end
+                                end
+                                -- Statistical scope only. Never infer a controller WLAN
+                                -- assignment, or include a guest, trial or direct BSS.
+                                if (n == "lan" or (tagged and n == tagged.network))
+                                    and iface == dev.main_ifname and vif.config.mode == "ap"
+                                    and (ap.standalone or grouped) and not c.be14_direct
+                                    and not c.be14_native and not c.be14_native_trial then
+                                    if n == "lan" then ap.lan_primary = true
+                                    else ap.vlan_primary = true end
+                                    if not ap.channel and main.bssid == info.bssid and main.ssid == observed then
+                                        ap.channel = main.channel
+                                    end
+                                end
+                            end
+                        end
+                        if n then
+                            if networks[n] == nil then networks[n] = network_evidence(n) end
+                            local evidence = networks[n]
+                            if evidence and evidence.address then
+                                ap.address_network, ap.address_device = n, evidence.address
+                            elseif evidence and ap.inform_mlo and ap.identity_network == n then
+                                ap.bridge_device = evidence.bridge
+                            end
+                        end
+                    end
                     if req.op == "overview" and req.radio_details and eht and not radio.pending and
                         not radio.setup_failed and not radio.retry_setup_failed and vif.config and
                         observed == c.ssid and observed == vif.config.ssid then
                         local applied = vif.config.mldgroup
-                        if applied == nil and defs.disabled(vif.config.mlo) then applied = 1 end
-                        if tostring(applied) == "1" and profile_group(dev, iface, radio_profile(), observed) == "1" then
+                        if applied == nil and iface_disabled(vif.config.mlo) then applied = 1 end
+                        if (c.mldgroup == "1" or legacy_group) and tostring(applied) == "1"
+                            and allows_mlo(c.phymode) and allows_mlo(vif.config.phymode)
+                            and profile_group(dev, iface, radio_profile(), observed) == "1" then
                             mlo_members[#mlo_members+1] = ap
                         end
                     end
@@ -395,13 +820,26 @@ local function snapshot()
                     local stations = req.stations ~= false and call("iwinfo", "assoclist", {device=iface}).results
                     if type(stations) == "table" then
                         if #stations > 0 and not hosts then hosts = identities() end
+                        -- New MT7990 drivers resample only the missing direction
+                        -- inside the original association snapshot.
+                        if ap.identity_network and #stations > 0 and
+                            not fs.stat("/sys/module/mt_wifi/parameters/be14_rate_retry_abi") then
+                            retry_rates(ap, stations)
+                        end
                         ap.sta_table = station_table(stations, hosts or {}, ap)
+                        if not need_models then
+                            for _, sta in ipairs(ap.sta_table) do
+                                if not sta.device_name then need_models = true; break end
+                            end
+                        end
                     end
                     aps[#aps+1] = ap
                 elseif iface then
                     row.incomplete_associations = true
                 end
             end)
+            if measuring and next(unseen) then row.incomplete_associations = true end
+            if measuring and row.incomplete_associations then vap_inventory_incomplete = true end
             if automatic and owned[new] and not cursor:get("wireless", new) then
                 assert(not bindings[code], "multiple AP bindings on one band")
                 bindings[code] = {section=new, device=name, missing=true, eligible=options[new] ~= nil, mlo_capable=eht}
@@ -421,8 +859,11 @@ local function snapshot()
     end
     assert(radios.ng and radios.na and radios["6e"], "BE14 tri-band L1 profile required")
     assert(automatic or not next(owned), "bound test AP missing")
-    if hosts then
-        local ok, err = pcall(discover_models, aps, hosts, call, label)
+    if need_models then
+        local ok, err = pcall(function()
+            local discover_models = dofile("/usr/lib/be14-ucg/client_models.lua")
+            discover_models(aps, hosts, call, label)
+        end)
         if not ok then io.stderr:write("DNS-SD client discovery: ", tostring(err), "\n") end
     end
     local mgmt_net = req.op == "overview" and req.network or config.management_network
@@ -450,12 +891,26 @@ local function snapshot()
     for _, binding in pairs(bindings) do
         binding.bridge_attached = dev ~= nil and binding.master == dev
     end
+    local mld_models = {}
+    if measuring then
+        cursor:foreach("be14_ucg", "mld", function(c)
+            local key = c[".name"]
+            if key and key:match("^mld_%x+$") then
+                if c.discover == "1" then mld_models[key] = ""
+                else mld_models[key] = label(c.model) end
+            end
+        end)
+    end
     return {radios=radios, aps=aps, bindings=bindings, mac=device_mac(mgmt_dev),
+        vlan_bridge=tagged,
+        mld_models=next(mld_models) and mld_models or nil,
+        vap_inventory_incomplete=vap_inventory_incomplete or nil,
         management_device=mgmt_dev, ip=addr and addr.address, url=config.inform_url, wlan_id=config.wlan_id or "",
         firmware_version=config.firmware_version, candidates=candidates, sshd_port=tonumber(config.sshd_port or 22),
         automatic=automatic, slots=slots, direct_radios=req.direct and direct_radios or nil,
+        dpi_reporting=(config.dpi_reporting or "1") == "1",
         driver_policy=fs.stat("/sys/module/mt_wifi/parameters/bss_policy") ~= nil,
-        mlo_busy=mlo_busy, stale_mlo=next(stale_mlo) and stale_mlo or nil,
+        mlo_recovered=recovered or nil, mlo_busy=mlo_busy, stale_mlo=next(stale_mlo) and stale_mlo or nil,
         other_ssids=other_ssids, missing_selection=next(owned) ~= nil,
         management_network=mgmt_net, provision_network=net, provision_device=dev, provision_mac=device_mac(dev),
         upstream_bridge=upstream_error == nil, upstream_error=upstream_error,
@@ -469,7 +924,7 @@ elseif req.op == "stage_direct" then
     -- Keep the new passphrase on stdin and on the local bus, out of process arguments.
     for _, ap in ipairs(req.aps) do
         assert(not cursor:get("wireless", ap.section), "direct AP section already exists")
-        local values = multi_user.new_ap(cursor, ap.device)
+        local values = mu().new_ap(cursor, ap.device)
         values.network, values.ssid = req.network, req.ssid
         values.encryption, values.ieee80211w, values.key = "sae", "2", req.key
         values.mldgroup, values.be14_direct = "0", req.id
@@ -534,6 +989,19 @@ elseif req.op == "replace" or req.op == "release_stale_mlo" then
     if automatic then allowed.disabled = true; allowed.be14_ucg_managed = true; allowed.network = true end
     -- Saved transactions from older versions did not snapshot the group fields.
     if automatic and req.group_fields then allowed.mldgroup = true; allowed.be14_ucg_mlo = true end
+    -- Recheck unchanged links under the same lock as the UCI write. A peer
+    -- edited after planning can otherwise turn a valid pair into a singleton.
+    for code, target in pairs(req.mlo_peers or {}) do
+        local current = assert(state.bindings[code])
+        local peer = target.settings
+        assert(automatic and req.group_fields and not req.changes[code]
+            and current.section == target.section and current.device == target.device
+            and current.managed_secondary and peer.be14_ucg_mlo == state.wlan_id
+            and peer.mldgroup == "1", "MLO peer ownership changed")
+        for k in pairs(allowed) do
+            assert(same_option(current[k], peer[k]), "MLO peer changed locally")
+        end
+    end
     for code, change in pairs(req.changes) do
         local current = assert(state.bindings[code])
         assert(current.section == change.section and current.device == change.device, "AP binding changed")
@@ -577,7 +1045,7 @@ elseif req.op == "replace" or req.op == "release_stale_mlo" then
         else
             if automatic and c.create then
                 assert(cursor:set("wireless", c.section, "wifi-iface"))
-                for k, value in pairs(multi_user.new_ap(cursor, c.device)) do
+                for k, value in pairs(mu().new_ap(cursor, c.device)) do
                     assert(cursor:set("wireless", c.section, k, value))
                 end
                 if not req.group_fields then assert(cursor:set("wireless", c.section, "mldgroup", "0")) end

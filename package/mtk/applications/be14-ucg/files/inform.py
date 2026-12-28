@@ -4,10 +4,8 @@ import os
 import struct
 import zlib
 
-from cryptography.hazmat.primitives import padding
-from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
-from cryptography.hazmat.primitives.ciphers.aead import AESGCM
-
+# RPC status readers need only the framing constants. Load the transport
+# dependencies on the send/receive paths, once per interpreter.
 HEADER = struct.Struct("!4sI6sH16sII")
 LIMIT = 1024 * 1024
 FACTORY_KEY = "ba86f2bbe107c7c57eb5f2690775c712"
@@ -17,8 +15,13 @@ def packet(message, mac, key, gcm):
     data = zlib.compress(json.dumps(message, separators=(",", ":")).encode())
     iv = os.urandom(16)
     if gcm:
+        from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+
         head = HEADER.pack(b"TNBU", 1, mac, 11, iv, 1, len(data) + 16)
         return head + AESGCM(bytes.fromhex(key)).encrypt(iv, data, head)
+    from cryptography.hazmat.primitives import padding
+    from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
+
     pad = padding.PKCS7(128).padder()
     cipher = Cipher(algorithms.AES(bytes.fromhex(key)), modes.CBC(iv)).encryptor()
     body = cipher.update(pad.update(data) + pad.finalize()) + cipher.finalize()
@@ -87,10 +90,15 @@ def unpack(data, mac, key, require_gcm=False):
             size != len(body) or flags not in (1, 3, 5, 9, 11, 13)):
         raise ValueError("invalid inform header")
     if flags & 8:
+        from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+
         plain = AESGCM(bytes.fromhex(key)).decrypt(iv, body, data[:HEADER.size])
     else:
         if require_gcm:
             raise ValueError("GCM required")
+        from cryptography.hazmat.primitives import padding
+        from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
+
         cipher = Cipher(algorithms.AES(bytes.fromhex(key)), modes.CBC(iv)).decryptor()
         unpad = padding.PKCS7(128).unpadder()
         plain = unpad.update(cipher.update(body) + cipher.finalize()) + unpad.finalize()

@@ -1,8 +1,114 @@
 #!/bin/sh /etc/rc.common
 START=18
 
+# Inspect every link before staging any changes. Match secondary ownership
+# exactly. Configuration from a different controller or a local AP is out
+# of scope, even when it has the same SSID or MLD index.
+inspect_mlo() {
+	local section="$1" device mode disabled group legacy managed owner direct network
+	local value reference field security pmf ssid htmode
+	config_get device "$section" device
+	config_get mode "$section" mode
+	config_get_bool disabled "$section" disabled 0
+	[ -n "$device" ] && [ "$mode" = ap ] || return 0
+	case " $seen_devices " in
+		*" $device "*) ;;
+		*) [ "$disabled" = 1 ] || seen_devices="$seen_devices $device"; return 0 ;;
+	esac
+	case " $selected " in *" $section "*) ;; *) return 0 ;; esac
+	config_get managed "$section" be14_ucg_managed
+	config_get owner "$section" be14_ucg_mlo
+	config_get direct "$section" be14_direct
+	config_get network "$section" network
+	[ "$managed" = 1 ] && [ "$owner" = "$wlan_id" ] && [ -z "$direct" ] && [ "$network" = "$uplink" ] || return 0
+	config_get value "$device" type
+	[ "$value" = mtwifi ] || return 0
+	config_get group "$section" mldgroup
+	config_get_bool legacy "$section" mlo 0
+	case "$group:$legacy" in
+		1:0) ;;
+		1:1|:1|0:1|:0|0:0) invalid=1 ;;
+		*) return 0 ;;
+	esac
+	links="$links $section"
+	case " $devices " in *" $device "*) invalid=1 ;; esac
+	devices="$devices $device"
+	config_get htmode "$device" htmode
+	case "$htmode" in
+		EHT20|EHT40|EHT80|EHT80_80|EHT160|EHT320|EHT320-1|EHT320-2) ;;
+		*) invalid=1 ;;
+	esac
+	# An EHT radio can host an HE/VHT-only BSS. A restored MLD on
+	# that BSS would make mtwifi_cfg reject the whole radio.
+	config_get value "$section" phymode
+	case "$value" in ''|[Ee][Hh][Tt]) ;; *) invalid=1 ;; esac
+	for field in wds mwds mac_repeater; do
+		config_get_bool value "$section" "$field" 0
+		[ "$value" = 0 ] || invalid=1
+	done
+	config_get_bool value "$device" disabled 0
+	[ "$value:$disabled" = 0:0 ] || invalid=1
+	config_get security "$section" encryption
+	config_get pmf "$section" ieee80211w
+	config_get ssid "$section" ssid
+	[ -n "$ssid" ] && [ "$pmf" = 2 ] || invalid=1
+	case "$security" in
+		sae) config_get value "$section" key; [ -n "$value" ] || invalid=1 ;;
+		owe) ;;
+		*) invalid=1 ;;
+	esac
+	if [ -z "$first_link" ]; then
+		first_link="$section"
+	else
+		for field in ssid encryption ieee80211w key hidden isolate macfilter maclist macfile be14_ucg_scheduled; do
+			config_get value "$section" "$field"
+			config_get reference "$first_link" "$field"
+			[ "$value" = "$reference" ] || invalid=1
+		done
+	fi
+	count=$((count + 1))
+}
+
+# BE14 has one MLD group. A restored pair can be internally consistent
+# while colliding with a primary or a different controller's AP. Inspect
+# those APs only after collecting our own links, independent of UCI order.
+check_mlo_peer() {
+	local section="$1" mode device driver group legacy disabled
+	case " $links " in *" $section "*) return 0 ;; esac
+	config_get mode "$section" mode
+	[ "$mode" = ap ] || return 0
+	config_get device "$section" device
+	[ -n "$device" ] || return 0
+	config_get driver "$device" type
+	[ "$driver" = mtwifi ] || return 0
+	config_get_bool disabled "$device" disabled 0
+	[ "$disabled" = 0 ] || return 0
+	config_get_bool disabled "$section" disabled 0
+	[ "$disabled" = 0 ] || return 0
+	config_get group "$section" mldgroup
+	config_get_bool legacy "$section" mlo 0
+	# An explicit mldgroup takes precedence over the legacy flag.
+	case "$group:$legacy" in 1:*|:1) invalid=1 ;; esac
+}
+
+detach_invalid_mlo() {
+	local section legacy
+	[ "$count" -gt 0 ] || return 0
+	[ "$invalid" = 1 ] || [ "$count" -lt 2 ] || [ "$count" -gt 3 ] || return 0
+	for section in $links; do
+		uci -q -t "$savedir" set "wireless.$section.mldgroup=0" &&
+			uci -q -t "$savedir" delete "wireless.$section.be14_ucg_mlo" || return 1
+		config_get_bool legacy "$section" mlo 0
+		if [ "$legacy" = 1 ]; then
+			uci -q -t "$savedir" set "wireless.$section.mlo=0" || return 1
+		fi
+	done
+	changed=1
+	printf '%s\n' "$wlan_id" > "$savedir/recovered"
+}
+
 park_scheduled_ap() {
-	local section="$1" device disabled mode managed scheduled network direct mlo group owner
+	local section="$1" device disabled mode managed scheduled network direct mlo group owner driver
 	config_get device "$section" device
 	config_get mode "$section" mode
 	config_get_bool disabled "$section" disabled 0
@@ -17,26 +123,31 @@ park_scheduled_ap() {
 	config_get network "$section" network
 	config_get direct "$section" be14_direct
 	config_get_bool mlo "$section" mlo 0
+	case " $detached " in *" $section "*) mlo=0 ;; esac
 	[ "$managed:$scheduled:$network:$mlo" = "1:1:$uplink:0" ] && [ -z "$direct" ] || return 0
+	config_get driver "$device" type
+	[ "$driver" = mtwifi ] || return 0
 	config_get group "$section" mldgroup
 	config_get owner "$section" be14_ucg_mlo
+	case " $detached " in *" $section "*) group=0; owner= ;; esac
 	case "$group:$owner" in
 		"1:$wlan_id")
-			uci -q -P "$savedir" set "wireless.$section.mldgroup=0" &&
-				uci -q -P "$savedir" delete "wireless.$section.be14_ucg_mlo" || { result=1; return 0; } ;;
+			uci -q -t "$savedir" set "wireless.$section.mldgroup=0" &&
+				uci -q -t "$savedir" delete "wireless.$section.be14_ucg_mlo" || { result=1; return 0; } ;;
 		0:|:) if [ "$disabled" = 1 ]; then
 				printf '%s\n' "$section" >> "$savedir/parked" || result=1
 				return 0
 			fi ;;
 		*) return 0 ;;
 	esac
-	uci -q -P "$savedir" set "wireless.$section.disabled=1" || { result=1; return 0; }
+	uci -q -t "$savedir" set "wireless.$section.disabled=1" || { result=1; return 0; }
 	changed=1
 	printf '%s\n' "$section" >> "$savedir/parked" || result=1
 }
 
 boot() {
 	local savedir result=0 changed=0 seen_devices='' enabled automatic wlan_id selected uplink
+	local links='' detached='' devices='' first_link='' count=0 invalid=0
 	config_load be14_ucg || return 1
 	config_get_bool enabled main enabled 0
 	config_get_bool automatic main auto_provision 0
@@ -47,14 +158,22 @@ boot() {
 	[ "$enabled:$automatic" = 1:1 ] && [ -n "$wlan_id" ] && [ -n "$selected" ] && [ -n "$uplink" ] || return 0
 	config_load wireless || return 1
 	savedir="$(mktemp -d /tmp/be14-schedule.XXXXXX)" || return 1
-	config_foreach park_scheduled_ap wifi-iface
+	config_foreach inspect_mlo wifi-iface
+	[ "$count" -lt 2 ] || config_foreach check_mlo_peer wifi-iface
+	detach_invalid_mlo || result=1
+	[ "$changed" = 0 ] || detached="$links"
+	seen_devices=''
+	[ "$result" = 0 ] && config_foreach park_scheduled_ap wifi-iface
+	if [ "$result:$changed" = 0:1 ]; then
+		uci -q -t "$savedir" commit wireless || result=1
+	fi
+	if [ "$result" = 0 ] && [ -s "$savedir/recovered" ]; then
+		mv "$savedir/recovered" /var/run/be14-ucg-mlo-recovered || result=1
+	fi
 	if [ "$result" = 0 ] && [ -s "$savedir/parked" ]; then
 		mv "$savedir/parked" /var/run/be14-ucg-schedule-parked || result=1
-		if [ "$result:$changed" = 0:1 ]; then
-			uci -q -P "$savedir" commit wireless || result=1
-		fi
 	fi
-	rm -f "$savedir/wireless" "$savedir/parked"
+	rm -f "$savedir/wireless" "$savedir/parked" "$savedir/recovered"
 	rmdir "$savedir"
 	return "$result"
 }

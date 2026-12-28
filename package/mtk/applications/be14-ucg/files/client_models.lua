@@ -26,23 +26,39 @@ local function merge(owner, other)
     return owner
 end
 
-local function addresses_owner(owners, rec)
-    local owner
-    for _, key in ipairs({"ipv4", "ipv6"}) do
-        for _, ip in ipairs(values(rec[key])) do owner = merge(owner, owners[address(ip)]) end
-    end
-    return owner
+-- Multiple addresses on the same bridge may name a single device. Keep
+-- one deterministic address for the live neighbor check. The owner merge
+-- still vetoes *every* disagreement, including between address families.
+local function source_address(current, addr)
+    if type(addr) ~= "string" then return current end
+    if type(current) ~= "string" then return addr end
+    if current:find(":", 1, true) and not addr:find(":", 1, true) then return addr end
+    return current
 end
 
-local function consider(candidate, txt, spec, label)
+local function addresses_owner(owners, rec)
+    local owner, source
+    for _, key in ipairs({"ipv4", "ipv6"}) do
+        for _, ip in ipairs(values(rec[key])) do
+            local addr = address(ip)
+            owner = merge(owner, owners[addr])
+            if owners[addr] then source = source_address(source, addr) end
+        end
+    end
+    return owner, source
+end
+
+local function consider(candidate, txt, spec, label, source, iface)
     for _, entry in ipairs(values(txt)) do
         if type(entry) == "string" then
             local key, model = entry:match("^([^=]+)=(.+)$")
             if key and key:lower() == spec.key and label(model) then
                 if spec.rank > candidate.rank then
-                    candidate.rank, candidate.model = spec.rank, model
+                    candidate.rank, candidate.model, candidate.source, candidate.iface = spec.rank, model, source, iface
                 elseif spec.rank == candidate.rank then
                     candidate.model = merge(candidate.model, model)
+                    candidate.source = source_address(candidate.source, source)
+                    candidate.iface = merge(candidate.iface, iface)
                 end
             end
         end
@@ -81,29 +97,34 @@ return function(aps, hosts, call, label)
     end
     if not next(stations) then return end
 
-    local host_owners = {}
+    local host_owners, host_sources = {}, {}
     for hostname, record in pairs(call("umdns", "hosts", {array=true})) do
-        local owner = addresses_owner(owners, record)
+        local owner, source = addresses_owner(owners, record)
         host_owners[hostname:lower()] = merge(host_owners[hostname:lower()], owner)
+        host_sources[hostname:lower()] = source_address(host_sources[hostname:lower()], source)
         local name = local_name(hostname)
         if name and owner and stations[owner] then stations[owner].names[name] = true end
     end
     -- macOS can publish device-info as TXT only, using a sharing service's
     -- instance name (e.g. "Office Mac") instead of its DHCP name ("Mac.lan").
     local browse = call("umdns", "browse", {array=true, address=true})
-    local instances = {}
+    local instances, sources = {}, {}
     for service, records in pairs(browse) do
         for instance, record in pairs(records) do
             local host = type(record.host) == "string" and record.host:lower()
-            local owner = merge(addresses_owner(owners, record), host_owners[host])
+            local owner, source = addresses_owner(owners, record)
+            owner, source = merge(owner, host_owners[host]), source_address(source, host_sources[host])
             local item = stations[owner]
             if item and (not record.iface or record.iface == item.bridge) and services[service] then
-                consider(item, record.txt, services[service], label)
+                consider(item, record.txt, services[service], label, source, record.iface)
             end
             if record.iface and local_name(instance) == instance then
                 local names = instances[record.iface] or {}
                 instances[record.iface] = names
                 names[instance] = merge(names[instance], owner)
+                local ips = sources[record.iface] or {}
+                sources[record.iface] = ips
+                ips[instance] = source_address(ips[instance], source)
             end
         end
     end
@@ -145,16 +166,20 @@ return function(aps, hosts, call, label)
                 local records = fetch(bridge, instance, 16)
                 if #records > 0 then
                     local owner = evidence == "service" and mac or nil
+                    local source
+                    if evidence == "service" then source = (sources[bridge] or {})[name] end
                     for _, rec in ipairs(fetch(bridge, hostname, 255)) do
                         if (rec.type == "A" or rec.type == "AAAA") and rec.name:lower() == hostname:lower() then
-                            owner = merge(owner, owners[address(rec.target)])
+                            local addr = address(rec.target)
+                            owner = merge(owner, owners[addr])
+                            if owners[addr] then source = source_address(source, addr) end
                         end
                     end
                     local linked = (instances[bridge] or {})[name]
                     if owner == mac and (linked == nil or linked == mac) then
                         for _, rec in ipairs(records) do
                             if rec.type == "TXT" and rec.name:lower() == instance:lower() then
-                                consider(item, rec.data, services["_device-info._tcp"], label)
+                                consider(item, rec.data, services["_device-info._tcp"], label, source, bridge)
                             end
                         end
                     end
@@ -175,22 +200,31 @@ return function(aps, hosts, call, label)
         local row = item.rows[1]
         local ip = address(row.ip) or address((row.ipv6 or {})[1])
         local cached = state[mac]
-        local model = item.model
+        local model, proof, iface = item.model, item.source, item.iface
         if bridge and ip and owners[ip] == mac then
             if model then
                 if not cached or cached.model ~= model or cached.bridge ~= bridge or cached.ip ~= ip or
-                    cached.hostname ~= row.hostname or cached.expires < now + 840 then
-                    state[mac] = {model=model, bridge=bridge, ip=ip, hostname=row.hostname, expires=now+900}
+                    cached.hostname ~= row.hostname or cached.proof ~= proof or cached.proof_iface ~= iface
+                    or cached.expires < now + 840 then
+                    state[mac] = {model=model, bridge=bridge, ip=ip, hostname=row.hostname,
+                        expires=now+900, proof=proof, proof_iface=iface}
                     changed = true
                 end
             elseif item.rank == 0 and cached and cached.bridge == bridge and cached.ip == ip and
                     cached.hostname == row.hostname then
-                model = label(cached.model)
+                model, proof, iface = label(cached.model), cached.proof, cached.proof_iface
             end
         end
         if not model and cached then state[mac], changed = nil, true end
         if model then
-            for _, station in ipairs(item.rows) do station.device_name, station.model_source = model, "mdns" end
+            for _, station in ipairs(item.rows) do
+                station.device_name, station.model_source = model, "mdns"
+                -- The address that selected the winning TXT, not the first
+                -- global host hint. Older cache entries have no proof.
+                if type(proof) == "string" and owners[proof] == mac and type(iface) == "string" then
+                    station.model_address, station.model_interface = proof, iface
+                end
+            end
         end
     end
     if writer then

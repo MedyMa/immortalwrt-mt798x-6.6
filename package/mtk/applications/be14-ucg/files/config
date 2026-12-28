@@ -4,6 +4,7 @@ config agent 'main'
 	option management_network 'lan'
 	option wired_host '0'
 	option auto_provision '0'
+	option dpi_reporting '1'
 	# Provisioning WLAN ID from the controller. Optional for client reporting.
 	option wlan_id ''
 	# list section 'be14_ucg_test5'

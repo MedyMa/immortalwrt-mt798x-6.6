@@ -1,26 +1,172 @@
 #!/usr/bin/python3 -B
 """Show local BE14 associations and the WLAN assignments used in inform."""
 import json
+import os
+import subprocess
 import sys
 
 sys.path.insert(0, "/usr/lib/be14-ucg")
-from agent import FACTORY_KEY, MODEL, local, state_for
+from agent import (AgentBusy, FACTORY_KEY, MODEL, linked_local_reports, local, locked,
+                   pin_local_reports, report_info, save, state_for)
 from telemetry import wireless_report
+from mlo_identity import runtime_abi
+
+
+def configure(args):
+    os.umask(0o077)
+    with locked(blocking=False):
+        if args == ["--unlink-local"]:
+            state = state_for(local("settings")["url"])
+            if state.pop("local_reports", None) is not None:
+                save(state)
+            print("Local reporting associations removed")
+            return
+        requested = [tuple(value.split("=", 1)) for value in args[1:]]
+        snapshot = local("snapshot")
+        state = state_for(snapshot["url"])
+        pins = pin_local_reports(snapshot, state, requested)
+        info = report_info(state)
+        if not info or info.get("inventory_incomplete") is not False or "pending" in state:
+            raise ValueError("wait for current authenticated inventory")
+        if pins != state.get("local_reports"):
+            state["local_reports"] = pins
+            save(state)
+        print("Local reporting associations:", len(pins))
+
+
+def ipv6_status():
+    """Compare live netifd state with the last accepted LAN census, without probing any host."""
+    import ipaddress
+
+    info = report_info(state_for(local("settings")["url"]))
+    lan = info.get("lan", {})
+    result = dict(report_at=info.get("at"), lan_evidence=lan.get("ipv6_evidence"),
+                  reported_global_clients=lan.get("ipv6_global_clients"),
+                  reported_ula_clients=lan.get("ipv6_ula_clients"), netifd=None)
+
+    def entries(row, field):
+        values = set()
+        for entry in row.get(field, []):
+            if entry.get("valid") == 0 or entry.get("preferred") == 0:
+                continue
+            address = ipaddress.IPv6Address(entry["address"])
+            if address.packed[0] >> 5 == 1:
+                values.add((address, entry["mask"]))
+        return values
+
+    try:
+        raw = subprocess.check_output(["ubus", "-t", "2", "call", "network.interface", "dump"],
+                                      stderr=subprocess.DEVNULL, timeout=3)
+        rows = json.loads(raw)["interface"]
+        if not isinstance(rows, list) or not rows:
+            return result
+        other, prefixes, assignments, addresses = set(), set(), set(), set()
+        lan_up = False
+        for row in rows:
+            if row.get("up") is not True:
+                continue
+            if row["interface"] == "lan" and row.get("l3_device") == "br-lan":
+                lan_up = True
+                assignments.update(entries(row, "ipv6-prefix-assignment"))
+                addresses.update(entries(row, "ipv6-address"))
+            elif row.get("l3_device") != "br-lan":
+                other.update(entries(row, "ipv6-address"))
+                prefixes.update(entries(row, "ipv6-prefix"))
+        result["netifd"] = dict(lan_up=lan_up, lan_global_assignments=len(assignments),
+                                 lan_global_addresses=len(addresses), other_global_addresses=len(other),
+                                 other_global_prefixes=len(prefixes))
+    except (OSError, subprocess.SubprocessError, ValueError, KeyError, TypeError, AttributeError, RecursionError):
+        pass
+    return result
 
 
 def main():
+    if sys.argv[1:] == ["--afc"]:
+        from afc_online import status
+        print(json.dumps(status(), separators=(",", ":")))
+        return
+    if sys.argv[1:2] in (["--radio-policy"], ["--watch-radio-policy"]):
+        from native_collect import radio_policy
+        import time
+        if len(sys.argv) not in (3, 5):
+            sys.exit("Specify AP interface [request.json response.json]")
+        watch = sys.argv[1] == "--watch-radio-policy"
+        previous = None
+        while True:
+            sample = radio_policy(sys.argv[2]) or {"status": "unavailable"}
+            if len(sys.argv) == 5:
+                from afc_review import load_exchange, review
+                try:
+                    sample["offline"] = review(load_exchange(sys.argv[3]),
+                                               load_exchange(sys.argv[4]), sample)
+                except (OSError, ValueError, TypeError, KeyError, OverflowError, RecursionError):
+                    sample["offline"] = {"time_state": "invalid", "grant_verified": False}
+            # Suppress countdown ticks, keep expiry/renewal and power changes.
+            key = sample.copy()
+            if "offline" in sample:
+                key["offline"] = sample["offline"].copy()
+                key["offline"].pop("remaining_seconds", None)
+            if key != previous:
+                print(json.dumps(dict(sample, observed_at=int(time.time())),
+                                 separators=(",", ":")), flush=True)
+                previous = key
+            if not watch:
+                return
+            time.sleep(10)
+    if len(sys.argv) > 1 and sys.argv[1] in ("--link-local", "--unlink-local"):
+        try:
+            if sys.argv[1] == "--unlink-local" and len(sys.argv) != 2:
+                raise ValueError("unexpected option")
+            configure(sys.argv[1:])
+        except (OSError, ValueError, KeyError, TypeError, RuntimeError, AgentBusy, subprocess.SubprocessError):
+            sys.exit("Association not confirmed. Check the live APs and authenticated WLAN catalogue.")
+        return
+    if sys.argv[1:] == ["--applications"]:
+        from lan_applications import applications
+        try:
+            data = applications()
+        except (OSError, ValueError, KeyError, TypeError, AttributeError, RuntimeError, subprocess.SubprocessError):
+            data = dict(coverage="unavailable", reason="invalid_or_missing_sample", sent_to_ucg=False)
+        print(json.dumps(data, separators=(",", ":")))
+        return
+    if sys.argv[1:] == ["--ipv6"]:
+        print(json.dumps(ipv6_status(), separators=(",", ":")))
+        return
+    if sys.argv[1:] == ["--report"]:
+        import agent
+        import app_usage
+        cfg = local("settings")
+        state = state_for(cfg["url"])
+        data = report_info(state) or {"status": "unavailable"}
+        data["application_report"] = app_usage.status(agent, state)
+        print(json.dumps(data))
+        return
     snapshot = local("snapshot")
     state = state_for(snapshot["url"])
+    candidates = linked_local_reports(snapshot, state)
     learned = state.get("report_wlans", {})
     report = wireless_report(snapshot, learned)
     paired = state["key"] != FACTORY_KEY
     received = state.get("wlan_model") == MODEL
     print(f"Model {MODEL} | pairing saved: {paired} | authenticated {MODEL} WLAN settings received: {received}")
+    if runtime_abi() == 2:
+        print("UCG identity: BML2 advertised; this alone does not verify a live association or UCG history")
+    else:
+        print("UCG identity: BML2 unavailable; client keys/counts omitted from strict informs, not zero")
+    print("Local associations below are raw per-link observations, not the normalized UCG client list.")
+    if snapshot.get("vap_inventory_incomplete"):
+        bands = [band for band, radio in snapshot["radios"].items() if radio.get("incomplete_associations")]
+        print("Incomplete AP inventory on " + ", ".join(sorted(bands)) +
+              " | an inform with this snapshot omits the entire VAP table")
+    if snapshot.get("missing_selection"):
+        print("A configured controller AP binding is missing. Check be14_ucg.main.section against wireless.")
+    bindings = {a["name"]: a.get("inform_binding") for a in snapshot["aps"]}
     for radio in report["radio_table_stats"]:
         band = radio["radio"]
         row = snapshot["radios"][band]
         profiles = learned.get(band, {})
-        print(f"{row['ifname']} | {'up' if row['up'] else 'down'} | channel {radio.get('channel', '?')} | "
+        status = {True: "up", False: "down"}.get(row.get("up"), "unknown")
+        print(f"{row['ifname']} | {status} | channel {radio.get('channel', '?')} | "
               f"netifd {row.get('applied_htmode') or '?'} | operating MHz {radio.get('bw', '?')} | "
               f"eligible UCG SSIDs {len(profiles)}")
         for ap in report["vap_table"]:
@@ -31,8 +177,15 @@ def main():
                 match = "awaiting adoption"
             elif "id" in ap:
                 match = "matched"
+            elif bindings.get(ap["name"]) == "local":
+                pin = candidates.get((band, ssid))
+                match = "local (statistics only)" if pin else "local (no WLAN ID)"
             elif not received:
                 match = "awaiting controller WLAN settings"
+            elif not bindings.get(ap["name"]):
+                match = "binding unconfirmed"
+            elif profiles.get(ssid) and profiles[ssid] != bindings[ap["name"]]:
+                match = "different assignment"
             elif ssid in profiles:
                 match = "ambiguous SSID on this band"
             else:

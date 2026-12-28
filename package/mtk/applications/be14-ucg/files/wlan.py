@@ -8,10 +8,44 @@ from wlan_policy import TRUE, FALSE, flag
 BANDS = {"wifi0": "ng", "wifi1": "na", "wifi2": "6e"}
 FIELDS = ("ssid", "encryption", "key", "ieee80211w", "hidden", "isolate")
 AUTO_FIELDS = FIELDS + ("disabled", "be14_ucg_managed", "network", "mldgroup", "be14_ucg_mlo", "be14_ucg_scheduled")
+LINK_FIELDS = FIELDS + ("macfilter", "maclist", "macfile", "be14_ucg_scheduled")
 
 
 def provision_network(snapshot):
     return snapshot.get("provision_network", snapshot.get("management_network"))
+
+
+def mlo_matches(snapshot, state, *, live=False):
+    """A saved revision and the radio capabilities alone do not prove restored membership."""
+    expected = state.get("mlo_bands", [])
+    bindings = snapshot["bindings"]
+    members = {b for b, v in bindings.items() if v.get("be14_ucg_mlo")}
+    if state.get("mlo_status") != "configured":
+        return not members and not expected
+    if (not isinstance(expected, list) or not 2 <= len(expected) <= 3
+            or not all(b in BANDS.values() for b in expected)
+            or len(members) != len(expected) or members != set(expected)
+            or snapshot.get("mlo_busy") or snapshot.get("stale_mlo")):
+        return False
+    network = provision_network(snapshot)
+    first = bindings[expected[0]]
+    if not network or not valid_wlan_id(snapshot.get("wlan_id")):
+        return False
+    for band in expected:
+        link = bindings[band]
+        if (not link.get("managed_secondary") or link.get("be14_ucg_managed") != "1"
+                or link.get("be14_ucg_mlo") != snapshot.get("wlan_id") or link.get("mldgroup") != "1"
+                or str(link.get("disabled", "0")).lower() not in ("0", "false", "off", "no")
+                or link.get("network") not in (network, [network])
+                or link.get("encryption") not in ("sae", "owe") or link.get("ieee80211w") != "2"
+                or (link.get("encryption") == "sae" and not link.get("key"))
+                or not link.get("ssid") or any(link.get(k) != first.get(k) for k in LINK_FIELDS)):
+            return False
+        if live and (not link.get("mlo_capable") or not link.get("bridge_attached")
+                     or link.get("observed") != link["ssid"] or link.get("profile_group") != "1"
+                     or link.get("applied", {}).get("mldgroup") != "1"):
+            return False
+    return True
 
 
 def flat(text):
@@ -246,7 +280,7 @@ def group_links(requested, expected, snapshot, wlan_id):
         status = "links"
     elif (len({requested[b] for b in members}) != 1 or
           any(s["encryption"] not in ("sae", "owe") or s["ieee80211w"] != "2" for s in settings) or
-          any(any(s.get(k) != settings[0].get(k) for k in FIELDS + ("macfilter", "maclist", "macfile"))
+          any(any(s.get(k) != settings[0].get(k) for k in LINK_FIELDS)
               for s in settings[1:])):
         status = "policy"
     else:
@@ -347,7 +381,7 @@ def plan(rows, snapshot, wlan_id, allow_withdraw=False, minute=None, closing_onl
             if snapshot.get("driver_policy") is False and (advanced.get("sae_sync") or advanced.get("sae_anti_clogging")
                     or advanced.get("beacon_ap_name") or steering.get(code) == "1" or (advanced.get("macfilter") and mld_name(row))):
                 advanced = None
-            if windows and not automatic:
+            if windows and (not automatic or (row.get("timezone") is not None and not isinstance(row["timezone"], str))):
                 advanced = None
         except ValueError:
             advanced = None
@@ -400,7 +434,7 @@ def plan(rows, snapshot, wlan_id, allow_withdraw=False, minute=None, closing_onl
                 after["mldgroup"] = "0"
             name = mld_name(row)
             if name:
-                requested[code] = (name, tuple(map(tuple, windows)))
+                requested[code] = (name, tuple(map(tuple, windows)), (row.get("timezone") or None) if windows else None)
         if mode is not None:
             after["encryption"] = mode
             if mode == "owe":

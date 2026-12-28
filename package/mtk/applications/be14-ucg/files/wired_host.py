@@ -1,7 +1,5 @@
 #!/usr/bin/python3 -B
 """Optional DHCP endpoint for the router on its Ethernet uplink."""
-import hashlib
-import ipaddress
 import json
 import os
 from pathlib import Path
@@ -11,10 +9,7 @@ import signal
 import socket
 import subprocess
 import sys
-import tempfile
 import time
-
-from wired import NET, controller_route, read, unicast, wired_uplink
 
 IFACE = "r4-wired"
 STATUS = Path("/var/run/be14-ucg-wired.json")
@@ -38,6 +33,8 @@ def status():
 
 
 def parent_port(network, url):
+    from wired import NET, controller_route, read, unicast, wired_uplink
+
     route = controller_route(url)
     if not route or not wired_uplink({"url": url}, route).get("up"):
         return None
@@ -54,12 +51,16 @@ def parent_port(network, url):
 
 
 def host_mac(parent):
+    import hashlib
+
     raw = bytearray(hashlib.sha256(("be14-wired-host/" + parent).encode()).digest()[:6])
     raw[0] = (raw[0] & 0xfc) | 2
     return raw.hex(":")
 
 
 def lease_event(event):
+    import ipaddress
+
     # udhcpc invokes this only inside the isolated network namespace.
     path = Path(os.environ["BE14_HOST_LEASE"])
     if os.environ.get("interface") != IFACE:
@@ -144,6 +145,8 @@ def guest(directory, parent, mac):
 
 
 def serve(network, url, port):
+    import tempfile
+
     parent, original = port
     mac = host_mac(original)
     with tempfile.TemporaryDirectory(prefix="be14-wired-") as directory:
@@ -157,12 +160,14 @@ def serve(network, url, port):
                             "address", mac, "type", "macvlan", "mode", "private"], check=True, timeout=5)
             child.stdin.write("start\n")
             child.stdin.flush()
+            # The guest writes only the ready handshake. Its stdout stays
+            # open for its lifetime, so EOF wakes us immediately on exit.
+            # Avoid polling waitpid dozens of times per second on Python
+            # versions where Popen.wait(timeout=...) uses a busy loop.
+            watch = select.poll()
+            watch.register(child.stdout, select.POLLIN)
             while True:
-                try:
-                    child.wait(timeout=INTERVAL)
-                except subprocess.TimeoutExpired:
-                    pass
-                else:
+                if watch.poll(INTERVAL * 1000) or child.poll() is not None:
                     raise RuntimeError("DHCP interface stopped")
                 if parent_port(network, url) != port:
                     break

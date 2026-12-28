@@ -1,0 +1,19 @@
+#!/bin/sh /etc/rc.common
+START=97
+USE_PROCD=1
+
+start_service() {
+	[ -f /etc/be14-afc.json ] || return 0
+	[ "$(jsonfilter -i /etc/be14-afc.json -e '@.enabled' 2>/dev/null)" = true ] || return 0
+	procd_open_instance
+	procd_set_param command /usr/bin/python3 -B /usr/lib/be14-ucg/afc_online.py
+	procd_set_param file /etc/be14-afc.json
+	procd_set_param respawn 3600 15 3
+	procd_set_param stdout 1
+	procd_set_param stderr 1
+	procd_close_instance
+}
+
+stop_service() {
+	rm -f /var/run/be14-afc.json
+}
