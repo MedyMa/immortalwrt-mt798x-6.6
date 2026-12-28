@@ -1,0 +1,26 @@
+#!/bin/sh /etc/rc.common
+# SPDX-License-Identifier: GPL-2.0-only
+START=96
+STOP=08
+
+USE_PROCD=1
+
+start_service() {
+	if [ "$(uci -q get vlan_bridge.policy.enabled)" = 1 ] &&
+	   [ "$(uci -q get vlan_bridge.policy.passwall)" = 1 ]; then
+		procd_open_instance
+		procd_set_param command /usr/libexec/vlan-bridge watch
+		procd_set_param respawn
+		procd_close_instance
+	fi
+}
+
+service_started() {
+	rm -f /var/run/vlan-bridge.stopped
+	/usr/libexec/vlan-bridge refresh
+}
+
+stop_service() {
+	: >/var/run/vlan-bridge.stopped
+	/usr/libexec/vlan-bridge suspend
+}

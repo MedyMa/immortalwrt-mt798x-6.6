@@ -1,0 +1,651 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-only
+# Event driven. Never change UCI, global bridge sysctls or PassWall routes.
+set -u
+sys=/sys/class/net
+netdir=/proc/net
+state=/var/run/vlan-bridge
+retire_file=/sys/kernel/debug/hnat/vlan_bridge_retire
+umask 077
+
+log() { logger -t vlan-bridge "$*"; }
+switch_nf() {
+	ip link set dev "$1" type bridge nf_call_iptables "$2" nf_call_ip6tables "$2"
+}
+
+# PassWall may restore its own saved rules during fw4 reload. Delete only
+# our exact rule comments, including any rules for a previously selected bridge.
+remove_guards() {
+	local chain rules deletes
+	for chain in dstnat mangle_prerouting; do
+		rules=$(nft -a list chain inet passwall "$chain" 2>/dev/null) || continue
+		deletes=$(printf '%s\n' "$rules" | awk -v chain="$chain" '
+			/comment "vlan-bridge-(in|nat|dns)" # handle [0-9]+$/ {
+				print "delete rule inet passwall " chain " handle " $NF
+			}')
+		[ -z "$deletes" ] || printf '%s\n' "$deletes" | nft -f - || return 1
+	done
+}
+
+# Must run before PassWall snapshots its table. Incoming trunk traffic must
+# bypass client ACLs, even on the first UDP packet.
+guards() {
+	{
+		if [ "$pw" = 1 ] && [ "$dns" = 1 ]; then
+			echo "insert rule inet passwall dstnat iifname \"$br\" meta l4proto { tcp, udp } th dport 53 counter jump PSW_DNS comment \"vlan-bridge-dns\""
+		fi
+		echo "insert rule inet passwall mangle_prerouting iifname \"$br\" meta mark != 0 counter return comment \"vlan-bridge-in\""
+		echo "insert rule inet passwall dstnat iifname \"$br\" meta mark != 0 counter return comment \"vlan-bridge-nat\""
+	} | nft -f -
+}
+
+# Compare executable rules in hook order. Comments alone are not proof.
+guard_chain() {
+	nft -ns list chain inet passwall "$1" | awk -v br="$br" -v chain="$1" -v dns="$2" '
+		/^[[:space:]]*(table |chain |type |}|$)/ { next }
+		{
+			$1=$1
+			n++
+			prefix="iifname \"" br "\" "
+			tag=(chain=="dstnat" ? "nat" : "in")
+			if (n==1) {
+				sub(/meta mark != (0x0+|0) /,"meta mark != 0 ")
+				if ($0 != prefix "meta mark != 0 counter return comment \"vlan-bridge-" tag "\"") exit 1
+			} else if (n==2 && dns) {
+				sub(/[{] (6, 17|tcp, udp|17, 6|udp, tcp) [}]/,"{ tcp, udp }")
+				if ($0 != prefix "meta l4proto { tcp, udp } th dport 53 counter jump PSW_DNS comment \"vlan-bridge-dns\"") exit 1
+			} else if (/comment "vlan-bridge-(in|nat|dns)"/) exit 1
+		}
+		END { if (n < 1+dns) exit 1 }'
+}
+
+guards_match() {
+	guard_chain mangle_prerouting 0 && guard_chain dstnat "$dns"
+}
+
+set_fw4() {
+	{
+		echo "flush set inet fw4 vlan_bridge_$1"
+		[ -z "$2" ] || echo "add element inet fw4 vlan_bridge_$1 { \"$2\" }"
+	} | nft -f -
+}
+
+clear_fw4() {
+	nft list set inet fw4 "vlan_bridge_$1" >/dev/null 2>&1 || return 0
+	set_fw4 "$1" ''
+}
+
+# Revoke permission before retiring hardware flows. Do not use the global
+# PassWall hold switch, which would require a separate observer to release it.
+release() {
+	local prev pvid index proxy ipv6 filtering attached=0 retire_failed=0
+	[ -s "$state" ] || return 0
+	read -r prev pvid index proxy ipv6 filtering <"$state" || return 1
+	valid_bridge "$prev" && valid_vid "$pvid" || return 1
+	if [ -d "$sys/$prev/bridge" ] && [ "$(cat "$sys/$prev/ifindex")" = "$index" ]; then
+		if [ "$(cat "$sys/$prev/ifalias")" = "vlan-bridge:$pvid" ]; then
+			echo >"$sys/$prev/ifalias" || return 1
+		fi
+		attached=1
+	fi
+	[ ! -e "$retire_file" ] || echo 1 >"$retire_file" || retire_failed=1
+	if [ "$attached" = 1 ] && [ "$filtering" = 1 ]; then
+		switch_nf "$prev" 0 || return 1
+	fi
+	[ "$retire_failed" = 0 ] || { log 'could not retire hardware flows'; return 1; }
+	rm -f "$state" "$state.policy" "$state.rules"
+}
+
+remove_hooks() {
+	local status=0
+	if nft list table bridge vlan_bridge >/dev/null 2>&1; then
+		nft delete table bridge vlan_bridge || status=1
+	fi
+	clear_fw4 forward || status=1
+	clear_fw4 proxy || status=1
+	remove_guards || status=1
+	return "$status"
+}
+
+detach() {
+	local status=0
+	release || status=1
+	remove_hooks || status=1
+	clear_fw4 addr || status=1
+	return "$status"
+}
+
+inactive() {
+	[ "$event" != check ] || exit 1
+	log "inactive: $*"
+	detach
+	exit $?
+}
+
+activate() {
+	local mode="$1" ipv6="$2" filtering="$3" link
+	printf '%s %s %s %s %s %s\n' "$br" "$vid" "$index" "$mode" "$ipv6" "$filtering" >"$state.new" &&
+	mv -f "$state.new" "$state" &&
+	printf '%s\n' "$identity" >"$state.policy.new" &&
+	mv -f "$state.policy.new" "$state.policy" || return 1
+	if [ "$filtering" = 1 ]; then
+		switch_nf "$br" 1 || return 1
+		link=$(ip -d link show dev "$br") || return 1
+		printf '%s\n' "$link" | grep -q 'nf_call_iptables 1' &&
+		printf '%s\n' "$link" | grep -q 'nf_call_ip6tables 1' || return 1
+	fi
+	# A stock kernel can bridge in software but cannot revoke these flows.
+	if [ "$filtering" = 0 ] || [ ! -e "$retire_file" ]; then
+		[ "$(cat "$sys/$br/ifalias")" != "vlan-bridge:$vid" ] || echo >"$sys/$br/ifalias" || return 1
+		return 0
+	fi
+	case "$(cat "$sys/$br/ifalias")" in
+		'') echo "vlan-bridge:$vid" >"$sys/$br/ifalias" ;;
+		"vlan-bridge:$vid") return 0 ;;
+		*) return 1 ;;
+	esac
+}
+
+direct() {
+	[ "$event" != check ] || exit 1
+	identity="$net $br $vid $index direct"
+	[ "$pw" != 1 ] || identity="$identity $gw"
+	if [ "$(cat "$state.policy" 2>/dev/null)" != "$identity" ]; then
+		release || exit 1
+	fi
+	remove_hooks || exit 1
+	[ "$pw" = 1 ] || clear_fw4 addr || exit 1
+	activate 0 0 0 || inactive 'cannot activate bridge'
+	[ "$event" = reconcile ] && [ "$oldmac" = direct ] || log "$br VID $vid direct: $*"
+	exit 0
+}
+
+topology() {
+	local p
+	[ "$(uci -q get "network.$net")" = interface ] &&
+	[ "$(uci -q get "network.$net.device")" = "$br" ] &&
+	[ -d "$sys/$br/brif/$tag" ] &&
+	[ -d "$sys/br-wan/brif/eth2" ] &&
+	[ "$(cat "$sys/br-wan/bridge/vlan_filtering")" = 0 ] &&
+	[ "$(cat "$sys/$br/bridge/vlan_filtering")" = 0 ] &&
+	[ "$(cat "$sys/eth2/carrier" 2>/dev/null)" = 1 ] &&
+	[ "$(cat "$sys/wan/carrier" 2>/dev/null)" != 1 ] &&
+	valid_tag "$tag" "$vid" || return 1
+	case "$(cat "$sys/$br/ifalias")" in ''|"vlan-bridge:$vid") ;; *) return 1 ;; esac
+	for p in "$sys/$br"/brif/*; do
+		case "${p##*/}" in "$tag"|ra0|rai0|rax0) ;; *) return 1 ;; esac
+	done
+	if [ "$pw" = 0 ]; then
+		[ "$(uci -q get "network.$net.proto")" = none ]
+	else
+		[ "$(uci -q get "network.$net.proto")" = dhcp ] &&
+		[ "$(uci -q get "network.${net}_6.proto")" = dhcpv6 ] &&
+		[ "$(uci -q get "network.${net}_6.device")" = "@$net" ]
+	fi
+}
+
+# Require the actual PassWall mark and local route for each TPROXY family.
+policy_mark() {
+	# nft pads hexadecimal marks and may append a rule comment. iproute2
+	# prints the same value without the leading zeroes.
+	awk '{
+		sub(/[[:space:]]+comment[[:space:]].*$/, "")
+		for (i=1; i+3 <= NF; i++) {
+			if ($i != "meta" || $(i+1) != "mark" || $(i+2) != "set") continue
+			value=tolower($(i+3))
+			if (value !~ /^0x[0-9a-f]+$/ || length(value)>10) continue
+			sub(/^0x0*/, "", value)
+			print "0x" (value == "" ? "0" : value)
+		}
+	}' | sort -u
+}
+
+routing() {
+	ip "$1" rule show | grep -Eq "fwmark $mark(/0xffffffff)? lookup 999([[:space:]]|$)" &&
+	ip "$1" route show table 999 | grep -Eq '^local (default|0\.0\.0\.0/0|::/0) dev lo( |$)'
+}
+
+# Inspect complete ingress -> ACL -> listening socket paths. Do not infer
+# reachability from a rule comment or from an ACL on a different bridge.
+live_chain() {
+	local rules
+	rules=$(nft -ns list chain inet passwall "$1") || return 1
+	{
+		printf '%s\n' "$4" '---' "$rules"
+	} | awk -v kind="$2" -v fwmark="$mark" -v family="$3" -v chain="$1" \
+		-v br="$br" -v netdir="$netdir" '
+	function listening(proto,port,    suffix,file,line,a,p,want) {
+		want=sprintf("%04X",port)
+		# Dual-stack services may have only an IPv6 socket.
+		for (suffix=(family==6 ? 1 : 0);suffix<=1;suffix++) {
+			file=netdir "/" proto (suffix ? "6" : "")
+			if (bound[file,want]) return 1
+			if (!(file in loaded)) {
+				while ((getline line <file)>0) {
+					sub(/^[[:space:]]+/,"",line)
+					split(line,a,/[[:space:]]+/)
+					if (a[4]!=(proto=="tcp" ? "0A" : "07")) continue
+					split(a[2],p,":")
+					bound[file,toupper(p[2])]=1
+					if (bound[file,want]) return 1
+				}
+				loaded[file]=1
+				close(file)
+			}
+		}
+		return 0
+	}
+	/^---$/ { body=1; next }
+	{
+		sub(/[[:space:]]+comment[[:space:]].*$/, "")
+		$1=$1
+		if (family==4 && /(^| )(ip6 |nfproto (ipv6|10) )/) next
+		if (family==6 && /(^| )(ip |nfproto (ipv4|2) )/) next
+		source=""; skip=0
+		for (i=1;i<NF;i++) {
+			if ($i=="iif" || $i=="iifname") {
+				if ($(i+1)!="\"" br "\"") skip=1
+				source=source " " $(i+1)
+			}
+			if ($i=="saddr") source=source " " $(i-1) " " $(i+1)
+		}
+		if (skip) next
+		proto=""
+		if (/(tcp dport|l4proto (tcp|6) |protocol (tcp|6) )/) proto="tcp"
+		if (/(udp dport|l4proto (udp|17) |protocol (udp|17) )/) proto="udp"
+		if (!body) {
+			if (NF>=2 && $(NF-1)=="jump" && $NF==chain) {
+				if (proto) entry[proto]=1
+				else if (!/l4proto|protocol/) entry["tcp"]=entry["udp"]=1
+			}
+			next
+		}
+		# DNS uses our own two-protocol guard, verified by guards_match.
+		if (!proto || (kind!="dns" && !entry[proto])) next
+		if (kind=="proxy") {
+			if (/ jump PSW_RULE$/) marked[proto,source]=1
+			if (!marked[proto,source] || !/ tproxy (ip6? )?to :[0-9]+$/) next
+			for (j=1;j+2<=NF;j++) {
+				if ($j!="meta" || $(j+1)!="mark") continue
+				m=tolower($(j+2))
+				sub(/^0x0*/, "0x", m)
+				if (m==fwmark) break
+			}
+			if (j+2>NF) next
+		} else if (!/ redirect to :[0-9]+$/) next
+		port=substr($NF,2)+0
+		if (ok || port<1 || port>65535 || !listening(proto,port)) next
+		if (kind=="dns") {
+			if ($0 !~ / dport 53 /) next
+			seen[proto,port,source]=1
+			if (seen["udp",port,source] && seen["tcp",port,source]) ok=1
+		} else if (kind=="proxy" || proto=="tcp") ok=1
+	}
+	END { exit !ok }'
+}
+
+proxy_targets() {
+	local nat
+	ingress=$(nft -ns list chain inet passwall mangle_prerouting) || return 1
+	nat=$(nft -ns list chain inet passwall dstnat) || return 1
+	[ "$dns" = 0 ] || live_chain PSW_DNS dns 4 '' || return 1
+	live_chain PSW_NAT nat 4 "$nat" 2>/dev/null ||
+		live_chain PSW_MANGLE proxy 4 "$ingress"
+}
+
+gateway_mac() {
+	ip -4 neigh show dev "$br" to "$gw" |
+		awk -v gw="$gw" '$1 == gw && !/FAILED|INCOMPLETE/ {
+			for (i=2; i<NF; i++) if ($i == "lladdr") { mac=tolower($(i+1)); n++ }
+		} END { if (n==1) print mac }'
+}
+
+router_matches() {
+	ip -6 neigh show dev "$br" | awk -v mac="$1" '
+		/^fe80:/ && / router / && !/FAILED|INCOMPLETE/ {
+			for (i=2;i<NF;i++) if ($i=="lladdr") {
+				if ($(i+1)!=mac) exit 1
+				ok=1
+			}
+		} END { if (!ok) exit 1 }'
+}
+
+# iproute2 performs the prefix comparison, including compressed IPv6.
+# defaultroute=0 means we cannot rely on a default route to identify the RA peer.
+ipv6_ready() {
+	local addr
+	routing -6 && live_chain PSW_MANGLE_V6 proxy 6 "$ingress" || return 1
+	[ "$dns" = 0 ] || live_chain PSW_DNS dns 6 '' || return 1
+	router_matches "$gateway" || return 1
+	# Use only a preferred global address with a matching on-link /64.
+	# Route lookup handles compressed addresses and prefixes with zero words.
+	for addr in $(ip -6 addr show dev "$br" scope global | awk '
+		$1=="inet6" && $2 ~ /^[23].*\/64$/ && !/tentative|deprecated|dadfailed/ {sub(/\/64$/,"",$2); print $2}'); do
+		prefix6=$(ip -6 route show dev "$br" match "$addr/128" | awk '
+			$1 ~ /^[23][[:xdigit:]:]+\/64$/ && !/ via | linkdown| expires 0sec/ {print $1; exit}')
+		[ -z "$prefix6" ] || return 0
+	done
+	return 1
+}
+
+policy() {
+	mark=$(nft -n -s list chain inet passwall PSW_RULE | policy_mark)
+	case "$mark" in ''|*[!0-9a-fA-Fx]*) return 1 ;; esac
+	printf '%s\n' "$mark" | grep -Eq '^0x[0-9a-fA-F]{1,8}$' || return 1
+	[ "$((mark))" -gt 0 ] && [ "$((mark))" != "$((0xffffffff))" ] &&
+	[ "$((mark))" != "$((0x52343042))" ] && [ "$((mark))" != "$((0x52343046))" ] || return 1
+	proxy_targets && routing -4 || return 1
+	ip -4 addr show dev "$br" scope global | awk -v prefix="${gw%.*}." -v gw="$gw/24" '
+		$1 == "inet" && index($2,prefix) == 1 && $2 ~ /\/24$/ && $2 != gw { ok=1 }
+		END { exit !ok }' || return 1
+	ip -4 route show dev "$br" | awk -v net="$subnet" '$1 == net && !/ via | linkdown/ { ok=1 } END { exit !ok }' || return 1
+	{ [ "$event" = check ] && [ "$probe" = 0 ]; } || ping -c 1 -W 1 -I "$br" "$gw" >/dev/null 2>&1 || :
+	gateway=$(gateway_mac)
+	valid_mac "$gateway" && [ "$gateway" != "$mac" ] || return 1
+	if printf '%s\n' "$ingress" | grep -Eq 'jump PSW_MANGLE_V6( |$)'; then
+		if [ "$event" != check ] && ip -6 addr show dev "$br" scope global | grep -q tentative; then
+			sleep 2
+		fi
+		if ipv6_ready; then
+			v6=1
+		else
+			prefix6=-
+			[ "$event" = check ] || log "IPv6 direct: verify router MAC, prefix, proxy targets and policy route"
+		fi
+	fi
+	return 0
+}
+
+# The first hook constrains the passwall chains to station -> gateway
+# unicast. The second runs after br_netfilter's IP prerouting. REDIRECT
+# already changed the destination. TPROXY needs explicit L2 local delivery.
+render() {
+	cat <<NFT
+add table bridge vlan_bridge
+delete table bridge vlan_bridge
+table bridge vlan_bridge {
+	chain classify {
+		type filter hook prerouting priority -310; policy accept;
+		meta ibrname != "$br" return
+		ether type != { ip, ip6 } return
+		meta mark != 0 return
+		udp sport { 67, 68, 546, 547 } udp dport { 67, 68, 546, 547 } meta mark set 0x52343042 return
+		ip daddr $subnet meta l4proto { tcp, udp } th dport != 53 meta mark set 0x52343042 return
+NFT
+	if [ -n "$mark" ]; then
+		cat <<NFT
+		iifname { "ra0", "rai0", "rax0" } ether daddr $gateway ip saddr $subnet ip protocol { tcp, udp } counter return
+NFT
+		if [ "$v6" = 1 ]; then
+			cat <<NFT
+		iifname { "ra0", "rai0", "rax0" } ether daddr $gateway ip6 saddr $prefix6 ip6 daddr 2000::/3 meta l4proto { tcp, udp } counter return
+		iifname { "ra0", "rai0", "rax0" } ether daddr $gateway ip6 saddr { $prefix6, fe80::/10 } ip6 daddr fe80::/10 meta l4proto { tcp, udp } th dport 53 counter return
+NFT
+		fi
+	fi
+	cat <<NFT
+		meta mark set 0x52343042
+	}
+	chain deliver {
+		type filter hook prerouting priority 10; policy accept;
+		meta ibrname != "$br" return
+		meta mark 0x52343042 meta mark set 0 return
+NFT
+	if [ -n "$mark" ]; then
+		cat <<NFT
+		iifname { "ra0", "rai0", "rax0" } ether daddr $gateway meta mark $mark meta l4proto { tcp, udp } counter ether daddr set $mac meta pkttype set host
+NFT
+	fi
+	cat <<NFT
+	}
+	chain before_forward {
+		type filter hook forward priority -10; policy accept;
+		meta ibrname "$br" meta obrname "$br" ether type { ip, ip6 } meta mark 0 meta mark set 0x52343046
+	}
+	chain after_forward {
+		type filter hook forward priority 10; policy accept;
+		meta ibrname "$br" meta mark 0x52343046 meta mark set 0
+	}
+}
+NFT
+}
+
+# A killed PassWall shell cannot finish its transaction. Do not let its
+# marker suppress later hotplug/fw4 refreshes. Compare process start time too.
+transition_owner() {
+	case "$1" in ''|*[!0-9]*) return 1 ;; esac
+	awk '{sub(/^.*\) /,""); print $20}' "/proc/$1/stat" 2>/dev/null
+}
+
+changing() {
+	local pid born
+	[ -f "$state.changing" ] || return 1
+	read -r pid born <"$state.changing" && [ -n "$born" ] &&
+		[ "$(transition_owner "$pid")" = "$born" ]
+}
+
+# A failed check is observational only. Reconcile under the exclusive lock
+# and re-check the approved target, even if activation died before .policy.
+watch_policy() {
+	while sleep 30; do
+		[ ! -e "$state.stopped" ] || continue
+		if [ -e "$state.changing" ]; then
+			changing || "$0" reconcile
+			continue
+		fi
+		[ -s "$state.target" ] || continue
+		if [ -s "$state.policy" ]; then
+			read -r net br vid idx mode rest <"$state.policy" || mode=
+			if [ "$mode" = direct ] && [ -s "$state" ]; then
+				nft list chain inet passwall PSW_RULE >/dev/null 2>&1 && "$0" reconcile
+				continue
+			fi
+		fi
+		# Refresh the gateway neighbour on idle bridges. Only probe a
+		# validated, applied target. LuCI checks remain read-only.
+		"$0" probe >/dev/null 2>&1 || "$0" reconcile
+	done
+}
+
+# Stateless output suppresses mutable byte counters. A flushed deliver
+# chain or stale gateway must not pass just because classify still exists.
+rules_snapshot() {
+	local rules
+	rules=$(nft -ns list table bridge vlan_bridge) || return 1
+	[ -n "$rules" ] || return 1
+	printf '%s\n' "$prefix6" "$rules" | sha256sum
+}
+
+member() {
+	nft -ns list set inet fw4 "vlan_bridge_$1" | awk -v dev="$br" '
+		/elements =/ { $1=$1; if ($0=="elements = { \"" dev "\" }") ok=1 }
+		END { exit !ok }'
+}
+
+live_rules() {
+	local saved actual
+	saved=$(cat "$state.rules" 2>/dev/null) && [ -n "$saved" ] &&
+	actual=$(rules_snapshot) && [ "$saved" = "$actual" ] &&
+	member forward || return 1
+	[ "$pw" = 0 ] || { member proxy && member addr; }
+}
+
+exec 9>>/var/run/vlan-bridge.lock
+. /usr/libexec/vlan-bridge-common.sh
+event=${1:-}
+probe=0
+if [ "$event" = probe ]; then
+	probe=1
+	set -- check
+	event=check
+fi
+[ "$event" != watch ] || { exec 9>&-; watch_policy; exit $?; }
+if [ "$event" = check ]; then
+	flock -s -n 9 || exit 1
+else
+	flock -x 9 || exit 1
+fi
+
+case "${1:-}" in
+	suspend) rm -f "$state.target"; detach; exit $? ;;
+	before) printf '%s %s\n' "$PPID" "$(transition_owner "$PPID")" >"$state.changing" || exit 1 ;;
+	ready|stopped)
+		rm -f "$state.changing"
+		;;
+	refresh|reconcile)
+		changing && exit 0
+		rm -f "$state.changing"
+		;;
+	check) changing && exit 1 ;;
+	*) echo "usage: $0 refresh|suspend|before|ready|stopped|check|reconcile" >&2; exit 2 ;;
+esac
+if [ -e "$state.stopped" ] || [ "$(uci -q get vlan_bridge.policy.enabled)" != 1 ]; then
+	[ "$event" != check ] || exit 1
+	detach; exit $?
+fi
+
+net=$(uci -q get vlan_bridge.policy.network)
+br=$(uci -q get vlan_bridge.policy.bridge)
+vid=$(uci -q get vlan_bridge.policy.vid)
+gw=$(uci -q get vlan_bridge.policy.gateway)
+pw=$(uci -q get vlan_bridge.policy.passwall)
+valid_network "$net" && valid_bridge "$br" && valid_vid "$vid" &&
+valid_gateway "$gw" || inactive 'invalid configuration'
+case "$pw" in 0|1) ;; *) inactive 'invalid PassWall option' ;; esac
+tag="br-wan.$vid"
+subnet="${gw%.*}.0/24"
+
+case "$1" in
+	before) detach; exit $? ;;
+	reconcile)
+		# Never apply a newly saved configuration from the background.
+		[ "$pw" = 1 ] && [ -s "$state.target" ] || exit 0
+		read -r oldnet oldbr oldvid oldindex oldgw <"$state.target" || exit 0
+		[ "$oldnet $oldbr $oldvid $oldgw" = "$net $br $vid $gw" ] || exit 0
+		oldmac=
+		if [ -s "$state.policy" ]; then
+			read -r n b v i oldmac rest <"$state.policy" || oldmac=
+		fi
+		;;
+esac
+topology || inactive 'unexpected bridge topology'
+index=$(cat "$sys/$br/ifindex") || inactive 'no bridge index'
+case "$event" in
+	reconcile) [ "$oldindex" = "$index" ] || exit 0 ;;
+	check) ;;
+	*)
+		if [ "$pw" = 1 ]; then
+			printf '%s\n' "$net $br $vid $index $gw" >"$state.target.new" &&
+			mv -f "$state.target.new" "$state.target" || exit 1
+		else
+			rm -f "$state.target"
+		fi ;;
+esac
+prev_filter=0
+if [ -s "$state" ]; then
+	read -r prev pvid pindex prev_pw prev_v6 prev_filter <"$state" || exit 1
+	if [ "$prev $pvid $pindex" != "$br $vid $index" ]; then
+		[ "$event" != check ] || exit 1
+		detach || exit 1
+		prev_filter=0
+	fi
+fi
+if [ "$event" = check ]; then
+	[ -s "$state" ] || exit 1
+	if [ "$#" -ge 2 ]; then
+		[ "$2" = "$net $br $vid $index $prev_pw $prev_v6 $prev_filter $gw" ] || exit 1
+	fi
+	if [ "$pw" = 0 ] && [ "$prev_filter" = 0 ]; then
+		link=$(ip -d link show dev "$br") || exit 1
+		printf '%s\n' "$link" | grep -Eq 'nf_call_ip(6)?tables 1' && exit 1
+		[ -s "$state" ] && [ "$prev_pw" = 0 ] &&
+		[ "$(cat "$state.policy" 2>/dev/null)" = "$net $br $vid $index direct" ]
+		exit $?
+	fi
+	[ "$prev_filter" = 1 ] && [ "$prev_pw" = "$pw" ] || exit 1
+	[ ! -e "$retire_file" ] || [ "$(cat "$sys/$br/ifalias")" = "vlan-bridge:$vid" ] || exit 1
+	link=$(ip -d link show dev "$br") || exit 1
+	printf '%s\n' "$link" | grep -q 'nf_call_iptables 1' &&
+	printf '%s\n' "$link" | grep -q 'nf_call_ip6tables 1' || exit 1
+elif [ "$pw" = 1 ]; then
+	# DHCP and RA must work before policy() can require service addresses.
+	set_fw4 addr "$br" || direct 'fw4 address set missing'
+	[ "$1" != stopped ] || direct 'PassWall stopped'
+else
+	clear_fw4 addr || direct 'cannot clear service addressing'
+	[ -e "$retire_file" ] || direct 'hardware bridge support unavailable'
+fi
+if [ "$prev_filter" != 1 ] &&
+	ip -d link show dev "$br" | grep -Eq 'nf_call_ip(6)?tables 1'; then
+	inactive 'bridge filtering already managed externally'
+fi
+for f in iptables ip6tables; do
+	[ "$(cat "/proc/sys/net/bridge/bridge-nf-call-$f" 2>/dev/null)" = 0 ] ||
+		direct "global bridge-nf-call-$f is enabled"
+done
+[ "$(uci -q get firewall.vlan_bridge)" = include ] &&
+[ "$(uci -q get firewall.vlan_bridge.type)" = script ] &&
+[ "$(uci -q get firewall.vlan_bridge.path)" = /usr/libexec/vlan-bridge-fw4 ] &&
+[ -x /usr/libexec/vlan-bridge-fw4 ] || direct 'fw4 reload hook missing'
+case "$(uci -q get firewall.vlan_bridge.enabled)" in
+	''|1|on|true|yes) ;;
+	*) direct 'fw4 reload hook disabled' ;;
+esac
+forward=$(nft list chain inet fw4 forward) || direct 'fw4 forward missing'
+printf '%s\n' "$forward" | grep -q vlan-bridge-forward || direct 'fw4 forward include missing'
+if printf '%s\n' "$forward" | grep -Eq 'flow (add|offload)'; then
+	direct 'disable fw4 flow offload before using bridge policy'
+fi
+
+# Direct HNAT also requires br_netfilter and a confirmed conntrack entry.
+# With an empty mark, render() excludes every bridged IP packet from the
+# PassWall ACLs. No address, DNS jump or local proxy exception is needed.
+mark=
+v6=0
+prefix6=-
+dns=0
+if [ "$pw" = 1 ] && [ "$(uci -q get 'passwall.@global[0].dns_redirect')" != 0 ]; then
+	dns=1
+fi
+tables=$(nft list tables) || direct 'nft unavailable'
+if printf '%s\n' "$tables" | grep -qx 'table inet passwall'; then
+	if ! guards_match; then
+		[ "$event" != check ] || exit 1
+		release || exit 1
+		remove_guards && guards && guards_match || direct 'cannot install PassWall guards'
+	fi
+elif [ "$pw" = 1 ] || [ "$(uci -q get 'passwall.@global[0].enabled')" = 1 ]; then
+	direct 'waiting for nft PassWall'
+fi
+
+if [ "$pw" = 1 ]; then
+	input=$(nft -ns list chain inet fw4 input) || direct 'fw4 input missing'
+	printf '%s\n' "$input" | grep -q 'vlan-bridge-tproxy' &&
+	printf '%s\n' "$input" | grep -q 'vlan-bridge-redirect' || direct 'fw4 input include missing'
+	nft list chain inet passwall PSW_RULE >/dev/null 2>&1 || direct 'waiting for PassWall policy'
+	mac=$(cat "$sys/$br/address") || direct 'no bridge address'
+	valid_mac "$mac" || direct 'invalid bridge address'
+	policy || direct 'PassWall rules, routes or bridge addresses not ready'
+	identity="$net $br $vid $index $mac $gw $gateway $mark $v6 $prefix6"
+else
+	identity="$net $br $vid $index bridge"
+fi
+if [ "$event" = check ]; then
+	[ "$(cat "$state.policy" 2>/dev/null)" = "$identity" ] && [ "$prev_v6" = "$v6" ] && live_rules
+	exit $?
+fi
+if [ "$(cat "$state.policy" 2>/dev/null)" != "$identity" ] || ! live_rules; then
+	# A flush may have left hardware flows learned under different rules.
+	release || exit 1
+fi
+render | nft -f - || direct 'cannot install bridge hooks'
+set_fw4 forward "$br" || direct 'cannot install fw4 forward policy'
+if [ "$pw" = 1 ]; then
+	set_fw4 proxy "$br" || direct 'cannot install fw4 proxy policy'
+else
+	clear_fw4 proxy || direct 'cannot clear proxy policy'
+fi
+rules_snapshot >"$state.rules.new" && mv -f "$state.rules.new" "$state.rules" ||
+	direct 'cannot record live bridge rules'
+activate "$pw" "$v6" 1 || direct 'cannot activate per-bridge netfilter'
+log "$br VID $vid active, policy=${mark:-direct} ipv6_proxy=$v6"

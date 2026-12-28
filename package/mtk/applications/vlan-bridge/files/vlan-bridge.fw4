@@ -1,0 +1,10 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-only
+# fw4 has already loaded the table. The controller takes its own lock and
+# calls nft directly. It never runs fw4, reloads the network or takes a
+# PassWall lock. A missing bridge must not abort firewall startup.
+if [ -x /usr/libexec/vlan-bridge ] &&
+   { [ -s /var/run/vlan-bridge ] || [ "$(uci -q get vlan_bridge.policy.enabled)" = 1 ]; }; then
+	/usr/libexec/vlan-bridge refresh || logger -t vlan-bridge 'firewall refresh failed'
+fi
+:
