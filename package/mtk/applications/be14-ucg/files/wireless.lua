@@ -19,7 +19,7 @@ local automatic = config.auto_provision == "1"
 -- Optional, read-only. An absent or disabled bridge plugin leaves normal
 -- adoption, WLAN provisioning and the LAN census untouched.
 local tagged
-if req.op == "snapshot" then
+if req.op == "snapshot" or req.op == "overview" then
     local ok, p = pcall(cursor.get_all, cursor, "vlan_bridge", "policy")
     if ok and type(p) == "table" and p.enabled == "1" and type(p.network) == "string"
         and p.network:match("^[a-zA-Z][%w_]*$") and p.network ~= "lan" and p.network ~= "wan"
@@ -456,7 +456,7 @@ local function network_evidence(name)
         or (state.available ~= nil and state.available ~= true) then return false end
 
     local device = state.device
-    if req.op == "snapshot" then
+    if req.op == "snapshot" or (tagged and name == tagged.network) then
         local read, configured = pcall(cursor.get, cursor, "network", name, "device")
         local known, disabled = pcall(cursor.get, cursor, "network", name, "disabled")
         if not read or not known or iface_disabled(disabled) then return false end
@@ -797,6 +797,13 @@ local function snapshot()
                             local evidence = networks[n]
                             if evidence and evidence.address then
                                 ap.address_network, ap.address_device = n, evidence.address
+                                -- Overview needs a live address domain, never a controller binding.
+                                if req.op == "overview" and tagged and n == tagged.network
+                                    and evidence.address == tagged.bridge and iface == dev.main_ifname
+                                    and vif.config.mode == "ap" and not iface_disabled(c.disabled)
+                                    and not iface_disabled(vif.config.disabled) then
+                                    ap.vlan_primary = true
+                                end
                             elseif evidence and ap.inform_mlo and ap.identity_network == n then
                                 ap.bridge_device = evidence.bridge
                             end

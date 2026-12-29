@@ -2,7 +2,7 @@ include $(TOPDIR)/rules.mk
 
 PKG_NAME:=be14-ucg
 PKG_VERSION:=1.0
-PKG_RELEASE:=103
+PKG_RELEASE:=109
 PKG_LICENSE:=GPL-2.0-or-later
 PKG_FILE_DEPENDS:=$(CURDIR)/src $(CURDIR)/files
 
@@ -18,6 +18,7 @@ endef
 
 define Package/be14-ucg/conffiles
 /etc/config/be14_ucg
+/etc/config/be14_afc
 endef
 
 define Build/Prepare
@@ -40,6 +41,7 @@ define Package/be14-ucg/install
 	$(INSTALL_BIN) ./files/syswrapper.sh $(1)/usr/bin/
 	$(INSTALL_BIN) ./files/be14-ucg-status $(1)/usr/bin/
 	$(INSTALL_CONF) ./files/config $(1)/etc/config/be14_ucg
+	$(INSTALL_CONF) ./files/afc-config $(1)/etc/config/be14_afc
 	$(INSTALL_DIR) $(1)/etc/hotplug.d/ntp
 	$(INSTALL_DATA) ./files/98-be14-ucg-clock $(1)/etc/hotplug.d/ntp/98-be14-ucg-clock
 	$(INSTALL_BIN) ./files/schedule-boot $(1)/etc/init.d/be14-ucg-schedule

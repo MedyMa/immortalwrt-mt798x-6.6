@@ -445,6 +445,63 @@ def _vlan_path(profile, root=Path("/sys/class/net")):
         return VlanPath(profile, indexes, forwarding)
 
 
+def _bridge_samples(trunk):
+    """Resolve traffic which bypassed WEXT RX accounting, never infer a lease."""
+    p, index = trunk.profile, trunk.indexes[0]
+    policy = Path("/var/run/vlan-bridge.policy")
+    try:
+        saved = policy.read_bytes()
+        fields = saved.decode("ascii").split()
+        if (len(fields) != 10 or fields[:4] != [p.network, p.bridge, str(p.vid), str(index)]
+                or fields[5] != str(p.gateway) or not _unicast(fields[6])):
+            return {}
+        raw = _json_rows(["nft", "-jn", "list", "table", "bridge", "vlan_bridge"], dict)
+        if policy.read_bytes() != saved:
+            return {}
+    except (OSError, ValueError):
+        return {}
+    # A single table dump reads both directions. Any other contemporary
+    # claim in either direction vetoes attribution, even without a reply.
+    sides = {f"{direction}_{index}": {} for direction in ("uplink", "downlink")}
+    addresses, owners = defaultdict(set), defaultdict(set)
+    if not isinstance(raw.get("nftables"), list):
+        return {}
+    for row in raw["nftables"]:
+        entry = row.get("set") if isinstance(row, dict) else None
+        if (not isinstance(entry, dict) or not isinstance(entry.get("name"), str)
+                or entry["name"] not in sides):
+            continue
+        side = sides[entry["name"]]
+        if (entry.get("timeout") != 60 or entry.get("family") != "bridge"
+                or entry.get("table") != "vlan_bridge" or not isinstance(entry.get("elem"), list)
+                or len(entry["elem"]) > 512):
+            return {}
+        for item in entry["elem"]:
+            elem = item.get("elem") if isinstance(item, dict) else None
+            if not isinstance(elem, dict) or not isinstance(elem.get("val"), dict):
+                return {}
+            pair, left = elem["val"].get("concat"), elem.get("expires")
+            if (not isinstance(pair, list) or len(pair) != 2 or not isinstance(pair[1], str)
+                    or type(left) is not int or not 0 <= left <= 60):
+                return {}
+            mac, ip = pair
+            if not left or not _unicast(mac):
+                continue
+            try:
+                addr = ipaddress.IPv4Address(ip)
+            except ValueError:
+                return {}
+            if addr not in p.subnet or addr in (p.gateway, p.subnet.network_address, p.subnet.broadcast_address):
+                continue
+            addresses[mac].add(ip)
+            owners[ip].add(mac)
+            side[mac, ip] = 60 - left
+    up, down = sides.values()
+    return {mac: (ip, max(up[mac, ip], down[mac, ip]))
+            for mac, ip in up.keys() & down.keys()
+            if len(addresses[mac]) == len(owners[ip]) == 1}
+
+
 def _l3_device(scope, device, vlan_cache):
     if (not scope or not isinstance(device, str) or not _IFACE.fullmatch(device)
             or not _IFACE.fullmatch(scope[0])):
@@ -936,7 +993,7 @@ def _lan_ipv4(ip, subnets, own):
 
 
 def _observed_hints(keys, vaps, bad, before, after, domains, devices, learned, claims, cache, recent=None,
-                    station_view=False, ingress6=None, local_addresses=None, misplaced=None, trunk=None):
+                    station_view=False, ingress6=None, local_addresses=None, misplaced=None, trunk=None, forwarded=None):
     # Keep this separate from leases and fingerprints. An
     # authenticated peer can still choose its own source address. A dynamic
     # bridge entry for its owner must point at the same native ingress port.
@@ -1013,6 +1070,21 @@ def _observed_hints(keys, vaps, bad, before, after, domains, devices, learned, c
                 continue
             ip, port, master, dev = newest[0]
             seen = now - age
+        elif (trunk and forwarded and owner in forwarded and owner not in blocked
+              and not invalid and all(domains.get(_port(vaps[i])) == trunk.profile.bridge
+                                      and vaps[i]["name"] in trunk.forwarding for i, *_ in group)):
+            # Traffic evidence is short-lived and must belong to this
+            # association. Do not extend it through the WEXT display cache.
+            dev, master, session = trunk.profile.bridge, trunk.indexes[0], None
+            current = learned.get((dev, owner), ())
+            if len(current) != 1 or not current[0]:
+                continue
+            matching = [idx for idx, row in ports.items() if row[0] == current[0][0]]
+            if len(matching) != 1:
+                continue
+            ip, age = forwarded[owner]
+            port, seen = matching[0], now - age
+            owners[dev, ip].add(owner)
         elif session and session in previous and owner not in blocked:
             ip, port, master, seen = previous[session]
             if port not in ports or not 0 <= now - seen < 300:
@@ -1450,10 +1522,14 @@ class InformIdentity:
         pins = getattr(report, "local_pins", ()) if self.controller else ()
         lan = getattr(report, "lan_candidates", set()) if self.controller else set()
         native = getattr(report, "native_candidates", set()) if self.controller else set()
-        profile = getattr(report, "vlan_profile", None) if self.controller else None
+        profile = getattr(report, "vlan_profile", None)
         tagged = getattr(report, "tagged_candidates", set()) if profile else set()
         trunk = _vlan_path(profile) if tagged else None
-        observe = bool(recent) or any(
+        need_bridge = trunk and any(
+            p[:2] in tagged and p in l3_domains and records and
+            any(link not in getattr(records, "uplink", {}) for link in records)
+            for p, (_, (_, _, _, records)) in before.items())
+        observe = bool(need_bridge or recent) or any(
             getattr(records, "uplink", None) and (not self.controller or
                 (getattr(records, "has_uplink", False) and
                  (p[:2] in lan or p[:2] in tagged or any(row[0] == 2 for row in records.values()))))
@@ -1468,6 +1544,7 @@ class InformIdentity:
         neighbors, hostnames = _l3_evidence(devices, cache if observe or not self.controller else None,
                                             ip_claims, self.controller, display_v6, claims6, local_leases,
                                             lan_ndp, local_addresses, lan_evidence)
+        forwarded = _bridge_samples(trunk) if need_bridge and local_addresses else {}
         learned = {}
         if cache or observe or display_v6 or has_v6 or local_leases or lan_ndp:
             owners = {bytes.fromhex(owner.replace(":", "")) for _, (_, _, _, records) in before.values()
@@ -1563,11 +1640,13 @@ class InformIdentity:
                 p = _port(v)
                 if p not in census:
                     continue
-                _, net, _, records = census[p]
+                _, net, cookie, records = census[p]
                 realm = realm_for(v, p, net)
                 for role, key, gen, ticket in records.values():
                     if role:
-                        claims[key].add((ticket, realm))
+                        # Tickets can be reused after a driver reload, even
+                        # when both reads of each individual port agree.
+                        claims[key].add((cookie, ticket, realm))
                         if ticket:
                             owners[ticket].add(key)
             for key, known in claims.items():
@@ -1658,7 +1737,8 @@ class InformIdentity:
                                  station_view=display_v6 is not None, ingress6=ingress6,
                                  local_addresses=local_addresses,
                                  misplaced=self.misplaced if lan else None,
-                                 trunk=trunk if local_addresses else None) if observe else {})
+                                 trunk=trunk if local_addresses else None,
+                                 forwarded=forwarded) if observe else {})
         confirmed, active = {}, {}
         if self.controller:
             for (owner, _), ip in hints.items():
@@ -1893,7 +1973,7 @@ class InformIdentity:
                 dev = l3_domains.get(_port(v))
                 if not dev:
                     continue
-                if (profile and dev == profile.bridge and _port(v)[:2] in tagged
+                if (self.controller and profile and dev == profile.bridge and _port(v)[:2] in tagged
                         and key not in self.tagged_owners):
                     continue
                 ips = neighbors.get((dev, key, 4), ())

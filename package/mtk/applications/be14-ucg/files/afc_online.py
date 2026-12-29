@@ -98,7 +98,7 @@ def prepare(cfg, now):
     return url, dict(version="1.4", availableSpectrumInquiryRequests=[inquiry])
 
 
-def post(cfg, url, request):
+def transport(cfg):
     ctx = ssl.create_default_context()
     ctx.minimum_version = ssl.TLSVersion.TLSv1_2
     if "ca" in cfg:
@@ -112,6 +112,11 @@ def post(cfg, url, request):
         headers["Authorization"] = "Bearer " + cfg["token"]
     if "token" not in cfg and "cert" not in cfg:
         raise ValueError("no credentials")
+    return ctx, headers
+
+
+def post(cfg, url, request):
+    ctx, headers = transport(cfg)
     conn = http.client.HTTPSConnection(url.hostname, url.port or 443, timeout=10, context=ctx)
     try:
         conn.request("POST", url.path, json.dumps(request, allow_nan=False).encode(), headers)
@@ -138,9 +143,10 @@ def radio_stamp(view):
 def binding(cfg):
     from native_collect import radio_policy
     view = radio_policy(cfg["interface"])
-    if not view or not view["six_ghz"] or view["bssid"] != cfg["bssid"]:
+    if (not view or not view["six_ghz"] or not view.get("afc_compiled")
+            or view["bssid"] != cfg["bssid"]):
         raise ValueError("wrong radio")
-    if view.get("afc_stop", "none") != "none":
+    if view.get("afc_stop") != "none" or view.get("afc_state") != "disabled":
         raise ValueError("radio quarantined")
     return view
 

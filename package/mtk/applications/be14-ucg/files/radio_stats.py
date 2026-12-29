@@ -115,10 +115,7 @@ class RadioSurveys:
         if not main or not main.get("up") or not current.get("up") or sock is None:
             return {}
         channel, freq = current.get("channel"), row.get("frequency")
-        if type(channel) is not int or channel <= 0 or type(freq) is not int:
-            return {}
-        percentages = workspace is not None and hasattr(native_collect.library, "be14_airtime")
-        values = passive_bucket(sock, main, channel, workspace, percentages)
+        values = passive_sample(sock, main, band, channel, freq, workspace)
         if values is None:
             return {}
         age, busy, tx, rx, primary = values
@@ -126,27 +123,10 @@ class RadioSurveys:
         now = time.monotonic()
         since = prior[1] if prior and prior[0] == key else now
         self.tuned[band] = key, since
-        # Allow the entire sampled period to fall after startup or retuning.
-        if now - since < (age + 750) / 1000:
+        if not passive_ready(now, since, age):
             return {}
         # Primary CCA covers just the current 20 MHz channel. Never turn
         # this into a wide-channel sweep or invent an interference level.
-        mhz = {"ng": 2407, "na": 5000, "6e": 5950}[band] + 5 * channel
-        if band == "ng" and channel == 14:
-            mhz = 2484
-        if band == "6e" and channel == 2:
-            mhz = 5935
-        if freq != mhz:
-            return {}
-        if not percentages:
-            primary = round(primary / 5000) if primary <= 500000 else -1
-            if rx + tx <= busy <= 500000:
-                boundary = round((tx + rx) / 5000)
-                tx = round(tx / 5000)
-                rx = boundary - tx
-            else:
-                tx = rx = -1
-            busy = round(busy / 5000) if busy <= 500000 else -1
         if primary >= 0 and current.get("bw") in (20, 40, 80, 160, 240, 320):
             radio.update(spectrum_table=[dict(channel=channel, width=20, center_freq=freq,
                                               utilization=primary)],
@@ -212,6 +192,43 @@ _BSS_COUNTS = struct.Struct("@4L8I2L2I4LI8L8I0L")
 _IWREQ = struct.Struct("@16sPHH")
 _SURVEY_ABI = Path("/sys/module/mt_wifi/parameters/be14_survey_abi")
 _SURVEY = struct.Struct("<4s6sBx5Q")
+
+
+def passive_ready(now, since, age):
+    # Allow the entire sampled period to follow startup or retuning.
+    return now - since >= (age + 750) / 1000
+
+
+def passive_sample(sock, main, band, channel, freq, workspace=None):
+    """One completed BRF1 bucket, already normalized to 500000 microseconds."""
+    if type(channel) is not int or not 0 < channel <= 255 or type(freq) is not int:
+        return None
+    mhz = {"ng": 2407, "na": 5000, "6e": 5950}[band] + 5 * channel
+    if band == "ng" and channel == 14:
+        mhz = 2484
+    if band == "6e" and channel == 2:
+        mhz = 5935
+    if freq != mhz:
+        return None
+    percentages = workspace is not None and hasattr(native_collect.library, "be14_airtime")
+    values = passive_bucket(sock, main, channel, workspace, percentages)
+    if values is None:
+        return None
+    age, busy, tx, rx, primary = values
+    if not 240 <= age <= 1500:
+        return None
+    if not percentages:
+        primary = round(primary / 5000) if primary <= 500000 else -1
+        if rx + tx <= busy <= 500000:
+            boundary = round((tx + rx) / 5000)
+            tx = round(tx / 5000)
+            rx = boundary - tx
+        else:
+            tx = rx = -1
+        busy = round(busy / 5000) if busy <= 500000 else -1
+    if tx < 0 or rx < 0 or tx + rx > busy:
+        tx = rx = -1
+    return age, busy, tx, rx, primary
 
 
 def passive_bucket(sock, main, channel, workspace=None, percentages=False):

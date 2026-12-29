@@ -10,8 +10,9 @@ def _load(path):
     library.be14_peers.argtypes = [c_int, c_char_p, c_char_p, c_int, c_void_p, c_size_t]
     if hasattr(library, "be14_policy"):
         library.be14_policy.argtypes = [c_int, c_char_p, c_char_p, c_void_p, c_size_t]
-    if hasattr(library, "be14_link_details"):
-        library.be14_link_details.argtypes = [c_int, c_char_p, c_char_p, c_void_p, c_size_t]
+    for symbol in ("be14_link_details", "be14_link_details_v2", "be14_link_details_v3"):
+        if hasattr(library, symbol):
+            getattr(library, symbol).argtypes = [c_int, c_char_p, c_char_p, c_void_p, c_size_t]
     library.be14_survey.argtypes = [c_int, c_char_p, c_char_p, c_int, c_void_p, c_size_t]
     if hasattr(library, "be14_airtime"):
         library.be14_airtime.argtypes = library.be14_survey.argtypes
@@ -180,7 +181,11 @@ def radio_policy(iface):
                   eml_config=("disabled", "emlsr", "emlmr")[eml],
                   emlmr_operational=None, emlmr_control=False,
                   emlmr_blocked="no_mr_starec_or_ack", six_ghz=bool(six))
-    if buf[:4] == b"BWP2":
+    if buf[:4] == b"BWP3":
+        mask, center, band = struct.unpack_from("<HBB", buf, 140)
+        result.update(hardware_radio=band, operating_center_320=center or None,
+                      puncture_bitmap=mask if center else None)
+    if buf[:4] in (b"BWP2", b"BWP3"):
         wm, wa, stop, _, epoch = struct.unpack_from("<8s8sBBQ", buf, 114)
         result.update(wm_build=wm.rstrip(b"\0").decode("ascii") or None,
                       wa_build=wa.rstrip(b"\0").decode("ascii") or None,
@@ -204,38 +209,60 @@ def radio_policy(iface):
 
 
 def link_details(iface):
-    """Read BML9 on demand. Active means enabled by the driver's TID maps."""
+    """Compatibility list. Active means enabled by the driver's TID maps."""
+    return link_details_status(iface)[1]
+
+
+def link_details_status(iface, expected_bssid=None):
+    """Return (state, MLO rows). An unclassified peer prevents a negative finding."""
     name = _iface(iface)
-    if (not hasattr(library, "be14_link_details") or not 0 < len(name) < 16
+    read = (getattr(library, "be14_link_details_v3", None) or getattr(library, "be14_link_details_v2", None)
+            or getattr(library, "be14_link_details", None))
+    if (read is None or not 0 < len(name) < 16
             or b"/" in name or name in (b".", b"..")):
-        return []
+        return "unavailable", []
     from socket import socket, AF_INET, SOCK_DGRAM
     try:
         ap = _mac((Path("/sys/class/net") / iface / "address").read_text().strip())
-        if not ap:
-            return []
+        if not ap or (expected_bssid is not None and ap.hex(":") != expected_bssid):
+            return "unavailable", []
         buf = create_string_buffer(65535)
         with socket(AF_INET, SOCK_DGRAM) as sock:
-            n = library.be14_link_details(sock.fileno(), name, ap, buf, len(buf))
+            n = read(sock.fileno(), name, ap, buf, len(buf))
     except (OSError, ValueError):
-        return []
-    if not 0 < n <= 544:
-        return []
-    _, cookie = _HEADER.unpack_from(buf)
-    extended = buf[:4] == b"BMLA"
+        return "unavailable", []
+    return _decode_link_details(buf, n, ap)
+
+
+def _decode_link_details(buf, n, ap):
+    # The native call validates the exact wire length and masks. Its -1
+    # cannot distinguish a missing ABI, short read or rejected driver table.
+    if not 0 <= n <= 544 or len(buf) < _HEADER.size:
+        return "unavailable", []
+    magic, cookie = _HEADER.unpack_from(buf)
+    if magic not in (b"BML9", b"BMLA", b"BMLB", b"BMLC") or not cookie:
+        return "unavailable", []
+    extended = magic != b"BML9"
     detail = struct.Struct("<6s6s6sBQQBBBBHHHBB")
-    stride = detail.size + (3 if extended else 0)
+    stride = detail.size + {b"BML9": 0, b"BMLA": 3, b"BMLB": 4, b"BMLC": 29}[magic]
+    if _HEADER.size + n * stride > len(buf):
+        return "unavailable", []
     seen, owners, result = set(), set(), []
+    incomplete = False
     for i in range(n):
+        offset = _HEADER.size + i * stride
         (bssid, link, owner, role, generation, ticket, setup, _, link_id, caps,
-         valid, active, nstr, dl, ul) = detail.unpack_from(buf, _HEADER.size + i * stride)
-        if link in seen:
-            return []
+         valid, active, nstr, dl, ul) = detail.unpack_from(buf, offset)
+        if bssid != ap or role not in (0, 1, 2):
+            return "unavailable", []
+        # A setup link may use its own MLD address. The same address on
+        # another row (even an ordinary or unclassified peer) is ambiguous.
+        if link in seen or link in owners or (role == 2 and (owner in owners or owner in seen)):
+            return "ambiguous", []
         seen.add(link)
         if role != 2:
+            incomplete |= role == 0
             continue
-        if owner in owners:
-            return []
         owners.add(owner)
         row = dict(bssid=bssid.hex(":"), link_mac=link.hex(":"), mld_mac=owner.hex(":"),
                    cookie=cookie, generation=generation, ticket=ticket, setup=bool(setup),
@@ -243,14 +270,34 @@ def link_details(iface):
                    tid_map_dl=dl, tid_map_ul=ul, emlsr_capable=bool(caps & 1),
                    emlmr_capable=bool(caps & 2), epcs_capable=bool(caps & 4))
         if extended:
-            delay, bitmap, _ = struct.unpack_from("<BBB", buf, _HEADER.size + i * stride + detail.size)
+            delay, bitmap, reserved = struct.unpack_from("<BBB", buf, offset + detail.size)
+            if reserved:
+                return "unavailable", []
             row.update(emlmr_delay_code=delay if caps & 2 else None,
                        emlmr_wtbl_band_mask=None if bitmap == 255 else bitmap,
                        emlmr_operational=None, emlmr_control=False)
+            # BMLB appends a validity bit and the peer's N-1 field after
+            # the complete BMLA prefix. Valid/active masks are not limits.
+            capacity = struct.unpack_from("B", buf, offset + 50)[0] if magic in (b"BMLB", b"BMLC") else 0
+            if capacity:
+                if capacity & 0xf0 != 0x80:
+                    return "unavailable", []
+                raw = capacity & 0x0f
+                row.update(peer_max_simultaneous_links_raw=raw, peer_max_simultaneous_links=raw + 1)
+        if magic == b"BMLC":
+            fields, drops, ok, err = struct.unpack_from("<BQQQ", buf, offset + 51)
+            if fields & 1:
+                row["tx_terminal_drops"] = drops
+            if fields & 2:
+                row["management_tx"] = {"ok": ok, "error": err}
         if caps & 8:
             row["mscs_capable"] = True
         result.append(row)
-    return result
+    if incomplete:
+        return "partial", result
+    if not result:
+        return ("ordinary_only" if n else "empty"), []
+    return "ok", result
 
 
 class Workspace:

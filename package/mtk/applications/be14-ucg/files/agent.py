@@ -428,13 +428,13 @@ def linked_local_reports(snapshot, state):
     pins = state.get("local_reports")
     if not isinstance(pins, list) or not pins:
         return {}
-    native = native_default_ports(snapshot)
+    upstream = upstream_ports(snapshot, state)
     linked = {}
     for key, current in local_report_candidates(snapshot, state).items():
         matches = pins.count(current)
         # Only compare against the old LAN for pin matching. Driver verification,
         # lease lookup and per-association rate baselines use the live bridge.
-        if (current["name"], current["bssid"]) in native:
+        if (current["name"], current["bssid"]) in upstream:
             matches += pins.count(dict(current, address_network="lan", address_device="br-lan"))
         if matches == 1:
             linked[key] = current
@@ -471,7 +471,7 @@ def vlan_candidates(snapshot, state):
 
 
 def upstream_ports(snapshot, state):
-    # Both paths use upstream DHCP. Only Default can inherit a LAN WLAN pin.
+    # A statistical pin still requires the same live BSS, catalogue entry and verified port.
     return native_default_ports(snapshot) | vlan_candidates(snapshot, state)
 
 
@@ -1255,6 +1255,41 @@ class LocalActivity:
 LOCAL_ACTIVITY = LocalActivity()
 
 
+def tagged_radio_identity(payload, snapshot):
+    """Supplement only verified, local tagged BSSes on a protected Inform.
+
+    Network can also see the same MAC on the gateway trunk. Keep the
+    VLAN and wireless association on the same observation. A WLAN ID is
+    never inferred from the VID, SSID, or a client address.
+    """
+    tagged = snapshot.get("_be14_tagged")
+    if not tagged or snapshot.get("_be14_radio_limited"):
+        return False
+    present = False
+    for vap in payload.get("vap_table", ()):
+        if (vap["name"], vap["bssid"]) not in tagged:
+            continue
+        for sta in vap.get("sta_table", ()):
+            if (sta.get("active") is not True or sta.get("ap_mac") != payload["mac"]
+                    or sta.get("vlan") != snapshot["vlan_bridge"]["vid"]
+                    or sta.get("bssid") != vap["bssid"] or sta.get("vap_name") != vap["name"]
+                    or sta.get("radio") != vap["radio"] or not sta.get("channel")
+                    or sta["channel"] != vap.get("channel")):
+                continue
+            present = True
+            vap["vlan"] = sta["vlan"]
+            sta["is_wired"] = False
+            modes = [mode[5:] for mode in MODES if sta.get(mode) is True]
+            if len(modes) == 1:
+                sta["radio_proto"] = modes[0]
+            # Use the unfloored AP measurement only for this interval.
+            # Never project the list view's default or a held idle score.
+            score = sta.get("satisfaction_real")
+            if "satisfaction_now" in sta and type(score) is int and 0 < score <= 100:
+                sta["wifi_experience_score"] = score
+    return present
+
+
 def lan_identity(payload, snapshot, state, scope):
     """Annotate existing LAN evidence only on an ordinary paired GCM Inform."""
     if (not scope or state.get("gcm") is not True
@@ -1902,6 +1937,7 @@ def tick():
     if scope is not None:
         optional_radio = RADIO_SURVEYS.optional_fields(
             payload, measured["_be14_radio_limited"], measured.get("_be14_native", ()))
+        optional_radio |= tagged_radio_identity(payload, measured)
     if measured.get("_be14_radio_limited"):
         UPLINK_NEIGHBOR.close()
     else:

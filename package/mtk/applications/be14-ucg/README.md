@@ -126,6 +126,10 @@ be14-ucg-status --report
 
 旧版已确认的 Default 主接口只保留被动统计兼容。统计映射不会触发切桥，也不适用于手工配置的 VLAN。新部署请按实际接口绑定无线网络。
 
+通过 VLAN 桥接插件迁移主无线后，原 LAN 的统计映射仅在接口、BSSID、频段、SSID 和控制器 WLAN 编号仍唯一匹配、且运行中的网桥通过校验时沿用。地址按当前桥重新核对。启用 PassWall 分流时，若驱动没有记录终端 IPv4，可使用最近 60 秒内终端与网关的双向记录，并核对无线关联和网桥转发表。记录过期或地址冲突时不据此填写 IP。
+
+无线体验分值来自 AP 本轮有效测量。控制器能否在客户端详情中显示该分值，仍需在对应的 UniFi Network 版本上核实。
+
 在 `be14-ucg-status --report` 的 `local_radio` 中，`ng`、`na`、`6e` 分别代表 2.4、5、6 GHz。`links` 是本次上报的链路数，`radio_links`、`channel_links`、`phy_links` 分别统计带有射频名称和频段、频道、无线制式的链路。没有终端记录时省略该项。`mapped` 表示是否带有 WLAN 编号。控制器应答不保证客户端列表已展示这些字段。
 
 已关联统计的独立本地接口继续发送每条链路的累计收发字节和 PHY 速率。若 IPv4 邻居转入 STALE、DELAY 或 PROBE，必须同时有唯一有效的 DHCP 租约、同一无标签网桥上的动态转发表项、唯一匹配子网和同一轮驱动关联证据。邻居确认及端口学习均须在本次关联内且不满 300 秒。缺测或冲突时省略该补充地址，不用它推断型号或 MLO 归属。
@@ -235,7 +239,9 @@ UCG 可按 SSID 下发 BSS 转换（802.11v）、UAPSD、DTIM、组密钥更新�
 
 ### AFC 在线查询与 EML 运行限制
 
-默认没有在线查询配置，不启动常驻进程。独立的 `be14-afc` 服务只查询和复核应答，不向射频写功率。不要把服务凭据、设备序列号或位置提交到仓库或打进镜像。只有运营方已核准设备和位置时才配置。
+BE14000 私有驱动的 6 GHz 构建默认包含 AFC 保护。运行时保持 LPI，在线查询和自动标准功率默认关闭。无线编辑页的“设备配置 → 6 GHz / AFC”仅在点击“读取状态”或开启查询时核对本机。MLO 页面不再采集或展示额外的链路状态。
+
+在已获运营方核准的设备上先单独配置 `/etc/be14-afc.json`，再在对应的 6 GHz 接入点开启“AFC 在线查询”并保存应用。全机共用一个查询服务。开关只写 `be14_afc.main.enabled`，由 procd 重载 `be14-afc`。旧固件缺少配置或权限时开关只读。未配置服务或驱动不支持时不发送请求。关闭查询无需有效配置。不要把服务凭据、设备序列号或位置提交到仓库或打进镜像。
 
 - 使用 root 独占的 0600 普通文件 `/etc/be14-afc.json`。字段包括布尔值 `enabled`、`auto_sp`（缺省 false）、6 GHz AP 的 `interface` 与小写 `bssid`、无查询参数的 HTTPS `endpoint` 和定位失效 Unix 秒数 `location_valid_until`（未来 30 秒至 24 小时）。提供 `token` 或配对的 `cert`、`key` 文件路径，可选 `ca`。证书及密钥路径均限 /etc 下的 root 独占普通文件。
 - `inquiry` 是运营方提供的单条 AFC 1.4 请求对象，含 deviceDescriptor、一个 certificationId、location 的 ellipse 和 elevation，以及 inquiredFrequencyRange 或 inquiredChannels。每次查询生成新 requestId。拒绝重定向。配置或位置更新后重启该服务。
