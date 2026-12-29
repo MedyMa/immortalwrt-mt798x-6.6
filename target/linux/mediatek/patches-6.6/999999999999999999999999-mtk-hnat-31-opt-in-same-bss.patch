@@ -2,36 +2,53 @@ Subject: [PATCH] mediatek: permit lab hairpin pairs through existing WHNAT check
 
 --- a/drivers/net/ethernet/mediatek/mtk_hnat/hnat_nf_hook.c
 +++ b/drivers/net/ethernet/mediatek/mtk_hnat/hnat_nf_hook.c
-@@ -1878,3 +1878,4 @@
+@@ -1879,7 +1879,8 @@
+ 			ingress = nf_bridge_get_physinif(skb);
+ #endif
+ 
 -		valid = in && in != port && netif_running(br) && netif_running(in) &&
 +		valid = in && (in != port || hnat_bss_pair(port, eth_hdr(skb))) &&
 +			netif_running(br) && netif_running(in) &&
- 			netif_is_bridge_port(in) && !is_vlan_dev(port) &&
- 			(pin->vlan_bridge_wire ?
-@@ -3271,4 +3272,5 @@
+ 			netif_is_bridge_port(in) && !is_vlan_dev(in) && !is_vlan_dev(port) &&
+ 			netdev_master_upper_dev_get_rcu(in) == br &&
+ 			ingress == pin->ingress && is_valid_ether_addr(pin->smac) &&
+@@ -3925,7 +3926,8 @@
+ 			if (nf_bridge_info_get(skb))
+ 				pin.ingress = nf_bridge_get_physinif(skb);
+ #endif
 -			if (pin.ingress <= 0 || pin.ingress == pin.port)
 +			if (pin.ingress <= 0 || (pin.ingress == pin.port &&
 +			    !hnat_bss_pair(dev_get_by_index_rcu(&init_net, pin.port), eth)))
  				return hnat_diag_skip(skb, HNAT_DIAG_VLAN_POLICY);
  			ether_addr_copy(pin.smac, eth->h_source);
- 			if (!hnat_vlan_bridge_pin(&pin, path == HNAT_PATH_VLAN_BRIDGE4 ||
-@@ -5540,4 +5542,5 @@
+ 		}
+@@ -5512,7 +5514,8 @@
+ #endif
+ 	if (!in)
+ 		in = dev_get_by_index_rcu(&init_net, skb->skb_iif);
 -	if (!in || in == port || !netif_is_bridge_port(in) ||
 +	if (!in || (in == port && !hnat_bss_pair(port, eth_hdr(skb))) ||
 +	    !netif_is_bridge_port(in) ||
  	    netdev_master_upper_dev_get_rcu(in) != br ||
  	    !hnat_bridge_egress(in, eth_hdr(skb)->h_source, &frame->vlans)) {
  		atomic64_inc(&h->v6_br_ingress_miss[ppe]);
-@@ -5750,4 +5753,5 @@
+@@ -5609,7 +5612,8 @@
+ 	br = netdev_master_upper_dev_get_rcu(skb->dev);
+ 	in = dev_get_by_index_rcu(&init_net, skb->skb_iif);
+ 	if (!br || !netif_is_bridge_master(br) || br_vlan_enabled(br) ||
 -	    !in || in == out || !netif_is_bridge_port(in) ||
 +	    !in || (in == out && !hnat_bss_pair(out, eth_hdr(skb))) ||
 +	    !netif_is_bridge_port(in) ||
  	    netdev_master_upper_dev_get_rcu(in) != br ||
  	    (!IS_WHNAT(in) && !IS_WHNAT(out)) ||
  	    !hnat_bridge_egress(in, eth_hdr(skb)->h_source, &vlans) ||
-@@ -5890,4 +5894,4 @@
+@@ -5800,7 +5804,8 @@
+ 			if ((is_vlan_dev(port) && netif_is_bridge_master(vlan_dev_real_dev(port))) ||
+ 			    (in && is_vlan_dev(in) && netif_is_bridge_master(vlan_dev_real_dev(in))) ||
  			    ((IS_WHNAT(port) || (in && IS_WHNAT(in))) &&
--			     (!in || in == port ||
+-			     (!in || in == port || is_vlan_dev(in) || is_vlan_dev(port) ||
 +			     (!in || (in == port && !hnat_bss_pair(port, eth_hdr(skb))) ||
- 			      (!frame.vlan_bridge && (is_vlan_dev(in) || is_vlan_dev(port))) ||
++			      is_vlan_dev(in) || is_vlan_dev(port) ||
  			      frame.vlans.count || !netif_is_bridge_port(in) ||
+ 			      !master || !netif_is_bridge_master(master) || br_vlan_enabled(master) ||
+ 			      netdev_master_upper_dev_get_rcu(in) != master ||

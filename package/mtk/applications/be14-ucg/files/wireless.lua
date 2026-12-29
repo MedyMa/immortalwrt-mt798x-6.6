@@ -16,18 +16,6 @@ local req = json.decode(io.read("*a"))
 local cursor = uci.cursor(nil, arg[1])
 local config = assert(cursor:get_all("be14_ucg", "main"))
 local automatic = config.auto_provision == "1"
--- Optional, read-only. An absent or disabled bridge plugin leaves normal
--- adoption, WLAN provisioning and the LAN census untouched.
-local tagged
-if req.op == "snapshot" or req.op == "overview" then
-    local ok, p = pcall(cursor.get_all, cursor, "vlan_bridge", "policy")
-    if ok and type(p) == "table" and p.enabled == "1" and type(p.network) == "string"
-        and p.network:match("^[a-zA-Z][%w_]*$") and p.network ~= "lan" and p.network ~= "wan"
-        and type(p.bridge) == "string" and p.bridge:match("^[a-zA-Z][%w_%-]*$")
-        and type(p.vid) == "string" and type(p.gateway) == "string" then
-        tagged = {network=p.network, bridge=p.bridge, vid=tonumber(p.vid), gateway=p.gateway}
-    end
-end
 assert(config.enabled == "1" or req.op == "overview" or req.op == "stage_direct", "agent disabled")
 
 local function call(obj, method, data)
@@ -211,7 +199,7 @@ local function station_table(stations, hosts, ap)
                 uptime=sta.connected_time, signal=dbm(sta.signal), noise=dbm(sta.noise),
                 ip=(host.ipaddrs or {})[1], hostname=label(host.name),
                 device_name=override, model_source=override and "manual"}
-            if req.op == "snapshot" and (ap.standalone or ap.lan_primary or ap.vlan_primary)
+            if req.op == "snapshot" and (ap.standalone or ap.lan_primary)
                 and ap.inform_binding == "local"
                 and type(sta.inactive) == "number" and type(row.uptime) == "number"
                 and sta.inactive >= 0 and sta.inactive <= row.uptime * 1000 then
@@ -456,7 +444,7 @@ local function network_evidence(name)
         or (state.available ~= nil and state.available ~= true) then return false end
 
     local device = state.device
-    if req.op == "snapshot" or (tagged and name == tagged.network) then
+    if req.op == "snapshot" then
         local read, configured = pcall(cursor.get, cursor, "network", name, "device")
         local known, disabled = pcall(cursor.get, cursor, "network", name, "disabled")
         if not read or not known or iface_disabled(disabled) then return false end
@@ -465,12 +453,6 @@ local function network_evidence(name)
         if device ~= nil and configured ~= nil and device ~= configured then return false end
         if device == nil then device = configured end
         if device ~= nil and state.l3_device ~= nil and device ~= state.l3_device then return false end
-    end
-    -- A protocol-less bridge can still carry live client frames. Require
-    -- the running device, never just the configured name, for this path.
-    if tagged and name == tagged.network then
-        if state.up ~= true or state.device ~= tagged.bridge then return false end
-        if state.proto == "none" and not state.l3_device then return {address=state.device} end
     end
     if state.l3_device ~= nil then
         if type(state.l3_device) ~= "string" or state.l3_device == "" then return false end
@@ -780,12 +762,11 @@ local function snapshot()
                                 end
                                 -- Statistical scope only. Never infer a controller WLAN
                                 -- assignment, or include a guest, trial or direct BSS.
-                                if (n == "lan" or (tagged and n == tagged.network))
+                                if n == "lan"
                                     and iface == dev.main_ifname and vif.config.mode == "ap"
                                     and (ap.standalone or grouped) and not c.be14_direct
                                     and not c.be14_native and not c.be14_native_trial then
-                                    if n == "lan" then ap.lan_primary = true
-                                    else ap.vlan_primary = true end
+                                    ap.lan_primary = true
                                     if not ap.channel and main.bssid == info.bssid and main.ssid == observed then
                                         ap.channel = main.channel
                                     end
@@ -797,13 +778,6 @@ local function snapshot()
                             local evidence = networks[n]
                             if evidence and evidence.address then
                                 ap.address_network, ap.address_device = n, evidence.address
-                                -- Overview needs a live address domain, never a controller binding.
-                                if req.op == "overview" and tagged and n == tagged.network
-                                    and evidence.address == tagged.bridge and iface == dev.main_ifname
-                                    and vif.config.mode == "ap" and not iface_disabled(c.disabled)
-                                    and not iface_disabled(vif.config.disabled) then
-                                    ap.vlan_primary = true
-                                end
                             elseif evidence and ap.inform_mlo and ap.identity_network == n then
                                 ap.bridge_device = evidence.bridge
                             end
@@ -909,7 +883,6 @@ local function snapshot()
         end)
     end
     return {radios=radios, aps=aps, bindings=bindings, mac=device_mac(mgmt_dev),
-        vlan_bridge=tagged,
         mld_models=next(mld_models) and mld_models or nil,
         vap_inventory_incomplete=vap_inventory_incomplete or nil,
         management_device=mgmt_dev, ip=addr and addr.address, url=config.inform_url, wlan_id=config.wlan_id or "",

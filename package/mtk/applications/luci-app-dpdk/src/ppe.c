@@ -118,8 +118,7 @@ int dpdk_ppe_v1(char *raw, size_t len, const uint8_t *lan, size_t nets,
 	char *line = strsep(&raw, "\n"), *name = word(&line);
 	if (!name) return 0;
 	bool bridge = !strcmp(name, "ppe-delta-v2");
-	bool scoped = !strcmp(name, "ppe-delta-v3");
-	if (!bridge && !scoped && strcmp(name, "ppe-delta-v1")) return 0;
+	if (!bridge && strcmp(name, "ppe-delta-v1")) return 0;
 	uint64_t ms, total, packets, skipped, missed, reads, unassigned, bridged = 0;
 	if (!number(&line, 5000, &ms) || !ms || !number(&line, SAFE_MAX, &total) ||
 	    !number(&line, SAFE_MAX, &packets) || !number(&line, total, &skipped) ||
@@ -169,14 +168,7 @@ int dpdk_ppe_v1(char *raw, size_t len, const uint8_t *lan, size_t nets,
 			in_b |= prefix(b, p + 2, p[1]);
 		}
 		bool known = in_a != in_b && local(in_a ? a : b, family, lan, nets);
-		/* v3 is already client-first, including inbound connections.
-		 * The approved bridge may have no IPv6 address of its own. */
-		if (scoped) {
-			known = family == 6 ? (a[0] & 0xe0) == 0x20 :
-				in_a && !in_b && local(a, family, lan, nets);
-			bridged += bytes;
-		}
-		bool swap = !scoped && known && in_b;
+		bool swap = known && in_b;
 		if (swap) dir ^= 1;
 		uint8_t key[18] = {0};
 		if (known) {
@@ -216,7 +208,7 @@ int dpdk_ppe_v1(char *raw, size_t len, const uint8_t *lan, size_t nets,
 	}
 	if (left || remaining) return 0;
 	const uint64_t header[] = {ms, total, packets, skipped, missed, reads, rows,
-	                           (bridge || scoped) ? bridged : UINT64_MAX};
+	                           bridge ? bridged : UINT64_MAX};
 	for (unsigned i = 0; i < 8; i++) put64(out + i*8, header[i]);
 	return 1;
 }

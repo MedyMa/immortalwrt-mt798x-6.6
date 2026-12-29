@@ -1,53 +1,14 @@
-Subject: [PATCH] wifi7: deliver local LAN advertisements and VLAN neighbour probes
+Subject: [PATCH] wifi7: deliver local LAN router advertisements
 
 --- a/mt_wifi/common/cmm_data.c
 +++ b/mt_wifi/common/cmm_data.c
-@@ -1303,6 +1303,201 @@
+@@ -1303,6 +1303,160 @@
  	return ret;
  }
  
 +#if defined(MT7990) && defined(HWIFI_SUPPORT) && defined(DOT11_EHT_BE) && \
 +	defined(CONFIG_AP_SUPPORT) && defined(NETDEV_HAS_BR_MCAST_TO_UCAST)
-+#include <net/mtk_vlan_bridge.h>
-+
-+/* Deliver only the local service bridge's own address resolution requests.
-+ * Never infer a neighbour from the source of an untrusted data packet.
-+ * Keep detection of duplicate addresses and forwarded traffic on the group path.
-+ */
-+static bool be14_vlan_probe(struct sk_buff *skb)
-+{
-+	static const u8 solicited[] = { 0xff, 2, [11] = 1, 0xff };
-+	const u8 *eth = skb->data, *p = eth + ETH_HLEN;
-+	struct net_device *br;
-+	bool local;
-+
-+	if (skb_headlen(skb) < ETH_HLEN + 28 || skb->skb_iif || skb_vlan_tag_present(skb))
-+		return false;
-+	if (eth[12] == 8 && eth[13] == 6) {
-+		if (!is_broadcast_ether_addr(eth) ||
-+		    memcmp(p, "\x00\x01\x08\x00\x06\x04\x00\x01", 8) ||
-+		    memcmp(p + 8, eth + ETH_ALEN, ETH_ALEN) ||
-+		    !p[14] || !memcmp(p + 14, p + 24, 4))
-+			return false;
-+	} else if (eth[12] == 0x86 && eth[13] == 0xdd) {
-+		if (skb_headlen(skb) < ETH_HLEN + 40 + 24 ||
-+		    memcmp(eth, "\x33\x33\xff", 3) || (p[0] >> 4) != 6 ||
-+		    p[6] != IPPROTO_ICMPV6 || p[7] != 255 || !p[8] ||
-+		    p[40] != 135 || p[41] || memcmp(p + 24, solicited, sizeof(solicited)) ||
-+		    memcmp(eth + 3, p + 37, 3) || memcmp(p + 37, p + 61, 3))
-+			return false;
-+	} else {
-+		return false;
-+	}
-+	mt_rcu_read_lock();
-+	br = netdev_master_upper_dev_get_rcu(skb->dev);
-+	local = mtk_vlan_proxy_bridge(br) &&
-+		!memcmp(eth + ETH_ALEN, br->dev_addr, ETH_ALEN);
-+	mt_rcu_read_unlock();
-+	return local;
-+}
-+
-+/* Leave the ARP or IPv6 payload, multicast IP and checksum intact. */
++/* Leave the IPv6 payload, multicast IP and checksum intact. */
 +static bool be14_local_discovery(struct wifi_dev *wdev, struct sk_buff *skb)
 +{
 +	static const u8 all_nodes[16] = { 0xff, 2, [15] = 1 };
@@ -66,8 +27,6 @@ Subject: [PATCH] wifi7: deliver local LAN advertisements and VLAN neighbour prob
 +	    wdev->PortSecured != WPA_802_1X_PORT_SECURED || skb->skb_iif ||
 +	    skb_headlen(skb) < ETH_HLEN || skb_vlan_tag_present(skb))
 +		return false;
-+	if (be14_vlan_probe(skb))
-+		return true;
 +	if (!READ_ONCE(dev->br_mcast_to_ucast) || skb_headlen(skb) < ETH_HLEN + 40 + 16 ||
 +	    memcmp(skb->data, da, ETH_ALEN) || skb->data[12] != 0x86 ||
 +	    skb->data[13] != 0xdd)
@@ -204,7 +163,7 @@ Subject: [PATCH] wifi7: deliver local LAN advertisements and VLAN neighbour prob
  INT send_data_pkt(RTMP_ADAPTER *pAd, struct wifi_dev *wdev, PNDIS_PACKET pkt)
  {
  	INT ret = NDIS_STATUS_SUCCESS;
-@@ -1359,6 +1554,11 @@
+@@ -1359,6 +1513,11 @@
  		UINT8 agent_bss = 0;
  		struct wifi_dev *wdev_list[BSS_MNGR_MAX_BAND_NUM] = {NULL};
  		PNDIS_PACKET pkt_list[BSS_MNGR_MAX_BAND_NUM] = {NULL};
@@ -216,7 +175,7 @@ Subject: [PATCH] wifi7: deliver local LAN advertisements and VLAN neighbour prob
  
  		ap_group_frame_sn(pAd, wdev, pkt, &mld, &agent_bss, wdev_list, pkt_list);
  
-@@ -1375,6 +1575,15 @@
+@@ -1375,6 +1534,15 @@
  					if (!target_wdev || !target_pkt)
  						continue;
  					target_ad = target_wdev->sys_handle;
@@ -232,7 +191,7 @@ Subject: [PATCH] wifi7: deliver local LAN advertisements and VLAN neighbour prob
  					ret = send_data_pkt_exec(target_ad, target_wdev, target_pkt);
  				}
  			} else {
-@@ -1383,6 +1592,11 @@
+@@ -1383,6 +1551,11 @@
  
  			return ret;
  		}

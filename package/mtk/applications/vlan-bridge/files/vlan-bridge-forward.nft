@@ -1,2 +1,0 @@
-# Only frames tagged at NF_BR_FORWARD, never IP forwarding between zones.
-iifname @vlan_bridge_forward oifname @vlan_bridge_forward meta mark 0x52343046 meta mark set 0 counter accept comment "vlan-bridge-forward"

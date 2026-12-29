@@ -13,5 +13,5 @@ start_service() {
 }
 
 service_triggers() {
-	procd_add_reload_trigger network firewall vlan_bridge sqm qos passwall passwall2 mwan3 pbr
+	procd_add_reload_trigger network firewall sqm qos passwall passwall2 mwan3 pbr
 }

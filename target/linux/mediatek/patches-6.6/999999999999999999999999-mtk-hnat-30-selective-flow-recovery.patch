@@ -2,12 +2,10 @@ Subject: [PATCH] mediatek: arbitrate private HNAT learning and selective softwar
 
 Keep normal forwarding policy and the hardware learning threshold intact.
 The reserved mtk_hnat_sw flowtable requires a current policy permit.
-Keep managed VLAN bridges out of generic ingress offload. Back off failed
-hardware attempts and leave forwarding with the normal bridge and PassWall.
 
 --- a/drivers/net/ethernet/mediatek/mtk_hnat/hnat_account.c
 +++ b/drivers/net/ethernet/mediatek/mtk_hnat/hnat_account.c
-@@ -138,6 +138,8 @@
+@@ -135,6 +135,8 @@
  	bool stopping;
  };
  
@@ -16,71 +14,10 @@ hardware attempts and leave forwarding with the normal bridge and PassWall.
  bool hnat_account_enabled(struct mtk_hnat *h)
  {
  	return h && h->account;
-@@ -372,10 +374,33 @@
--static bool owner_matches(struct mtk_hnat *h, u32 ppe, u32 slot)
--{
--	struct hnat_owner *o = h->account->ppe[ppe].slots[slot].owner;
--	struct foe_entry *entry = &h->foe_table_cpu[ppe][slot];
--
--	return o &&
--		o->generation == h->account->ppe[ppe].slots[slot].generation &&
--		(o->prefill ? hnat_flow_entry_unbind_match(&o->identity, entry) :
--		 entry->bfib1.state == BIND && account_identity(&o->identity, entry));
--}
-+static bool owner_matches(struct mtk_hnat *h, u32 ppe, u32 slot)
-+{
-+	struct hnat_owner *o = h->account->ppe[ppe].slots[slot].owner;
-+	struct foe_entry *entry = &h->foe_table_cpu[ppe][slot];
-+
-+	if (!o || o->generation != h->account->ppe[ppe].slots[slot].generation)
-+		return false;
-+
-+#if defined(CONFIG_NF_HNAT_CT_SOURCES) && defined(CONFIG_MEDIATEK_NETSYS_V3)
-+	if (o->vlan_bridge) {
-+		u32 info;
-+
-+		if (o->prefill)
-+			return hnat_vlan_unbind_match(&o->identity, entry);
-+
-+		/* A reused slot can retain the tuple and MACs. Check the
-+		 * ingress and VLAN format around the MIB owner's body read.
-+		 */
-+		info = READ_ONCE(entry->ipv4_hnapt.info_blk1);
-+		if (o->identity.bfib1.state != BIND ||
-+		    ((info ^ o->identity.ipv4_hnapt.info_blk1) & HNAT_VLAN_BIND_MASK))
-+			return false;
-+		dma_rmb();
-+		if (!account_identity(&o->identity, entry))
-+			return false;
-+		dma_rmb();
-+		return !((info ^ READ_ONCE(entry->ipv4_hnapt.info_blk1)) &
-+			 HNAT_VLAN_BIND_MASK);
-+	}
-+#endif
-+	return o->prefill ? hnat_flow_entry_unbind_match(&o->identity, entry) :
-+		entry->bfib1.state == BIND && account_identity(&o->identity, entry);
-+}
-@@ -1155,6 +1180,61 @@
+@@ -1152,6 +1154,38 @@
  #endif
  }
  
-+/* Initial admission alone is not sufficient: the owner or the policy
-+ * may have changed while a wireless transmit was pending.
-+ */
-+static bool hnat_pending_vlan_safe(struct mtk_hnat *h, struct nf_conn *ct)
-+{
-+	if (!ct || READ_ONCE(h->vlan_bridge_retiring) || !nf_ct_is_confirmed(ct) ||
-+	    nf_ct_is_dying(ct) || (READ_ONCE(ct->status) &
-+	    (IPS_NAT_MASK | IPS_OFFLOAD | IPS_HW_OFFLOAD | IPS_HELPER |
-+	     IPS_EXPECTED | IPS_SEQ_ADJUST | IPS_NAT_CLASH)))
-+		return false;
-+#if IS_ENABLED(CONFIG_NF_CONNTRACK_MARK)
-+	if (READ_ONCE(ct->mark))
-+		return false;
-+#endif
-+	return !passwall_skip(READ_ONCE(h->passwall_policy), ct, 0);
-+}
-+
 +/* Reuse only a matching tracked download while waiting for WARP. Do
 + * not extend its deadline, take another baseline, or change its owner.
 + */
@@ -91,8 +28,6 @@ hardware attempts and leave forwarding with the normal bridge and PassWall.
 +	struct hnat_account_ppe *p;
 +	struct hnat_slot *s;
 +	struct hnat_owner *o;
-+	bool vlan = path == HNAT_PATH_VLAN_BRIDGE4 || path == HNAT_PATH_VLAN_BRIDGE6;
-+	bool bridge6 = path == HNAT_PATH_VLAN_BRIDGE6;
 +	bool valid;
 +
 +	if (!account_valid(h, id, slot) || !ct || !out)
@@ -105,15 +40,11 @@ hardware attempts and leave forwarding with the normal bridge and PassWall.
 +	o = s->owner;
 +	valid = !p->paused && !p->clearing && !p->quarantined &&
 +		!READ_ONCE(h->account->stopping) &&
-+		(vlan ? hnat_pending_vlan_safe(h, ct) :
-+			path == HNAT_PATH_ROUTED && !READ_ONCE(h->passwall_policy)) &&
++		path == HNAT_PATH_ROUTED && !READ_ONCE(h->passwall_policy) &&
 +		s->generation == generation && s->prepared && !s->bridge_prepared &&
 +		o && o->routed && o->prefill && o->ct == ct && o->dir == dir &&
-+		!o->rx_cookie && !o->tx_cookie && o->vlan_bridge == vlan &&
-+#ifdef CONFIG_NF_HNAT_CT_SOURCES
-+		(!vlan || hnat_vlan_prefill_current(o)) &&
-+#endif
-+		o->bridge6 == bridge6 && s->prepared_bridge6 == bridge6 &&
++		!o->rx_cookie && !o->tx_cookie &&
++		!o->bridge6 && !s->prepared_bridge6 &&
 +		(!o->tx_dev || o->tx_dev == out) && owner_live(h, id, slot);
 +	spin_unlock_bh(&p->lock);
 +	return valid;
@@ -122,53 +53,45 @@ hardware attempts and leave forwarding with the normal bridge and PassWall.
  /* Own the accounting epoch. A WHNAT prefill records its owner while leaving
   * the hardware descriptor UNBIND; confirm drains and revalidates immediately
   * before publishing. Return true means accounting handled the operation (so
-@@ -1359,6 +1439,12 @@
+@@ -1349,6 +1383,10 @@
  			if (o)
  				call_rcu(&o->rcu, owner_free);
  			p->mismatch++;
 +#ifdef CONFIG_NF_HNAT_CT_SOURCES
-+			if (ct && vlan_bridge)
-+				nf_hnat_vlan_failure(ct, ppe, CTINFO2DIR(info), HNAT_COLLISION);
-+			else if (ct && out && path == HNAT_PATH_ROUTED)
++			if (ct && out && path == HNAT_PATH_ROUTED)
 +				nf_hnat_failure(ct, ppe, CTINFO2DIR(info), out->ifindex, HNAT_COLLISION);
 +#endif
  			p->untracked++;
  			spin_unlock_bh(&p->lock);
  			return true;
-@@ -1377,6 +1463,12 @@
+@@ -1367,6 +1405,10 @@
  			if (rx_cookie || tx_cookie)
  				p->pppoe_rejected++;
  			p->baseline_rejected++;
 +#ifdef CONFIG_NF_HNAT_CT_SOURCES
-+			if (ct && vlan_bridge)
-+				nf_hnat_vlan_failure(ct, ppe, CTINFO2DIR(info), HNAT_BUSY);
-+			else if (ct && out && path == HNAT_PATH_ROUTED)
++			if (ct && out && path == HNAT_PATH_ROUTED)
 +				nf_hnat_failure(ct, ppe, CTINFO2DIR(info), out->ifindex, HNAT_BUSY);
 +#endif
  			spin_unlock_bh(&p->lock);
  			return true;
  		}
-@@ -1385,6 +1477,12 @@
+@@ -1375,6 +1417,10 @@
  			if (o)
  				call_rcu(&o->rcu, owner_free);
  			p->mismatch++;
 +#ifdef CONFIG_NF_HNAT_CT_SOURCES
-+			if (ct && vlan_bridge)
-+				nf_hnat_vlan_failure(ct, ppe, CTINFO2DIR(info), HNAT_COLLISION);
-+			else if (ct && out && path == HNAT_PATH_ROUTED)
++			if (ct && out && path == HNAT_PATH_ROUTED)
 +				nf_hnat_failure(ct, ppe, CTINFO2DIR(info), out->ifindex, HNAT_COLLISION);
 +#endif
  			p->untracked++;
  			spin_unlock_bh(&p->lock);
  			return true; /* handled: live slot changed before commit */
-@@ -1399,6 +1497,16 @@
+@@ -1389,6 +1435,14 @@
  			spin_unlock_bh(&p->lock);
  			return true;
  		}
 +#ifdef CONFIG_NF_HNAT_CT_SOURCES
-+		if (ct && (vlan_bridge ?
-+			   (!o || (prefill && hnat_vlan_reserve(o, ppe, false, NULL, NULL))) :
-+			   !hnat_pin_owner(ct))) {
++		if (ct && !hnat_pin_owner(ct)) {
 +			if (o)
 +				call_rcu(&o->rcu, owner_free);
 +			spin_unlock_bh(&p->lock);
@@ -178,12 +101,10 @@ hardware attempts and leave forwarding with the normal bridge and PassWall.
  		s->owner = o;
  		if (o)
  			o->generation = s->generation;
-@@ -1406,18 +1514,53 @@
+@@ -1396,6 +1450,13 @@
  			p->untracked++;
  	}
  	if (!prefill) {
-+		bool vlan_owner = s->owner && s->owner->vlan_bridge;
-+
 +#ifdef CONFIG_NF_HNAT_CT_SOURCES
 +		/* Prefill may be ownerless if the TX path later attaches a CT. */
 +		if (confirm && !s->owner && ct && !hnat_pin_owner(ct)) {
@@ -194,75 +115,18 @@ hardware attempts and leave forwarding with the normal bridge and PassWall.
  		/* Recheck immediately before the descriptor writes. PPE is not
  		 * serialized by entry_lock or the accounting lock.
  		 */
- 		if ((confirm && ct && nf_ct_is_dying(ct)) ||
--		    !hnat_flow_entry_unbind_match(entry, foe)) {
-+		    ((!vlan_owner || !IS_ENABLED(CONFIG_NF_HNAT_CT_SOURCES)) &&
-+		     !hnat_flow_entry_unbind_match(entry, foe))) {
- 			p->mismatch++;
- 			if (s->owner)
- 				retire_locked(p, s);
- 			p->untracked++;
- 			spin_unlock_bh(&p->lock);
- 			return true;
- 		}
-+		/* Recheck policy even on builds without the lease ledger. */
-+		if (vlan_owner) {
-+			bool safe = hnat_pending_vlan_safe(h, s->owner->ct);
-+
-+#ifdef CONFIG_NF_HNAT_CT_SOURCES
-+			/* Check the descriptor once under the lease lock. Report
-+			 * collisions only after dropping that lock.
-+			 */
-+			if (safe) {
-+				err = hnat_vlan_reserve(s->owner, ppe, confirm, entry, foe);
-+				if (err == -ESTALE) {
-+					p->mismatch++;
-+					p->untracked++;
-+					nf_hnat_vlan_failure(s->owner->ct, ppe, s->owner->dir,
-+							     HNAT_COLLISION);
-+				}
-+				safe = !err;
-+			}
-+#endif
-+			if (!safe) {
-+				retire_locked(p, s);
-+				spin_unlock_bh(&p->lock);
-+				return true;
-+			}
-+		}
- #ifdef CONFIG_MTK_HNAT_WDMA_COPY
- 		/* Reserve a generation-bound bridge shadow before redirecting.
- 		 * A failed allocation leaves the normal path unchanged. */
-@@ -1434,6 +1577,26 @@
--		dma_wmb();
-+		if (!IS_ENABLED(CONFIG_NF_HNAT_CT_SOURCES) ||
-+		    !s->owner || !s->owner->vlan_bridge)
-+			dma_wmb();
-+#ifdef CONFIG_NF_HNAT_CT_SOURCES
-+		else if (unlikely(!hnat_vlan_bind_snapshot(entry, foe,
-+							    &s->owner->identity))) {
-+			nf_hnat_vlan_failure(s->owner->ct, ppe, s->owner->dir,
-+					     HNAT_COLLISION);
-+			/* Fence WDMA cleanup before retiring a rejected snapshot. */
-+			s->generation++;
-+			retire_stale_locked(p, s);
-+			spin_unlock_bh(&p->lock);
-+			return true;
-+		}
-+#endif
+@@ -1424,6 +1485,10 @@
+ 		dma_wmb();
  		if (entry->bfib1.state == BIND)
  			roam_mark_locked(p, slot);
 +#ifdef CONFIG_NF_HNAT_CT_SOURCES
 +		if (entry->bfib1.state == BIND)
-+			hnat_bound(s->owner ? s->owner->ct : ct, ppe, s->owner);
++			hnat_bound(s->owner ? s->owner->ct : ct, ppe);
 +#endif
  	}
  	if (s->owner) {
--		s->owner->identity = prefill ? *entry : *foe;
-+		if (!IS_ENABLED(CONFIG_NF_HNAT_CT_SOURCES) ||
-+		    prefill || !s->owner->vlan_bridge)
-+			s->owner->identity = prefill ? *entry : *foe;
-@@ -1974,6 +2137,11 @@
+ 		s->owner->identity = prefill ? *entry : *foe;
+@@ -1964,6 +2029,11 @@
  	p = &h->account->ppe[ppe];
  	spin_lock_bh(&p->lock);
  	p->paused = true;
@@ -274,7 +138,7 @@ hardware attempts and leave forwarding with the normal bridge and PassWall.
  	spin_unlock_bh(&p->lock);
  	for (i = 0; i < min(h->foe_etry_num, h->account->slot_count); i++) {
  		spin_lock_bh(&p->lock);
-@@ -2037,6 +2205,11 @@
+@@ -2027,6 +2097,11 @@
  	for (ppe = 0; ppe < min_t(u32, h->ppe_num,
  		min_t(u32, h->account->ppe_num, min_t(u32, MAX_PPE_NUM, CFG_PPE_NUM))); ppe++) {
  		struct hnat_account_ppe *p = &ctx->ppe[ppe];
@@ -286,7 +150,7 @@ hardware attempts and leave forwarding with the normal bridge and PassWall.
  		for (n = 0; n < min_t(u32, 64, min(h->foe_etry_num, ctx->slot_count)); n++) {
  			struct hnat_owner *o;
  			u32 slot;
-@@ -2297,5 +2470,8 @@
+@@ -2286,6 +2361,9 @@
  	hnat_account_admin_lock();
  	if (READ_ONCE(h->passwall_policy) != U32_MAX) {
  		WRITE_ONCE(h->passwall_policy, U32_MAX);
@@ -295,16 +159,8 @@ hardware attempts and leave forwarding with the normal bridge and PassWall.
 +#endif
  		synchronize_net();
  		for (ppe = 0; ppe < h->account->ppe_num; ppe++)
-@@ -2339,5 +2515,8 @@
- 	hnat_account_admin_lock();
- 	WRITE_ONCE(h->vlan_bridge_retiring, true);
-+#ifdef CONFIG_NF_HNAT_CT_SOURCES
-+	atomic_inc(&nf_hnat_arb.epoch);
-+#endif
- 	synchronize_net();
- 	for (ppe = 0; ppe < h->account->ppe_num; ppe++)
- 		passwall_retire(h, ppe, &retry);
-@@ -2411,6 +2590,14 @@
+ 			count += passwall_retire(h, ppe);
+@@ -2373,6 +2451,14 @@
  		goto fail;
  	}
  	nf_hnat_packet_accounting_enable();
@@ -319,7 +175,7 @@ hardware attempts and leave forwarding with the normal bridge and PassWall.
  #endif
  	schedule_delayed_work(&ctx->gc, HZ);
  	if (account_poll_interval_ms)
-@@ -2440,6 +2627,11 @@
+@@ -2402,6 +2488,11 @@
  	hnat_pppoe_unregister(&pppoe_ops);
  #endif
  	WRITE_ONCE(ctx->stopping, true);
@@ -331,7 +187,7 @@ hardware attempts and leave forwarding with the normal bridge and PassWall.
  	cancel_delayed_work_sync(&ctx->poll);
  	cancel_delayed_work_sync(&ctx->gc);
  	unregister_pernet_subsys(&account_net_ops);
-@@ -2509,6 +2701,9 @@
+@@ -2471,6 +2562,9 @@
  		snap = *p;
  		active = bitmap_weight(p->poll_active, h->account->slot_count);
  		spin_unlock_bh(&p->lock);
@@ -351,7 +207,7 @@ hardware attempts and leave forwarding with the normal bridge and PassWall.
  
  #include "../mtk_eth_soc.h"
  #include "../mtk_eth_reset.h"
-@@ -120,6 +121,7 @@
+@@ -119,6 +120,7 @@
  	return 0;
  }
  
@@ -380,7 +236,21 @@ hardware attempts and leave forwarding with the normal bridge and PassWall.
  	switch (event) {
  	case NETDEV_UP:
  		ppd_dev_setting(NULL);
-@@ -1843,6 +1859,8 @@
+@@ -994,6 +1010,13 @@
+ static inline void hnat_set_iif(const struct nf_hook_state *state,
+ 				struct sk_buff *skb, int val)
+ {
++#if IS_ENABLED(CONFIG_BRIDGE_NETFILTER)
++	/* Preserve the physical input on br_netfilter's logical bridge pass,
++	 * including bridges whose names do not start with "br".
++	 */
++	if (netif_is_bridge_master(state->in) && nf_bridge_info_get(skb))
++		return;
++#endif
+ 	if (IS_WHNAT(state->in) && FROM_WED(skb)) {
+ 		return;
+ 	} else if (IS_WHNAT(state->in)) {
+@@ -1832,6 +1855,8 @@
  	struct net_device *port, *br;
  	bool valid;
  
@@ -389,40 +259,7 @@ hardware attempts and leave forwarding with the normal bridge and PassWall.
  	if (!pin->port)
  		return true;
  	if (pin->protocol != eth_hdr(skb)->h_proto ||
-@@ -2203,4 +2221,4 @@
-  */
--bool hnat_flow_entry_unbind_match(const struct foe_entry *entry,
--				  const struct foe_entry *live)
-+static __always_inline bool hnat_unbind_matches(const struct foe_entry *entry,
-+						 const struct foe_entry *live, u32 port_mask)
- {
-@@ -2223,4 +2241,22 @@
--	/* Ignore timestamps/counts; reject a state, format or protocol change. */
--	return match && !((info_blk1 ^ READ_ONCE(live->ipv4_hnapt.info_blk1)) &
--			 identity_mask);
-+	/* VLAN publication also pins the ingress saved before WARP TX.
-+	 * Use the two existing header loads and ignore the learning count.
-+	 */
-+	if (port_mask)
-+		dma_rmb(); /* Finish reading the key before the final header. */
-+	return match && !((info_blk1 ^ entry->ipv4_hnapt.info_blk1) & port_mask) &&
-+	       !((info_blk1 ^ READ_ONCE(live->ipv4_hnapt.info_blk1)) &
-+		 (identity_mask | port_mask));
-+}
-+
-+#ifdef CONFIG_NF_HNAT_CT_SOURCES
-+bool hnat_vlan_unbind_match(const struct foe_entry *entry, const struct foe_entry *live)
-+{
-+	return hnat_unbind_matches(entry, live, HNAT_VLAN_SP_MASK);
-+}
-+#endif
-+
-+bool hnat_flow_entry_unbind_match(const struct foe_entry *entry,
-+				  const struct foe_entry *live)
-+{
-+	return hnat_unbind_matches(entry, live, 0);
- }
-@@ -2538,6 +2574,63 @@
+@@ -2523,6 +2548,45 @@
  	return !memcmp(saved, &candidate, sizeof(candidate));
  }
  
@@ -435,23 +272,9 @@ hardware attempts and leave forwarding with the normal bridge and PassWall.
 +	struct hnat_flow_entry *flow;
 +	bool valid = false;
 +
-+	/* Routed downloads use the bridge master. For a tagged bridge the
-+	 * logical output is the physical radio and the VID is ingress-only.
-+	 * Do not infer authorization from a nonzero pin or the device name.
-+	 */
-+	if (!ct || !pin->port || !out)
++	if (!ct || !pin->port || !out || path != HNAT_PATH_ROUTED ||
++	    pin->ingress || pin->bridge != out->ifindex)
 +		return false;
-+	if (path == HNAT_PATH_ROUTED) {
-+		if (pin->ingress || pin->bridge != out->ifindex)
-+			return false;
-+	} else if ((path != HNAT_PATH_VLAN_BRIDGE4 && path != HNAT_PATH_VLAN_BRIDGE6) ||
-+		   pin->ingress <= 0 || pin->vlan_bridge_wire <= 0 || !pin->vlan_bridge_vid ||
-+		   pin->port != out->ifindex || out != skb->dev ||
-+		   is_hnat_info_filled(skb) || skb_hnat_reason(skb) != HIT_UNBIND_RATE_REACH ||
-+		   (path == HNAT_PATH_VLAN_BRIDGE6 ? !IS_IPV6_5T_ROUTE(entry) :
-+						    !IS_IPV4_HNAPT(entry))) {
-+		return false;
-+	}
 +	if (entry->bfib1.vlan_layer || entry->bfib1.rmt || skb->mark || skb->sk ||
 +	    (!IS_IPV4_HNAPT(entry) && !IS_IPV6_5T_ROUTE(entry)) ||
 +	    skb_vlan_tag_present(skb) || skb->encapsulation || skb_sec_path(skb) ||
@@ -466,10 +289,6 @@ hardware attempts and leave forwarding with the normal bridge and PassWall.
 +	    time_before(jiffies, flow->last_update + msecs_to_jiffies(20)) &&
 +	    hnat_mlo_valid(&flow->pin) &&
 +	    flow->pin.path_epoch == pin->path_epoch && flow->pin.ingress == pin->ingress &&
-+	    flow->pin.vlan_bridge_wire == pin->vlan_bridge_wire &&
-+	    flow->pin.vlan_bridge_vid == pin->vlan_bridge_vid &&
-+	    (!pin->ingress || (ether_addr_equal(flow->pin.smac, pin->smac) &&
-+			       pin->path_epoch == hnat_pin_epoch(pin))) &&
 +	    flow->pin.bridge == pin->bridge && flow->pin.port == pin->port &&
 +	    flow->pin.protocol == pin->protocol && ether_addr_equal(flow->pin.dmac, pin->dmac) &&
 +	    hnat_whnat_same_prefill(&flow->data, entry))
@@ -477,7 +296,7 @@ hardware attempts and leave forwarding with the normal bridge and PassWall.
 +					   ct, dir, out, path);
 +	spin_unlock_bh(&hnat_priv->flow_entry_lock);
 +#ifdef CONFIG_NF_HNAT_CT_SOURCES
-+	if (valid && path == HNAT_PATH_ROUTED && id < NF_HNAT_ENGINES)
++	if (valid && id < NF_HNAT_ENGINES)
 +		atomic64_inc(&nf_hnat_arb.pool[id].shared);
 +#endif
 +	return valid;
@@ -486,7 +305,7 @@ hardware attempts and leave forwarding with the normal bridge and PassWall.
  /* Only native Ethernet -> Wi-Fi on one bridge can share a queued
   * prefill. This is a second opportunity to confirm the same descriptor,
   * not a new binding. Never extend the original retry window.
-@@ -2579,6 +2672,8 @@
+@@ -2564,6 +2628,8 @@
  	flow = hnat_flow_entry_search(entry, ppe, slot, false);
  	if (flow && !flow->tunnel_dev && !flow->tunnel_ct &&
  	    time_before(jiffies, flow->last_update + msecs_to_jiffies(20)) &&
@@ -495,7 +314,7 @@ hardware attempts and leave forwarding with the normal bridge and PassWall.
  	    flow->pin.ingress == pin->ingress && flow->pin.bridge == pin->bridge &&
  	    flow->pin.port == pin->port && flow->pin.protocol == pin->protocol &&
  	    ether_addr_equal(flow->pin.smac, pin->smac) &&
-@@ -3857,6 +3952,17 @@
+@@ -3837,6 +3903,13 @@
  			whnat_event(skb, prefill_egress);
  			return hnat_diag_skip(skb, HNAT_DIAG_VLAN_POLICY);
  		}
@@ -508,27 +327,22 @@ hardware attempts and leave forwarding with the normal bridge and PassWall.
 +#endif
  		if (!hnat_flow_entry_unbind_match(&entry, foe) ||
  		    !hnat_flow_ipv4_ct_match(skb, &entry, ct, ctinfo)) {
-+#ifdef CONFIG_NF_HNAT_CT_SOURCES
-+			if (frame->vlan_bridge && ct && !hnat_flow_entry_unbind_match(&entry, foe))
-+				nf_hnat_vlan_failure(ct, skb_hnat_ppe(skb), CTINFO2DIR(ctinfo), HNAT_COLLISION);
-+#endif
  			whnat_event(skb, prefill_tuple);
-@@ -3880,6 +3986,14 @@
- 			if (!hnat_vlan_bridge_pin(&pin, frame->vlan_bridge))
+@@ -3855,6 +3928,13 @@
+ 			if (pin.ingress <= 0 || pin.ingress == pin.port)
  				return hnat_diag_skip(skb, HNAT_DIAG_VLAN_POLICY);
- 		}
-+		if (whnat && !tunnel_prefill && !empty_key && !hw_path->pppoe_cookie &&
-+		    (frame->routed || frame->vlan_bridge) &&
+ 			ether_addr_copy(pin.smac, eth->h_source);
++		}
++		if (whnat && frame->routed && !tunnel_prefill && !empty_key && !hw_path->pppoe_cookie &&
 +		    hnat_download_pending(skb, &pin, &entry, ct, CTINFO2DIR(ctinfo), vif,
 +					  hnat_frame_path(frame, tunnel_prefill))) {
 +			skb_hnat_filled(skb) = HNAT_INFO_FILLED;
 +			whnat_event(skb, prefill_shared);
 +			return 0;
-+		}
+ 		}
  		if (pin.port && !frame->routed && !ct && ctinfo != IP_CT_UNTRACKED && !empty_key &&
  		    !hw_path->pppoe_cookie &&
- 		    hnat_whnat_pending(skb, &pin, eth, &entry, frame->bridge6)) {
-@@ -4337,7 +4451,9 @@
+@@ -4313,7 +4393,9 @@
  		spin_unlock_bh(&hnat_priv->entry_lock);
  		goto rx_unlock;
  	}
@@ -539,7 +353,7 @@ hardware attempts and leave forwarding with the normal bridge and PassWall.
  	    !hnat_flow_entry_unbind_match(&entry, hw_entry)) {
  		whnat_event(skb, tx_reused);
  		hnat_flow_entry_delete(flow);
-@@ -4549,6 +4665,10 @@
+@@ -4525,6 +4607,10 @@
  
  	for (i = 1; i < MAX_IF_NUM; i++) {
  		if (hnat_priv->wifi_hook_if[i] == dev) {
@@ -550,7 +364,7 @@ hardware attempts and leave forwarding with the normal bridge and PassWall.
  			WRITE_ONCE(hnat_priv->wifi_hook_if[i], NULL);
  			dev_put(dev);
  
-@@ -5566,6 +5686,8 @@
+@@ -5542,6 +5628,8 @@
  }
  #endif
  
@@ -559,15 +373,18 @@ hardware attempts and leave forwarding with the normal bridge and PassWall.
  static unsigned int mtk_hnat_nf_post_routing(
  	struct sk_buff *skb, const struct net_device *out,
  	unsigned int (*fn)(struct sk_buff *, const struct net_device *,
-@@ -5820,6 +5942,19 @@
+@@ -5710,6 +5798,7 @@
+ 			 * Decline learning, never the software forwarding verdict.
+ 			 */
+ 			if ((is_vlan_dev(port) && netif_is_bridge_master(vlan_dev_real_dev(port))) ||
++			    (in && is_vlan_dev(in) && netif_is_bridge_master(vlan_dev_real_dev(in))) ||
+ 			    ((IS_WHNAT(port) || (in && IS_WHNAT(in))) &&
+ 			     (!in || in == port || is_vlan_dev(in) || is_vlan_dev(port) ||
+ 			      frame.vlans.count || !netif_is_bridge_port(in) ||
+@@ -5764,6 +5853,14 @@
  #endif
  	}
  	hw_path.vlans = frame.vlans;
-+#if defined(CONFIG_MEDIATEK_NETSYS_V3) && IS_ENABLED(CONFIG_BRIDGE_NETFILTER)
-+	if (!frame.routed && skb_hnat_reason(skb) == HIT_UNBIND &&
-+	    hnat_vlan_learning_only(skb, out, &frame, !!fn))
-+		return hnat_diag_skip(skb, HNAT_DIAG_BIND_THRESHOLD);
-+#endif
 +#if defined(CONFIG_NF_HNAT_CT_SOURCES) && defined(CONFIG_MEDIATEK_NETSYS_V3)
 +	if (fn && skb_hnat_reason(skb) == HIT_UNBIND_RATE_REACH &&
 +	    hnat_defer_learning(skb, route_out, &frame)) {
@@ -579,16 +396,11 @@ hardware attempts and leave forwarding with the normal bridge and PassWall.
  	if (out->netdev_ops->ndo_flow_offload_check) {
  		if (fn && !(hw_path.flags & BIT(DEV_PATH_ETHERNET)) &&
  		    (netif_is_bridge_master(out) || is_vlan_dev(out))) {
-@@ -5848,6 +5983,19 @@
+@@ -5792,6 +5889,14 @@
  			if (tunnel_outer) {
  				hnat_tunnel_event(TNL_OUTER_PATH_REJECT);
  			}
 +#if defined(CONFIG_NF_HNAT_CT_SOURCES) && defined(CONFIG_MEDIATEK_NETSYS_V3)
-+			if (frame.vlan_bridge && !tunnel_outer &&
-+			    (path_err == -ENOSPC || path_err == -EBUSY ||
-+			     path_err == -EAGAIN || path_err == -EOPNOTSUPP))
-+				hnat_vlan_reject(skb, path_err == -ENOSPC ? HNAT_PRESSURE :
-+						 path_err == -EOPNOTSUPP ? HNAT_UNSUPPORTED : HNAT_BUSY);
 +			if (fn && frame.routed && !tunnel_outer)
 +				hnat_reject(skb, route_out, path_err == -EOPNOTSUPP ?
 +					    HNAT_UNSUPPORTED : path_err == -ENOSPC ?
@@ -599,33 +411,32 @@ hardware attempts and leave forwarding with the normal bridge and PassWall.
  			hnat_diag_note(skb, HNAT_DIAG_NO_ROUTE, path_err, tunnel_outer ? 1 : 0, -1, 0, -1);
  #endif
  			return 0;
-@@ -5921,8 +6069,15 @@
+@@ -5865,8 +5970,13 @@
  	case HIT_UNBIND_RATE_REACH:
  		if (frame.routed && frame.protocol == htons(ETH_P_IPV6))
  			atomic64_inc(&hnat_priv->v6_reached[skb_hnat_ppe(skb)]);
 -		if (entry_hnat_is_bound(entry))
--			break;
 +		if (entry_hnat_is_bound(entry)) {
 +#if defined(CONFIG_NF_HNAT_CT_SOURCES) && defined(CONFIG_MEDIATEK_NETSYS_V3)
-+			if (frame.vlan_bridge)
-+				hnat_vlan_reject(skb, HNAT_COLLISION);
 +			if (fn && frame.routed)
 +				hnat_reject(skb, route_out, HNAT_COLLISION);
 +#endif
-+			break;
+ 			break;
 +		}
  
  		if (fn && !mtk_hnat_accel_type(skb)) {
  			hnat_diag_note(skb, HNAT_DIAG_ALGORITHM_EXCLUDED, 0, 0, -1, 0, -1);
 --- a/drivers/net/ethernet/mediatek/mtk_hnat/hnat.c
 +++ b/drivers/net/ethernet/mediatek/mtk_hnat/hnat.c
-@@ -562,5 +562,4 @@
+@@ -599,7 +599,6 @@
+ 				     unsigned long event, void *ptr)
+ {
  	struct switchdev_notifier_fdb_info *fdb_info = ptr;
 -	struct hnat_roam_work *roam;
  	struct net_device *dev;
  
  	if (event != SWITCHDEV_FDB_DEL_TO_DEVICE || !fdb_info || !fdb_info->addr)
-@@ -575,9 +574,17 @@
+@@ -611,9 +610,17 @@
  	    !is_valid_ether_addr(fdb_info->addr))
  		return NOTIFY_DONE;
  
@@ -633,23 +444,26 @@ hardware attempts and leave forwarding with the normal bridge and PassWall.
  	atomic64_inc(&hnat_roam_events);
  	if (debug_level >= 2)
  		pr_info("hnat: FDB delete mac=%pM port=%s\n", fdb_info->addr, dev->name);
- 
++
 +	return hnat_queue_retirement(fdb_info->addr);
 +}
 +
 +int hnat_queue_retirement(const u8 *addr)
 +{
 +	struct hnat_roam_work *roam;
-+
+ 
  	if (!atomic_add_unless(&hnat_roam_pending, 1, HNAT_ROAM_MAX_PENDING)) {
  		atomic64_inc(&hnat_roam_overflows);
-@@ -596,4 +603,4 @@
+@@ -631,7 +638,7 @@
+ 		return NOTIFY_DONE;
  	}
  
 -	ether_addr_copy(roam->mac, fdb_info->addr);
 +	ether_addr_copy(roam->mac, addr);
  	INIT_WORK(&roam->work, hnat_roam_work_handler);
-@@ -611,5 +618,61 @@
+ 	if (!hnat_roam_claim(roam)) {
+ 		atomic_dec(&hnat_roam_pending);
+@@ -652,6 +659,62 @@
  	return NOTIFY_DONE;
  }
  
@@ -711,17 +525,27 @@ hardware attempts and leave forwarding with the normal bridge and PassWall.
 +
  static struct notifier_block hnat_roam_switchdev_nb = {
  	.notifier_call = hnat_roam_switchdev_event,
-@@ -648,3 +711,3 @@
+ };
+@@ -685,7 +748,7 @@
+ 	}
+ 
  	WRITE_ONCE(hnat_roam_error, 0);
 -	WRITE_ONCE(hnat_roam_enabled, true);
 +	smp_store_release(&hnat_roam_enabled, true);
  	pr_info("hnat roaming work enable (switchdev FDB)\n");
-@@ -667,3 +730,4 @@
+ 
+ 	return 0;
+@@ -702,6 +765,7 @@
+ 	WRITE_ONCE(hnat_roam_enabled, false);
+ 	/* Unregister waits for notifier callbacks before the queue is drained. */
  	unregister_switchdev_notifier(&hnat_roam_switchdev_nb);
 +	synchronize_rcu();
  	destroy_workqueue(hnat_roam_wq);
  	hnat_roam_wq = NULL;
-@@ -675,4 +739,7 @@
+ 	pr_info("hnat roaming work disable\n");
+@@ -712,6 +776,9 @@
+ 	seq_printf(s, "enabled %u\n", READ_ONCE(hnat_roam_enabled));
+ 	seq_printf(s, "last_error %d\n", READ_ONCE(hnat_roam_error));
  	seq_printf(s, "fdb_events %lld\n", atomic64_read(&hnat_roam_events));
 +#ifdef CONFIG_NF_HNAT_CT_SOURCES
 +	seq_printf(s, "mlo_invalidations %lld\n", atomic64_read(&hnat_mlo_invalidations));
@@ -731,15 +555,10 @@ hardware attempts and leave forwarding with the normal bridge and PassWall.
  	seq_printf(s, "pending %d\n", atomic_read(&hnat_roam_pending));
 --- a/drivers/net/ethernet/mediatek/mtk_hnat/hnat.h
 +++ b/drivers/net/ethernet/mediatek/mtk_hnat/hnat.h
-@@ -863,10 +863,28 @@
+@@ -863,10 +863,23 @@
  	};
  };
  
-+/* NETSYS V3 keeps the source port in bits 11:8 in both FOE states. */
-+#define HNAT_VLAN_SP_MASK (IS_ENABLED(CONFIG_MEDIATEK_NETSYS_V3) ? GENMASK(11, 8) : 0)
-+#ifdef CONFIG_NF_HNAT_CT_SOURCES
-+bool hnat_vlan_unbind_match(const struct foe_entry *entry, const struct foe_entry *live);
-+#endif
 +int hnat_queue_retirement(const u8 *addr);
 +void hnat_mlo_retire(const u8 *addr);
 +bool hnat_bss_policy(struct net_device *port, bool enable);
@@ -758,9 +577,9 @@ hardware attempts and leave forwarding with the normal bridge and PassWall.
 +	u32 mlo_epoch;
 +#endif
  	int bridge, port, ingress;
- 	int vlan_bridge_wire;
- 	u16 vlan_bridge_vid;
-@@ -1015,6 +1033,7 @@
+ 	__be16 protocol;
+ 	u8 smac[ETH_ALEN];
+@@ -1013,6 +1026,7 @@
  	struct xlat_conf xlat;
  	spinlock_t		entry_lock;
  	spinlock_t		flow_entry_lock;
@@ -768,11 +587,10 @@ hardware attempts and leave forwarding with the normal bridge and PassWall.
  	bool ipv6_en;
  	bool guest_en;
  	bool dscp_en;
-@@ -1402,6 +1421,31 @@
- 
+@@ -1400,6 +1414,31 @@
  extern const struct of_device_id of_hnat_match[];
  extern struct mtk_hnat *hnat_priv;
-+
+ 
 +/* An FDB move invalidates pending TX to that MAC. A bucket collision
 + * can only discard a prefill, never authorize one for a different MAC. */
 +#ifdef CONFIG_NF_HNAT_CT_SOURCES
@@ -797,10 +615,11 @@ hardware attempts and leave forwarding with the normal bridge and PassWall.
 +		epoch += atomic_read(&hnat_priv->fdb_epoch[hnat_fdb_bucket(pin->dmac)]);
 +	return epoch;
 +}
- 
++
  static inline int is_hnat_pre_filled(const struct foe_entry *entry)
  {
-@@ -1509,6 +1553,9 @@
+ 	u32 udf = 0;
+@@ -1506,6 +1545,9 @@
  
  /* Experimental accounting declarations require the structs above. */
  #include "hnat_account.h"
@@ -812,7 +631,7 @@ hardware attempts and leave forwarding with the normal bridge and PassWall.
  static inline u16 foe_timestamp(struct mtk_hnat *h)
 --- a/include/net/netfilter/nf_conntrack_acct.h
 +++ b/include/net/netfilter/nf_conntrack_acct.h
-@@ -39,6 +39,19 @@
+@@ -39,6 +39,17 @@
  	u64 id;
  #ifdef CONFIG_NF_HNAT_CT_SOURCES
  	struct nf_ct_sources sources;
@@ -826,8 +645,6 @@ hardware attempts and leave forwarding with the normal bridge and PassWall.
 +		u8 ppe, dir, failures, reason;
 +		u8 owner, offered, returning, counted;
 +		/* Independent of routed offers. A deadline can only defer learning. */
-+		u32 vlan_epoch, vlan_until[IP_CT_DIR_MAX];
-+		u8 vlan_failures[IP_CT_DIR_MAX], vlan_ppe[IP_CT_DIR_MAX];
 +	} arb;
  #endif
  };
@@ -844,13 +661,12 @@ hardware attempts and leave forwarding with the normal bridge and PassWall.
  enum flow_offload_type {
 --- a/net/netfilter/nft_flow_offload.c
 +++ b/net/netfilter/nft_flow_offload.c
-@@ -15,10 +15,26 @@
+@@ -15,10 +15,14 @@
  #include <net/netfilter/nf_conntrack_core.h>
  #include <net/netfilter/nf_conntrack_extend.h>
  #include <net/netfilter/nf_flow_table.h>
 +#include <net/netfilter/nf_hnat_arbiter.h>
 +#include <net/netfilter/nf_conntrack_zones.h>
-+#include <net/mtk_vlan_bridge.h>
 +#include <linux/if_vlan.h>
  #include "../bridge/br_private.h"
  
@@ -858,20 +674,9 @@ hardware attempts and leave forwarding with the normal bridge and PassWall.
  	struct nft_flowtable	*flowtable;
 +	bool selective;
  };
-+
-+/* A managed bridge may use PassWall even if this particular packet is
-+ * unmarked. Never let a generic nft ingress table claim it first. */
-+static bool nft_hnat_managed_port(const struct net_device *dev)
-+{
-+	if (!dev)
-+		return false;
-+	if (netif_is_bridge_port(dev))
-+		dev = netdev_master_upper_dev_get_rcu((struct net_device *)dev);
-+	return mtk_vlan_proxy_bridge(dev);
-+}
  
  static void
-@@ -519,6 +535,10 @@
+@@ -519,6 +523,10 @@
  {
  	struct nft_flow_offload *priv = nft_expr_priv(expr);
  	struct nf_flowtable *flowtable = &priv->flowtable->data;
@@ -882,13 +687,10 @@ hardware attempts and leave forwarding with the normal bridge and PassWall.
  	struct tcphdr _tcph, *tcph = NULL;
  	struct nf_flow_route route = {};
  	enum ip_conntrack_info ctinfo;
-@@ -599,9 +619,41 @@
+@@ -599,9 +607,38 @@
  			goto out;
  	}
  
-+	if (nft_hnat_managed_port(nft_in(pkt)) || nft_hnat_managed_port(nft_out(pkt)))
-+		goto out;
-+
 +	/* Reserve this name even when no matching owner ledger is built.
 +	 * Only a late, explicitly scoped FORWARD rule may request a lease.
 +	 */
@@ -924,7 +726,7 @@ hardware attempts and leave forwarding with the normal bridge and PassWall.
  	if (nft_flow_offload_is_bridging(pkt->skb)) {
  		if (nft_flow_route_bridging(pkt, ct, &route, dir, priv->flowtable) < 0)
  			goto err_flow_route;
-@@ -616,10 +668,40 @@
+@@ -616,10 +653,40 @@
  		goto err_flow_alloc;
  #endif
  
@@ -965,7 +767,7 @@ hardware attempts and leave forwarding with the normal bridge and PassWall.
  	flow_offload_route_init(flow, &route);
  	if (tcph)
  		flow_offload_ct_tcp(ct);
-@@ -628,6 +710,10 @@
+@@ -628,6 +695,10 @@
  
  	__set_bit(NF_FLOW_HW_BIDIRECTIONAL, &flow->flags);
  	ret = flow_offload_add(flowtable, flow);
@@ -976,7 +778,7 @@ hardware attempts and leave forwarding with the normal bridge and PassWall.
  	if (ret < 0)
  		goto err_flow_add;
  
-@@ -642,6 +728,10 @@
+@@ -642,6 +713,10 @@
  	dst_release(route.tuple[dir].dst);
  	dst_release(route.tuple[!dir].dst);
  err_flow_route:
@@ -987,7 +789,7 @@ hardware attempts and leave forwarding with the normal bridge and PassWall.
  	clear_bit(IPS_OFFLOAD_BIT, &ct->status);
  out:
  	regs->verdict.code = NFT_BREAK;
-@@ -686,6 +776,7 @@
+@@ -686,6 +761,7 @@
  		return -EMFILE;
  
  	priv->flowtable = flowtable;
@@ -1066,20 +868,21 @@ hardware attempts and leave forwarding with the normal bridge and PassWall.
  	if (!nf_flow_dst_check(&tuplehash->tuple)) {
  		flow_offload_teardown(flow);
  		return 0;
-
 --- a/include/net/netns/nftables.h
 +++ b/include/net/netns/nftables.h
-@@ -5,3 +5,6 @@
+@@ -4,6 +4,9 @@
+ 
  struct netns_nftables {
- 	u8		gencursor;
+ 	unsigned int		base_seq;
 +#ifdef CONFIG_NF_HNAT_CT_SOURCES
 +	u32		hnat_generation;
 +#endif
+ 	u8			gencursor;
  };
+ 
 --- a/net/netfilter/nf_tables_api.c
 +++ b/net/netfilter/nf_tables_api.c
-@@ -10212,14 +10212,21 @@
- 	base_seq = nft_base_seq(net);
+@@ -10213,12 +10213,19 @@
  	while (++base_seq == 0)
  		;
  
@@ -1099,4 +902,3 @@ hardware attempts and leave forwarding with the normal bridge and PassWall.
  
  	list_for_each_entry_safe(trans, next, &nft_net->commit_list, list) {
  		nf_tables_commit_audit_collect(&adl, trans->ctx.table,
- 					       trans->msg_type);

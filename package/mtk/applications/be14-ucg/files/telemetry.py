@@ -8,7 +8,7 @@ import socket
 import struct
 
 import native_collect
-from mlo_identity import inform_binding, vlan_profile
+from mlo_identity import inform_binding
 from radio_stats import add_radio_measurements
 
 # The BE14 WEXT stack supports SAE and OWE on its AP interfaces. Network
@@ -269,13 +269,6 @@ def wireless_report(snapshot, learned, surveys=None, netdev=None):
     report.bridge_domains = {(a["name"], a.get("bssid")): (a["identity_network"], a["bridge_device"])
                              for a in aps if a.get("identity_network") and a.get("bridge_device")
                              and "address_network" not in a and "address_device" not in a}
-    if snapshot.get("_be14_overview"):
-        profile = report.vlan_profile = vlan_profile(snapshot)
-        if profile:
-            report.tagged_candidates = {
-                (a["name"], a.get("bssid")) for a in aps
-                if a.get("vlan_primary") is True and a["name"] in ("ra0", "rai0", "rax0")
-                and a.get("address_network") == profile.network and a.get("address_device") == profile.bridge}
     report.model_addresses = model_addresses
     report.mld_models = snapshot.get("mld_models") or {}
     report.address_domains = {(a["name"], a.get("bssid")): (a["address_network"], a["address_device"])

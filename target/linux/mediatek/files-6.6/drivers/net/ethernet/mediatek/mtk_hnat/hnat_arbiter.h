@@ -7,7 +7,6 @@
 #include <net/netfilter/nf_hnat_arbiter.h>
 
 #ifdef CONFIG_NF_HNAT_CT_SOURCES
-#define HNAT_VLAN_BIND_MASK (GENMASK(31, 23) | GENMASK(18, 14) | HNAT_VLAN_SP_MASK)
 
 /* Called under RCU, including while the module is being withdrawn.
  * A lease never borrows the QoS mark or edits shared packet headroom.
@@ -68,119 +67,7 @@ static bool hnat_pin_owner(struct nf_conn *ct)
 	return ok;
 }
 
-/* The slot lock protects the saved prefill. Publication also takes the
- * totals lock, so this lockless reuse check is never a grant to bind. */
-static bool hnat_vlan_prefill_current(const struct hnat_owner *o)
-{
-	struct nf_ct_acct_totals *t = nf_hnat_totals(o->ct);
-
-	return t && READ_ONCE(t->arb.owner) != HNAT_LEASED &&
-	       o->vlan_serial == READ_ONCE(t->arb.serial) &&
-	       o->vlan_epoch == (u32)atomic_read(&nf_hnat_arb.epoch) &&
-	       o->vlan_ruleset == nf_hnat_vlan_generation();
-}
-
-/* A VLAN prefill is not a DMA publication. Snapshot the current lease
- * serial and check it again under the same lock just before publishing.
- * A delayed WARP confirmation may outlive an entire software lease.
- * Return -ESTALE only for a live descriptor conflict, never a policy veto.
- */
-static int hnat_vlan_reserve(struct hnat_owner *o, u32 ppe, bool confirm,
-			      const struct foe_entry *entry, const struct foe_entry *foe)
-{
-	struct nf_conn *ct = o->ct;
-	struct nf_ct_acct_totals *t = nf_hnat_totals(ct);
-	u32 ruleset;
-	int err = -EPERM;
-	bool ok;
-
-	/* A missing ledger cannot serialize a VLAN publication with nft. */
-	if (!t || ppe >= NF_HNAT_ENGINES || o->dir >= IP_CT_DIR_MAX)
-		return -EPERM;
-	write_seqlock_bh(&t->lock);
-	/* nft publishes zero while switching generations. */
-	ruleset = nf_hnat_vlan_generation();
-	ok = (!IS_ENABLED(CONFIG_NF_TABLES) || ruleset) &&
-	     t->arb.owner != HNAT_LEASED &&
-	     /* Another CPU can report a miss after the threshold check.
-	      * Do not deny a valid TX already queued before that miss.
-	      */
-	     (confirm ? hnat_vlan_prefill_current(o) :
-			!nf_hnat_vlan_wait(t, ppe, o->dir, (u32)jiffies)) &&
-	     !(READ_ONCE(ct->status) & (IPS_NAT_MASK | IPS_OFFLOAD | IPS_HW_OFFLOAD)) &&
-	     nf_hnat_policy_clear(ct);
-	if (ok && !foe) {
-		o->vlan_serial = t->arb.serial;
-		o->vlan_epoch = atomic_read(&nf_hnat_arb.epoch);
-		o->vlan_ruleset = ruleset;
-	} else if (ok && !hnat_vlan_unbind_match(entry, foe)) {
-		err = -ESTALE;
-		ok = false;
-	} else if (ok) {
-		WRITE_ONCE(t->arb.owner, HNAT_PINNED);
-		WRITE_ONCE(t->arb.offered, 0);
-	}
-	write_sequnlock_bh(&t->lock);
-	return ok ? 0 : err;
-}
-
-/* A reused tuple need not have the same VLAN, radio or Wi-Fi peer.
- * Compare only our two CPU copies, never rescan the DMA descriptor.
- * WDMA copy can change tport_id, so it is not an owner identifier.
- */
-static inline bool hnat_vlan_egress_match(const struct foe_entry *entry,
-					  const struct foe_entry *saved)
-{
-#if defined(CONFIG_MEDIATEK_NETSYS_V3)
-	if (IS_IPV4_HNAPT(entry)) {
-		const struct hnat_ipv4_hnapt *a = &entry->ipv4_hnapt;
-		const struct hnat_ipv4_hnapt *b = &saved->ipv4_hnapt;
-
-		return a->iblk2.dp == b->iblk2.dp && a->vlan1 == b->vlan1 &&
-		       a->dmac_hi == b->dmac_hi && a->dmac_lo == b->dmac_lo &&
-		       a->iblk2.winfoi == b->iblk2.winfoi &&
-		       (!a->iblk2.winfoi || (a->winfo.wcid == b->winfo.wcid &&
-					     a->winfo.bssid == b->winfo.bssid));
-	}
-	if (IS_IPV6_5T_ROUTE(entry)) {
-		const struct hnat_ipv6_5t_route *a = &entry->ipv6_5t_route;
-		const struct hnat_ipv6_5t_route *b = &saved->ipv6_5t_route;
-
-		return a->iblk2.dp == b->iblk2.dp && a->vlan1 == b->vlan1 &&
-		       a->dmac_hi == b->dmac_hi && a->dmac_lo == b->dmac_lo &&
-		       a->iblk2.winfoi == b->iblk2.winfoi &&
-		       (!a->iblk2.winfoi || (a->winfo.wcid == b->winfo.wcid &&
-					     a->winfo.bssid == b->winfo.bssid));
-	}
-	return false;
-#else
-	return true;
-#endif
-}
-
-/* The slot lock keeps this accounting snapshot private until validated.
- * PPE can still age the slot. Recheck only the stable header fields after
- * copying the key, ignoring timestamp and sampling changes.
- */
-static inline bool hnat_vlan_bind_snapshot(const struct foe_entry *entry,
-					   const struct foe_entry *foe,
-					   struct foe_entry *saved)
-{
-	const u32 key = HNAT_VLAN_BIND_MASK;
-	u32 info;
-
-	/* Replace the post-publish dma_wmb(): order BIND before the copy. */
-	dma_mb();
-	*saved = *foe;
-	dma_rmb();
-	info = saved->ipv4_hnapt.info_blk1;
-	return entry->bfib1.state == BIND &&
-	       !((info ^ entry->ipv4_hnapt.info_blk1) & key) &&
-	       !((info ^ READ_ONCE(foe->ipv4_hnapt.info_blk1)) & key) &&
-	       hnat_flow_entry_match(entry, saved) && hnat_vlan_egress_match(entry, saved);
-}
-
-static void hnat_bound(struct nf_conn *ct, u32 id, const struct hnat_owner *o)
+static void hnat_bound(struct nf_conn *ct, u32 id)
 {
 	struct nf_ct_acct_totals *t = nf_hnat_totals(ct);
 	struct nf_hnat_pool *p;
@@ -192,10 +79,6 @@ static void hnat_bound(struct nf_conn *ct, u32 id, const struct hnat_owner *o)
 	if (!t)
 		return;
 	write_seqlock_bh(&t->lock);
-	/* A late WHNAT confirmation must not clear a different PPE's retry. */
-	if (o && o->vlan_bridge && o->dir < IP_CT_DIR_MAX &&
-	    t->arb.vlan_ppe[o->dir] == id)
-		WRITE_ONCE(t->arb.vlan_failures[o->dir], 0);
 	if (t->arb.returning) {
 		if (t->arb.epoch == (u32)atomic_read(&nf_hnat_arb.epoch) &&
 		    time_before(jiffies, t->arb.first + 10 * HZ))

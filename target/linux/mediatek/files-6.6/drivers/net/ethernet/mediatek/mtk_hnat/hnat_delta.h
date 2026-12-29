@@ -8,31 +8,6 @@
 #include <linux/uaccess.h>
 #include <linux/capability.h>
 
-#include <linux/netfilter_bridge.h>
-#include <linux/if_vlan.h>
-#include <net/mtk_vlan_bridge.h>
-
-/* Snapshot the approved upper at bind time. MIB drains can be delayed
- * past a port move, so never look the owner up from the current FDB. */
-static void delta_tag_owner(struct hnat_owner *o, const struct sk_buff *skb)
-{
-#if IS_ENABLED(CONFIG_BRIDGE_NETFILTER)
-	struct net_device *in, *master;
-
-	if (!skb || !nf_bridge_info_get(skb))
-		return;
-	rcu_read_lock();
-	in = nf_bridge_get_physindev(skb, &init_net);
-	master = in ? netdev_master_upper_dev_get_rcu(in) : NULL;
-	if (master) {
-		o->delta_down = is_vlan_dev(in);
-		o->delta_vid = mtk_vlan_bridge_vid(master);
-		o->delta_ifindex = master->ifindex;
-	}
-	rcu_read_unlock();
-#endif
-}
-
 #define DELTA_BUCKETS 256
 #define DELTA_WAYS 4
 struct flow_delta {
@@ -51,7 +26,6 @@ struct delta_window {
 	bool once;
 	unsigned long probe_until;
 	struct flow_delta row[DELTA_BUCKETS][DELTA_WAYS];
-	u32 scope_ifindex, scope_vid;
 };
 
 static DEFINE_SPINLOCK(delta_lock);
@@ -73,10 +47,6 @@ static void delta_note(const struct hnat_slot *slot, const struct hnat_accountin
 	spin_lock_bh(&delta_lock);
 	w = observing;
 	if (!w || time_after_eq(jiffies, w->expires))
-		goto out;
-	if (w->scope_ifindex && (slot->bridge || !o || !o->vlan_bridge ||
-				 o->delta_ifindex != w->scope_ifindex ||
-				 o->delta_vid != w->scope_vid))
 		goto out;
 	w->reads++;
 	if (!d->bytes && !d->packets)
@@ -104,14 +74,6 @@ static void delta_note(const struct hnat_slot *slot, const struct hnat_accountin
 	if ((t->src.l3num != AF_INET && t->src.l3num != AF_INET6) ||
 	    (t->dst.protonum != IPPROTO_TCP && t->dst.protonum != IPPROTO_UDP))
 		goto skip;
-	/* v3 always puts the wireless peer first. The physical input,
-	 * not the TCP initiator or an assumed IPv6 prefix, fixes direction. */
-	if (w->scope_ifindex) {
-		if (!o || !o->ct || (READ_ONCE(o->ct->status) & IPS_NAT_MASK))
-			goto skip;
-		dir = o->delta_down;
-		t = &o->ct->tuplehash[o->dir ^ dir].tuple;
-	}
 	r = w->row[hash_32(id ^ dir, 8)];
 	for (j = 0; j < DELTA_WAYS; j++, r++) {
 		if (!r->tuple.src.l3num) {
@@ -167,7 +129,7 @@ static int delta_show(struct seq_file *s, void *unused)
 		return -ENODATA;
 	/* seq_file can repeat show() on buffer growth. The view is immutable. */
 	seq_printf(s, "ppe-delta-v%u %llu %llu %llu %llu %llu %llu %llu\n",
-		   w->scope_ifindex ? 3 : (w->has_bridge ? 2 : 1), w->ms, w->bytes, w->packets, w->skipped, w->missed,
+		   w->has_bridge ? 2 : 1, w->ms, w->bytes, w->packets, w->skipped, w->missed,
 		   w->reads, w->skipped_packets);
 	for (i = 0; i < DELTA_BUCKETS; i++) {
 		for (j = 0; j < DELTA_WAYS; j++) {
@@ -252,7 +214,7 @@ static int ps_grant(struct delta_window *w, u32 (*query)(struct file *),
 		    u32 epoch, bool once)
 {
 	lockdep_assert_held(&delta_lock);
-	if (!epoch || observing != w || w->scope_ifindex || w->rx_generation || w->sealed ||
+	if (!epoch || observing != w || w->rx_generation || w->sealed ||
 	    time_after_eq(jiffies, w->expires) ||
 	    ktime_to_ms(ktime_get()) - w->start >= 500 || query(NULL) != epoch)
 		return -ESTALE;
@@ -305,31 +267,6 @@ static long delta_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
 	u32 request[2], epoch;
 	bool once = cmd == _IOW('R', 0x78, __u32[2]);
 	int ret = -ESTALE;
-
-	/* Narrow a fresh local ledger. Never discard a charge that raced
-	 * open, and never mix a scoped reader with a PS authorization. */
-	if (cmd == _IOW('R', 0x80, __u32[2])) {
-		if (!capable(CAP_NET_ADMIN))
-			return -EPERM;
-		if (copy_from_user(request, (void __user *)arg, sizeof(request)))
-			return -EFAULT;
-		if (!request[0] || request[0] > INT_MAX || request[1] < 2 || request[1] > 4094)
-			return -EINVAL;
-		spin_lock_bh(&delta_lock);
-		if (observing == w && w->local_tuples && !w->sealed && !w->scope_ifindex &&
-		    !w->rx_generation && time_before(jiffies, w->expires)) {
-			ret = -EAGAIN;
-			if (!w->bytes && !w->packets) {
-				w->scope_ifindex = request[0];
-				w->scope_vid = request[1];
-				w->reads = 0;
-				w->start = ktime_to_ms(ktime_get());
-				ret = 0;
-			}
-		}
-		spin_unlock_bh(&delta_lock);
-		return ret;
-	}
 
 	/* A v1 reader must never see a direction it cannot parse. Opt in
 	 * before the first read. This command cannot enable hardware PS. */

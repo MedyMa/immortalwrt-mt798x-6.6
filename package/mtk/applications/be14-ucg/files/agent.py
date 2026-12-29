@@ -22,7 +22,7 @@ from inform import FACTORY_KEY, HEADER, LIMIT, packet, unpack
 from radio_stats import RadioSurveys
 from system_stats import SystemStats
 from telemetry import interface_snapshot, parse_htmode, wireless_report
-from mlo_identity import InformIdentity, vlan_profile
+from mlo_identity import InformIdentity
 from lan_radio import MODES, display_rate, radio_sample, radio_summary
 from wired import NET, PassiveNeighbor, controller_bridge, management_addresses, read, unicast, uplink_report
 from wired_host import host_mac, status as wired_host_status
@@ -428,7 +428,7 @@ def linked_local_reports(snapshot, state):
     pins = state.get("local_reports")
     if not isinstance(pins, list) or not pins:
         return {}
-    upstream = upstream_ports(snapshot, state)
+    upstream = native_default_ports(snapshot)
     linked = {}
     for key, current in local_report_candidates(snapshot, state).items():
         matches = pins.count(current)
@@ -441,7 +441,7 @@ def linked_local_reports(snapshot, state):
     return linked
 
 
-def primary_candidates(snapshot, state, domain, device, flag):
+def lan_candidates(snapshot, state):
     """Select local main radios, independently of the management network and WLAN catalogue."""
     if (snapshot.get("vap_inventory_incomplete") or snapshot.get("missing_selection")
             or snapshot.get("url") != state.get("url") or state.get("key") in (None, FACTORY_KEY)
@@ -451,55 +451,34 @@ def primary_candidates(snapshot, state, domain, device, flag):
     ports = set()
     for ap in snapshot.get("aps", ()):
         radio = snapshot["radios"].get(ap["radio"], {})
-        if (ap.get(flag) is True and ap.get("inform_binding") == "local"
-                and ap.get("address_network") == domain and ap.get("address_device") == device
+        if (ap.get("lan_primary") is True and ap.get("inform_binding") == "local"
+                and ap.get("address_network") == "lan" and ap.get("address_device") == "br-lan"
                 and radio.get("up") is True and radio.get("ifname") == ap["name"]
                 and ap["name"] in ("ra0", "rai0", "rax0") and not radio.get("incomplete_associations")):
             ports.add((ap["name"], ap["bssid"]))
     return ports
 
 
-def lan_candidates(snapshot, state):
-    return primary_candidates(snapshot, state, "lan", "br-lan", "lan_primary")
-
-
-def vlan_candidates(snapshot, state):
-    profile = vlan_profile(snapshot)
-    if not profile or state.get("pending"):
-        return set()
-    return primary_candidates(snapshot, state, profile.network, profile.bridge, "vlan_primary")
-
-
-def upstream_ports(snapshot, state):
-    # A statistical pin still requires the same live BSS, catalogue entry and verified port.
-    return native_default_ports(snapshot) | vlan_candidates(snapshot, state)
-
-
 def attach_local_reports(snapshot, state, payload, identity, candidates):
     # Assign the statistical ID only AFTER normalization. Never use this ID as
     # ownership proof for a station, an MLD, another bridge or a configuration.
     snapshot["_be14_native"] = set()
-    snapshot["_be14_tagged"] = set()
     if state.get("adopted_mac") != payload.get("mac"):
         return
     native = native_default_ports(snapshot) & identity.native_ports
-    tagged = vlan_candidates(snapshot, state) & getattr(identity, "tagged_ports", set())
     if (snapshot.get("automatic") or state.get("key") in (None, FACTORY_KEY)
             or snapshot.get("url") != state.get("url") or state.get("pending")
             or not (state.get("gcm") or state.get("url", "").startswith("https://"))):
         native = set()
     lan = getattr(identity, "lan_ports", set())
-    if not candidates and not native and not tagged and not lan:
+    if not candidates and not native and not lan:
         return
     idle = {a["name"]: a["local_idle"] for a in snapshot["aps"] if isinstance(a.get("local_idle"), dict)}
     verified = getattr(identity, "local_ports", ())
     for v in payload.get("vap_table", ()):
         pin = candidates.get((v["radio"], v["essid"]))
         port = (v["name"], v["bssid"])
-        # A stored statistical pin must never bypass live VLAN validation.
-        if port not in tagged and port in snapshot.get("_be14_vlan_local", ()):
-            continue
-        if (not (port in lan or port in native or port in tagged or (port in verified and pin))
+        if (not (port in lan or port in native or (port in verified and pin))
                 or (pin and port not in verified)
                 or "id" in v or "num_sta" not in v
                 or not isinstance(v.get("sta_table"), list) or len(v["sta_table"]) != v["num_sta"]
@@ -508,20 +487,15 @@ def attach_local_reports(snapshot, state, payload, identity, candidates):
         if pin:
             v["id"] = pin["id"]
         # Share the upstream rate path, never a LAN lease or application window.
-        if port in tagged:
-            snapshot["_be14_tagged"].add(port)
-        if port in native or port in tagged:
+        if port in native:
             snapshot["_be14_native"].add(port)
         for sta in v["sta_table"]:
             owner = sta.get("mld_mac", sta["mac"])
             if ((port in lan and owner not in identity.lan_owners)
-                    or (port in native and owner not in identity.native_owners)
-                    or (port in tagged and owner not in identity.tagged_owners)):
+                    or (port in native and owner not in identity.native_owners)):
                 continue
             # A verified association has a radio even without an IP or WLAN ID.
             sta.update(essid=v["essid"], bssid=v["bssid"], ap_mac=payload["mac"])
-            if port in tagged:
-                sta["vlan"] = snapshot["vlan_bridge"]["vid"]
             if v.get("radio_name") and BANDS.get(v["radio_name"]) == v["radio"]:
                 sta["radio_name"] = v["radio_name"]
             if not pin and port not in lan and port not in snapshot["_be14_native"]:
@@ -557,10 +531,6 @@ def station_report(snapshot, state, mac, surveys=None, netdev=None):
     wireless.local_pins = {(p["name"], p["bssid"]) for p in candidates.values()}
     wireless.lan_candidates = lan_candidates(snapshot, state)
     wireless.native_candidates = native_default_ports(snapshot)
-    wireless.vlan_profile = vlan_profile(snapshot)
-    wireless.tagged_candidates = vlan_candidates(snapshot, state)
-    snapshot["_be14_vlan_local"] = {(a["name"], a["bssid"]) for a in snapshot.get("aps", ())
-                                    if a.get("vlan_primary") is True}
     if wireless.lan_candidates:
         wireless.lan_scope = report_scope(state, mac)
     msg = dict(mac=mac)
@@ -1083,14 +1053,12 @@ class LocalActivity:
         scope = report_scope(state, payload["mac"])
         groups = defaultdict(list)
         before_ports = snapshot.get("_be14_before", {})
-        tagged_ports = snapshot.get("_be14_tagged", ())
         for v in payload.get("vap_table", ()):
             port = tuple(v.get(k) for k in ("name", "bssid", "essid", "radio"))
             before = before_ports.get(port)
             pair = port[:2]
             on_lan = pair in lan
             on_native = pair in native
-            tagged = pair in tagged_ports
             if not before or not (on_lan or on_native or valid_wlan_id(v.get("id"))):
                 continue
             binding, (index, bridge, cookie, peers) = before
@@ -1122,10 +1090,8 @@ class LocalActivity:
                 # A lease can move without a Wi-Fi reassociation. Neither
                 # a rate delta nor a previous ACK may cross the address
                 # boundary. Never put an address in the public rate index.
-                if (on_lan or tagged) and role == 1:
+                if on_lan and role == 1:
                     member += (sta.get("ip"),)
-                if tagged:
-                    member += (sta["vlan"],)
                 total = totals.get(mac)
                 retries = first.get("tx_retries")
                 first_mpdu = None
@@ -1241,7 +1207,7 @@ class LocalActivity:
                                   for sample in radio],
                     scores=[link.sta.get("satisfaction") for link in links])
         complete_lan = bool(lan and snapshot.get("_be14_lan_complete"))
-        complete_upstream = bool(native and "num_sta" in payload and native == upstream_ports(snapshot, state))
+        complete_upstream = bool(native and "num_sta" in payload and native == native_default_ports(snapshot))
         if complete_lan or complete_upstream:
             radio_summary(payload, (lan if complete_lan else set()) | (native if complete_upstream else set()), samples)
         # Cadence is AP-wide. Never change it for mixed or unverified inventories.
@@ -1253,41 +1219,6 @@ class LocalActivity:
 
 
 LOCAL_ACTIVITY = LocalActivity()
-
-
-def tagged_radio_identity(payload, snapshot):
-    """Supplement only verified, local tagged BSSes on a protected Inform.
-
-    Network can also see the same MAC on the gateway trunk. Keep the
-    VLAN and wireless association on the same observation. A WLAN ID is
-    never inferred from the VID, SSID, or a client address.
-    """
-    tagged = snapshot.get("_be14_tagged")
-    if not tagged or snapshot.get("_be14_radio_limited"):
-        return False
-    present = False
-    for vap in payload.get("vap_table", ()):
-        if (vap["name"], vap["bssid"]) not in tagged:
-            continue
-        for sta in vap.get("sta_table", ()):
-            if (sta.get("active") is not True or sta.get("ap_mac") != payload["mac"]
-                    or sta.get("vlan") != snapshot["vlan_bridge"]["vid"]
-                    or sta.get("bssid") != vap["bssid"] or sta.get("vap_name") != vap["name"]
-                    or sta.get("radio") != vap["radio"] or not sta.get("channel")
-                    or sta["channel"] != vap.get("channel")):
-                continue
-            present = True
-            vap["vlan"] = sta["vlan"]
-            sta["is_wired"] = False
-            modes = [mode[5:] for mode in MODES if sta.get(mode) is True]
-            if len(modes) == 1:
-                sta["radio_proto"] = modes[0]
-            # Use the unfloored AP measurement only for this interval.
-            # Never project the list view's default or a held idle score.
-            score = sta.get("satisfaction_real")
-            if "satisfaction_now" in sta and type(score) is int and 0 < score <= 100:
-                sta["wifi_experience_score"] = score
-    return present
 
 
 def lan_identity(payload, snapshot, state, scope):
@@ -1361,7 +1292,7 @@ def activity_interval(msg, payload, snapshot, state, elapsed):
     """Adjust only protected local heartbeat cycles, never a provisioning reply."""
     requested = msg.get("interval")
     native = snapshot.get("_be14_native", set())
-    complete = bool(native and native == upstream_ports(snapshot, state)
+    complete = bool(native and native == native_default_ports(snapshot)
                     and all((v["name"], v["bssid"]) in native for v in payload.get("vap_table", ())))
     if (msg.get("_type") != "noop" or type(requested) is not int
             or payload.get("inform_min_interval") != 1
@@ -1585,37 +1516,19 @@ def observe_report(msg, payload, state, domains, snapshot=None):
                 continue
             info = dict(
                 radio=v.get("radio"), channel=v.get("channel"), mapped=valid_wlan_id(v.get("id")),
-                native_default=((v["name"], v["bssid"]) in native
-                                and (v["name"], v["bssid"]) not in snapshot.get("_be14_tagged", ())),
+                native_default=(v["name"], v["bssid"]) in native,
                 links=len(rows), radio_links=sum(bool(s.get("radio_name") and s.get("radio")) for s in rows),
                 channel_links=sum(bool(s.get("channel")) for s in rows),
                 phy_links=sum(any(s.get(k) for k in MODES) for s in rows),
                 retry_delta_links=sum("tx_retries_mov" in s for s in rows),
                 fresh_experience_links=sum("satisfaction_now" in s for s in rows),
                 experience_links=sum("satisfaction" in s for s in rows))
-            if (v["name"], v["bssid"]) in snapshot.get("_be14_tagged", ()):
-                vid = snapshot["vlan_bridge"]["vid"]
-                info.update(vlan=vid, associated_links=sum(
-                    s.get("active") is True and s.get("ap_mac") == payload["mac"]
-                    and s.get("bssid") == v["bssid"] and s.get("vlan") == vid for s in rows),
-                    ipv4_links=sum(bool(s.get("ip")) for s in rows))
             info.update({k: v[k] for k in ("freq", "bw", "tx_power", "avg_client_signal", "cu_total",
                                            "cu_self_tx", "cu_self_rx", "satisfaction") if k in v})
             if all("rx_bytes-r" in s and "tx_bytes-r" in s for s in rows):
                 info["wlan_bytes_per_second"] = dict(up=sum(s["rx_bytes-r"] for s in rows),
                                                      down=sum(s["tx_bytes-r"] for s in rows))
             data.setdefault("local_radio", []).append(info)
-        if snapshot.get("_be14_tagged"):
-            # Keep the receipt scoped to this profile. Link totals include
-            # affiliates, so they must not be labelled as client counts.
-            profile = snapshot["vlan_bridge"]
-            rows = [r for r in data.get("local_radio", ()) if r.get("vlan") == profile["vid"]]
-            data["vlan_report"] = dict(
-                at=data["at"], bridge=profile["bridge"], network=profile["network"], vid=profile["vid"],
-                associated=sum(r["associated_links"] for r in rows),
-                addresses=sum(r["ipv4_links"] for r in rows),
-                scored=sum(r["experience_links"] for r in rows),
-                fresh=sum(r["fresh_experience_links"] for r in rows))
         reported = {(v["name"], v["bssid"]) for v in mapped}
         reported.update(snapshot.get("_be14_lan", ()))
         reported.update(snapshot.get("_be14_native", ()))
@@ -1937,7 +1850,6 @@ def tick():
     if scope is not None:
         optional_radio = RADIO_SURVEYS.optional_fields(
             payload, measured["_be14_radio_limited"], measured.get("_be14_native", ()))
-        optional_radio |= tagged_radio_identity(payload, measured)
     if measured.get("_be14_radio_limited"):
         UPLINK_NEIGHBOR.close()
     else:

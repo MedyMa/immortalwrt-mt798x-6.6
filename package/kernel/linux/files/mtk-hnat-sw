@@ -73,30 +73,15 @@ eligible() {
 	# Unknown rules or topology are never a reason to bypass netfilter.
 	# network.lan.hnat_sw=0 disables even the plain two-port case.
 	case "$(uci -q get network.lan.hnat_sw || echo auto)" in auto|1) ;; *) return 1;; esac
-	# The package registers its reload hook even on plain LAN. Only that
-	# exact, dormant include can be present; audit its live nft sets too.
 	cfg=$(uci -q show firewall) || return 1
 	printf '%s\n' "$cfg" | awk -v q="'" '
-		/^firewall[.]vlan_bridge(=|[.])/ {
-			if ($0=="firewall.vlan_bridge=include") hook++
-			else if ($0=="firewall.vlan_bridge.type=" q "script" q) script++
-			else if ($0=="firewall.vlan_bridge.path=" q "/usr/libexec/vlan-bridge-fw4" q) path++
-			else if ($0=="firewall.vlan_bridge.fw4_compatible=" q "1" q) compat++
-			else bad=1
-			next
-		}
 		/=(include|ipset|redirect|nat|helper)$/ { bad=1 }
 		/[.]flow_offloading(_hw)?=/ {
 			split($0,kv,"=")
 			if (kv[2]!=q "0" q && kv[2]!=q "off" q && kv[2]!=q "false" q && kv[2]!=q "no" q) bad=1
 		}
-		END { exit (bad || ((hook || script || path || compat) &&
-			(hook!=1 || script!=1 || path!=1 || compat!=1))) }
+		END { exit (bad != 0) }
 	' || return 1
-	if [ -e /etc/config/vlan_bridge ]; then
-		[ "$(uci -q get vlan_bridge.policy.enabled)" = 0 ] || return 1
-	fi
-	[ ! -e /var/run/vlan-bridge ] && [ ! -e /var/run/vlan-bridge.changing ] || return 1
 	for svc in passwall passwall2 sqm qos mwan3 pbr; do
 		if [ -s "/etc/config/$svc" ]; then
 			cfg=$(uci -q show "$svc") || return 1
@@ -121,28 +106,12 @@ audit() {
 	# SYN-only maxseg rules (or empty chains) may coexist here.
 	awk '
 		!NF { next }
-		$1 == "set" && $2 ~ /^vlan_bridge_(forward|proxy|addr)$/ {
-			inset=$2
-			next
-		}
-		inset {
-			if ($1=="type" && $2=="ifname" && NF==2) empty[inset]++
-			else if ($1=="}") inset=""
-			else if (NF) bad=1
-			next
-		}
 		$1 == "chain" { name = $2; inspect = 0; next }
 		$1 == "}" { name = ""; inspect = 0; next }
 		{
 			sub(/[[:space:]]+comment "[^"]*"[[:space:]]*$/, "")
 			$1=$1
 		}
-		# These are the only inert proxy/mark rules permitted ahead of
-		# the normal established verdict. Never trust the rule comments.
-		name=="forward" && !checked && empty["vlan_bridge_forward"]==1 &&
-		/^iifname @vlan_bridge_forward oifname @vlan_bridge_forward meta mark 0x52343046 meta mark set (0x0+|0) counter accept$/ { next }
-		name=="input" && empty["vlan_bridge_proxy"]==1 &&
-		/^iifname @vlan_bridge_proxy meta l4proto \{ (tcp, udp|udp, tcp) \} socket transparent 1 counter accept$/ { next }
 		/flowtable|flow (add|offload)|tproxy|redirect|queue|(^| )(mark|notrack|helper|dscp|quota|meter|dup|fwd|secmark) |hook (ingress|egress)|passwall|mwan|pbr/ { bad=1 }
 		$1 == "type" && $3 == "hook" && $4 ~ /^(pre|post)routing$|^forward$/ {
 			if ($2 == "nat" && $4 != "forward")
@@ -170,7 +139,7 @@ audit() {
 			ok = ($0 ~ /^[[:space:]]*ct state (established,related|related,established) accept$/)
 			ok = ok || ($0 ~ /^[[:space:]]*ct state vmap [{] established : accept, related : accept(, invalid : drop)? [}]$/)
 		}
-		END { exit !(ok && !bad && !inset && base == 1) }
+		END { exit !(ok && !bad && base == 1) }
 	' "$dir/rules" || return 1
 }
 

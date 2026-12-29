@@ -1,5 +1,5 @@
 """Apply live per-BSS peer MLD identities to an outgoing UCG inform only."""
-from collections import defaultdict, namedtuple
+from collections import defaultdict
 from pathlib import Path
 import fcntl
 import hashlib
@@ -384,122 +384,6 @@ def _json_rows(args, kind, *, required=False):
     except (OSError, ValueError, subprocess.SubprocessError):
         pass
     return None if required else kind()
-
-
-VlanProfile = namedtuple("VlanProfile", "network bridge vid gateway subnet")
-VlanPath = namedtuple("VlanPath", "profile indexes forwarding")
-
-
-def vlan_profile(snapshot):
-    p = snapshot.get("vlan_bridge")
-    if not isinstance(p, dict):
-        return None
-    network, bridge, vid, gw = (p.get(k) for k in ("network", "bridge", "vid", "gateway"))
-    if (not isinstance(network, str) or not re.fullmatch("[A-Za-z][A-Za-z0-9_]{0,11}", network)
-            or network in ("lan", "wan", "wan6", "loopback")
-            or not isinstance(bridge, str) or not re.fullmatch("[A-Za-z][A-Za-z0-9_-]{0,14}", bridge)
-            or bridge in ("br-lan", "br-wan", "lo", "eth2", "wan")
-            or type(vid) is not int or not 2 <= vid <= 4094 or not isinstance(gw, str)):
-        return None
-    try:
-        gateway = ipaddress.IPv4Address(gw)
-    except ValueError:
-        return None
-    if (gateway.packed[-1] in (0, 255) or gateway.is_loopback or gateway.is_link_local
-            or gateway.is_multicast or gateway.is_reserved or not gateway.packed[0]):
-        return None
-    return VlanProfile(network, bridge, vid, gateway, ipaddress.IPv4Network((gw, 24), strict=False))
-
-
-def _vlan_path(profile, root=Path("/sys/class/net")):
-    """Fingerprint the running trunk. A bridge name alone cannot prove a VID."""
-    bridge, parent, upper = profile.bridge, "br-wan", "br-wan." + str(profile.vid)
-    try:
-        members = {p.name for p in (root / bridge / "brif").iterdir()}
-        if (upper not in members or members - {upper, "ra0", "rai0", "rax0"}
-                or any((root / b / "bridge/vlan_filtering").read_text().strip() != "0"
-                       for b in (bridge, parent))
-                or (root / "eth2/master").readlink().name != parent
-                or (root / "eth2/carrier").read_text().strip() != "1"
-                or ((root / parent / "brif/wan").exists()
-                    and (root / "wan/operstate").read_text().strip() not in ("down", "lowerlayerdown"))
-                or any((root / p / "brport/state").read_text().strip() != "3" for p in (upper, "eth2"))):
-            return None
-        indexes = tuple(int((root / name / "ifindex").read_text()) for name in (bridge, parent, upper, "eth2"))
-        if min(indexes) <= 0 or int((root / upper / "iflink").read_text()) != indexes[1]:
-            return None
-        forwarding = frozenset(p for p in members - {upper}
-                               if (root / p / "brport/state").read_text().strip() == "3")
-    except (OSError, ValueError):
-        return None
-    rows = _json_rows(["ip", "-j", "-d", "link", "show", "dev", upper], list)
-    if len(rows) != 1 or not isinstance(rows[0], dict):
-        return None
-    row = rows[0]
-    info = row.get("linkinfo")
-    if (row.get("ifname") != upper or row.get("ifindex") != indexes[2] or row.get("master") != bridge
-            or not isinstance(info, dict) or info.get("info_kind") != "vlan"):
-        return None
-    data = info.get("info_data")
-    if isinstance(data, dict) and data.get("protocol") == "802.1Q" and data.get("id") == profile.vid:
-        return VlanPath(profile, indexes, forwarding)
-
-
-def _bridge_samples(trunk):
-    """Resolve traffic which bypassed WEXT RX accounting, never infer a lease."""
-    p, index = trunk.profile, trunk.indexes[0]
-    policy = Path("/var/run/vlan-bridge.policy")
-    try:
-        saved = policy.read_bytes()
-        fields = saved.decode("ascii").split()
-        if (len(fields) != 10 or fields[:4] != [p.network, p.bridge, str(p.vid), str(index)]
-                or fields[5] != str(p.gateway) or not _unicast(fields[6])):
-            return {}
-        raw = _json_rows(["nft", "-jn", "list", "table", "bridge", "vlan_bridge"], dict)
-        if policy.read_bytes() != saved:
-            return {}
-    except (OSError, ValueError):
-        return {}
-    # A single table dump reads both directions. Any other contemporary
-    # claim in either direction vetoes attribution, even without a reply.
-    sides = {f"{direction}_{index}": {} for direction in ("uplink", "downlink")}
-    addresses, owners = defaultdict(set), defaultdict(set)
-    if not isinstance(raw.get("nftables"), list):
-        return {}
-    for row in raw["nftables"]:
-        entry = row.get("set") if isinstance(row, dict) else None
-        if (not isinstance(entry, dict) or not isinstance(entry.get("name"), str)
-                or entry["name"] not in sides):
-            continue
-        side = sides[entry["name"]]
-        if (entry.get("timeout") != 60 or entry.get("family") != "bridge"
-                or entry.get("table") != "vlan_bridge" or not isinstance(entry.get("elem"), list)
-                or len(entry["elem"]) > 512):
-            return {}
-        for item in entry["elem"]:
-            elem = item.get("elem") if isinstance(item, dict) else None
-            if not isinstance(elem, dict) or not isinstance(elem.get("val"), dict):
-                return {}
-            pair, left = elem["val"].get("concat"), elem.get("expires")
-            if (not isinstance(pair, list) or len(pair) != 2 or not isinstance(pair[1], str)
-                    or type(left) is not int or not 0 <= left <= 60):
-                return {}
-            mac, ip = pair
-            if not left or not _unicast(mac):
-                continue
-            try:
-                addr = ipaddress.IPv4Address(ip)
-            except ValueError:
-                return {}
-            if addr not in p.subnet or addr in (p.gateway, p.subnet.network_address, p.subnet.broadcast_address):
-                continue
-            addresses[mac].add(ip)
-            owners[ip].add(mac)
-            side[mac, ip] = 60 - left
-    up, down = sides.values()
-    return {mac: (ip, max(up[mac, ip], down[mac, ip]))
-            for mac, ip in up.keys() & down.keys()
-            if len(addresses[mac]) == len(owners[ip]) == 1}
 
 
 def _l3_device(scope, device, vlan_cache):
@@ -993,7 +877,7 @@ def _lan_ipv4(ip, subnets, own):
 
 
 def _observed_hints(keys, vaps, bad, before, after, domains, devices, learned, claims, cache, recent=None,
-                    station_view=False, ingress6=None, local_addresses=None, misplaced=None, trunk=None, forwarded=None):
+                    station_view=False, ingress6=None, local_addresses=None, misplaced=None):
     # Keep this separate from leases and fingerprints. An
     # authenticated peer can still choose its own source address. A dynamic
     # bridge entry for its owner must point at the same native ingress port.
@@ -1070,21 +954,6 @@ def _observed_hints(keys, vaps, bad, before, after, domains, devices, learned, c
                 continue
             ip, port, master, dev = newest[0]
             seen = now - age
-        elif (trunk and forwarded and owner in forwarded and owner not in blocked
-              and not invalid and all(domains.get(_port(vaps[i])) == trunk.profile.bridge
-                                      and vaps[i]["name"] in trunk.forwarding for i, *_ in group)):
-            # Traffic evidence is short-lived and must belong to this
-            # association. Do not extend it through the WEXT display cache.
-            dev, master, session = trunk.profile.bridge, trunk.indexes[0], None
-            current = learned.get((dev, owner), ())
-            if len(current) != 1 or not current[0]:
-                continue
-            matching = [idx for idx, row in ports.items() if row[0] == current[0][0]]
-            if len(matching) != 1:
-                continue
-            ip, age = forwarded[owner]
-            port, seen = matching[0], now - age
-            owners[dev, ip].add(owner)
         elif session and session in previous and owner not in blocked:
             ip, port, master, seen = previous[session]
             if port not in ports or not 0 <= now - seen < 300:
@@ -1122,16 +991,6 @@ def _observed_hints(keys, vaps, bad, before, after, domains, devices, learned, c
         subnets, own = _local_subnets(local_addresses)
         for owner, (dev, ip, master, iface, session, port, seen) in candidates.items():
             addr = ipaddress.IPv4Address(ip)
-            # On an unnumbered AP only the verified trunk can establish
-            # the subnet. Still require two WCID samples and the dynamic FDB.
-            if trunk and dev == trunk.profile.bridge:
-                net = trunk.profile.subnet
-                if (master != trunk.indexes[0] or addr not in net or addr == trunk.profile.gateway
-                        or any(name != dev and addr in net for (name, _), nets in subnets.items() for net in nets)
-                        or (subnets[dev, master] and subnets[dev, master] != {net})):
-                    blocked.add(owner)
-                else:
-                    subnets[dev, master].add(net)
             if (misplaced is not None and dev == "br-lan" and owner not in blocked
                     and keys[owner][0][4] == 1 and owners[dev, ip] == {owner}
                     and ip not in own and now - seen <= 3 and addr.is_private
@@ -1465,8 +1324,6 @@ class InformIdentity:
         self.local_ports = set()
         self.native_ports = set()
         self.native_owners = set()
-        self.tagged_ports = set()
-        self.tagged_owners = set()
         self.lan_ports = set()
         self.lan_owners = set()
         self.lan_ipv6_status = None
@@ -1522,29 +1379,20 @@ class InformIdentity:
         pins = getattr(report, "local_pins", ()) if self.controller else ()
         lan = getattr(report, "lan_candidates", set()) if self.controller else set()
         native = getattr(report, "native_candidates", set()) if self.controller else set()
-        profile = getattr(report, "vlan_profile", None)
-        tagged = getattr(report, "tagged_candidates", set()) if profile else set()
-        trunk = _vlan_path(profile) if tagged else None
-        need_bridge = trunk and any(
-            p[:2] in tagged and p in l3_domains and records and
-            any(link not in getattr(records, "uplink", {}) for link in records)
-            for p, (_, (_, _, _, records)) in before.items())
-        observe = bool(need_bridge or recent) or any(
+        observe = bool(recent) or any(
             getattr(records, "uplink", None) and (not self.controller or
                 (getattr(records, "has_uplink", False) and
-                 (p[:2] in lan or p[:2] in tagged or any(row[0] == 2 for row in records.values()))))
+                 (p[:2] in lan or any(row[0] == 2 for row in records.values()))))
             for p, (_, (_, _, _, records)) in before.items())
         local_leases = {} if any(p[:2] in pins or p[:2] in lan for p in l3_domains) else None
         local_addresses, lan_ndp, lan_evidence = None, None, None
-        if (lan and devices.get("br-lan") == {"lan"}) or trunk:
-            local_addresses = _json_rows(["ip", "-j", "address", "show"], list)
         if lan and devices.get("br-lan") == {"lan"}:
+            local_addresses = _json_rows(["ip", "-j", "address", "show"], list)
             lan_ndp = defaultdict(list)
             lan_evidence = {}
         neighbors, hostnames = _l3_evidence(devices, cache if observe or not self.controller else None,
                                             ip_claims, self.controller, display_v6, claims6, local_leases,
                                             lan_ndp, local_addresses, lan_evidence)
-        forwarded = _bridge_samples(trunk) if need_bridge and local_addresses else {}
         learned = {}
         if cache or observe or display_v6 or has_v6 or local_leases or lan_ndp:
             owners = {bytes.fromhex(owner.replace(":", "")) for _, (_, _, _, records) in before.values()
@@ -1552,8 +1400,6 @@ class InformIdentity:
             if owners:
                 learned = _learned_ports(owners)
         after = self._snapshot(ports)
-        if trunk and trunk != _vlan_path(profile):
-            trunk = None
         self.sampled = time.monotonic()
         proof = getattr(report, "bindings", {}) if self.controller else {}
 
@@ -1736,9 +1582,7 @@ class InformIdentity:
                                  l3_domains, devices, learned, ip_claims, cache, recent,
                                  station_view=display_v6 is not None, ingress6=ingress6,
                                  local_addresses=local_addresses,
-                                 misplaced=self.misplaced if lan else None,
-                                 trunk=trunk if local_addresses else None,
-                                 forwarded=forwarded) if observe else {})
+                                 misplaced=self.misplaced if lan else None) if observe else {})
         confirmed, active = {}, {}
         if self.controller:
             for (owner, _), ip in hints.items():
@@ -1761,17 +1605,13 @@ class InformIdentity:
             for i, v in enumerate(vaps):
                 p = _port(v)
                 if (not p or i in bad or i in uncertain or p not in before or p not in after
-                        or p[:2] not in proof or sum(p[:2] in ports for ports in (lan, native, tagged)) != 1):
+                        or p[:2] not in proof or sum(p[:2] in ports for ports in (lan, native)) != 1):
                     continue
-                if p[:2] in tagged:
-                    if not trunk or p[0] not in trunk.forwarding:
-                        continue
-                    domain, ports_verified = profile.network, self.tagged_ports
-                elif p[:2] in lan:
+                if p[:2] in lan:
                     domain, ports_verified = "lan", self.lan_ports
                 else:
                     domain, ports_verified = "wan", self.native_ports
-                bridge = profile.bridge if p[:2] in tagged else "br-" + domain
+                bridge = "br-" + domain
                 binding = proof[p[:2]]
                 network = static_networks.get(p[:2])
                 if (binding[0] == "local" and before[p] == ((network, binding), after[p])
@@ -1784,18 +1624,6 @@ class InformIdentity:
             # LAN address, DHCP and application attribution.
             subnets, own = _local_subnets(local_addresses or ())
             for owner, group in keys.items():
-                if self.tagged_ports and all(_port(vaps[i])[:2] in self.tagged_ports for i, *_ in group):
-                    self.tagged_owners.add(owner)
-                    # A local lease, old ARP entry or the previous LAN cannot
-                    # establish this address. Select one owner row per MLD.
-                    confirmed.pop(owner, None)
-                    dev = profile.bridge
-                    live = neighbors.pop((dev, owner, 4), ())
-                    observed = {hints[owner, vaps[i]["name"]] for i, *_ in group
-                                if (owner, vaps[i]["name"]) in hints}
-                    if local_addresses and len(observed) == 1 and (not live or live == observed):
-                        confirmed[owner] = next(iter(observed))
-                    continue
                 if self.native_ports and all(_port(vaps[i])[:2] in self.native_ports for i, *_ in group):
                     self.native_owners.add(owner)
                     continue
@@ -1864,7 +1692,6 @@ class InformIdentity:
                     self.local_ports.add(p[:2])
                     dev = binding[2]
                     if (not local_leases or p[:2] not in pins or p[:2] in self.lan_ports
-                            or (profile and dev == profile.bridge)
                             or after[p][1] != (dev, None)):
                         continue
                     for _, sta, link, owner, *_ in rows.get(i, ()):
@@ -1972,9 +1799,6 @@ class InformIdentity:
                 s.pop("device_name", None)  # Manual overrides are restored separately.
                 dev = l3_domains.get(_port(v))
                 if not dev:
-                    continue
-                if (self.controller and profile and dev == profile.bridge and _port(v)[:2] in tagged
-                        and key not in self.tagged_owners):
                     continue
                 ips = neighbors.get((dev, key, 4), ())
                 v6 = neighbors.get((dev, key, 6), ())

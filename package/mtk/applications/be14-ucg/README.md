@@ -126,8 +126,6 @@ be14-ucg-status --report
 
 旧版已确认的 Default 主接口只保留被动统计兼容。统计映射不会触发切桥，也不适用于手工配置的 VLAN。新部署请按实际接口绑定无线网络。
 
-通过 VLAN 桥接插件迁移主无线后，原 LAN 的统计映射仅在接口、BSSID、频段、SSID 和控制器 WLAN 编号仍唯一匹配、且运行中的网桥通过校验时沿用。地址按当前桥重新核对。启用 PassWall 分流时，若驱动没有记录终端 IPv4，可使用最近 60 秒内终端与网关的双向记录，并核对无线关联和网桥转发表。记录过期或地址冲突时不据此填写 IP。
-
 无线体验分值来自 AP 本轮有效测量。控制器能否在客户端详情中显示该分值，仍需在对应的 UniFi Network 版本上核实。
 
 在 `be14-ucg-status --report` 的 `local_radio` 中，`ng`、`na`、`6e` 分别代表 2.4、5、6 GHz。`links` 是本次上报的链路数，`radio_links`、`channel_links`、`phy_links` 分别统计带有射频名称和频段、频道、无线制式的链路。没有终端记录时省略该项。`mapped` 表示是否带有 WLAN 编号。控制器应答不保证客户端列表已展示这些字段。
@@ -146,7 +144,7 @@ r73 对明确关联统计的普通本地终端补充每秒双向无线字节。�
 
 代理上报每个活动 BSSID 的运行信道、可读取的运行带宽和无线接口累计收发字节。状态里的 `netifd` 显示已应用的带宽配置，`operating MHz` 显示驱动读数，`?` 表示暂时无法读取。UniFi 根据连续两次字节读数计算流量速率。受管的 6 GHz WLAN 需要在控制器与 R4 上使用一致的频段和加密方式。
 
-要在 UCG 查看每台终端使用的应用，可以把一个测试 SSID 在 R4 上桥接到独立 VLAN，在上联网口放行该标签，并由 UCG 提供 DHCP 和默认网关。R4 对这个 VLAN 保留终端源地址，UCG 的「流量识别」即可分析经过网关的连接。在 UCG 按测试手机的 IP 核对应用和流量。R4 上的代理隧道若把流量封装到外部节点，UCG 在这条路径上看到的是隧道端点。[UniFi 流量识别说明](https://help.ui.com/hc/en-us/articles/12570783535383-UniFi-Gateway-Traffic-and-Device-Identification)
+UCG 只能识别实际经过网关的连接。R4 上的代理隧道若把流量封装到外部节点，UCG 在这条路径上看到的是隧道端点。[UniFi 流量识别说明](https://help.ui.com/hc/en-us/articles/12570783535383-UniFi-Gateway-Traffic-and-Device-Identification)
 
 ## 在 LuCI 自动下发 WLAN
 

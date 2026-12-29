@@ -1,6 +1,0 @@
-# No general input grant for this bridge. Keep the management plane closed.
-iifname @vlan_bridge_proxy meta l4proto { tcp, udp } socket transparent 1 counter accept comment "vlan-bridge-tproxy"
-iifname @vlan_bridge_proxy meta l4proto { tcp, udp } ct status dnat counter accept comment "vlan-bridge-redirect"
-iifname @vlan_bridge_addr udp sport 67 udp dport 68 counter accept
-iifname @vlan_bridge_addr udp sport 547 udp dport 546 counter accept
-iifname @vlan_bridge_addr ip6 hoplimit 255 icmpv6 type { nd-router-advert, nd-neighbor-solicit, nd-neighbor-advert } counter accept
