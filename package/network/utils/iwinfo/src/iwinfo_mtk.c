@@ -1883,7 +1883,8 @@ static int mtk_scanlist_parse_page(char *data, size_t data_len,
 	}
 
 	*total_out = total;
-	*next_index = saw_any_row ? (int)(last_row_index + 1) : total;
+	/* A nonempty table with no readable row made no progress. */
+	*next_index = saw_any_row ? (int)(last_row_index + 1) : requested_index;
 	return 0;
 }
 
@@ -1892,6 +1893,8 @@ struct mtk_scan_target {
 	int index;
 	int band;
 	int channel;
+	int tracked;
+	uint8_t bssid[6];
 };
 
 static int mtk_scan_binding(const char *dev, const char *ifname)
@@ -1952,6 +1955,7 @@ static int mtk_scan_target_get(const char *dev, const char *ifname,
 	strcpy(ifr.ifr_name, ifname);
 	if (iwinfo_ioctl(SIOCGIFINDEX, &ifr) < 0 || ifr.ifr_ifindex <= 0)
 		return -1;
+	memset(target, 0, sizeof(*target));
 	target->index = ifr.ifr_ifindex;
 	target->radio = -1;
 	mtk_get_band_from_uci(dev, &configured);
@@ -1978,6 +1982,8 @@ static int mtk_scan_target_get(const char *dev, const char *ifname,
 		    target->band < 0 || (target->band == MTK_CH_BAND_6G) != !!policy[12])
 			return -1;
 		target->radio = policy[143];
+		memcpy(target->bssid, policy + 4, sizeof(target->bssid));
+		target->tracked = !access("/sys/module/mt_wifi/parameters/be14_scan_abi", F_OK);
 	}
 	return 0;
 }
@@ -1985,13 +1991,52 @@ static int mtk_scan_target_get(const char *dev, const char *ifname,
 static int mtk_scan_same(const struct mtk_scan_target *a, const struct mtk_scan_target *b)
 {
 	return a->radio == b->radio && a->index == b->index &&
-	       a->band == b->band && a->channel == b->channel;
+	       a->band == b->band && a->channel == b->channel &&
+	       a->tracked == b->tracked && !memcmp(a->bssid, b->bssid, sizeof(a->bssid));
 }
 
 struct mtk_scan_stamp {
 	struct mtk_scan_target target;
 	int64_t started_ms;
+	uint32_t ticket;
 };
+
+/* BSC1 is an acknowledgement for one radio, interface and request.
+ * A failed status read must never fall back to an unqualified dump. */
+static int mtk_scan_status(const char *ifname, const struct mtk_scan_stamp *scan)
+{
+	struct iwreq wrq = {};
+	uint8_t status[12] = {};
+	uint32_t ticket;
+
+	wrq.u.data.pointer = status;
+	wrq.u.data.flags = 0x4d44;
+	wrq.u.data.length = sizeof(status);
+	if (mtk_ioctl(ifname, RTPRIV_IOCTL_GET_MAC_TABLE_STRUCT, &wrq) != 0 ||
+	    wrq.u.data.flags != 0x4d44 || wrq.u.data.length != sizeof(status) ||
+	    memcmp(status, "BSC1", 4) || status[4] != scan->target.radio || status[5] > 1)
+		return -1;
+	ticket = status[8] | ((uint32_t)status[9] << 8) |
+		 ((uint32_t)status[10] << 16) | ((uint32_t)status[11] << 24);
+	return ticket && ticket == scan->ticket ? status[5] : -1;
+}
+
+static int mtk_scan_wait(const char *ifname, const struct mtk_scan_stamp *scan)
+{
+	const struct timespec pause = { .tv_nsec = 200000000 };
+	unsigned int i;
+	int status;
+
+	/* Keep the existing five second budget without blocking the driver. */
+	for (i = 0; i <= 25; i++) {
+		status = mtk_scan_status(ifname, scan);
+		if (status != 0)
+			return status == 1 ? 0 : -1;
+		if (i == 25 || nanosleep(&pause, NULL))
+			break;
+	}
+	return -1;
+}
 
 /* AP, secondary BSS and APCLI in the same WEXT namespace serialize
  * requests. Only the identical netdev may reuse its driver's last dump. */
@@ -2054,7 +2099,10 @@ static int mtk_get_scanlist(const char *dev, char *buf, int *len)
 		mtk_scan_same(&now.target, &last.target) &&
 		now.target.band >= 0 && now.target.channel > 0 &&
 		last.started_ms > 0 && last.started_ms <= now.started_ms &&
-		now.started_ms - last.started_ms < 8000;
+		now.started_ms - last.started_ms < 8000 &&
+		(!now.target.tracked || mtk_scan_status(ifname, &last) == 1);
+	if (reuse)
+		now = last;
 	output_cap = entry_cap * sizeof(struct iwinfo_scanlist_entry);
 
 	data = (char *)malloc(data_len + 1);
@@ -2066,15 +2114,29 @@ static int mtk_get_scanlist(const char *dev, char *buf, int *len)
 		if (ftruncate(lock_fd, 0))
 			goto out;
 		scan_wrq.u.data.pointer = scan_cmd;
-		if (now.target.radio >= 0)
+		if (now.target.tracked) {
+			/* Requests are serialized by the per-radio lock. Zero is reserved. */
+			now.ticket = (uint32_t)now.started_ms;
+			if (!now.ticket)
+				now.ticket = 1;
+			snprintf(scan_cmd, sizeof(scan_cmd), "SiteSurveyRadio=%d-%d-%d-%d-%" PRIu32,
+				 now.target.radio, now.target.index, now.target.channel,
+				 radio_band, now.ticket);
+		} else if (now.target.radio >= 0) {
 			snprintf(scan_cmd, sizeof(scan_cmd), "SiteSurveyRadio=%d-%d-%d-%d",
 				 now.target.radio, now.target.index, now.target.channel, radio_band);
+		}
 		scan_wrq.u.data.length = (uint16_t)strlen(scan_cmd);
-		if (mtk_ioctl(ifname, RTPRIV_IOCTL_SET, &scan_wrq) < 0)
+		if (mtk_ioctl(ifname, RTPRIV_IOCTL_SET, &scan_wrq) != 0)
 			goto out;
-
-		if (sleep(5))
+		if (now.target.tracked) {
+			if (mtk_scan_wait(ifname, &now) ||
+			    mtk_scan_target_get(dev, ifname, &check) ||
+			    !mtk_scan_same(&now.target, &check))
+				goto out;
+		} else if (sleep(5)) {
 			goto out;
+		}
 	}
 
 	while (total < 0 || requested_index < total) {
@@ -2084,7 +2146,7 @@ static int mtk_get_scanlist(const char *dev, char *buf, int *len)
 		memset(data, 0, data_len + 1);
 		if (mtk_get_scanlist_dump(ifname, requested_index, data, data_len,
 					  &response_len) < 0) {
-			if (requested_index > 0 && output_len > 0) {
+			if (!now.target.tracked && requested_index > 0 && output_len > 0) {
 				*len = (int)output_len;
 				ret = 0;
 			}
@@ -2096,6 +2158,8 @@ static int mtk_get_scanlist(const char *dev, char *buf, int *len)
 
 		if (response_len == sizeof("No BssInfo\n") - 1 &&
 		    !memcmp(data, "No BssInfo\n", sizeof("No BssInfo\n") - 1)) {
+			if (now.target.tracked && (requested_index > 0 || reuse))
+				goto out;
 			if (requested_index > 0)
 				*len = (int)output_len;
 			ret = 0;
@@ -2105,6 +2169,8 @@ static int mtk_get_scanlist(const char *dev, char *buf, int *len)
 		if (requested_index > 0 &&
 		    response_len >= sizeof("BssInfo Idx(") - 1 &&
 		    !memcmp(data, "BssInfo Idx(", sizeof("BssInfo Idx(") - 1)) {
+			if (now.target.tracked)
+				goto out;
 			*len = (int)output_len;
 			ret = 0;
 			goto out;
@@ -2120,6 +2186,9 @@ static int mtk_get_scanlist(const char *dev, char *buf, int *len)
 					    &next_index))
 			goto out;
 
+		if (now.target.tracked && ((total >= 0 && total != page_total) ||
+					   next_index <= requested_index))
+			goto out;
 		total = page_total;
 
 		if (output_len == output_cap || next_index >= total) {
@@ -2143,8 +2212,13 @@ static int mtk_get_scanlist(const char *dev, char *buf, int *len)
 	ret = 0;
 out:
 	if (!ret && (mtk_scan_target_get(dev, ifname, &check) ||
-		     !mtk_scan_same(&now.target, &check)))
+		     !mtk_scan_same(&now.target, &check) ||
+		     (now.target.tracked && mtk_scan_status(ifname, &now) != 1)))
 		ret = -1;
+	if (ret && reuse) {
+		int cleared = ftruncate(lock_fd, 0);
+		(void)cleared;
+	}
 	/* Only complete dumps are reusable. A short stamp is ignored on read. */
 	if (!ret && !reuse && *len > 0 && total > 0 && next_index >= total) {
 		ssize_t written = pwrite(lock_fd, &now, sizeof(now), 0);

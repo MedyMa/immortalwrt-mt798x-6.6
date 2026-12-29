@@ -1,41 +1,447 @@
-Subject: [PATCH] mt_wifi7: bind site survey to an explicit radio and live AP
+Subject: [PATCH] mt_wifi7: confirm radio-bound WEXT scans through MLME completion
 
 --- a/mt_wifi/ap/ap_cfg.c
 +++ b/mt_wifi/ap/ap_cfg.c
-@@ -340,3 +340,29 @@
+@@ -340,3 +340,132 @@
  INT Set_SiteSurvey_Proc(RTMP_ADAPTER *pAd, RTMP_STRING *arg);
  
-+#if defined(AP_SCAN_SUPPORT) && defined(MT7990) && defined(HWIFI_SUPPORT) && defined(DOT11_EHT_BE)
++#ifdef BE14_RADIO_SURVEY
++/* Keep tickets out of the vendor adapter, WDEV and firmware layouts.
++ * The scan owner serializes table resets. Only its tagged SYNC request
++ * can turn a pending ticket into a running one. Never retain a netdev. */
++struct be14_scan_record {
++	u32 ticket;
++	int index;
++	ULONG started;
++	enum be14_scan_event state;
++};
++
++static DEFINE_SPINLOCK(be14_scan_lock);
++static struct be14_scan_record be14_scans[3];
++
++void be14_scan_event(RTMP_ADAPTER *ad, struct wifi_dev *ap, ULONG ticket,
++		      enum be14_scan_event event)
++{
++	struct be14_scan_record *r;
++	struct net_device *dev;
++	unsigned long flags;
++	unsigned int radio;
++	int index;
++
++	if (!ad || !ad->physical_dev || !ap)
++		return;
++	radio = hc_get_hw_band_idx(ad);
++	if (radio >= ARRAY_SIZE(be14_scans))
++		return;
++	dev = ap->if_dev;
++	index = dev ? dev->ifindex : 0;
++	r = &be14_scans[radio];
++	spin_lock_irqsave(&be14_scan_lock, flags);
++	if (event == BE14_SCAN_QUEUED) {
++		r->ticket = ticket;
++		r->index = index;
++		r->state = event;
++	} else if (event == BE14_SCAN_RUNNING) {
++		if (!ticket || r->ticket != ticket || r->index != index ||
++		    r->state != BE14_SCAN_QUEUED)
++			r->ticket = 0;
++		r->state = event;
++		r->started = READ_ONCE(ap->ScanInfo.LastScanTime);
++	} else if (r->ticket && r->index == index && (!ticket || ticket == r->ticket)) {
++		if (event == BE14_SCAN_DONE && r->state == BE14_SCAN_RUNNING &&
++		    r->started == READ_ONCE(ap->ScanInfo.LastScanTime) &&
++		    READ_ONCE(ap->ScanInfo.scan_running) && !ap->MarkToClose)
++			r->state = BE14_SCAN_DONE;
++		else
++			r->state = BE14_SCAN_FAILED;
++	}
++	spin_unlock_irqrestore(&be14_scan_lock, flags);
++}
++
++/* BSC1: radio, state (0 pending, 1 complete, 2 rejected), reserved,
++ * little-endian request ticket. No polling or user copies under lock. */
++static INT be14_scan_snapshot(RTMP_ADAPTER *ad, RTMP_IOCTL_INPUT_STRUCT *wrq,
++			       struct wifi_dev *ap)
++{
++	u8 out[12] = { 'B', 'S', 'C', '1' };
++	unsigned int radio;
++	struct be14_scan_record r;
++	struct net_device *dev;
++	unsigned long flags;
++	int i;
++
++	if (!capable(CAP_NET_ADMIN))
++		return -EPERM;
++	if (!ad || !ad->physical_dev || !ap || ap->sys_handle != ad ||
++	    ap->wdev_type != WDEV_TYPE_AP || !ap->if_up_down_state ||
++	    ap->MarkToClose || !wrq->u.data.pointer || wrq->u.data.length != sizeof(out))
++		return RTMP_IO_EINVAL;
++	radio = hc_get_hw_band_idx(ad);
++	dev = ap->if_dev;
++	if (radio >= ARRAY_SIZE(be14_scans) || !dev || !netif_running(dev))
++		return RTMP_IO_EINVAL;
++
++	spin_lock_irqsave(&be14_scan_lock, flags);
++	r = be14_scans[radio];
++	spin_unlock_irqrestore(&be14_scan_lock, flags);
++	if (!r.ticket || r.index != dev->ifindex)
++		return RTMP_IO_EINVAL;
++	out[4] = radio;
++	if (r.state == BE14_SCAN_FAILED)
++		out[5] = 2;
++	else if (r.state == BE14_SCAN_DONE) {
++		if (r.started != READ_ONCE(ap->ScanInfo.LastScanTime))
++			return RTMP_IO_EINVAL;
++		if (!READ_ONCE(ap->ScanInfo.scan_running) && !scan_in_run_state(ad, ap))
++			out[5] = 1;
++	}
++	for (i = 0; i < 4; i++)
++		out[8 + i] = r.ticket >> (8 * i);
++	if (copy_to_user(wrq->u.data.pointer, out, sizeof(out)))
++		return RTMP_IO_EFAULT;
++	wrq->u.data.length = sizeof(out);
++	return 0;
++}
++
 +static INT be14_survey_radio(RTMP_ADAPTER *ad, RTMP_STRING *arg)
 +{
 +	POS_COOKIE cookie = (POS_COOKIE)ad->OS_Cookie;
 +	struct wifi_dev *ap;
 +	struct DOT11_H *dot11h;
-+	unsigned int radio, index, channel, band;
++	unsigned int radio, index, channel, band, ticket = 0;
 +	char tail;
 +
-+	if (!capable(CAP_NET_ADMIN) || !cookie || !arg ||
-+	    sscanf(arg, "%u-%u-%u-%u%c", &radio, &index, &channel, &band, &tail) != 4 ||
-+	    radio >= 3 || hc_get_hw_band_idx(ad) != radio ||
++	if (!capable(CAP_NET_ADMIN) || !ad->physical_dev || !cookie || !arg)
++		return FALSE;
++	/* Keep the original four fields for older iwinfo installations. */
++	if (sscanf(arg, "%u-%u-%u-%u%c", &radio, &index, &channel, &band, &tail) != 4 &&
++	    (sscanf(arg, "%u-%u-%u-%u-%u%c", &radio, &index, &channel, &band,
++		    &ticket, &tail) != 5 || !ticket))
++		return FALSE;
++	if (radio >= ARRAY_SIZE(be14_scans) || hc_get_hw_band_idx(ad) != radio ||
 +	    (cookie->ioctl_if_type != INT_MAIN && cookie->ioctl_if_type != INT_MBSSID))
 +		return FALSE;
 +	ap = get_wdev_by_ioctl_idx_and_iftype(ad, cookie->ioctl_if, cookie->ioctl_if_type);
 +	dot11h = ap ? READ_ONCE(ap->pDot11_H) : NULL;
-+	if (!ap || ap->wdev_type != WDEV_TYPE_AP || !ap->if_dev ||
++	if (!ap || ap->sys_handle != ad || ap->wdev_type != WDEV_TYPE_AP ||
++	    !ap->if_dev || !ap->if_up_down_state || ap->MarkToClose ||
 +	    ((struct net_device *)ap->if_dev)->ifindex != index || !netif_running(ap->if_dev) ||
 +	    !channel || channel != ap->channel || band != wlan_operate_get_ch_band(ap) ||
 +	    READ_ONCE(ap->csa_count) || scan_in_run_state(ad, ap) ||
 +	    (dot11h && READ_ONCE(dot11h->ChannelMode) != CHAN_NORMAL_MODE))
 +		return FALSE;
-+	return Set_SiteSurvey_Proc(ad, "");
++	return site_survey_checked(ad, "", ap, ticket) == TRUE;
 +}
 +#endif
 +
  INT Set_AutoChannelSel_Proc(RTMP_ADAPTER *pAd, RTMP_STRING *arg);
-@@ -1044,3 +1070,6 @@
+@@ -1043,3 +1172,6 @@
  #ifdef AP_SCAN_SUPPORT
  	{"SiteSurvey",					Set_SiteSurvey_Proc},
-+#if defined(MT7990) && defined(HWIFI_SUPPORT) && defined(DOT11_EHT_BE)
++#ifdef BE14_RADIO_SURVEY
 +	{"SiteSurveyRadio",				be14_survey_radio},
 +#endif
  	{"AutoChannelSel",				Set_AutoChannelSel_Proc},
+@@ -25567,4 +25699,10 @@
+ #ifdef DOT11_EHT_BE
+ #if defined(MT7990) && defined(HWIFI_SUPPORT)
++#ifdef BE14_RADIO_SURVEY
++		if (wrq && wrq->u.data.flags == 0x4d44) {
++			Status = be14_scan_snapshot(pAd, wrq, pData);
++			break;
++		}
++#endif
+                 if (wrq && (wrq->u.data.flags == BE14_POLICY_FLAG ||
+                             wrq->u.data.flags == BE14_POLICY_V3_FLAG ||
+--- a/mt_wifi/include/rtmp.h
++++ b/mt_wifi/include/rtmp.h
+@@ -12446,3 +12446,17 @@
+ #endif /* CONFIG_STA_SUPPORT */
+ 
++INT site_survey_checked(RTMP_ADAPTER *ad, RTMP_STRING *arg,
++			struct wifi_dev *target, ULONG ticket);
++#ifdef CONFIG_AP_SUPPORT
++BOOLEAN ap_site_survey_request(RTMP_ADAPTER *ad, PNDIS_802_11_SSID ssid,
++			       UCHAR type, BOOLEAN channel_sel, struct wifi_dev *wdev, ULONG ticket);
++#endif
++#if defined(CONFIG_AP_SUPPORT) && defined(AP_SCAN_SUPPORT) && defined(MT7990) && defined(HWIFI_SUPPORT) && defined(DOT11_EHT_BE)
++#define BE14_RADIO_SURVEY
++enum be14_scan_event {
++	BE14_SCAN_QUEUED, BE14_SCAN_RUNNING, BE14_SCAN_DONE, BE14_SCAN_FAILED
++};
++void be14_scan_event(RTMP_ADAPTER *ad, struct wifi_dev *ap, ULONG ticket,
++		      enum be14_scan_event event);
++#endif
+ VOID ApSiteSurvey(
+--- a/mt_wifi/common/cmm_cfg.c
++++ b/mt_wifi/common/cmm_cfg.c
+@@ -2250,8 +2250,15 @@
+ */
+ INT Set_SiteSurvey_Proc(RTMP_ADAPTER *pAd, RTMP_STRING *arg)
+ {
++	/* Private SET handlers are predicates. A negative errno is not TRUE. */
++	return site_survey_checked(pAd, arg, NULL, 0) == TRUE;
++}
++
++INT site_survey_checked(RTMP_ADAPTER *pAd, RTMP_STRING *arg,
++			struct wifi_dev *target, ULONG ticket)
++{
+ 	NDIS_802_11_SSID Ssid;
+ 	POS_COOKIE pObj = (POS_COOKIE) pAd->OS_Cookie;
+-	UINT ifIndex = pObj->ioctl_if;
++	UINT ifIndex = pObj ? pObj->ioctl_if : 0;
+ 	struct wifi_dev *wdev = NULL;
+ 	BOOLEAN ap_scan = TRUE; /* snowpin for ap/sta */
+@@ -2259,5 +2266,5 @@
+ 	/* check if the interface is down */
+-	if (!RTMP_TEST_FLAG(pAd, fRTMP_ADAPTER_INTERRUPT_REGISTER_TO_OS)) {
++	if (!pObj || !arg || !RTMP_TEST_FLAG(pAd, fRTMP_ADAPTER_INTERRUPT_REGISTER_TO_OS)) {
+ 		MTWF_PRINT("INFO::Network is down!\n");
+ 		return -ENETDOWN;
+ 	}
+@@ -2267,5 +2274,7 @@
+ #ifdef APCLI_SUPPORT
+ 
++		if (pObj->ioctl_if_type == INT_APCLI && ifIndex >= MAX_APCLI_NUM)
++			return FALSE;
+ 		if (pObj->ioctl_if_type == INT_APCLI)
+ 			wdev = &pAd->StaCfg[ifIndex].wdev;
+ 		else
+@@ -2301,4 +2310,6 @@
+ #endif /* CONFIG_AP_SUPPORT */
++	if (target && target != wdev)
++		return FALSE;
+ 
+ 	/*do dfs cac check for 5G band before active scan*/
+ #ifdef MT_DFS_SUPPORT
+@@ -2326,4 +2337,6 @@
+ #endif /* CONFIG_STA_SUPPORT */
++	if (target && !ap_scan)
++		return FALSE;
+ 	NdisZeroMemory(&Ssid, sizeof(NDIS_802_11_SSID));
+ #ifdef CONFIG_AP_SUPPORT
+ #ifdef AP_SCAN_SUPPORT
+@@ -2333,12 +2346,10 @@
+ 			NdisMoveMemory(Ssid.Ssid, arg, strlen(arg));
+ 			Ssid.SsidLength = strlen(arg);
+-			ApSiteSurvey_by_wdev(pAd, &Ssid, SCAN_ACTIVE, FALSE, wdev);
++			return ap_site_survey_request(pAd, &Ssid, SCAN_ACTIVE, FALSE, wdev, ticket);
+ 		} else {
+ 			Ssid.SsidLength = 0;
+-			ApSiteSurvey_by_wdev(pAd, &Ssid, SCAN_PASSIVE, FALSE, wdev);
+-		}
+-
+-		return TRUE;
++			return ap_site_survey_request(pAd, &Ssid, SCAN_PASSIVE, FALSE, wdev, ticket);
++		}
+ 	}
+ 
+ #endif /* AP_SCAN_SUPPORT */
+--- a/mt_wifi/common/scan_util.c
++++ b/mt_wifi/common/scan_util.c
+@@ -124,9 +124,15 @@
+ 	BOOLEAN				ChannelSel,
+ 	struct wifi_dev		*wdev)
+ {
++	ap_site_survey_request(pAd, pSsid, ScanType, ChannelSel, wdev, 0);
++}
++
++BOOLEAN ap_site_survey_request(RTMP_ADAPTER *pAd, PNDIS_802_11_SSID pSsid,
++			       UCHAR ScanType, BOOLEAN ChannelSel, struct wifi_dev *wdev, ULONG ticket)
++{
+ 	MLME_SCAN_REQ_STRUCT    ScanReq;
+-	SCAN_CTRL *ScanCtrl = get_scan_ctrl_by_wdev(pAd, wdev);
+-	BSS_TABLE *ScanTab = get_scan_tab_by_wdev(pAd, wdev);
++	SCAN_CTRL *ScanCtrl;
++	BSS_TABLE *ScanTab;
+ #ifdef CON_WPS
+ 	UCHAR ifIdx;
+ #endif /*ifIdx*/
+@@ -135,7 +141,8 @@
+-	if (!wdev) {
+-		MTWF_DBG(pAd, DBG_CAT_CHN, CATCHN_SCAN, DBG_LVL_ERROR,
+-			"wdev = NULL!\n");
+-		return;
+-	}
++	if (!wdev || wdev->sys_handle != pAd)
++		return FALSE;
++	ScanCtrl = get_scan_ctrl_by_wdev(pAd, wdev);
++	ScanTab = get_scan_tab_by_wdev(pAd, wdev);
++	if (!ScanCtrl || !ScanTab || (ticket && ScanCtrl->PartialScan.bScanning))
++		return FALSE;
+ 
+ 	if (bSupport5G && (pAd->CommonCfg.bIEEE80211H == 1)
+@@ -150,18 +157,21 @@
+ 		(pDot11hTest->ChannelMode == CHAN_SILENCE_MODE)) {
+ 		MTWF_DBG(pAd, DBG_CAT_CHN, CATCHN_SCAN, DBG_LVL_WARN, "INFO::AP is in Silent Mode.DFS CAC is under process!\n");
+-		return;
++		return FALSE;
+ 	}
+ #ifdef SCAN_SUPPORT
+ 	if (scan_in_run_state(pAd, wdev)) {
+ 		MTWF_DBG(pAd, DBG_CAT_CHN, CATCHN_SCAN, DBG_LVL_WARN,
+ 			"Failed!!!Scan is running, please try again after scan done!\n");
+-		return;
++		return FALSE;
+ 	}
+ #endif
+ 	/*To do SiteSurvey, need TakeChannelOpCharge first*/
+ 	if (!TakeChannelOpCharge(pAd, wdev, CH_OP_OWNER_SCAN, FALSE)) {
+ 		MTWF_DBG(pAd, DBG_CAT_CHN, CATCHN_SCAN, DBG_LVL_WARN, "TakeChannelOpCharge fail for SCAN!!\n");
+-		return;
++		return FALSE;
+ 	}
++#ifdef BE14_RADIO_SURVEY
++	be14_scan_event(pAd, wdev, ticket, BE14_SCAN_QUEUED);
++#endif
+ 
+ 	/* Don't clear the scan table if we are doing partial scan */
+@@ -171,6 +181,15 @@
+ 	if ((ifIdx < MAX_APCLI_NUM)
+ 		&& (pAd->ApCfg.ConWpsApCliDisabled == FALSE)
+ 		&& (pAd->StaCfg[ifIdx].wdev.WscControl.conWscStatus & CON_WPS_STATUS_APCLI_RUNNING))
++	{
++		if (ticket) {
++#ifdef BE14_RADIO_SURVEY
++			be14_scan_event(pAd, wdev, ticket, BE14_SCAN_FAILED);
++#endif
++			ReleaseChannelOpCharge(pAd, wdev, CH_OP_OWNER_SCAN);
++			return FALSE;
++		}
+ 		MTWF_DBG(pAd, DBG_CAT_CHN, CATCHN_SCAN, DBG_LVL_INFO, "\033[1;32m ApSiteSurvey_by_wdev don't need Init BSS table\033[0m\n");
++	}
+ 	else
+ #endif /*CON_WPS*/
+@@ -196,6 +215,6 @@
+ 	ScanReq.BssType = BSS_ANY;
+ 	ScanReq.ScanType = ScanType;
+-	cntl_scan_request(wdev, &ScanReq);
++	return cntl_scan_request_tagged(wdev, &ScanReq, ticket);
+ }
+ 
+ UCHAR Channel2Index(
+--- a/mt_wifi/include/common/fsm/fsm_cntl.h
++++ b/mt_wifi/include/common/fsm/fsm_cntl.h
+@@ -125,5 +125,8 @@
+ BOOLEAN cntl_scan_request(
+ 	struct wifi_dev *wdev,
+ 	MLME_SCAN_REQ_STRUCT *mlme_scan_request);
++
++BOOLEAN cntl_scan_request_tagged(struct wifi_dev *wdev,
++	MLME_SCAN_REQ_STRUCT *request, ULONG ticket);
+ 
+ BOOLEAN cntl_scan_conf(
+--- a/mt_wifi/common/fsm/fsm_cntl.c
++++ b/mt_wifi/common/fsm/fsm_cntl.c
+@@ -118,5 +118,9 @@
+ 
+ 	if (ret == FALSE) {
++#ifdef BE14_RADIO_SURVEY
++		if (Elem->Priv)
++			be14_scan_event(pAd, wdev, Elem->Priv, BE14_SCAN_FAILED);
++#endif
+ 		/* enq scan req fail, we should release channelOp here.*/
+ 		owner = GetCurrentChannelOpOwner(pAd, wdev);
+ 		if (owner == CH_OP_OWNER_SCAN)
+@@ -469,7 +473,13 @@
+ BOOLEAN cntl_scan_request(
+ 	struct wifi_dev *wdev,
+ 	MLME_SCAN_REQ_STRUCT *mlme_scan_request)
+ {
++	return cntl_scan_request_tagged(wdev, mlme_scan_request, 0);
++}
++
++BOOLEAN cntl_scan_request_tagged(struct wifi_dev *wdev,
++	MLME_SCAN_REQ_STRUCT *mlme_scan_request, ULONG ticket)
++{
+ 	RTMP_ADAPTER *pAd;
+ 	UCHAR owner = CH_OP_OWNER_IDLE;
+ #ifdef APCLI_RANDOM_MAC_SUPPORT
+@@ -493,13 +503,18 @@
+ 
+ 	if (MlmeEnqueueWithWdev(pAd, MLME_CNTL_STATE_MACHINE, CNTL_MLME_SCAN,
+-			sizeof(MLME_SCAN_REQ_STRUCT), mlme_scan_request, 0, wdev, FALSE, NULL))
++			sizeof(MLME_SCAN_REQ_STRUCT), mlme_scan_request, ticket, wdev, FALSE, NULL))
+ 		RTMP_MLME_HANDLER(pAd);
+ 	else {
++#ifdef BE14_RADIO_SURVEY
++		if (ticket)
++			be14_scan_event(pAd, wdev, ticket, BE14_SCAN_FAILED);
++#endif
+ 		/* enq scan req fail, we should release channelOp here.*/
+ 		owner = GetCurrentChannelOpOwner(pAd, wdev);
+ 		if (owner == CH_OP_OWNER_SCAN)
+ 			ReleaseChannelOpCharge(pAd, wdev, owner);
++		return FALSE;
+ 	}
+ 
+ 	return TRUE;
+ }
+@@ -631,5 +646,9 @@
+ 	ScanCtrl->CurrentGivenChan_Index = 0;
+ #endif
++#ifdef BE14_RADIO_SURVEY
++	if (status != MLME_SUCCESS || ScanCtrl->opAbortScan)
++		be14_scan_event(pAd, wdev, 0, BE14_SCAN_FAILED);
++#endif
+ 	ScanCtrl->opAbortScan = FALSE;
+ 
+ 	MTWF_DBG(pAd, DBG_CAT_CHN, CATCHN_SCAN, DBG_LVL_NOTICE,
+--- a/mt_wifi/common/fsm/ap_mgmt_cntl.c
++++ b/mt_wifi/common/fsm/ap_mgmt_cntl.c
+@@ -47,5 +47,5 @@
+ 
+ 	if (MlmeEnqueueWithWdev(pAd, SYNC_FSM, SYNC_FSM_SCAN_REQ,
+-			Elem->MsgLen, Elem->Msg, 0, wdev, FALSE, NULL)) {
++			Elem->MsgLen, Elem->Msg, Elem->Priv, wdev, FALSE, NULL)) {
+ 		RTMP_MLME_HANDLER(pAd);
+ 		cntl_fsm_state_transition(wdev, CNTL_WAIT_SYNC, __func__);
+--- a/mt_wifi/common/fsm/fsm_sync.c
++++ b/mt_wifi/common/fsm/fsm_sync.c
+@@ -851,5 +851,11 @@
+ #endif /* OCE_SUPPORT */
+ 
++#ifdef BE14_RADIO_SURVEY
++		/* An abort/reset can also enter cntl_scan_conf(). Only the final
++		 * SYNC completion may publish a successful survey. */
++		if (Status == MLME_SUCCESS)
++			be14_scan_event(pAd, wdev, 0, BE14_SCAN_DONE);
++#endif
+ 		cntl_scan_conf(wdev, Status);
+ #ifdef FTM_SUPPORT
+ 		if (wdev->FtmCtrl.trigger_scan) {
+@@ -1486,6 +1492,9 @@
+ 	if (MlmeScanReqSanity(pAd, Elem->Msg, Elem->MsgLen, &BssType, (PCHAR)Ssid, &SsidLen, &ScanType)) {
+ 		wdev = Elem->wdev;
+ 		mark_scan_start_on_wdev(wdev);
++#ifdef BE14_RADIO_SURVEY
++		be14_scan_event(pAd, wdev, Elem->Priv, BE14_SCAN_RUNNING);
++#endif
+ 		RTMPCancelTimer(&ScanCtrl->ScanTimer, &Cancelled);
+ 		ScanCtrl->ScanType = ScanType;
+ 		sync_fsm_enqueue_req(wdev);
+--- a/mt_wifi/common/scan.c
++++ b/mt_wifi/common/scan.c
+@@ -974,7 +974,11 @@
+ 		scan_action_info->isScanPending = ScanPending;
+ 		scan_action_info->isScanDone = TRUE;
+-		if (scan_ch_restore(pAd, OpMode, wdev) == FALSE)
++		if (scan_ch_restore(pAd, OpMode, wdev) == FALSE) {
++#ifdef BE14_RADIO_SURVEY
++			be14_scan_event(pAd, wdev, 0, BE14_SCAN_FAILED);
++#endif
+ 			MTWF_DBG(pAd, DBG_CAT_CHN, CATCHN_SCAN, DBG_LVL_WARN,
+ 				"scan_ch_restore FAIL!!\n");
++		}
+ 
+ #ifdef OFFCHANNEL_SCAN_FEATURE
+--- a/mt_wifi/os/linux/rt_main_dev.c
++++ b/mt_wifi/os/linux/rt_main_dev.c
+@@ -95,2 +95,7 @@
+ MODULE_PARM_DESC(be14_outcome_abi, "Read-only BMLC and BWP3 diagnostics");
++#ifdef BE14_RADIO_SURVEY
++static unsigned int be14_scan_abi = 1;
++module_param_cb(be14_scan_abi, &be14_identity_abi_ops, &be14_scan_abi, 0444);
++MODULE_PARM_DESC(be14_scan_abi, "BSC1 radio-bound scan completion");
++#endif
+ #endif
