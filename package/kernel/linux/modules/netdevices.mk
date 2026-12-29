@@ -2109,9 +2109,12 @@ define KernelPackage/mediatek_hnat
   SUBMENU:=$(NETWORK_DEVICES_MENU)
   TITLE:=Mediatek HNAT module
   AUTOLOAD:=$(call AutoLoad,20,mtkhnat)
-  DEPENDS:=@TARGET_mediatek +kmod-nf-conntrack +wireless-tools +@KERNEL_WIRELESS_EXT +KERNEL_NF_HNAT_CT_SOURCES:tc-tiny \
-	+KERNEL_NF_HNAT_CT_SOURCES&&IPV6:kmod-nf-flow \
-	+KERNEL_NF_HNAT_CT_SOURCES&&IPV6:kmod-nft-offload
+  DEPENDS:=@TARGET_mediatek +kmod-nf-conntrack +wireless-tools +@KERNEL_WIRELESS_EXT +KERNEL_NF_HNAT_CT_SOURCES:tc
+  # The CT option selects nft-offload. Do not propagate its IPV6 constraint
+  # back to the parent HNAT symbol when generating package metadata.
+ifeq ($(CONFIG_KERNEL_NF_HNAT_CT_SOURCES)$(CONFIG_IPV6),yy)
+  DEPENDS+=+kmod-nf-flow +kmod-nft-offload
+endif
   KCONFIG:= \
 	CONFIG_BRIDGE_NETFILTER=y \
 	CONFIG_NETFILTER_FAMILY_BRIDGE=y \

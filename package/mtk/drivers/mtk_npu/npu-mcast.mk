@@ -22,6 +22,7 @@ define KernelPackage/npu-mcast
   DEPENDS:= \
 	@MTK_NPU_24_10_MCAST_BACKEND \
 	kmod-npu \
+	+kmod-mediatek_hnat \
 	+@MTK_NPU_MCAST
 endef
 
