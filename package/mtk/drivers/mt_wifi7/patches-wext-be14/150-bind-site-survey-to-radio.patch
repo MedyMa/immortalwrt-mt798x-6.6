@@ -2,7 +2,7 @@ Subject: [PATCH] mt_wifi7: confirm radio-bound WEXT scans through MLME completio
 
 --- a/mt_wifi/ap/ap_cfg.c
 +++ b/mt_wifi/ap/ap_cfg.c
-@@ -340,3 +340,132 @@
+@@ -340,3 +340,148 @@
  INT Set_SiteSurvey_Proc(RTMP_ADAPTER *pAd, RTMP_STRING *arg);
  
 +#ifdef BE14_RADIO_SURVEY
@@ -40,17 +40,21 @@ Subject: [PATCH] mt_wifi7: confirm radio-bound WEXT scans through MLME completio
 +	if (event == BE14_SCAN_QUEUED) {
 +		r->ticket = ticket;
 +		r->index = index;
-+		r->state = event;
++		r->state = READ_ONCE(ap->MarkToClose) ? BE14_SCAN_FAILED : event;
 +	} else if (event == BE14_SCAN_RUNNING) {
-+		if (!ticket || r->ticket != ticket || r->index != index ||
-+		    r->state != BE14_SCAN_QUEUED)
-+			r->ticket = 0;
-+		r->state = event;
-+		r->started = READ_ONCE(ap->ScanInfo.LastScanTime);
-+	} else if (r->ticket && r->index == index && (!ticket || ticket == r->ticket)) {
++		/* A delayed SYNC from before close cannot own a new request. */
++		if (ticket && ticket == r->ticket && r->index == index &&
++		    r->state == BE14_SCAN_QUEUED && !READ_ONCE(ap->MarkToClose)) {
++			r->state = event;
++			r->started = READ_ONCE(ap->ScanInfo.LastScanTime);
++		} else if (r->state != BE14_SCAN_QUEUED || !ticket) {
++			r->state = BE14_SCAN_FAILED;
++		}
++	} else if (r->ticket && r->index == index && (!ticket || ticket == r->ticket) &&
++		   (event == BE14_SCAN_FAILED || r->state != BE14_SCAN_QUEUED)) {
 +		if (event == BE14_SCAN_DONE && r->state == BE14_SCAN_RUNNING &&
 +		    r->started == READ_ONCE(ap->ScanInfo.LastScanTime) &&
-+		    READ_ONCE(ap->ScanInfo.scan_running) && !ap->MarkToClose)
++		    READ_ONCE(ap->ScanInfo.scan_running) && !READ_ONCE(ap->MarkToClose))
 +			r->state = BE14_SCAN_DONE;
 +		else
 +			r->state = BE14_SCAN_FAILED;
@@ -74,7 +78,7 @@ Subject: [PATCH] mt_wifi7: confirm radio-bound WEXT scans through MLME completio
 +		return -EPERM;
 +	if (!ad || !ad->physical_dev || !ap || ap->sys_handle != ad ||
 +	    ap->wdev_type != WDEV_TYPE_AP || !ap->if_up_down_state ||
-+	    ap->MarkToClose || !wrq->u.data.pointer || wrq->u.data.length != sizeof(out))
++	    READ_ONCE(ap->MarkToClose) || !wrq->u.data.pointer || wrq->u.data.length != sizeof(out))
 +		return RTMP_IO_EINVAL;
 +	radio = hc_get_hw_band_idx(ad);
 +	dev = ap->if_dev;
@@ -97,6 +101,18 @@ Subject: [PATCH] mt_wifi7: confirm radio-bound WEXT scans through MLME completio
 +	}
 +	for (i = 0; i < 4; i++)
 +		out[8 + i] = r.ticket >> (8 * i);
++	/* Only a successful result needs a final ownership check. */
++	if (out[5] == 1) {
++		spin_lock_irqsave(&be14_scan_lock, flags);
++		if (r.ticket != be14_scans[radio].ticket ||
++		    r.index != be14_scans[radio].index ||
++		    r.started != be14_scans[radio].started ||
++		    be14_scans[radio].state != BE14_SCAN_DONE || READ_ONCE(ap->MarkToClose)) {
++			spin_unlock_irqrestore(&be14_scan_lock, flags);
++			return RTMP_IO_EINVAL;
++		}
++		spin_unlock_irqrestore(&be14_scan_lock, flags);
++	}
 +	if (copy_to_user(wrq->u.data.pointer, out, sizeof(out)))
 +		return RTMP_IO_EFAULT;
 +	wrq->u.data.length = sizeof(out);
@@ -124,7 +140,7 @@ Subject: [PATCH] mt_wifi7: confirm radio-bound WEXT scans through MLME completio
 +	ap = get_wdev_by_ioctl_idx_and_iftype(ad, cookie->ioctl_if, cookie->ioctl_if_type);
 +	dot11h = ap ? READ_ONCE(ap->pDot11_H) : NULL;
 +	if (!ap || ap->sys_handle != ad || ap->wdev_type != WDEV_TYPE_AP ||
-+	    !ap->if_dev || !ap->if_up_down_state || ap->MarkToClose ||
++	    !ap->if_dev || !ap->if_up_down_state || READ_ONCE(ap->MarkToClose) ||
 +	    ((struct net_device *)ap->if_dev)->ifindex != index || !netif_running(ap->if_dev) ||
 +	    !channel || channel != ap->channel || band != wlan_operate_get_ch_band(ap) ||
 +	    READ_ONCE(ap->csa_count) || scan_in_run_state(ad, ap) ||
@@ -135,14 +151,14 @@ Subject: [PATCH] mt_wifi7: confirm radio-bound WEXT scans through MLME completio
 +#endif
 +
  INT Set_AutoChannelSel_Proc(RTMP_ADAPTER *pAd, RTMP_STRING *arg);
-@@ -1043,3 +1172,6 @@
+@@ -1043,3 +1188,6 @@
  #ifdef AP_SCAN_SUPPORT
  	{"SiteSurvey",					Set_SiteSurvey_Proc},
 +#ifdef BE14_RADIO_SURVEY
 +	{"SiteSurveyRadio",				be14_survey_radio},
 +#endif
  	{"AutoChannelSel",				Set_AutoChannelSel_Proc},
-@@ -25567,4 +25699,10 @@
+@@ -25567,4 +25715,10 @@
  #ifdef DOT11_EHT_BE
  #if defined(MT7990) && defined(HWIFI_SUPPORT)
 +#ifdef BE14_RADIO_SURVEY
@@ -435,6 +451,26 @@ Subject: [PATCH] mt_wifi7: confirm radio-bound WEXT scans through MLME completio
 +		}
  
  #ifdef OFFCHANNEL_SCAN_FEATURE
+--- a/mt_wifi/common/wdev.c
++++ b/mt_wifi/common/wdev.c
+@@ -927,4 +927,8 @@ void DoActionBeforeDownIntf(RTMP_ADAPTER *pAd, struct wifi_dev *wdev)
+-	wdev->MarkToClose = TRUE;
+-
+-	wait_scan_stop(pAd, wdev);
++	WRITE_ONCE(wdev->MarkToClose, TRUE);
++#ifdef BE14_RADIO_SURVEY
++	/* Retire even queued and completed tickets before the interface reopens. */
++	if (wdev->wdev_type == WDEV_TYPE_AP)
++		be14_scan_event(pAd, wdev, 0, BE14_SCAN_FAILED);
++#endif
++	wait_scan_stop(pAd, wdev);
+ }
+@@ -932,4 +936,4 @@
+ void DoActionAfterDownIntf(struct _RTMP_ADAPTER *pAd, struct wifi_dev *wdev)
+ {
+-	wdev->MarkToClose = FALSE;
++	WRITE_ONCE(wdev->MarkToClose, FALSE);
+ }
 --- a/mt_wifi/os/linux/rt_main_dev.c
 +++ b/mt_wifi/os/linux/rt_main_dev.c
 @@ -95,2 +95,7 @@

@@ -1,0 +1,517 @@
+Subject: [PATCH] net: mediatek: preserve SER intent and keep WED feedback alive
+
+Adapt MediaTek NETSYS fixes 4d7ab209, 7b86303f, 7ce16b8c, 9fe32ecb and
+95cd9f4d after the private Ethernet baseline. MAC and GDM stalls require
+an ETH reset even though the detector clears its counters immediately.
+Keep the existing phylink stop/start for SFP and mux reconfiguration.
+WiFi DMA reset is a separate decision negotiated with the WiFi owner.
+Keep the existing NPU and WiFi ACK barriers, locked PSE writes and HQoS
+restore. Only MT7988 uses the selective MAC and ingress port policy.
+
+--- a/drivers/net/ethernet/mediatek/mtk_eth_dbg.c
++++ b/drivers/net/ethernet/mediatek/mtk_eth_dbg.c
+@@ -763,13 +763,25 @@
+ 	if (kstrtoul(token, 16, (unsigned long *)&value))
+ 		return -EINVAL;
+ 
+-	pr_info("%s:phy=%ld, reg=0x%lx, val=0x%lx\n", __func__,
+-		phy, reg, value);
++	if (!eth->mii_bus)
++		return -ENODEV;
+ 
+-	_mtk_mdio_write_c22(eth, phy,  reg, value);
++	/* The private debug path bypasses mdiobus_{read,write}(). */
++	mutex_lock(&eth->mii_bus->mdio_lock);
++	if (test_bit(MTK_RESETTING, &eth->state) ||
++	    test_bit(MTK_STOPPING, &eth->state)) {
++		ret = -EBUSY;
++	} else {
++		ret = _mtk_mdio_write_c22(eth, phy, reg, value);
++		if (!ret)
++			ret = _mtk_mdio_read_c22(eth, phy, reg);
++	}
++	mutex_unlock(&eth->mii_bus->mdio_lock);
++	if (ret < 0)
++		return ret;
+ 
+ 	pr_info("%s:phy=%ld, reg=0x%lx, val=0x%x confirm..\n", __func__,
+-		phy, reg, _mtk_mdio_read_c22(eth, phy, reg));
++		phy, reg, ret);
+ 
+ 	return len;
+ }
+@@ -815,6 +827,5 @@
+ 		if (atomic_read(&eth->reset.force) && !test_bit(MTK_RESETTING, &eth->state))
+ 		{
+-			eth->reset.event = MTK_FE_START_RESET;
+-			mtk_eth_queue_reset(eth);
++			mtk_eth_queue_reset(eth, MTK_FE_START_RESET, true);
+ 		}
+ 		else
+@@ -826,6 +837,5 @@
+ 	case 3:
+ 		if (atomic_read(&eth->reset.force) && !test_bit(MTK_RESETTING, &eth->state)) {
+-			eth->reset.event = MTK_FE_STOP_TRAFFIC;
+-			mtk_eth_queue_reset(eth);
++			mtk_eth_queue_reset(eth, MTK_FE_STOP_TRAFFIC, false);
+ 		} else
+ 			pr_info(" stat:disable\n");
+--- a/drivers/net/ethernet/mediatek/mtk_eth_reset.c
++++ b/drivers/net/ethernet/mediatek/mtk_eth_reset.c
+@@ -42,10 +42,21 @@
+-void mtk_eth_queue_reset(struct mtk_eth *eth)
++void mtk_eth_queue_reset(struct mtk_eth *eth, u32 event, bool reset_mac)
+ {
+ 	unsigned long flags;
+ 
+ 	spin_lock_irqsave(&eth->reset.lock, flags);
+ 	if (!test_bit(MTK_STOPPING, &eth->state) &&
+-	    !test_bit(MTK_RESETTING, &eth->state))
+-		schedule_work(&eth->pending_work);
++	    !test_bit(MTK_RESETTING, &eth->state)) {
++		/* Merge requests until the worker takes the same lock. A late
++		 * DMA-only request must not downgrade a pending MAC/WiFi reset.
++		 */
++		if (!eth->reset.queued || event == MTK_FE_START_RESET)
++			eth->reset.event = event;
++		eth->reset.reset_mac = reset_mac ||
++			(eth->reset.queued && eth->reset.reset_mac);
++		if (!eth->reset.queued) {
++			eth->reset.queued = true;
++			schedule_work(&eth->pending_work);
++		}
++	}
+ 	spin_unlock_irqrestore(&eth->reset.lock, flags);
+ }
+@@ -139,6 +150,6 @@
+ 		    !test_bit(MTK_STOPPING, &eth->state)) {
+ 			mtk_reset_flag = MTK_FE_START_RESET;
+-			mtk_eth_queue_reset(eth);
++			mtk_eth_queue_reset(eth, MTK_FE_START_RESET, true);
+ 		}
+ 		break;
+ 	case MTK_WIFI_L1SER_DONE:
+--- a/drivers/net/ethernet/mediatek/mtk_eth_reset.h
++++ b/drivers/net/ethernet/mediatek/mtk_eth_reset.h
+@@ -30,6 +30,6 @@
+ 	MTK_WIFI_WAIT_FINISH,
+ };
+ 
+-void mtk_eth_queue_reset(struct mtk_eth *eth);
++void mtk_eth_queue_reset(struct mtk_eth *eth, u32 event, bool reset_mac);
+ bool mtk_eth_reset_stop(struct mtk_eth *eth);
+ void mtk_eth_reset_prepare(struct mtk_eth *eth, u8 phase);
+--- a/drivers/net/ethernet/mediatek/mtk_eth_soc.c
++++ b/drivers/net/ethernet/mediatek/mtk_eth_soc.c
+@@ -1091,5 +1091,5 @@
+ 			    !mtk_check_gmac23_idle(mac) &&
+ 			    !test_bit(MTK_RESETTING, &eth->state))
+-				mtk_eth_queue_reset(eth);
++				mtk_eth_queue_reset(eth, MTK_FE_STOP_TRAFFIC, true);
+ 		}
+ 	}
+@@ -2411,6 +2411,10 @@
+ 			goto dropped;
+ 	}
+ 
++	/* GDM requires ETH_ZLEN bytes before FCS. eth_skb_pad frees on error. */
++	if (eth_skb_pad(skb))
++		goto dropped;
++
+ 	/* normally we can rely on the stack not calling this more than once,
+ 	 * however we have 2 queues running on the same ring so we need to lock
+ 	 * the ring access
+@@ -4490,5 +4494,5 @@
+ 	netif_err(eth, tx_err, dev, "transmit timed out\n");
+ 
+ 	if (atomic_read(&eth->reset.force))
+-		mtk_eth_queue_reset(eth);
++		mtk_eth_queue_reset(eth, MTK_FE_STOP_TRAFFIC, true);
+ }
+@@ -4888,12 +4892,13 @@
+-static void ethsys_reset(struct mtk_eth *eth, u32 reset_bits)
++static int ethsys_reset(struct mtk_eth *eth, u32 reset_bits)
+ {
+-	regmap_update_bits(eth->ethsys, ETHSYS_RSTCTRL,
+-			   reset_bits,
+-			   reset_bits);
++	int ret, release;
+ 
++	ret = regmap_update_bits(eth->ethsys, ETHSYS_RSTCTRL,
++				 reset_bits, reset_bits);
+ 	usleep_range(1000, 1100);
+-	regmap_update_bits(eth->ethsys, ETHSYS_RSTCTRL,
+-			   reset_bits,
+-			   ~reset_bits);
++	/* Always try to release, even if asserting reset failed. */
++	release = regmap_update_bits(eth->ethsys, ETHSYS_RSTCTRL,
++				     reset_bits, ~reset_bits);
+ 	mdelay(10);
++	return ret ? ret : release;
+ }
+@@ -5130,6 +5135,22 @@
+-static void mtk_hw_reset(struct mtk_eth *eth)
++/* Probe and other SoCs always use a full reset. During MT7988 SER the
++ * worker owns these fields from the stop ACK until the final restore.
++ */
++static bool mtk_ser_reset_mac(struct mtk_eth *eth)
++{
++	return eth->soc->caps != MT7988_CAPS ||
++	       !test_bit(MTK_RESETTING, &eth->state) || eth->reset.reset_mac;
++}
++
++static bool mtk_ser_reset_wdma(struct mtk_eth *eth)
++{
++	return !test_bit(MTK_RESETTING, &eth->state) ||
++	       eth->reset.event == MTK_FE_START_RESET;
++}
++
++static int mtk_hw_reset(struct mtk_eth *eth)
+ {
+ 	u32 val;
++	int ret;
+ 
+ 	if (mtk_is_netsys_v2_or_greater(eth))
+ 		regmap_write(eth->ethsys, ETHSYS_FE_RST_CHK_IDLE_EN, 0);
+@@ -5143,5 +5164,6 @@
+ 			val |= RSTCTRL_PPE2;
+ 
+-		val |= RSTCTRL_WDMA0 | RSTCTRL_WDMA1 | RSTCTRL_WDMA2;
++		if (mtk_ser_reset_wdma(eth))
++			val |= RSTCTRL_WDMA0 | RSTCTRL_WDMA1 | RSTCTRL_WDMA2;
+ 	} else if (mtk_is_netsys_v2_or_greater(eth)) {
+ 		val = RSTCTRL_PPE0_V2;
+@@ -5154,7 +5176,9 @@
+ 		val = RSTCTRL_PPE0;
+ 	}
+ 
+-	ethsys_reset(eth, RSTCTRL_ETH | RSTCTRL_FE | val);
++	if (mtk_ser_reset_mac(eth))
++		val |= RSTCTRL_ETH;
++	ret = ethsys_reset(eth, RSTCTRL_FE | val);
+ 
+ 	if (mtk_is_netsys_v3_or_greater(eth))
+ 		regmap_write(eth->ethsys, ETHSYS_FE_RST_CHK_IDLE_EN,
+@@ -5162,6 +5186,17 @@
+ 	else if (mtk_is_netsys_v2_or_greater(eth))
+ 		regmap_write(eth->ethsys, ETHSYS_FE_RST_CHK_IDLE_EN,
+ 			     0x3ffffff);
++
++	if (eth->soc->caps == MT7988_CAPS &&
++	    test_bit(MTK_RESETTING, &eth->state)) {
++		u32 status;
++
++		if (ret)
++			return ret;
++		return regmap_read_poll_timeout(eth->ethsys, ETHSYS_RSTCTRL, status,
++						!(status & (RSTCTRL_FE | val)), 1, 1000);
++	}
++	return 0;
+ }
+ 
+ static u32 mtk_hw_reset_read(struct mtk_eth *eth)
+@@ -5168,10 +5203,11 @@
+ {
+ 	u32 val;
+ 
+-	regmap_read(eth->ethsys, ETHSYS_RSTCTRL, &val);
++	if (regmap_read(eth->ethsys, ETHSYS_RSTCTRL, &val))
++		return 0;
+ 	return val;
+ }
+ 
+-static void mtk_hw_warm_reset(struct mtk_eth *eth)
++static int mtk_hw_warm_reset(struct mtk_eth *eth)
+ {
+ 	u32 rst_mask, val;
+@@ -5180,5 +5216,4 @@
+ 				      val & RSTCTRL_FE, 1, 1000)) {
+ 		dev_err(eth->dev, "warm reset failed\n");
+-		mtk_hw_reset(eth);
+-		return;
++		return mtk_hw_reset(eth);
+ 	}
+@@ -5188,17 +5223,20 @@
+ 	if (mtk_is_netsys_v3_or_greater(eth)) {
+-		rst_mask = RSTCTRL_ETH | RSTCTRL_PPE0_V3;
++		rst_mask = RSTCTRL_PPE0_V3;
+ 		if (MTK_HAS_CAPS(eth->soc->caps, MTK_RSTCTRL_PPE1))
+ 			rst_mask |= RSTCTRL_PPE1_V3;
+ 		if (MTK_HAS_CAPS(eth->soc->caps, MTK_RSTCTRL_PPE2))
+ 			rst_mask |= RSTCTRL_PPE2;
+-		if (eth->reset.event == MTK_FE_START_RESET)
+-		rst_mask |= RSTCTRL_WDMA0 | RSTCTRL_WDMA1 | RSTCTRL_WDMA2;
++		if (mtk_ser_reset_wdma(eth))
++			rst_mask |= RSTCTRL_WDMA0 | RSTCTRL_WDMA1 | RSTCTRL_WDMA2;
+ 	} else if (mtk_is_netsys_v2_or_greater(eth)) {
+-		rst_mask = RSTCTRL_ETH | RSTCTRL_PPE0_V2;
++		rst_mask = RSTCTRL_PPE0_V2;
+ 		if (MTK_HAS_CAPS(eth->soc->caps, MTK_RSTCTRL_PPE1))
+ 			rst_mask |= RSTCTRL_PPE1;
+ 	} else {
+-		rst_mask = RSTCTRL_ETH | RSTCTRL_PPE0;
++		rst_mask = RSTCTRL_PPE0;
+ 	}
+ 
++	if (mtk_ser_reset_mac(eth))
++		rst_mask |= RSTCTRL_ETH;
++
+ 	regmap_update_bits(eth->ethsys, ETHSYS_RSTCTRL, rst_mask, rst_mask);
+@@ -5210,6 +5248,17 @@
+ 	udelay(1);
+ 	val = mtk_hw_reset_read(eth);
+-	if (!(val & rst_mask))
++	/* A single asserted PPE bit does not prove that all requested
++	 * engines stopped. The cold path uses the same MAC/WDMA policy.
++	 */
++	if (eth->soc->caps == MT7988_CAPS) {
++		rst_mask |= RSTCTRL_FE;
++		if ((val & rst_mask) != rst_mask &&
++		    regmap_read_poll_timeout(eth->ethsys, ETHSYS_RSTCTRL, val,
++					     (val & rst_mask) == rst_mask, 1, 1000)) {
++			dev_err(eth->dev, "partial warm reset, retrying cold\n");
++			return mtk_hw_reset(eth);
++		}
++	} else if (!(val & rst_mask))
+ 		dev_err(eth->dev, "warm reset stage0 failed %08x (%08x)\n",
+ 			val, rst_mask);
+ 
+@@ -5217,8 +5266,17 @@
+ 	regmap_update_bits(eth->ethsys, ETHSYS_RSTCTRL, rst_mask, ~rst_mask);
+ 
+ 	udelay(1);
++	if (eth->soc->caps == MT7988_CAPS) {
++		if (regmap_read_poll_timeout(eth->ethsys, ETHSYS_RSTCTRL, val,
++					     !(val & rst_mask), 1, 1000)) {
++			dev_err(eth->dev, "warm reset stuck, retrying cold\n");
++			return mtk_hw_reset(eth);
++		}
++		return 0;
++	}
+ 	val = mtk_hw_reset_read(eth);
+ 	if (val & rst_mask)
+ 		dev_err(eth->dev, "warm reset stage1 failed %08x (%08x)\n",
+ 			val, rst_mask);
++	return 0;
+ }
+@@ -5300,4 +5358,4 @@
+-static bool mtk_hw_check_dma_hang(struct mtk_eth *eth)
++static bool mtk_hw_check_dma_hang(struct mtk_eth *eth, u32 *event, bool *reset_mac)
+ {
+ 	const struct mtk_reg_map *reg_map = eth->soc->reg_map;
+ 	struct mtk_hw_stats *hw_stats;
+@@ -5340,6 +5398,6 @@
+ 			if (++eth->reset.wdma_hang_count[i] > 2) {
+ 				dev_warn(eth->dev, "detect WDMA%d Tx hang!\n", i);
+-				eth->reset.event = MTK_FE_START_RESET;
++				*event = MTK_FE_START_RESET;
+ 				eth->reset.wdma_hang_count[i] = 0;
+ 				ret = true;
+ 			}
+@@ -5365,6 +5423,5 @@
+ 		if (++eth->reset.qdma_hang_count > 2) {
+ 			dev_warn(eth->dev, "detect QDMA Tx hang !\n");
+-			eth->reset.event = MTK_FE_STOP_TRAFFIC;
+ 			eth->reset.qdma_hang_count = 0;
+ 			ret = true;
+ 		}
+@@ -5395,6 +5452,6 @@
+ 			if (++eth->reset.mac_tx_hang_count[i] > 2) {
+ 				dev_warn(eth->dev, "detect GMAC%d Tx hang!\n", i + 1);
+-				eth->reset.event = MTK_FE_STOP_TRAFFIC;
++				*reset_mac = true;
+ 				eth->reset.mac_tx_hang_count[i] = 0;
+ 				ret = true;
+ 			}
+@@ -5410,6 +5467,6 @@
+ 			if (++eth->reset.mac_rx_hang_count[i] > 2) {
+ 				dev_warn(eth->dev, "detect GMAC%d Rx hang!\n", i + 1);
+-				eth->reset.event = MTK_FE_STOP_TRAFFIC;
++				*reset_mac = true;
+ 				eth->reset.mac_rx_hang_count[i] = 0;
+ 				ret = true;
+ 			}
+@@ -5428,6 +5485,6 @@
+ 			if (++eth->reset.gdm_tx_hang_count[i] > 2) {
+ 				dev_warn(eth->dev, "detect GDM%d Tx hang!\n", i + 1);
+-				eth->reset.event = MTK_FE_STOP_TRAFFIC;
++				*reset_mac = true;
+ 				eth->reset.gdm_tx_hang_count[i] = 0;
+ 				ret = true;
+ 			}
+@@ -5453,6 +5510,6 @@
+ 			if (++eth->reset.gdm_rx_hang_count[i] > 2) {
+ 				dev_warn(eth->dev, "detect GDM%d Rx hang!\n", i + 1);
+-				eth->reset.event = MTK_FE_STOP_TRAFFIC;
++				*reset_mac = true;
+ 				eth->reset.gdm_rx_hang_count[i] = 0;
+ 				ret = true;
+ 			}
+@@ -5480,6 +5537,5 @@
+ 		if (++eth->reset.adma_hang_count > 2) {
+ 			dev_warn(eth->dev, "detect ADMA Rx hang!\n");
+-			eth->reset.event = MTK_FE_STOP_TRAFFIC;
+ 			eth->reset.adma_hang_count = 0;
+ 			ret = true;
+ 		}
+@@ -5500,5 +5556,7 @@
+ 	struct mtk_eth *eth = container_of(del_work, struct mtk_eth,
+ 					   reset.monitor_work);
++	u32 event = MTK_FE_STOP_TRAFFIC;
++	bool reset_mac = false;
+ 
+ 	if (test_bit(MTK_STOPPING, &eth->state))
+ 		return;
+@@ -5509,5 +5567,14 @@
+-	/* DMA stuck checks */
+-	if (mtk_hw_check_dma_hang(eth) && atomic_read(&eth->reset.force))
+-		mtk_eth_queue_reset(eth);
++	/* Serialize register reads with the reset worker, including the
++	 * window between checking RESETTING above and sampling hardware.
++	 * Removal may drain this work under RTNL, so never wait here.
++	 */
++	if (!rtnl_trylock())
++		goto out;
++	if (!test_bit(MTK_STOPPING, &eth->state) &&
++	    !test_bit(MTK_RESETTING, &eth->state) &&
++	    mtk_hw_check_dma_hang(eth, &event, &reset_mac) &&
++	    atomic_read(&eth->reset.force))
++		mtk_eth_queue_reset(eth, event, reset_mac);
++	rtnl_unlock();
+ 
+ out:
+@@ -5565,13 +5632,17 @@
+ 	msleep(100);
+ 
+-	if (reset)
+-		mtk_hw_warm_reset(eth);
+-	else
+-		mtk_hw_reset(eth);
++	/* The MDIO controller is inaccessible up to MDC reconfiguration. */
++	if (eth->mii_bus)
++		mutex_lock(&eth->mii_bus->mdio_lock);
+ 
+-	/* No MT7628/88 support yet */
+-	if (!MTK_HAS_CAPS(eth->soc->caps, MTK_SOC_MT7628))
++	ret = reset ? mtk_hw_warm_reset(eth) : mtk_hw_reset(eth);
++	if (!ret && !MTK_HAS_CAPS(eth->soc->caps, MTK_SOC_MT7628))
+ 		mtk_mdio_config(eth);
++
++	if (eth->mii_bus)
++		mutex_unlock(&eth->mii_bus->mdio_lock);
++	if (ret)
++		return ret;
+ 
+ 	if (mtk_is_netsys_v3_or_greater(eth)) {
+ 		/* Set FE to PDMAv2 if necessary */
+@@ -6289,10 +6360,22 @@
+ static void mtk_prepare_for_reset(struct mtk_eth *eth)
+ {
++	static const u8 ingress[] = {
++		PSE_ADMA_PORT, PSE_GDM1_PORT, PSE_GDM2_PORT, PSE_QDMA_RX_PORT,
++		PSE_WDMA0_PORT, PSE_WDMA1_PORT, PSE_TDMA_PORT, PSE_WDMA2_PORT,
++		PSE_EIP197_PORT, PSE_GDM3_PORT,
++	};
+ 	struct mtk_mac *mac;
+ 	int i;
+ 
+-	/* set FE PPE ports link down */
+-	for (i = 0; i < ARRAY_SIZE(eth->ppe); i++)
+-		mtk_pse_port_enable(eth->base, PSE_PPE_PORT(i), false);
++	/* Keep PPE feedback to WDMA/WED and QDMA TX available for drain.
++	 * The FE reset clears the gated ingress bits before DMA restart.
++	 */
++	if (eth->soc->caps == MT7988_CAPS) {
++		for (i = 0; i < ARRAY_SIZE(ingress); i++)
++			mtk_pse_port_enable(eth->base, ingress[i], false);
++	} else {
++		for (i = 0; i < ARRAY_SIZE(eth->ppe); i++)
++			mtk_pse_port_enable(eth->base, PSE_PPE_PORT(i), false);
++	}
+ 
+ 	/* adjust PPE configurations to prepare for reset */
+@@ -6375,4 +6458,4 @@
+ 	unsigned long restart = 0;
+-	bool wait_wifi;
++	bool wait_wifi, use_wed;
+ 	u32 reset_event;
+ 	unsigned long flags;
+@@ -6386,5 +6469,13 @@
+ 	set_bit(MTK_RESETTING, &eth->state);
+-	reset_event = READ_ONCE(eth->reset.event);
++	eth->reset.queued = false;
++	/* Private WiFi owns WDMA through the notifier handshake. Only the
++	 * stand-alone WED path uses the paired WLAN reset callbacks.
++	 */
++	use_wed = IS_ENABLED(CONFIG_NET_MEDIATEK_SOC_WED) &&
++		  !IS_ENABLED(CONFIG_NET_MEDIATEK_HNAT) && !mtk_wifi_num;
++	if (use_wed)
++		eth->reset.event = MTK_FE_START_RESET;
++	reset_event = eth->reset.event;
+ 	spin_unlock_irqrestore(&eth->reset.lock, flags);
+ 
+ 	mtk_hw_dump_all(eth);
+@@ -6430,4 +6521,5 @@
+ 				reset_event = MTK_FE_START_RESET;
+-				WRITE_ONCE(eth->reset.event, reset_event);
++				eth->reset.event = reset_event;
++				eth->reset.reset_mac = true;
+ 				mtk_eth_reset_prepare(eth, MTK_WIFI_WAIT_RESET);
+ 				call_netdevice_notifiers(MTK_FE_START_RESET,
+@@ -6460,6 +6552,7 @@
+ 		goto reset_aborted;
+ 	}
+-	//mtk_wed_fe_reset();
++	if (use_wed)
++		mtk_wed_fe_reset();
+ 	/* Run again reset preliminary configuration in order to avoid any
+ 	 * possible race during FE reset since it can run releasing RTNL lock.
+ 	 */
+@@ -6482,7 +6575,10 @@
+ 	if (eth->dev->pins)
+ 		pinctrl_select_state(eth->dev->pins->p,
+ 				     eth->dev->pins->default_state);
+-	mtk_hw_init(eth, true);
++	if (mtk_hw_init(eth, true)) {
++		dev_err(eth->dev, "FE still in reset; keeping DMA stopped\n");
++		goto reset_aborted;
++	}
+ 
+ #if !defined(CONFIG_NET_MEDIATEK_HNAT) && !defined(CONFIG_NET_MEDIATEK_HNAT_MODULE)
+ 	for (i = 0; i < ARRAY_SIZE(eth->ppe); i++)
+@@ -6500,6 +6596,7 @@
+ 			netif_alert(eth, ifup, eth->netdev[i],
+ 				    "Driver up/down cycle failed\n");
+ 			dev_close(eth->netdev[i]);
++			continue;
+ 		}
+ 
+ 		if (mtk_is_netsys_v3_or_greater(eth) &&
+@@ -6560,7 +6657,8 @@
+ 	eth->reset.npu_waiting = false;
++	mtk_restore_qdma_cfg(eth);
+ 	clear_bit(MTK_RESETTING, &eth->state);
+ 
+-	mtk_wed_fe_reset_complete();
+-	mtk_restore_qdma_cfg(eth);
++	if (use_wed)
++		mtk_wed_fe_reset_complete();
+ 
+ 	rtnl_unlock();
+@@ -7388,4 +7486,6 @@
+ 	spin_lock_init(&eth->page_lock);
+ 	spin_lock_init(&eth->reset.lock);
++	eth->reset.event = MTK_FE_START_RESET;
++	eth->reset.reset_mac = true;
+ 	spin_lock_init(&eth->tx_irq_lock);
+ 	spin_lock_init(&eth->rx_irq_lock);
+--- a/drivers/net/ethernet/mediatek/mtk_eth_soc.h
++++ b/drivers/net/ethernet/mediatek/mtk_eth_soc.h
+@@ -1700,5 +1700,7 @@
+ 		bool npu_waiting;
+ 		bool npu_failed;
++		bool queued;
++		bool reset_mac;
+ 		atomic_t force;
+ 		u32 event;
+ 		u32 wdidx[3];
