@@ -16,7 +16,51 @@ hardware attempts and leave forwarding with the normal bridge and PassWall.
  bool hnat_account_enabled(struct mtk_hnat *h)
  {
  	return h && h->account;
-@@ -1155,6 +1157,61 @@
+@@ -372,10 +374,33 @@
+-static bool owner_matches(struct mtk_hnat *h, u32 ppe, u32 slot)
+-{
+-	struct hnat_owner *o = h->account->ppe[ppe].slots[slot].owner;
+-	struct foe_entry *entry = &h->foe_table_cpu[ppe][slot];
+-
+-	return o &&
+-		o->generation == h->account->ppe[ppe].slots[slot].generation &&
+-		(o->prefill ? hnat_flow_entry_unbind_match(&o->identity, entry) :
+-		 entry->bfib1.state == BIND && account_identity(&o->identity, entry));
+-}
++static bool owner_matches(struct mtk_hnat *h, u32 ppe, u32 slot)
++{
++	struct hnat_owner *o = h->account->ppe[ppe].slots[slot].owner;
++	struct foe_entry *entry = &h->foe_table_cpu[ppe][slot];
++
++	if (!o || o->generation != h->account->ppe[ppe].slots[slot].generation)
++		return false;
++
++#if defined(CONFIG_NF_HNAT_CT_SOURCES) && defined(CONFIG_MEDIATEK_NETSYS_V3)
++	if (o->vlan_bridge) {
++		u32 info;
++
++		if (o->prefill)
++			return hnat_vlan_unbind_match(&o->identity, entry);
++
++		/* A reused slot can retain the tuple and MACs. Check the
++		 * ingress and VLAN format around the MIB owner's body read.
++		 */
++		info = READ_ONCE(entry->ipv4_hnapt.info_blk1);
++		if (o->identity.bfib1.state != BIND ||
++		    ((info ^ o->identity.ipv4_hnapt.info_blk1) & HNAT_VLAN_BIND_MASK))
++			return false;
++		dma_rmb();
++		if (!account_identity(&o->identity, entry))
++			return false;
++		dma_rmb();
++		return !((info ^ READ_ONCE(entry->ipv4_hnapt.info_blk1)) &
++			 HNAT_VLAN_BIND_MASK);
++	}
++#endif
++	return o->prefill ? hnat_flow_entry_unbind_match(&o->identity, entry) :
++		entry->bfib1.state == BIND && account_identity(&o->identity, entry);
++}
+@@ -1155,6 +1180,61 @@
  #endif
  }
  
@@ -78,7 +122,7 @@ hardware attempts and leave forwarding with the normal bridge and PassWall.
  /* Own the accounting epoch. A WHNAT prefill records its owner while leaving
   * the hardware descriptor UNBIND; confirm drains and revalidates immediately
   * before publishing. Return true means accounting handled the operation (so
-@@ -1359,6 +1416,12 @@
+@@ -1359,6 +1439,12 @@
  			if (o)
  				call_rcu(&o->rcu, owner_free);
  			p->mismatch++;
@@ -91,7 +135,7 @@ hardware attempts and leave forwarding with the normal bridge and PassWall.
  			p->untracked++;
  			spin_unlock_bh(&p->lock);
  			return true;
-@@ -1377,6 +1440,12 @@
+@@ -1377,6 +1463,12 @@
  			if (rx_cookie || tx_cookie)
  				p->pppoe_rejected++;
  			p->baseline_rejected++;
@@ -104,7 +148,7 @@ hardware attempts and leave forwarding with the normal bridge and PassWall.
  			spin_unlock_bh(&p->lock);
  			return true;
  		}
-@@ -1385,6 +1454,12 @@
+@@ -1385,6 +1477,12 @@
  			if (o)
  				call_rcu(&o->rcu, owner_free);
  			p->mismatch++;
@@ -117,7 +161,7 @@ hardware attempts and leave forwarding with the normal bridge and PassWall.
  			p->untracked++;
  			spin_unlock_bh(&p->lock);
  			return true; /* handled: live slot changed before commit */
-@@ -1399,6 +1474,16 @@
+@@ -1399,6 +1497,16 @@
  			spin_unlock_bh(&p->lock);
  			return true;
  		}
@@ -134,7 +178,7 @@ hardware attempts and leave forwarding with the normal bridge and PassWall.
  		s->owner = o;
  		if (o)
  			o->generation = s->generation;
-@@ -1406,18 +1491,53 @@
+@@ -1406,18 +1514,53 @@
  			p->untracked++;
  	}
  	if (!prefill) {
@@ -189,7 +233,7 @@ hardware attempts and leave forwarding with the normal bridge and PassWall.
  #ifdef CONFIG_MTK_HNAT_WDMA_COPY
  		/* Reserve a generation-bound bridge shadow before redirecting.
  		 * A failed allocation leaves the normal path unchanged. */
-@@ -1434,6 +1554,26 @@
+@@ -1434,6 +1577,26 @@
 -		dma_wmb();
 +		if (!IS_ENABLED(CONFIG_NF_HNAT_CT_SOURCES) ||
 +		    !s->owner || !s->owner->vlan_bridge)
@@ -218,7 +262,7 @@ hardware attempts and leave forwarding with the normal bridge and PassWall.
 +		if (!IS_ENABLED(CONFIG_NF_HNAT_CT_SOURCES) ||
 +		    prefill || !s->owner->vlan_bridge)
 +			s->owner->identity = prefill ? *entry : *foe;
-@@ -1974,6 +2114,11 @@
+@@ -1974,6 +2137,11 @@
  	p = &h->account->ppe[ppe];
  	spin_lock_bh(&p->lock);
  	p->paused = true;
@@ -230,7 +274,7 @@ hardware attempts and leave forwarding with the normal bridge and PassWall.
  	spin_unlock_bh(&p->lock);
  	for (i = 0; i < min(h->foe_etry_num, h->account->slot_count); i++) {
  		spin_lock_bh(&p->lock);
-@@ -2037,6 +2182,11 @@
+@@ -2037,6 +2205,11 @@
  	for (ppe = 0; ppe < min_t(u32, h->ppe_num,
  		min_t(u32, h->account->ppe_num, min_t(u32, MAX_PPE_NUM, CFG_PPE_NUM))); ppe++) {
  		struct hnat_account_ppe *p = &ctx->ppe[ppe];
@@ -242,7 +286,7 @@ hardware attempts and leave forwarding with the normal bridge and PassWall.
  		for (n = 0; n < min_t(u32, 64, min(h->foe_etry_num, ctx->slot_count)); n++) {
  			struct hnat_owner *o;
  			u32 slot;
-@@ -2297,5 +2447,8 @@
+@@ -2297,5 +2470,8 @@
  	hnat_account_admin_lock();
  	if (READ_ONCE(h->passwall_policy) != U32_MAX) {
  		WRITE_ONCE(h->passwall_policy, U32_MAX);
@@ -251,7 +295,7 @@ hardware attempts and leave forwarding with the normal bridge and PassWall.
 +#endif
  		synchronize_net();
  		for (ppe = 0; ppe < h->account->ppe_num; ppe++)
-@@ -2339,5 +2492,8 @@
+@@ -2339,5 +2515,8 @@
  	hnat_account_admin_lock();
  	WRITE_ONCE(h->vlan_bridge_retiring, true);
 +#ifdef CONFIG_NF_HNAT_CT_SOURCES
@@ -260,7 +304,7 @@ hardware attempts and leave forwarding with the normal bridge and PassWall.
  	synchronize_net();
  	for (ppe = 0; ppe < h->account->ppe_num; ppe++)
  		passwall_retire(h, ppe, &retry);
-@@ -2411,6 +2567,14 @@
+@@ -2411,6 +2590,14 @@
  		goto fail;
  	}
  	nf_hnat_packet_accounting_enable();
@@ -275,7 +319,7 @@ hardware attempts and leave forwarding with the normal bridge and PassWall.
  #endif
  	schedule_delayed_work(&ctx->gc, HZ);
  	if (account_poll_interval_ms)
-@@ -2440,6 +2604,11 @@
+@@ -2440,6 +2627,11 @@
  	hnat_pppoe_unregister(&pppoe_ops);
  #endif
  	WRITE_ONCE(ctx->stopping, true);
@@ -287,7 +331,7 @@ hardware attempts and leave forwarding with the normal bridge and PassWall.
  	cancel_delayed_work_sync(&ctx->poll);
  	cancel_delayed_work_sync(&ctx->gc);
  	unregister_pernet_subsys(&account_net_ops);
-@@ -2509,6 +2678,9 @@
+@@ -2509,6 +2701,9 @@
  		snap = *p;
  		active = bitmap_weight(p->poll_active, h->account->slot_count);
  		spin_unlock_bh(&p->lock);

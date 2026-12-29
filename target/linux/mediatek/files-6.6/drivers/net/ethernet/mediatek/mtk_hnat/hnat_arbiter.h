@@ -7,6 +7,8 @@
 #include <net/netfilter/nf_hnat_arbiter.h>
 
 #ifdef CONFIG_NF_HNAT_CT_SOURCES
+#define HNAT_VLAN_BIND_MASK (GENMASK(31, 23) | GENMASK(18, 14) | HNAT_VLAN_SP_MASK)
+
 /* Called under RCU, including while the module is being withdrawn.
  * A lease never borrows the QoS mark or edits shared packet headroom.
  */
@@ -164,7 +166,7 @@ static inline bool hnat_vlan_bind_snapshot(const struct foe_entry *entry,
 					   const struct foe_entry *foe,
 					   struct foe_entry *saved)
 {
-	const u32 key = GENMASK(31, 23) | GENMASK(18, 14) | HNAT_VLAN_SP_MASK;
+	const u32 key = HNAT_VLAN_BIND_MASK;
 	u32 info;
 
 	/* Replace the post-publish dma_wmb(): order BIND before the copy. */
