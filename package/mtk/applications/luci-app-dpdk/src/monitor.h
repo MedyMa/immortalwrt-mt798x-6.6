@@ -79,6 +79,25 @@ static bool matches(Json *row, int pid, Json *ports, const char *wifi)
 	if (!yes(port, "sample") || count_of(row, "index") <= 0 ||
 	    count_of(row, "index") != count_of(port, "index") ||
 	    !eq(string(row, "name"), string(port, "name"))) return false;
+	if (eq(source, "apbridge") && has(field(row, "stats"), "ppe_delta")) {
+		/* The same netdev can survive a change of VLAN or gateway. */
+		char scope[160], policy[256], file[96], alias[32], expected[32];
+		char bridge[16];
+		unsigned vid, index;
+
+		if (!access("/var/run/vlan-bridge.changing", F_OK) ||
+		    !access("/var/run/vlan-bridge.stopped", F_OK) ||
+		    !read_text("/var/run/vlan-bridge.scope", scope, sizeof(scope)) ||
+		    !eq(scope, string(row, "bridge_scope")) ||
+		    !read_text("/var/run/vlan-bridge.policy", policy, sizeof(policy)) ||
+		    !eq(policy, string(row, "bridge_policy")) ||
+		    sscanf(scope, "%15[a-zA-Z0-9_-] %u %u", bridge, &vid, &index) != 3 ||
+		    !eq(bridge, string(row, "name")) || vid < 2 || vid > 4094 ||
+		    index != count_of(row, "index")) return false;
+		snprintf(file, sizeof(file), NET "%s/ifalias", bridge);
+		snprintf(expected, sizeof(expected), "vlan-bridge:%u\n", vid);
+		if (!read_text(file, alias, sizeof(alias)) || !eq(alias, expected)) return false;
+	}
 	if (!following) return eq(source, MIRROR) || !main_radios();
 	Json *indices = field(row, "radio_indices"), *radios = field(port, "wireless");
 	if (!eq(wifi, source) || !json_object_is_type(indices, json_type_array) ||

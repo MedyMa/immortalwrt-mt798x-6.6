@@ -473,7 +473,6 @@ return view.extend({
 		const badge=label('','dp-current');
 		const sampleTitle=label('—'), sampleTime=label('—');
 		const sampleLabels=['采样帧数','采样流量','IPv4','IPv6','ARP','VLAN','CX0 已核验','仅 CPU 分类'];
-		const bridgeText=label(''), radioFrames=label('');
 		const sampleValues=sampleLabels.map(()=>label('—'));
 		const metrics=div('dp-flow-grid'), rules=div('dp-rules');
 		const pathScope='全机抽样，来源可能重叠，不计入接口流量。';
@@ -632,10 +631,6 @@ return view.extend({
 				state.wifi_auto && source.value!=='dpdkmirror0';
 			source.disabled=busy||!state.ports||!source.options.length||state.mode==='monitor'||unknown||
 				(auto && !state.ports.dpdkmirror0);
-			const bridge=state.ports?.[state.wifi_source]?.name;
-			bridgeBar.hidden=unknown || !auto;
-			setText(bridgeText,bridge?'自动跟随无线桥 · '+bridge:
-				state.ports?.radios?'三频汇总 · 未确认同桥，暂停桥分类':'自动跟随无线桥 · 等待三频就绪');
 			apply.dataset.key=key;
 			apply.className=stop?'dp-danger':'dp-primary';
 			apply.disabled=busy||(!full&&(!!reason||!allowed[key]));
@@ -738,9 +733,6 @@ return view.extend({
 			const radio=wirelessMode(state,source.value);
 			setText(rateCaptions[0],radio?'无线接收速率':'接收速率');
 			setText(rateCaptions[1],radio?'无线发送速率':'发送速率');
-			const fallback=followingRadios(state,source.value)?' · 旧版后端，仅显示网桥速率':'';
-			setText(radioFrames,!radio?fallback:last?.frames?
-				' · 无线接收 '+num(last.frames[0])+' 帧 · 发送 '+num(last.frames[1])+' 帧 / '+last.dt+' ms':' · 等待无线计数');
 			for (let i=0;i<2;i++) setText(totals[i],rate(last?.v[i]));
 			draw();
 		}
@@ -1130,7 +1122,6 @@ return view.extend({
 			if (!title) { commands[key]=perform;return; }
 			return buttons[key]=E('button',{type:'button',class:cls,click:perform},glyph?[icon(glyph),text(title)]:[text(title)]);
 		}
-		const bridgeBar=div('dp-bridge-bar',[bridgeText,radioFrames]);
 		const rateHelp=help('统计范围','自动跟随时，顶栏和曲线按主无线接口 ra0、rai0、rax0 的驱动计数计算，接收为终端上传，发送为终端下载。无线帧按接口收发包计，不含空口重传估算。曲线从本次跟随开始记录。接口累计量仍取所选网桥。其他模式按所选接口计算。');
 		const filterHelp=help('规则说明','逻辑位与机身端口编号可能不同。规则在停止转发后保留，回读结果来自驱动表。');
 		const topology=div('dp-card dp-block',[div('dp-head',[E('h3',{},'统计接口'),statusText]),source,route,scope]);
@@ -1147,7 +1138,7 @@ return view.extend({
 		action('stop',null,notice,null,'','确认停止当前 DPDK 服务？已隔离的网口不会自动移回 LAN 或 WAN。');
 		const table=div('dp-table',[div('dp-row dp-thead',['接口','链路状态','MTU','接收总量','发送总量'].map(t=>label(t))),rows]);
 		const filterPanel=div('dp-card dp-block',[filter]);
-		const page=div('dp-page',[div('dp-card dp-summary',[header,modeBar,bridgeBar,preflight,notice,stats]),div('dp-grid',[topology,traffic]),services,
+		const page=div('dp-page',[div('dp-card dp-summary',[header,modeBar,preflight,notice,stats]),div('dp-grid',[topology,traffic]),services,
 			div('dp-card dp-block',[div('dp-head',[E('h3',{},'接口状态'),updated]),table]),filterPanel]);
 		update(data);
 		restoreOnReload(page);

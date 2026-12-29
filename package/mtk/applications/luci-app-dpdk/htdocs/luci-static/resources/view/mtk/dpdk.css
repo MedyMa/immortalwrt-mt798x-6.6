@@ -181,7 +181,6 @@
 .dp-modebar,.dp-runtime,.dp-config,.dp-field,.dp-sample {display:flex;align-items:center;gap:12px}
 .dp-modebar,.dp-sample {margin:0 var(--pad);padding:16px 0;border-top:1px solid var(--line);justify-content:space-between}
 .dp-summary>.dp-feedback:not(:empty) {margin:0 var(--pad) 16px;color:var(--red)}
-.dp-bridge-bar {margin:0 var(--pad);padding-bottom:12px;font-size:13px;color:var(--muted);line-height:1.5;font-variant-numeric:tabular-nums}
 .dp-runtime>span,.dp-field,.dp-sample {font-size:14px;color:var(--muted)}
 .dp-runtime .dp-current {font-size:13px}
 @container dp (max-width:345px) {
