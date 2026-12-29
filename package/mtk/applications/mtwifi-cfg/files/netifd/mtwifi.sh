@@ -14,7 +14,10 @@ MTWIFI_MAX_APCLI_IDX=0
 MTWIFI_CFG_IFNAME_KEY="mtwifi_ifname"
 
 drv_mtwifi_init_device_config() {
-	config_add_int txpower beacon_int channel2
+	config_add_int beacon_int channel2
+	# Keep malformed percentages visible to Lua instead of losing them
+	# during integer conversion and silently falling back to full power.
+	config_add_string txpower
 	config_add_boolean mu_beamformer dbdc_main whnat vht_1024 acs_exclude_dfs sre_enable eht240
 	config_add_string eht_emlsr eht_eml_timeout eht_eml_omn eht_t2lm
 	config_add_string country twt eht_restricted_twt tx_burst doth tx_preamble he_ldpc dfs zw_dfs bss_color
@@ -54,7 +57,7 @@ mtwifi_notify() {
 # claim. Release just the old membership before _wireless_set_up claims
 # the new one. This also runs when rpcd restores the previous UCI file.
 mtwifi_release_previous_bridge() {
-	local port="$1" net="$2" bridge="$3" current old attempt
+	local port="$1" net="$2" bridge="$3" current old attempt managed_net="" managed_br="" previous_br
 
 	case "$port" in ra0|rai0|rax0) ;; *) return 0 ;; esac
 	[ "$port" = "$main_ifname" ] || return 0
@@ -62,21 +65,38 @@ mtwifi_release_previous_bridge() {
 	# between verified netifd bridges. Never infer a VLAN parent or
 	# manipulate an uplink, a secondary BSS or a manually owned port.
 	case "$net" in ''|*[!A-Za-z0-9_]*) return 0 ;; esac
-	[ "$bridge" = "br-$net" ] || return 0
+	current="$(readlink "/sys/class/net/$port/master")" || current=""
+	[ "${current##*/}" != "$bridge" ] || return 0
+	# A managed VLAN bridge may have an independent device name.
+	# Verify both UCI bindings, including on a rollback back to LAN.
+	if [ "$(uci -q get vlan_bridge.policy.enabled)" = 1 ]; then
+		managed_net=$(uci -q get vlan_bridge.policy.network)
+		managed_br=$(uci -q get vlan_bridge.policy.bridge)
+		case "$managed_net" in ''|lan|wan|wan6|loopback|*[!A-Za-z0-9_]*) managed_net= ;; esac
+		case "$managed_br" in ''|br-lan|br-wan|*[!A-Za-z0-9_-]*) managed_net= ;; esac
+		if [ -z "$managed_net" ] || [ "$(uci -q get "network.$managed_net.device")" != "$managed_br" ]; then
+			managed_net= managed_br=
+		fi
+	fi
+	[ "$bridge" = "br-$net" ] ||
+		{ [ "$net" = "$managed_net" ] && [ "$bridge" = "$managed_br" ]; } || return 0
 	case "$net" in
 		lan|wan) ;;
 		*) [ "$(uci -q get "network.$net.device")" = "$bridge" ] || return 0 ;;
 	esac
-	current="$(readlink "/sys/class/net/$port/master")" || current=""
-	[ "${current##*/}" != "$bridge" ] || return 0
 	mtwifi_target_bridge="$bridge"
 	old="${current##*/}"
-	case "$old" in br-?*) old="${old#br-}" ;; *) return 0 ;; esac
-	case "$old" in
-		lan|wan) ;;
-		*[!A-Za-z0-9_]*) return 0 ;;
-		*) [ "$(uci -q get "network.$old.device")" = "br-$old" ] || return 0 ;;
-	esac
+	previous_br=$old
+	if [ -n "$managed_net" ] && [ "$old" = "$managed_br" ]; then
+		old=$managed_net
+	else
+		case "$old" in br-?*) old="${old#br-}" ;; *) return 0 ;; esac
+		case "$old" in
+			lan|wan) ;;
+			*[!A-Za-z0-9_]*) return 0 ;;
+			*) [ "$(uci -q get "network.$old.device")" = "br-$old" ] || return 0 ;;
+		esac
+	fi
 	[ -d "/sys/class/net/$bridge/bridge" ] || return 1
 	ubus -t 2 call "network.interface.$old" remove_device \
 		"{\"name\":\"$port\",\"link-ext\":true}" >/dev/null
@@ -84,9 +104,9 @@ mtwifi_release_previous_bridge() {
 	for attempt in 0 1 2 3 4 5; do
 		[ "$attempt" = 0 ] || sleep 0.1
 		current="$(readlink "/sys/class/net/$port/master")" || return 0
-		[ "${current##*/}" != "br-$old" ] && return 0
+		[ "${current##*/}" != "$previous_br" ] && return 0
 	done
-	logger -t netifd-mtwifi "could not release $port from br-$old"
+	logger -t netifd-mtwifi "could not release $port from $previous_br"
 	return 1
 }
 

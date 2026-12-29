@@ -600,3 +600,94 @@ msgstr "所有 TID 使用同一组链路"
 
 msgid "Per-TID link sets"
 msgstr "按 TID 分别协商链路"
+
+# MLO and 6 GHz settings
+msgid "Driver support not compiled"
+msgstr "驱动未编译 AFC 支持"
+
+msgid "Idle"
+msgstr "空闲"
+
+msgid "On hold"
+msgstr "等待授权"
+
+msgid "Running"
+msgstr "运行中"
+
+msgid "Advertised power mode"
+msgstr "广播功率模式"
+
+msgid "AFC driver"
+msgstr "AFC 驱动状态"
+
+msgid "AFC response"
+msgstr "AFC 响应"
+
+msgid "Valid for %d s at last read"
+msgstr "读取时剩余 %d 秒"
+
+msgid "Expired"
+msgstr "已过期"
+
+msgid "No current response"
+msgstr "暂无有效响应"
+
+msgid "Stop request"
+msgstr "停止发射请求"
+
+msgid "Pending"
+msgstr "等待确认"
+
+msgid "Acknowledged"
+msgstr "已确认"
+
+msgid "Automatic standard power"
+msgstr "自动开启标准功率"
+
+msgid "20 MHz power limits (%d)"
+msgstr "20 MHz 功率上限（%d 个频点）"
+
+msgid "AFC response at last read, not applied (%d × 20 MHz)"
+msgstr "上次查询的 AFC 上限，未应用（%d 个 20 MHz 频点）"
+
+msgid "20 MHz power limits"
+msgstr "20 MHz 功率上限"
+
+msgid "Invalid table"
+msgstr "功率表无效"
+
+msgid "Unavailable"
+msgstr "暂不可用"
+
+msgid "6 GHz power"
+msgstr "6 GHz 功率"
+
+msgid "Reading radio status…"
+msgstr "正在读取无线状态…"
+
+msgid "These four settings apply to all radios on this chip. Apply them separately from group changes."
+msgstr "这四项设置作用于同一芯片的所有频段，可能导致终端重连。请与分组变更分开应用。"
+
+msgid "Inquiry profile"
+msgstr "查询配置"
+
+msgid "Missing, invalid or bound to a different AP"
+msgstr "缺失、无效或与当前接入点不匹配"
+
+msgid "AFC online inquiries"
+msgstr "AFC 在线查询"
+
+msgid "Off by default. Queries the provisioned AFC service for this AP. Does not enable standard power."
+msgstr "默认关闭。仅为已配置的接入点查询可用频率和功率上限，不开启标准功率。"
+
+msgid "Install firmware with AFC query support to use this setting."
+msgstr "当前固件缺少 AFC 查询开关，升级支持此功能的固件后可用。"
+
+msgid "Check driver support and provision an enabled AFC profile for this AP first."
+msgstr "请先确认驱动支持 AFC，并为当前接入点配置有效的 AFC 服务、设备认证和定位信息。"
+
+msgid "Read status"
+msgstr "读取状态"
+
+msgid "Unable to read 6 GHz status."
+msgstr "无法读取 6 GHz 状态。"

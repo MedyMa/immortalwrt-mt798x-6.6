@@ -7,7 +7,7 @@ include $(TOPDIR)/rules.mk
 PKG_NAME:=mtwifi-cfg
 PKG_LICENSE:=GPL-2.0+
 PKG_VERSION:=1
-PKG_RELEASE:=47
+PKG_RELEASE:=50
 PKG_FILE_DEPENDS:=$(CURDIR)/src $(CURDIR)/files
 PKG_CONFIG_DEPENDS:=CONFIG_MTK_WIFI7_CFG80211_SUPPORT CONFIG_WIFI_SCRIPTS_UCODE
 
@@ -52,6 +52,7 @@ define Package/mtwifi-cfg/install
 	$(INSTALL_BIN) ./files/mtwifi-cfg/inspect.lua $(1)/usr/lib/lua/
 	$(INSTALL_BIN) ./files/mtwifi-cfg/mtwifi_defs.lua $(1)/usr/lib/lua/
 	$(INSTALL_DATA) ./files/mtwifi-cfg/mtwifi_bandwidth.lua $(1)/usr/lib/lua/
+	$(INSTALL_DATA) ./files/mtwifi-cfg/mtwifi_preview.lua $(1)/usr/lib/lua/
 	$(INSTALL_BIN) ./files/mtwifi-cfg/mtwifi_utils.lua $(1)/usr/lib/lua/
 	$(INSTALL_BIN) ./files/l1util/l1util $(1)/sbin/
 	$(LN) l1util $(1)/sbin/l1dat

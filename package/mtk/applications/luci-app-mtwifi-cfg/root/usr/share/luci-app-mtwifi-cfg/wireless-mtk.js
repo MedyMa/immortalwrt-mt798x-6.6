@@ -14,11 +14,18 @@
 
 var isReadonlyView = !L.hasViewPermission();
 
-var callWifiStationHints = rpc.declare({
-	object: 'luci',
-	method: 'getWifiStationHints',
-	expect: { '': {} }
-});
+// An independently upgraded WEXT package may run with an older luci-base.
+// Keep the page usable without guessing an MLD identity from a lease.
+var stationHints = {
+	ssid: function(net, label) { return label; },
+	fetch: function() { return {}; },
+	render: function(hosts, data, mac) {
+		var name = hosts.getHostnameByMACAddr(mac),
+		    ips = [ hosts.getIPAddrByMACAddr(mac), hosts.getIP6AddrByMACAddr(mac) ].filter(Boolean).join(', '),
+		    text = name && ips ? name + ' (' + ips + ')' : name || ips || mac || '-';
+		return { host: E('span', {}, document.createTextNode(text)), badge: '' };
+	}
+};
 
 function count_changes(section_id) {
 	var changes = ui.changes.changes, n = 0;
@@ -243,6 +250,14 @@ function mlo_install_inline_styles() {
 
 	var style = E('style', { 'id': 'mlo-inline-styles' }, `
 .mlo-inline-control { display: inline-flex; align-items: center; }
+.afc-radio { width: min(100%, 34rem); min-width: 0; line-height: 1.55; overflow-wrap: anywhere; }
+.afc-radio-list { display: grid; gap: .45rem; }
+.afc-radio-pair { display: flex; justify-content: space-between; flex-wrap: wrap; gap: .2rem 1rem; }
+.afc-radio-pair > :first-child { opacity: .8; }
+.afc-radio-pair > :last-child { font-variant-numeric: tabular-nums; }
+.afc-radio details { border-top: 1px solid var(--border-color, rgba(127,127,127,.35)); padding-top: .35rem; }
+.afc-radio summary { cursor: pointer; font-weight: 600; }
+.afc-radio-tools { display: flex; flex-wrap: wrap; gap: .6rem; align-items: center; margin-top: .6rem; }
 .mlo-inline-row .mlo-member-list { display: flex; width: 100%; flex-direction: column; align-items: flex-start; gap: .35rem; }
 .mlo-inline-row .mlo-member-choice { display: flex; align-items: center; justify-content: flex-start; gap: .55rem; width: max-content; max-width: 100%; line-height: 1.5; }
 .mlo-inline-row .mlo-member-choice input[type="checkbox"] { flex: 0 0 1rem; width: 1rem !important; min-width: 1rem !important; height: 1rem !important; margin: 0; }
@@ -283,7 +298,7 @@ function mlo_security_help(code, members) {
 	});
 	var managed = members.some(function(id) { return uci.get('wireless', id, 'be14_ucg_managed') == '1'; });
 	return E('div', {}, [E('span', {}, _('Edit wireless security')), E('div', { 'class': 'mlo-inline-actions' }, links),
-		managed ? E('p', {}, _('For a controller-managed Wi-Fi, edit the password and security mode in UniFi Network → Settings → WiFi.')) : null]);
+		managed ? E('p', {}, _('For a controller-managed Wi-Fi, edit the password and security mode in UniFi Network → Settings → WiFi.')) : null].filter(Boolean));
 }
 
 function mlo_render_group_editor(state, section_id, group) {
@@ -442,7 +457,7 @@ function mlo_render_group_editor(state, section_id, group) {
 
 	return {
 		review: review,
-		members: E('div', {}, [ list, member_help, capacity_help ]),
+		members: E('div', {}, [ list, member_help, capacity_help ].filter(Boolean)),
 		ssid: E('div', {}, [ ssid, ssid_help ]),
 		password: password,
 		summary: summary,
@@ -490,7 +505,7 @@ function mlo_render_restore_summary(state) {
 }
 
 function mlo_add_display_option(section, state, section_id, key, title, render_value) {
-	var row = section.taboption('general', form.DummyValue, key, title);
+	var row = section.taboption('mlo', form.DummyValue, key, title);
 	row.retain = true;
 	row.cfgvalue = function() { return ''; };
 	row.parse = function() { return Promise.resolve(); };
@@ -545,23 +560,154 @@ function mlo_stage_legacy_removal(state) {
 	state.refreshRows();
 }
 
+function afc_radio_view(data) {
+	if (!data.six_ghz) mlo_invalid_response();
+	const body = E('div', { 'class': 'afc-radio-list' });
+	const pair = (label, value) => E('div', { 'class': 'afc-radio-pair' }, [
+		E('span', {}, label), E('span', {}, document.createTextNode(String(value)))
+	]);
+	const add = (label, value) => body.appendChild(pair(label, value));
+	const states = { not_built: _('Driver support not compiled'), disabled: _('Disabled'),
+		idle: _('Idle'), hold: _('On hold'), run: _('Running') };
+	const afc = data.afc || {};
+	const reply = data.afc_state != 'not_built' && afc.state === 'response_received' &&
+		Number.isInteger(afc.remaining) && afc.remaining > 0;
+	add(_('Advertised power mode'), data.he_power_mode || '—');
+	add(_('AFC driver'), states[data.afc_state] || '—');
+	if (data.afc_state != 'not_built') {
+		add(_('AFC response'), reply ? _('Valid for %d s at last read').format(afc.remaining) :
+			afc.state == 'expired' ? _('Expired') : _('No current response'));
+		if (afc.ready === false)
+			add(_('Inquiry profile'), _('Missing, invalid or bound to a different AP'));
+	}
+	if (data.afc_stop == 'pending' || data.afc_stop == 'command_ack')
+		add(_('Stop request'), data.afc_stop == 'pending' ? _('Pending') : _('Acknowledged'));
+	add(_('Automatic standard power'), data.auto_sp === true ? _('Enabled') :
+		data.auto_sp === false ? _('Disabled') : _('Unavailable'));
+	const showLimits = (title, limits) => {
+		const list = E('details', {}, E('summary', {}, title.format(limits.length)));
+		for (const item of limits)
+			list.appendChild(pair('%d MHz'.format(item.center_mhz), item.limit_dbm + ' dBm'));
+		body.appendChild(list);
+	};
+	if (reply && Array.isArray(afc.limits_20mhz) && afc.limits_20mhz.length)
+		showLimits(_('AFC response at last read, not applied (%d × 20 MHz)'), afc.limits_20mhz);
+	const limits = mlo_normalize_list(data.limits_20mhz);
+	if (data.table_state == 'observed' && limits.length)
+		showLimits(_('20 MHz power limits (%d)'), limits);
+	else if (data.table_state == 'invalid')
+		add(_('20 MHz power limits'), _('Invalid table'));
+	return body;
+}
+
+async function add_afc_options(section, radioNet) {
+	mlo_install_inline_styles();
+	// Older firmware may lack the separate, non-secret inquiry switch.
+	const policy = await L.resolveDefault(uci.load('be14_afc').then(() => uci.get('be14_afc', 'main')), null);
+	const available = !!policy && policy['.type'] == 'policy';
+	if (available) section.map.chain('be14_afc');
+
+	async function snapshot() {
+		const ifname = radioNet.getIfname(), bssid = String(radioNet.getActiveBSSID() || '').toLowerCase();
+		if (!/^ra[xiyez]?[0-9]+$/.test(ifname) || !bssid || bssid == '00:00:00:00:00:00')
+			mlo_invalid_response();
+		const result = await mlo_rpc('/usr/sbin/mtwifi-mlo-status', 'radio', { ifname });
+		if (!result.radio || !result.radio.six_ghz || result.radio.bssid !== bssid)
+			mlo_invalid_response();
+		return result.radio;
+	}
+
+	const flag = section.taboption('afc', form.Flag, '_afc_query', _('AFC online inquiries'), available ?
+		_('Off by default. Queries the provisioned AFC service for this AP. Does not enable standard power.') :
+		_('Install firmware with AFC query support to use this setting.'));
+	flag.readonly = !available || section.map.readonly;
+	flag.rmempty = false;
+	flag.retain = true;
+	flag.cfgvalue = () => available && uci.get('be14_afc', 'main', 'enabled') == '1' ? '1' : '0';
+	flag.load = () => Promise.resolve(flag.cfgvalue());
+	flag.write = async function(id, value) {
+		if (!available || value === flag.cfgvalue()) return;
+		if (value == '1') {
+			const radio = await snapshot().catch(() => null);
+			if (!radio || radio.afc_state == 'not_built' || !radio.afc || radio.afc.ready !== true)
+				throw new Error(_('Check driver support and provision an enabled AFC profile for this AP first.'));
+		}
+		uci.set('be14_afc', 'main', 'enabled', value == '1' ? '1' : '0');
+	};
+	flag.remove = id => flag.write(id, '0');
+
+	const row = section.taboption('afc', form.DummyValue, '_afc_radio', _('6 GHz power'));
+	row.cfgvalue = () => '';
+	row.parse = () => Promise.resolve();
+	row.renderWidget = function() {
+		const value = E('div', { 'role': 'status' });
+		const button = E('button', { 'type': 'button', 'class': 'cbi-button cbi-button-action' }, _('Read status'));
+		const stamp = E('span', { 'class': 'cbi-value-description' });
+		button.addEventListener('click', async function() {
+			if (button.disabled) return;
+			button.disabled = true;
+			stamp.textContent = '';
+			value.textContent = _('Reading radio status…');
+			try {
+				const radio = await snapshot();
+				dom.content(value, afc_radio_view(radio));
+				stamp.textContent = radioNet.getIfname() + ' · ' + new Date().toLocaleTimeString();
+			}
+			catch (e) {
+				value.textContent = _('Unable to read 6 GHz status.');
+			}
+			finally { button.disabled = false; }
+		});
+		return E('div', { 'class': 'afc-radio' }, [
+			value, E('div', { 'class': 'afc-radio-tools' }, [button, stamp])
+		]);
+	};
+}
+
+function add_mlo_policy(section, device, topology) {
+	// These are chip settings. The interface section only hosts the controls.
+	const shared = (key, title, choices, description) => {
+		const field = section.taboption('mlo', form.ListValue, key, title, description);
+		field.depends('mode', 'ap');
+		const check = field.checkDepends;
+		field.checkDepends = function(id) {
+			return check.call(this, id) && mtkIsEhtMode(mtkRadioHtMode(this.map, device));
+		};
+		field.value('', _('Use profile setting'));
+		choices.forEach(([value, label]) => field.value(value, label));
+		field.retain = true;
+		field.rmempty = true;
+		field.load = () => topology.load(device).then(() => field.cfgvalue());
+		field.cfgvalue = () => uci.get('wireless', device, key) || '';
+		field.write = function(id, value) {
+			const owner = topology.whnatOwners[device];
+			if (!owner) throw new Error(_('Failed to load the wireless configuration'));
+			for (const radio of Object.keys(topology.whnatOwners)) {
+				if (topology.whnatOwners[radio] !== owner || uci.get('wireless', radio, 'type') !== 'mtwifi') continue;
+				if (value) uci.set('wireless', radio, key, value);
+				else uci.unset('wireless', radio, key);
+			}
+		};
+		field.remove = id => { if (field.cfgvalue()) field.write(id, ''); };
+	};
+	const toggles = [['1', _('Enabled')], ['0', _('Disabled')]];
+	shared('eht_emlsr', _('EMLSR support'), toggles,
+		_('These four settings apply to all radios on this chip. Apply them separately from group changes.'));
+	shared('eht_eml_timeout', _('EML transition timeout (code)'), Array.from({ length: 11 }, (_, i) => [String(i), String(i)]));
+	shared('eht_eml_omn', _('EML operating mode notification'), toggles);
+	shared('eht_t2lm', _('TID-to-link negotiation'),
+		[['0', _('Disabled')], ['1', _('Same links for all TIDs')], ['3', _('Per-TID link sets')]]);
+}
+
 function add_mlo_interface_option(section, section_id, radioNet) {
 	var device = radioNet.getWifiDeviceName();
 	var htmode = uci.get('wireless', device, 'htmode') || '';
-	if (uci.get('wireless', device, 'type') != 'mtwifi')
-		return;
-
-	// A controller-created MLD has no LuCI group to close or restore.
-	// Use the interface section, never the radio or a shared SSID.
 	var groupId = uci.get('wireless', section_id, 'mldgroup');
-	if (uci.get('wireless', section_id, 'be14_ucg_managed') == '1' &&
-	    uci.get('wireless', section_id, 'be14_ucg_mlo') && +groupId > 0)
-		return;
 
 	mlo_install_inline_styles();
 	var state = { status: null, group: null, operation: null, payload: null, preview: null, checkbox: null, rows: {}, editing: false, editor: null,
 		can_create: radioNet.getMode() == 'ap' && uci.get('wireless', section_id, 'wds') != '1' && /^EHT/.test(htmode) };
-	var option = section.taboption('general', form.Flag, '_mlo_enabled', _('Enable MLO'), _('MLO is off by default. Choose radios to create a group; security and passwords are not changed.'));
+	var option = section.taboption('mlo', form.Flag, '_mlo_enabled', _('Enable MLO'), _('MLO is off by default. Choose radios to create a group; security and passwords are not changed.'));
 	option.optional = false;
 	option.rmempty = false;
 	state.refreshRows = function() {
@@ -1116,7 +1262,7 @@ function render_network_status(radioNet) {
 		status_text = E('em', disabled ? _('Wireless is disabled') : _('Wireless is not associated'));
 
 	return L.itemlist(E('div'), [
-		is_mesh ? _('Mesh ID') : _('SSID'), (is_mesh ? radioNet.getMeshID() : radioNet.getSSID()) || '?',
+		is_mesh ? _('Mesh ID') : _('SSID'), is_mesh ? (radioNet.getMeshID() || '?') : stationHints.ssid(radioNet, radioNet.getSSID() || '?'),
 		_('Mode'),       mode,
 		_('BSSID'),      (!changecount && is_assoc) ? bssid : null,
 		_('Encryption'), (!changecount && is_assoc) ? radioNet.getActiveEncryption() || _('None') : null,
@@ -1207,43 +1353,6 @@ function format_wifirate(rate) {
 	].filter(Boolean).join('');
 
 	return s;
-}
-
-function normalizeStationHint(value) {
-	return (value == '?') ? null : value;
-}
-
-function getStationHint(hosts, stationhints, mac) {
-	var alias = stationhints[(mac || '').toUpperCase()] || stationhints[mac] || null,
-	    source_mac = alias ? alias.source_mac : null,
-	    name = normalizeStationHint(hosts.getHostnameByMACAddr(mac)),
-	    ipv4 = normalizeStationHint(hosts.getIPAddrByMACAddr(mac)),
-	    ipv6 = normalizeStationHint(hosts.getIP6AddrByMACAddr(mac));
-
-	if (!name && alias) {
-		name = normalizeStationHint(alias.name);
-		if (!name && source_mac)
-			name = normalizeStationHint(hosts.getHostnameByMACAddr(source_mac));
-	}
-
-	if (!ipv4 && alias) {
-		ipv4 = normalizeStationHint(L.toArray(alias.ipaddrs || alias.ipv4)[0]);
-		if (!ipv4 && source_mac)
-			ipv4 = normalizeStationHint(hosts.getIPAddrByMACAddr(source_mac));
-	}
-
-	if (!ipv6 && alias) {
-		ipv6 = normalizeStationHint(L.toArray(alias.ip6addrs || alias.ipv6)[0]);
-		if (!ipv6 && source_mac)
-			ipv6 = normalizeStationHint(hosts.getIP6AddrByMACAddr(source_mac));
-	}
-
-	return {
-		name: name,
-		ipv4: ipv4,
-		ipv6: ipv6,
-		source_mac: source_mac
-	};
 }
 
 function radio_restart(id, ev) {
@@ -2137,27 +2246,10 @@ return view.extend({
 		    trows = [];
 
 		for (var i = 0; i < data[4].length; i++) {
-			var bss = data[4][i],
-			    host = getStationHint(hosts, stationhints, bss.mac),
-			    name = host.name,
-			    ipv4 = host.ipv4,
-			    ipv6 = host.ipv6;
-
-			var hint = '-';
-			if (bss.network.getMode() == 'ap')
-			{
-				/* For Wi-Fi 7 MLO stations the assoclist link MAC may differ
-				 * from the MLD MAC used for DHCP.  The station hint RPC resolves
-				 * that alias; retain the link MAC as the final fallback. */
-				var station_mac = (bss.mac && bss.mac != '?') ? bss.mac : '-';
-
-				if (name && ipv4 && ipv6)
-					hint = '%s <span class="hide-xs">(%s, %s)</span>'.format(name, ipv4, ipv6);
-				else if (name && (ipv4 || ipv6))
-					hint = '%s <span class="hide-xs">(%s)</span>'.format(name, ipv4 || ipv6);
-				else
-					hint = name || ipv4 || ipv6 || station_mac;
-			}
+			var bss = data[4][i];
+			var hint = bss.network.getMode() == 'ap'
+				? stationHints.render(hosts, stationhints, bss.mac, bss.network)
+				: { host: '-', badge: '' };
 
 			var timestr = '-';
 			if (bss.connected_time > 0)
@@ -2174,12 +2266,12 @@ return view.extend({
 						'title': bss.radio.getI18n()
 					}),
 					E('span', [
-						' %s '.format(bss.network.getShortName()),
+						' %s '.format(bss.network.getShortName()), hint.badge,
 						E('small', '(%s)'.format(bss.network.getIfname()))
 					])
 				]),
 				bss.mac,
-				hint,
+				hint.host,
 				render_signal_badge(Math.min((bss.signal + 110) / 70 * 100, 100), bss.signal, bss.noise),
 				E('span', {}, [
 					E('span', format_wifirate(bss.rx)),
@@ -2226,7 +2318,11 @@ return view.extend({
 	load: function() {
 		return Promise.all([
 			uci.changes(),
-			uci.load('wireless')
+			uci.load('wireless'),
+			L.resolveDefault(L.require('tools.stationhints'), null).then(function(helper) {
+				if (helper && helper.ssid && helper.fetch && helper.render)
+					stationHints = helper;
+			})
 		]);
 	},
 
@@ -2399,11 +2495,13 @@ return view.extend({
 			return network.getWifiNetwork(s.section).then(function(radioNet) {
 				var id = radioNet.getWifiDeviceName();
 				return Promise.all([radioNet, uci.get('wireless', id, 'type') == 'mtwifi' ? mtwifi_radio_info(id) : {}]);
-			}).then(function(data) {
+			}).then(async function(data) {
 				var radioNet = data[0], radioInfo = data[1];
 				var hwtype = uci.get('wireless', radioNet.getWifiDeviceName(), 'type');
 				var band = radioInfo.band || uci.get('wireless', radioNet.getWifiDeviceName(), 'band');
 				var ifmode = radioNet.getMode();
+				const vendorAP = hwtype == 'mtwifi' && ifmode == 'ap';
+				let mloTopology;
 				var o, ss;
 
 				o = s.option(form.SectionValue, '_device', form.NamedSection, radioNet.getWifiDeviceName(), 'wifi-device', _('Device Configuration'));
@@ -2411,6 +2509,7 @@ return view.extend({
 
 				ss = o.subsection;
 				ss.tab('general', _('General Setup'));
+				if (vendorAP && band == '6g') ss.tab('afc', '6 GHz / AFC');
 				ss.tab('advanced', _('Advanced Settings'));
 
 				var isDisabled = (radioNet.get('disabled') == '1' ||
@@ -2655,33 +2754,8 @@ return view.extend({
 						topology.load = function(id) {
 							return pendingTopology || (pendingTopology = loadTopology.call(this, id));
 						};
-						const shared = (key, title, choices) => {
-							const field = ss.taboption('advanced', form.ListValue, key, title,
-								_('Applies to all radios on this chip. Existing clients may need to reconnect.'));
-							add_dep_eht_radio_feature(field);
-							field.value('', _('Use profile setting'));
-							choices.forEach(([value, label]) => field.value(value, label));
-							field.retain = true;
-							field.rmempty = true;
-							field.load = id => topology.load(id).then(() => field.cfgvalue(id));
-							field.cfgvalue = id => uci.get('wireless', id, key) || '';
-							field.write = function(id, value) {
-								const owner = topology.whnatOwners[id];
-								if (!owner) throw new Error(_('Failed to load the wireless configuration'));
-								Object.keys(topology.whnatOwners).forEach(device => {
-									if (topology.whnatOwners[device] !== owner || uci.get('wireless', device, 'type') !== 'mtwifi') return;
-									if (value) uci.set('wireless', device, key, value);
-									else uci.unset('wireless', device, key);
-								});
-							};
-							field.remove = id => { if (field.cfgvalue(id)) field.write(id, ''); };
-						};
-						const toggles = [['1', _('Enabled')], ['0', _('Disabled')]];
-						shared('eht_emlsr', _('EMLSR support'), toggles);
-						shared('eht_eml_timeout', _('EML transition timeout (code)'), Array.from({length: 11}, (_, i) => [String(i), String(i)]));
-						shared('eht_eml_omn', _('EML operating mode notification'), toggles);
-						shared('eht_t2lm', _('TID-to-link negotiation'),
-							[['0', _('Disabled')], ['1', _('Same links for all TIDs')], ['3', _('Per-TID link sets')]]);
+						mloTopology = topology;
+						if (band == '6g') await add_afc_options(ss, radioNet);
 					}
 
 					if (is_dbdc_main)
@@ -2704,6 +2778,7 @@ return view.extend({
 				ss.tab('general', _('General Setup'));
 				ss.tab('encryption', _('Wireless Security'));
 				ss.tab('macfilter', _('MAC-Filter'));
+				if (vendorAP) ss.tab('mlo', 'MLO');
 				ss.tab('advanced', _('Advanced Settings'));
 
 				o = ss.taboption('general', form.ListValue, 'mode', _('Mode'));
@@ -2962,7 +3037,14 @@ return view.extend({
 					o.depends('mode', 'ap');
 					o.default = o.enabled;
 
-					add_mlo_interface_option(ss, radioNet.getName(), radioNet);
+					if (vendorAP) {
+						// Controller-created MLDs have no LuCI group to close or restore.
+						const id = radioNet.getName();
+						const managed = uci.get('wireless', id, 'be14_ucg_managed') == '1' &&
+							!!uci.get('wireless', id, 'be14_ucg_mlo') && +uci.get('wireless', id, 'mldgroup') > 0;
+						if (!managed) add_mlo_interface_option(ss, id, radioNet);
+						add_mlo_policy(ss, radioNet.getWifiDeviceName(), mloTopology);
+					}
 
 					o = ss.taboption('advanced', form.Flag, 'isolate', _('Isolate Clients'), _('Prevents client-to-client communication'));
 					o.depends('mode', 'ap');
@@ -4230,7 +4312,7 @@ return view.extend({
 				var section_ids = m.children[0].cfgsections(),
 				    tasks = [
 					network.getHostHints(),
-					L.resolveDefault(callWifiStationHints(), {}),
+					stationHints.fetch(),
 					network.getWifiDevices()
 				    ];
 

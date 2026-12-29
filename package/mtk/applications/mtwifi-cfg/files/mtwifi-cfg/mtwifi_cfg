@@ -29,7 +29,7 @@ local removed_slot = os.getenv("MTWIFI_REMOVED_SLOT")
 local unclaimed = removed_slot and removed_slot ~= "" and {} or nil
 local owner_slot = os.getenv("MTWIFI_OWNER_SLOT")
 if owner_slot == "" then owner_slot = nil end
-local claimed = (unclaimed or owner_slot) and {} or nil
+local claimed = (unclaimed or owner_slot or arg[1] == "setup" or arg[1] == "preview") and {} or nil
 local l1dat = l1parser.load_l1_profile(l1parser.L1_DAT_PATH, unclaimed, claimed)
 
 -- A radio may be removed and re-added before the old script exits. Require
@@ -973,7 +973,7 @@ local function add_mld_member(groups, group, signature, legacy_boolean, network)
     end
 end
 
-local function validate_mld_groups(cfg)
+local function validate_mld_groups(cfg, quiet)
     local groups, affected, other_aps = {}, {}, {}
     local standalone = {}
     local cursor = uci.cursor()
@@ -1087,7 +1087,7 @@ local function validate_mld_groups(cfg)
         end
     end
 
-    if next(standalone) then
+    if not quiet and next(standalone) then
         nixio.syslog("warning", "mtwifi-cfg: using independent APs for inconsistent MLO groups")
     end
 
@@ -1100,6 +1100,75 @@ end
 
 local function valid_mac(value)
     return type(value) == "string" and value:match("^%x%x:%x%x:%x%x:%x%x:%x%x:%x%x$") ~= nil
+end
+
+local function writer_group(iface, standalone)
+    local group = mld_group(iface)
+    if group and standalone and standalone[group] then return 0 end
+    return group
+end
+
+-- Only the explicit local address is a claim. ApCliBssid names the remote AP,
+-- and the writer does not assign an independent address to an MLD member.
+local function local_mac(iface, standalone)
+    local value = iface.macaddr
+    if mld_bool(iface.disabled) ~= "0" or not valid_mac(value) then return end
+    if iface.mode ~= "sta" and (iface.mode ~= "ap" or writer_group(iface, standalone) ~= 0) then return end
+    if value == "00:00:00:00:00:00" or tonumber(value:sub(1, 2), 16) % 2 == 1 then return end
+    return value:lower()
+end
+
+local function check_local_macs(cfg, dev, dats, standalone)
+    local cursor, seen = uci.cursor(), {}
+    local disabled = cfg.config.disabled
+    if disabled == nil then disabled = cursor:get("wireless", cfg.device, "disabled") end
+    if mld_bool(disabled) ~= "0" then return true end
+    local default = tostring(dats.MacAddress_Default or ""):lower()
+    for _, item in ipairs(ordered_vifs(cfg)) do
+        local explicit = item.config.macaddr
+        if mld_bool(item.config.disabled) == "0" and explicit and explicit ~= "" and
+            not valid_mac(explicit) then return false, "INVALID_MAC_ADDRESS" end
+        local addr = local_mac(item.config, standalone)
+        if addr and addr ~= default then
+            if seen[addr] then return false, "DUPLICATE_LOCAL_MAC" end
+            seen[addr] = true
+        end
+    end
+    if not next(seen) then return true end
+
+    -- A peer UCI alias without a distinct physical owner and readable
+    -- profile is insufficient evidence to prevent this radio from starting.
+    local _, slots = l1parser.radio_order(l1dat)
+    local conflict, warning
+    cursor:foreach("wireless", "wifi-iface", function(iface)
+        local name = iface.device
+        if type(name) == "table" and #name == 1 then name = name[1] end
+        if name == cfg.device then return end
+        local addr = local_mac(iface)
+        if not addr or not seen[addr] then return end
+        local radio = type(name) == "string" and cursor:get_all("wireless", name)
+        if radio and (mld_disabled(radio.disabled) or (radio.type and radio.type ~= "mtwifi")) then return end
+        local other = radio and rawget(l1dat.devname_ridx, name)
+        local a, b = slots and slots[dev], slots and slots[other]
+        local band = other and l1parser.device_band(other)
+        local selected = radio and radio.band
+        if selected == "2.4g" then selected = "2g" end
+        if not (radio and radio.type == "mtwifi" and mld_bool(radio.disabled) == "0" and
+            claimed and claimed[cfg.device] and claimed[name] and other and other.profile_path and
+            other.profile_path ~= dev.profile_path and
+            (not band or not selected or selected == "" or selected == "auto" or selected == band) and
+            a and b and (a.card ~= b.card or a.slot ~= b.slot)) then
+            warning = "LOCAL_MAC_CHECK_INCOMPLETE"
+            return
+        end
+        local loaded, profile = pcall(load_profile, other.profile_path)
+        if not loaded or not profile then
+            warning = "LOCAL_MAC_CHECK_INCOMPLETE"
+        elseif addr ~= tostring(profile.MacAddress_Default or ""):lower() then
+            conflict = "DUPLICATE_LOCAL_MAC"
+        end
+    end)
+    return not conflict, conflict or warning
 end
 
 local function acl(config)
@@ -1210,6 +1279,34 @@ local function validate_vifs(cfg, dev)
     return settings
 end
 
+-- MTK's older UCI contract included zero. Keep its DAT encoding intact;
+-- the documented attenuation steps only cover 1..100 percent.
+local function txpower_percent(value)
+    if value == nil then return 100 end
+    if type(value) ~= "number" and (type(value) ~= "string" or not value:match("^%d+$")) then return nil end
+    local n = tonumber(value)
+    if n and n >= 0 and n <= 100 and n % 1 == 0 then return n end
+end
+
+local function normalize_radio(radio, dev)
+    local device_band = l1parser.device_band(dev)
+    if radio.band == nil or radio.band == "" or radio.band == "auto" then radio.band = device_band end
+    if radio.band == "2.4g" then radio.band = "2g" end
+    if device_band and radio.band ~= device_band then
+        return "RADIO_BAND_MISMATCH"
+    end
+    if radio.channel == nil or radio.channel == "" or tostring(radio.channel) == "0" then radio.channel = "auto" end
+    local country = radio.country
+    local region
+    if country ~= nil and country ~= "" then
+        if type(country) ~= "string" then return "INVALID_COUNTRY" end
+        country = country:upper()
+        region = defs.country_region(country, radio.band)
+        if region == nil then return "INVALID_COUNTRY" end
+    end
+    return nil, country, region
+end
+
 function mtwifi_cfg_setup(argv)
     local decoded, cfg = pcall(cjson.decode, argv)
     if not decoded or type(cfg) ~= "table" or type(cfg.config) ~= "table" or
@@ -1221,24 +1318,16 @@ function mtwifi_cfg_setup(argv)
     local dev = rawget(l1dat.devname_ridx, devname)
     if not dev then return false end
 
-    local device_band = l1parser.device_band(dev)
     local radio = cfg.config
-    if radio.band == nil or radio.band == "" or radio.band == "auto" then radio.band = device_band end
-    if radio.band == "2.4g" then radio.band = "2g" end
-    if device_band and radio.band ~= device_band then
-        nixio.syslog("err", "mtwifi-cfg: RADIO_BAND_MISMATCH")
+    local err, country, region = normalize_radio(radio, dev)
+    if err then
+        nixio.syslog("err", "mtwifi-cfg: " .. err)
         return false
     end
-    if radio.channel == nil or radio.channel == "" or tostring(radio.channel) == "0" then radio.channel = "auto" end
-    local country = radio.country
-    local region
-    if type(country) == "string" and country ~= "" then
-        country = country:upper()
-        region = defs.country_region(country, radio.band)
-        if region == nil then
-            nixio.syslog("err", "mtwifi-cfg: INVALID_COUNTRY")
-            return false
-        end
+    local percent = txpower_percent(radio.txpower)
+    if not percent then
+        nixio.syslog("err", "mtwifi-cfg: INVALID_TXPOWER_PERCENT on " .. devname)
+        return false, 75
     end
     local vifs, vif_error = validate_vifs(cfg, dev)
     if not vifs then
@@ -1273,6 +1362,11 @@ function mtwifi_cfg_setup(argv)
     end
     local dats_orig = load_profile(profile)
     if not dats_orig then return false end
+    local mac_ok, mac_issue = check_local_macs(cfg, dev, dats, standalone)
+    if mac_issue then
+        nixio.syslog(mac_ok and "warning" or "err", "mtwifi-cfg: " .. mac_issue .. " on " .. devname)
+    end
+    if not mac_ok then return false, 75 end
     local changes = {}
     local function restore_profile() return restore_profiles(changes) end
     set_optional_dev_dat(dats, "Vht1024QamSupport", cfg.config.vht_1024)
@@ -1422,13 +1516,8 @@ function mtwifi_cfg_setup(argv)
     if not set_chip_cfg(cfg, dats, whnat ~= nil, changes) then return false end
 
     -- setup other dev cfgs
-    if cfg.config.txpower and cfg.config.txpower < 100 then
-        dats.PERCENTAGEenable = 1
-        dats.TxPower = cfg.config.txpower
-    else
-        dats.PERCENTAGEenable = 0
-        dats.TxPower = 100
-    end
+    dats.PERCENTAGEenable = percent < 100 and 1 or 0
+    dats.TxPower = percent
 
     if cfg.config.mu_beamformer then
         dats.ETxBfEnCond = 1
@@ -1539,10 +1628,7 @@ function mtwifi_cfg_setup(argv)
             if cfg.config.eht_restricted_twt ~= nil and cfg.config.eht_restricted_twt ~= "" then
                 set_dat(dats, apidx, "EHT_ApRestrictedTwt", cfg.config.eht_restricted_twt)
             end
-            local group = mld_group(v.config)
-            if group and standalone and standalone[group] then
-                group = 0
-            end
+            local group = writer_group(v.config, standalone)
             if group ~= nil then
                 set_dat(dats, apidx, "MldGroup", group)
             end
@@ -1583,9 +1669,7 @@ function mtwifi_cfg_setup(argv)
 
             local max_bawin = family == "EHT" and 1024 or (family == "HE" and 256 or 64)
             if family == "EHT" or family == "HE" then
-                local pp = family == "EHT" and not be14
-                local mimo = pp and "PpMuMimo" or "MuMimo"
-                local ofdma = pp and "PpOfdma" or "MuOfdma"
+                local mimo, ofdma = bandwidth.mu_prefixes(family, be14)
                 set_dat(dats, apidx, mimo .. "DlEnable", v.config.mumimo_dl or 0)
                 set_dat(dats, apidx, mimo .. "UlEnable", v.config.mumimo_ul or 0)
                 set_dat(dats, apidx, ofdma .. "DlEnable", v.config.ofdma_dl)
@@ -1867,7 +1951,55 @@ function mtwifi_cfg_down(devname, unwind)
     return true
 end
 
+-- Local diagnostics only. Read the persisted slot order without invoking
+-- setup, staging profiles, touching the manager or cycling an interface.
+local function preview(device)
+    if not device or not device:match("^[%w_]+$") then return { error = "INVALID_DEVICE" } end
+    local cursor = uci.cursor()
+    local radio = cursor:get_all("wireless", device)
+    if not radio or radio.type ~= "mtwifi" then return { error = "NOT_MTWIFI_DEVICE" } end
+    local dev = l1dat and rawget(l1dat.devname_ridx, device)
+    if not dev or not claimed[device] then return { error = "RADIO_MAPPING_UNKNOWN" } end
+    local cfg = { device = device, config = radio, interfaces = {} }
+    cursor:foreach("wireless", "wifi-iface", function(iface)
+        local owners = type(iface.device) == "table" and iface.device or {iface.device}
+        for _, owner in ipairs(owners) do
+            if owner == device then
+                cfg.interfaces[#cfg.interfaces + 1] = { config = iface, section = iface[".name"] }
+                break
+            end
+        end
+    end)
+    local err, country, region = normalize_radio(radio, dev)
+    local loaded, profile = pcall(load_profile, dev.profile_path)
+    if not loaded then profile = nil end
+    local report = require("mtwifi_preview").describe(cfg, dev, profile, err, country, region,
+        txpower_percent(radio.txpower))
+    local _, slots = l1parser.radio_order(l1dat)
+    report.physical = slots and slots[dev] or nil
+    if profile then
+        local checked, valid, standalone, reason = pcall(validate_mld_groups, cfg, true)
+        if checked and valid then
+            local _, issue = check_local_macs(cfg, dev, profile, standalone)
+            report.local_mac = issue or "no_explicit_conflict"
+        else
+            report.mlo_issue = checked and reason or "MLO_GROUP_CHECK_FAILED"
+            report.local_mac = "unknown"
+        end
+    else
+        report.local_mac = "unknown"
+    end
+    return report
+end
+
 local action = {
+    ["preview"] = function(device)
+        local ok, result = pcall(preview, device)
+        if not ok then result = { error = "PREVIEW_UNAVAILABLE" } end
+        local encoded, output = pcall(cjson.encode, result)
+        print(encoded and output or '{"error":"INVALID_PREVIEW_DATA"}')
+        if not encoded or result.error then os.exit(1) end
+    end,
     ["whnat-bridge"] = function(vif)
         -- netifd has claimed the bridge. Reconcile only this live primary,
         -- under the setup lock, without touching profiles or cycling WHNAT.

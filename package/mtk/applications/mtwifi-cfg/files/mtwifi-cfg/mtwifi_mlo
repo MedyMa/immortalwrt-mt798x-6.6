@@ -22,7 +22,7 @@ local RELOAD_TIMEOUT = 8
 local STATUS_TIMEOUT = 4
 local PROCESS_OUTPUT_LIMIT = 2097152
 local MANAGED = { "ssid", "mldgroup", "mlo" }
-local allowed_status = { status = true, preview = true }
+local allowed_status = { status = true, preview = true, radio = true }
 local allowed_control = { create = true, edit = true, close = true, poll = true, recover = true, ["recover-startup"] = true }
 
 local function emit(value)
@@ -81,6 +81,64 @@ local function band_name(c, device, htmode)
 	local hwmode = c:get("wireless", device, "hwmode")
 	if hwmode == "a" then return "5G" end
 	return "未知频段"
+end
+
+-- L1 describes slots even before the radios start. The alternate cfg80211
+-- package shares this RPC but does not install the WEXT parser.
+local function radio_bindings(c, members)
+	local parser = require "l1dat_parser"
+	local physical, bindings, selected = {}, {}, {}
+	local devs = parser.load_l1_profile(parser.L1_DAT_PATH, nil, nil, physical)
+	if not devs then return bindings end
+	local _, slots = parser.radio_order(devs)
+	if not next(physical) then physical = devs.devname_ridx end
+	for _, member in ipairs(members) do
+		local device = c:get_all("wireless", member.device) or {}
+		local by_name = physical[member.device] or devs.devname_ridx[member.device]
+		local by_dev = physical[device.devname]
+		local by_phy = devs.ifname_ridx and devs.ifname_ridx[device.phy]
+		if by_phy and by_phy.main_ifname ~= device.phy then by_phy = nil end
+		local dev = by_dev or by_name or by_phy
+		if (by_name and by_name ~= dev) or (by_phy and by_phy ~= dev) then
+			return nil, "radio_mapping_conflict"
+		end
+		if dev and (not device.devname or by_dev) then
+			-- An unrelated unmapped radio can leave radio_order incomplete.
+			-- Two aliases of the very same L1 entry are still a known conflict.
+			if selected[dev] then return nil, "duplicate_radio" end
+			selected[dev] = true
+			local slot = slots and slots[dev]
+			bindings[member.section] = {
+				slot = slot and (slot.card .. ":" .. slot.slot),
+				band = parser.device_band(dev)
+			}
+		end
+	end
+	return bindings
+end
+
+-- Only create/edit use physical preflight. A missing mapping is inconclusive,
+-- and display names and hardware data are never part of rollback identity.
+local function check_radios(c, members)
+	local ok, bindings, err = pcall(radio_bindings, c, members)
+	if not ok then bindings = {} end
+	if not bindings then return nil, err end
+	local seen = {}
+	for _, member in ipairs(members) do
+		local radio = bindings[member.section] or {}
+		if radio.slot then
+			if seen[radio.slot] then return nil, "duplicate_radio" end
+			seen[radio.slot] = true
+		end
+		local band = member.identity.band
+		if band == "2.4g" then band = "2g" end
+		if radio.band and band ~= "" and band ~= "auto" and band ~= radio.band then
+			return nil, "radio_band_mismatch"
+		end
+		member.radio_mapping = radio.slot and radio.band and "known" or "unknown"
+		if radio.band then member.band = ({ ["2g"] = "2.4G", ["5g"] = "5G", ["6g"] = "6G" })[radio.band] end
+	end
+	return true
 end
 
 local function normalize_names(value)
@@ -228,7 +286,9 @@ local function revision_token(c, members, ssid, group_id)
 			fields.mldgroup.present and "1" or "0", fields.mldgroup.value or "",
 			fields.mlo.present and "1" or "0", fields.mlo.value or "",
 			scalar(iface.ssid) or "", enc[1], enc[2], scalar(iface.ieee8021x) or "",
-			scalar(iface.ieee80211w) or "", scalar(iface.phymode) or "" }
+			scalar(iface.ieee80211w) or "", scalar(iface.phymode) or "",
+			scalar(c:get("wireless", identity.device, "devname")) or "",
+			scalar(c:get("wireless", identity.device, "phy")) or "" }
 	end
 	return cjson.encode({ tostring(group_id or ""), tostring(ssid or ""), rows })
 end
@@ -279,7 +339,44 @@ local function write_fields(c, section, fields)
 	return true
 end
 
-local function bounded_exec(argv, timeout, capture)
+-- Wall time is only for the audit trail. Never subtract uptimes across boots.
+local function uptime()
+	local seconds = tonumber((fs.readfile("/proc/uptime") or ""):match("^([%d.]+)%s") or "")
+	if seconds and seconds >= 0 and seconds < math.huge then return seconds end
+end
+
+local function boot_id()
+	local id = (fs.readfile("/proc/sys/kernel/random/boot_id") or ""):match("^(%x+%-%x+%-%x+%-%x+%-%x+)%s*$")
+	if id and #id == 36 then return id end
+end
+
+local function start_timer(record, restoring)
+	record.boot_id, record.started_uptime = boot_id(), uptime()
+	record.last_reload_uptime, record.last_reload_at = nil, nil
+	record.reload_attempts, record.reload_failed = 0, true
+	if restoring then record.restore_started_at = os.time() else record.started_at = os.time() end
+	return record.boot_id and record.started_uptime
+end
+
+local function operation_time(record)
+	if not record.boot_id or record.boot_id ~= boot_id() then return nil end
+	local now, start = uptime(), record.started_uptime
+	local last, attempts = record.last_reload_uptime, record.reload_attempts
+	if not now or type(start) ~= "number" or not (start >= 0 and start <= now) or
+		type(attempts) ~= "number" or attempts % 1 ~= 0 or attempts < 0 or attempts > MAX_RELOAD_ATTEMPTS or
+		(attempts == 0 and last ~= nil) or
+		(attempts > 0 and (type(last) ~= "number" or not (last >= start and last <= now))) then
+		return nil
+	end
+	local budget = fs.stat("/usr/share/ucode/mtwifi/cfg.uc") and CFG80211_OPERATION_TIMEOUT or OPERATION_TIMEOUT
+	return now, start + budget
+end
+
+local function bounded_exec(argv, timeout, capture, stop_at)
+	local tick = uptime()
+	if not tick then return false, nil, "clock_unavailable" end
+	local deadline = math.min(tick + timeout, stop_at or math.huge)
+	if tick >= deadline then return false, nil, "timeout" end
 	local read_fd, write_fd
 	if capture then
 		read_fd, write_fd = nixio.pipe()
@@ -311,11 +408,12 @@ local function bounded_exec(argv, timeout, capture)
 
 	local output, output_size = {}, 0
 	local child_done, child_code, eof = false, nil, not capture
-	local deadline = os.time() + timeout
+	local idle = 0
 	while true do
+		local delay = math.min(100, math.ceil((deadline - tick) * 1000))
 		if read_fd and not eof then
 			local pollfds = { { fd = read_fd, events = nixio.poll_flags("in", "err", "hup") } }
-			local ready, poll_error = nixio.poll(pollfds, 100)
+			local ready, poll_error = nixio.poll(pollfds, delay)
 			if ready == nil and poll_error ~= nixio.const.EINTR then
 				nixio.kill(-pid, 9); nixio.kill(pid, 9)
 				read_fd:close()
@@ -336,29 +434,47 @@ local function bounded_exec(argv, timeout, capture)
 					read_fd:close()
 					read_fd = nil
 				end
+			else
+				idle = idle + 1
 			end
 		else
-			nixio.nanosleep(0, 100000000)
+			nixio.nanosleep(0, delay * 1000000)
+			idle = idle + 1
 		end
 		if not child_done then
 			local waited, _, code = nixio.waitpid(pid, "nohang")
 			if waited == pid then child_done, child_code = true, code end
 		end
 		if child_done and eof then return child_code == 0, table.concat(output) end
-		if os.time() >= deadline then
-			nixio.kill(-pid, 9); nixio.kill(pid, 9)
+		local now = uptime()
+		-- Bound idle iterations too, in case a broken clock stops advancing.
+		if not now or now < tick or now >= deadline or idle > timeout * 10 then
+			nixio.kill(-pid, 9)
+			if not child_done then nixio.kill(pid, 9) end
 			if read_fd then read_fd:close() end
-			return false, nil, "timeout"
+			return false, nil, (not now or now < tick) and "clock_unavailable" or "timeout"
 		end
+		tick = now
 	end
 end
 
-local function reload_wifi()
-	return bounded_exec({ "/sbin/wifi", "reload" }, RELOAD_TIMEOUT, false)
+local function issue_reload(state, record)
+	local now, deadline = operation_time(record)
+	if not now then return false, "clock_unavailable" end
+	if now >= deadline or record.reload_attempts >= MAX_RELOAD_ATTEMPTS then return false, "timeout" end
+	-- Reserve the attempt durably before exec, even if the caller disappears.
+	record.last_reload_uptime, record.last_reload_at = now, os.time()
+	record.reload_attempts, record.reload_failed = record.reload_attempts + 1, true
+	if not save_state(state) then return false, "state_write_failed" end
+	if bounded_exec({ "/sbin/wifi", "reload" }, RELOAD_TIMEOUT, false, deadline) then
+		record.reload_failed = false
+		if not save_state(state) then return false, "state_write_failed" end
+	end
+	return true, "pending"
 end
 
-local function wireless_runtime_status()
-	local ok, text = bounded_exec({ "/bin/ubus", "call", "network.wireless", "status" }, STATUS_TIMEOUT, true)
+local function wireless_runtime_status(deadline)
+	local ok, text = bounded_exec({ "/bin/ubus", "call", "network.wireless", "status" }, STATUS_TIMEOUT, true, deadline)
 	if not ok or type(text) ~= "string" or text == "" then return nil end
 	local decoded, status = pcall(cjson.decode, text)
 	if not decoded or type(status) ~= "table" then return nil end
@@ -386,7 +502,7 @@ local function runtime_field_matches(config, expected, name)
 	return actual == nil or actual == ""
 end
 
-local function wireless_runtime_matches(status, members, expected, current)
+local function wireless_runtime_matches(status, members, expected, current, deadline)
 	current = current or cursor()
 	local cfg80211 = fs.stat("/usr/share/ucode/mtwifi/cfg.uc")
 	local links, mld_addr = {}, nil
@@ -412,7 +528,7 @@ local function wireless_runtime_matches(status, members, expected, current)
 					local name = iface.ifname
 					if type(name) ~= "string" or #name > 15 or not name:match("^[%w_%-]+$") then return false end
 					local ok, text = bounded_exec({ "/bin/ubus", "call", "hostapd." .. name, "get_status" },
-						STATUS_TIMEOUT, true)
+						STATUS_TIMEOUT, true, deadline)
 					local decoded, ap = pcall(cjson.decode, text or "")
 					if not ok or not decoded or type(ap) ~= "table" or ap.status ~= "ENABLED" or
 						(ap.beacon_ready ~= true and ap.beacon_ready ~= 1) or (tonumber(ap.freq) or 0) <= 0 then return false end
@@ -633,6 +749,8 @@ local function preview(payload, c, state)
 	if not members then
 		return { ok = false, code = err, message = err }
 	end
+	local mapped, radio_error = check_radios(c, members)
+	if not mapped then return { ok = false, code = radio_error, message = radio_error } end
 	if type(payload.ssid) ~= "string" or #payload.ssid < 1 or #payload.ssid > 32 or payload.ssid:find("[%z\r\n]") then
 		return { ok = false, code = "invalid_ssid", message = "invalid_ssid" }
 	end
@@ -640,17 +758,6 @@ local function preview(payload, c, state)
 	if not revision then return { ok = false, code = "invalid_member", message = "invalid_member" } end
 	return { ok = true, members = members, ssid = payload.ssid, revision = revision,
 		security_matches = true, max_groups = MAX_MANAGED_GROUP }
-end
-local function group_security_matches(c, record)
-	local signature, password
-	for _, member in ipairs(record.members) do
-		local iface = c:get_all("wireless", member.section)
-		if not iface or not defs.allows_mlo(iface.phymode) then return false end
-		local sig, key, policy = security_signature(iface)
-		if not sig or policy or (signature and (sig ~= signature or key ~= password)) then return false end
-		signature, password = sig, key
-	end
-	return signature ~= nil
 end
 
 -- S18 may already have restored a controller-owned group on other APs.
@@ -692,46 +799,56 @@ local function target_groups_available(c, record, snapshots)
 	return not conflict
 end
 
-local function persist_and_reload(state, record)
-	record.phase, record.action = "applying", "apply"
-	-- Each edit gets its own deadline and retry budget, even for an old group.
-	record.started_at, record.last_reload_at, record.reload_attempts = os.time(), nil, 0
-	if not save_state(state) then return false, "state_write_failed" end
-	local c = cursor()
-	if pending_changes(c) then return false, "pending_changes" end
+local function apply_precondition(c, record, plan)
+	if pending_changes(c) then return "pending_changes" end
 	if not all_identities_match(c, record.members) or not all_match(c, record.members, record.precondition) or
-		not target_groups_available(c, record, record.expected) then return false, "conflict" end
+		not target_groups_available(c, record, record.expected) then return "conflict" end
+	local group = record.operation == "edit" and record.id or nil
+	if revision_token(c, plan.members, record.ssid, group) ~= plan.revision then return "stale_preview" end
+end
+
+local function persist_and_reload(state, record, plan)
+	-- A rejected preflight has no intent to undo and must not trigger recovery.
+	local c = cursor()
+	local err = apply_precondition(c, record, plan)
+	if err then return nil, err end
+	local mapped, radio_error = check_radios(c, plan.members)
+	if not mapped then return nil, radio_error end
+	-- Never publish an edit carrying the previous operation's timer.
+	record.phase, record.action = "applying", "apply"
+	if not start_timer(record, false) then return nil, "clock_unavailable" end
+	if not save_state(state) then return nil, "state_write_failed" end
+	c = cursor()
+	err = apply_precondition(c, record, plan)
+	if err then return false, err end
 	for _, member in ipairs(record.members) do
 		if not write_fields(c, member.section, record.expected[member.section]) then return false, "uci_write_failed" end
 	end
 	if not c:commit("wireless") then return false, "uci_commit_failed" end
 	local verify = cursor()
 	if not all_identities_match(verify, record.members) or not all_match(verify, record.members, record.expected) then return false, "conflict" end
-	record.last_reload_at, record.reload_attempts = os.time(), record.reload_attempts + 1
-	record.reload_failed = true
-	if not save_state(state) then return false, "state_write_failed" end
 	-- A reload is only requested here. Runtime confirmation is a later short RPC.
-	local reloaded = reload_wifi()
-	record.reload_failed = not reloaded
-	if not save_state(state) then return false, "state_write_failed" end
-	return true, "pending"
+	return issue_reload(state, record)
 end
 
 local function restore_snapshots(state, record, snapshots, allowed_current, reload_after)
 	record.phase, record.action, record.restore_expected = "recovery_pending", "restore", snapshots
-	record.restore_started_at = os.time()
-	record.last_reload_at, record.reload_attempts = nil, 0
+	-- Roll back a verified UCI snapshot even when procfs is temporarily
+	-- unavailable. Never launch a command without a bounded timer.
+	local timed = start_timer(record, true)
 	if not save_state(state) then return false, "state_write_failed" end
 	local c = cursor()
 	if pending_changes(c) then return false, "pending_changes" end
 	local candidates = { snapshots }
 	for _, candidate in ipairs(allowed_current or {}) do candidates[#candidates + 1] = candidate end
 	if not all_identities_match(c, record.members) or not all_members_match_any(c, record.members, candidates) or
+		(record.restore_committed and not all_match(c, record.members, snapshots)) or
 		not target_groups_available(c, record, snapshots) then
 		record.phase = "recovery_conflict"; save_state(state)
 		return false, "conflict"
 	end
-	if not all_match(c, record.members, snapshots) then
+	local changed = not all_match(c, record.members, snapshots)
+	if changed then
 		for _, member in ipairs(record.members) do
 			if not snapshots[member.section] or not write_fields(c, member.section, snapshots[member.section]) then return false, "uci_write_failed" end
 		end
@@ -739,17 +856,12 @@ local function restore_snapshots(state, record, snapshots, allowed_current, relo
 	end
 	local verify = cursor()
 	if not all_identities_match(verify, record.members) or not all_match(verify, record.members, snapshots) then return false, "conflict" end
-	if reload_after then
-		record.last_reload_at, record.reload_attempts = os.time(), 1
-		record.reload_failed = true
-		if not save_state(state) then return false, "state_write_failed" end
-		local reloaded = reload_wifi()
-		record.reload_failed = not reloaded
-		if not save_state(state) then return false, "state_write_failed" end
-	else
-		record.reload_failed = true
-		if not save_state(state) then return false, "state_write_failed" end
-	end
+	record.restore_committed = true
+	if not timed then return false, "clock_unavailable" end
+	-- An interrupted restore may have already committed. Give the next poll
+	-- a chance to confirm runtime before issuing another reload.
+	if reload_after and changed then return issue_reload(state, record) end
+	if not save_state(state) then return false, "state_write_failed" end
 	return true, "pending"
 end
 local function pending_records(state)
@@ -764,7 +876,7 @@ local function recover_pending(state, reload_after)
 	local pending = pending_records(state)
 	if #pending == 0 then return { ok = true, state = "clean" } end
 	if #pending ~= 1 then return { ok = false, code = "pending_recovery", message = "pending_recovery" } end
-	local entry, record = pending[1], pending[1].record
+	local record = pending[1].record
 	local c, target = cursor(), nil
 	if record.operation == "edit" or record.previous then target = record.previous
 	elseif record.restore_expected then target = record.restore_expected
@@ -772,15 +884,26 @@ local function recover_pending(state, reload_after)
 	local allowed = { record.original or {}, record.expected or {} }
 	if record.previous then allowed[#allowed + 1] = record.previous end
 	if record.restore_expected then allowed[#allowed + 1] = record.restore_expected end
-	if not target or not all_identities_match(c, record.members) or not all_members_match_any(c, record.members, allowed) then
+	if not target or not all_identities_match(c, record.members) or not all_members_match_any(c, record.members, allowed) or
+		(record.restore_committed and not all_match(c, record.members, target)) or
+		not target_groups_available(c, record, target) then
 		record.phase = "recovery_conflict"; save_state(state)
 		return { ok = false, code = "conflict", message = "external_change_detected" }
 	end
-	local restored, restore_error = restore_snapshots(state, record, target, allowed, reload_after)
-	if not restored then
-		record.phase = restore_error == "conflict" and "recovery_conflict" or "restore_failed"
-		save_state(state)
-		return { ok = false, code = restore_error or "needs_recovery", message = "restore_failed" }
+	-- Repeated startup/recover/close requests must not restart a live timer,
+	-- reset its reload count or replay a committed recovery.
+	local now, deadline = operation_time(record)
+	local live = now and now < deadline
+	if live and not reload_after and record.phase == "applying" then
+		return { ok = true, state = "applying", pending = true, id = record.id }
+	end
+	if not (live and record.phase == "recovery_pending" and all_match(c, record.members, target)) then
+		local restored, restore_error = restore_snapshots(state, record, target, allowed, reload_after)
+		if not restored then
+			record.phase = restore_error == "conflict" and "recovery_conflict" or "restore_failed"
+			save_state(state)
+			return { ok = false, code = restore_error or "needs_recovery", message = "restore_failed" }
+		end
 	end
 	return { ok = true, state = reload_after and "restoring" or "pending_network_start",
 		pending = reload_after == true, id = record.id, runtime = "unverified" }
@@ -788,6 +911,7 @@ end
 
 local function finish_operation(state, record, index, was_restore)
 	local operation = record.operation
+	record.restore_committed = nil
 	if not was_restore then
 		record.phase, record.action, record.operation = "applied", nil, nil
 		record.precondition, record.previous, record.restore_expected = nil, nil, nil
@@ -819,50 +943,54 @@ local function poll_operation(state, id)
 		return { ok = false, code = "pending_recovery", message = "pending_recovery" }
 	end
 	local entry, record = pending[1], pending[1].record
+	if record.phase == "restore_failed" or record.phase == "recovery_conflict" then
+		local code = record.phase == "restore_failed" and "needs_recovery" or "conflict"
+		return { ok = false, code = code, message = code, pending = false, id = id }
+	end
+	local now, deadline = operation_time(record)
+	-- Upgrade, reboot, incomplete intent or an invalid clock. Recovery checks
+	-- all permitted snapshots and controller ownership before writing anything.
+	if not now or (record.phase ~= "applying" and record.phase ~= "recovery_pending") then
+		return recover_pending(state, true)
+	end
 	local restoring = record.phase ~= "applying"
 	local target = restoring and (record.restore_expected or record.original) or record.expected
-	local now = os.time()
-	if not restoring and not tonumber(record.started_at) then
-		record.started_at = tonumber(record.created_at) or now
-		if not save_state(state) then return { ok = false, code = "state_write_failed", message = "state_write_failed" } end
-	end
 	local current = cursor()
 	local intact, network = all_identities_match(current, record.members)
-	if not target or not intact or not all_match(current, record.members, target) or
-		(not restoring and not group_security_matches(current, record)) then
-		record.phase = "recovery_conflict"; save_state(state)
-		return { ok = false, code = "conflict", message = "external_change_detected", pending = true, id = id }
+	if record.reload_attempts == 0 and not record.restore_committed and not all_match(current, record.members, target) then
+		-- The helper may have exited after journaling but before UCI commit.
+		return recover_pending(state, true)
 	end
-	local runtime = wireless_runtime_status()
-	if runtime and target and wireless_runtime_matches(runtime, record.members, target, current) then
+	-- target_groups_available revalidates member security via selected_aps
+	-- whenever the target contains a group, including a restored edit.
+	if not target or not intact or not all_match(current, record.members, target) or
+		not target_groups_available(current, record, target) then
+		record.phase = "recovery_conflict"; save_state(state)
+		return { ok = false, code = "conflict", message = "external_change_detected", pending = false, id = id }
+	end
+	local runtime = wireless_runtime_status(deadline)
+	local confirmed = runtime and wireless_runtime_matches(runtime, record.members, target, current, deadline)
+	now = operation_time(record)
+	if not now then return recover_pending(state, true) end
+	if confirmed then
 		record.runtime_network = network
 		return finish_operation(state, record, entry.index, restoring)
 	end
-	local deadline = fs.stat("/usr/share/ucode/mtwifi/cfg.uc") and CFG80211_OPERATION_TIMEOUT or OPERATION_TIMEOUT
-	if not restoring and now - (tonumber(record.started_at) or now) >= deadline then
-		local rollback = record.operation == "edit" and record.previous or record.original
-		local allowed = { record.original or {}, record.expected or {}, rollback or {} }
-		local ok, err = restore_snapshots(state, record, rollback, allowed, true)
-		if not ok then
-			record.phase = err == "conflict" and "recovery_conflict" or "restore_failed"; save_state(state)
-			return { ok = false, code = "needs_recovery", message = "restore_failed", pending = true, id = id }
-		end
-		return { ok = true, state = "restoring", pending = true, id = id }
+	if now >= deadline then
+		if not restoring then return recover_pending(state, true) end
+		record.phase = "restore_failed"
+		if not save_state(state) then return { ok = false, code = "state_write_failed", message = "state_write_failed" } end
+		return { ok = false, code = "needs_recovery", message = "runtime_unverified", pending = false, id = id }
 	end
-	local last = tonumber(record.last_reload_at) or 0
-	local attempts = tonumber(record.reload_attempts) or 0
+	local last = record.last_reload_uptime or record.started_uptime
 	local waiting = false
 	for _, member in ipairs(record.members or {}) do
 		if runtime and runtime[member.device] and runtime[member.device].pending then waiting = true; break end
 	end
 	local retry_reload = not waiting and (record.reload_failed == true or (restoring and now - last >= 60))
-	if attempts < MAX_RELOAD_ATTEMPTS and retry_reload and now - last >= RELOAD_RETRY_INTERVAL then
-		record.last_reload_at, record.reload_attempts = now, attempts + 1
-		record.reload_failed = true
-		if not save_state(state) then return { ok = false, code = "state_write_failed", message = "state_write_failed" } end
-		local reloaded = reload_wifi()
-		record.reload_failed = not reloaded
-		if not save_state(state) then return { ok = false, code = "state_write_failed", message = "state_write_failed" } end
+	if record.reload_attempts < MAX_RELOAD_ATTEMPTS and retry_reload and now - last >= RELOAD_RETRY_INTERVAL then
+		local issued, err = issue_reload(state, record)
+		if not issued then return { ok = false, code = err, message = err } end
 	end
 	return { ok = true, state = restoring and "recovery_pending" or "applying", pending = true, id = id }
 end
@@ -942,15 +1070,9 @@ local function control(action, payload)
 				record.expected[member.section] = { ssid = { present = true, value = payload.ssid },
 					mldgroup = { present = true, value = tostring(id) }, mlo = { present = true, value = "1" } }
 			end
-			local fresh = preview(payload, cursor(), state)
-			if not fresh.ok then return fresh end
-			if fresh.revision ~= plan.revision or not all_match(cursor(), record.members, record.precondition) then
-				return { ok = false, code = "stale_preview", message = "stale_preview" }
-			end
 			state.groups[#state.groups + 1] = record
-			if not save_state(state) then return { ok = false, code = "state_write_failed", message = "state_write_failed" } end
-			record.phase, record.action = "applying", "apply"
-			local success, failure = persist_and_reload(state, record)
+			local success, failure = persist_and_reload(state, record, plan)
+			if success == nil then return { ok = false, code = failure, message = failure } end
 			if not success then
 				local restored = restore_snapshots(state, record, record.original, { record.expected, record.original }, true)
 				if not restored then
@@ -976,8 +1098,8 @@ local function control(action, payload)
 			end
 			record.phase, record.action, record.operation, record.previous, record.precondition = "applying", "apply", "edit", previous, previous
 			record.ssid = payload.ssid
-			if not save_state(state) then return { ok = false, code = "state_write_failed", message = "operation_failed" } end
-			local success, failure = persist_and_reload(state, record)
+			local success, failure = persist_and_reload(state, record, plan)
+			if success == nil then return { ok = false, code = failure, message = failure } end
 			if not success then
 				local restored = restore_snapshots(state, record, previous, { record.expected, previous }, true)
 				if not restored then
@@ -995,8 +1117,7 @@ local function control(action, payload)
 			local allowed = { record.expected, record.original }
 			if record.previous then allowed[#allowed + 1] = record.previous end
 			if not all_members_match_any(c, record.members, allowed) then return { ok = false, code = "conflict", message = "external_change_detected" } end
-			record.phase, record.action, record.operation, record.restore_expected = "restoring", "restore", "close", record.original
-			if not save_state(state) then return { ok = false, code = "state_write_failed", message = "restore_failed" } end
+			record.operation = "close"
 			local restored, restore_error = restore_snapshots(state, record, record.original, allowed, true)
 			if not restored then
 				record.phase, record.action, record.operation = "restore_failed", "restore", "close"; save_state(state)
@@ -1027,6 +1148,26 @@ if arg[2] then
 	local ok, decoded = pcall(cjson.decode, arg[2])
 	if not ok or type(decoded) ~= "table" then result_error("invalid_request", "invalid_request"); os.exit(0) end
 	payload = decoded
+end
+
+-- Keep diagnostics out of group operations. Older images without the optional
+-- native collector can still create, edit, close and recover MLO groups.
+if action == "radio" then
+	local name = payload.ifname
+	if type(name) ~= "string" or #name > 15 or not name:match("^ra[xiyez]?%d+$") or
+		next(payload) ~= "ifname" or next(payload, "ifname") then
+		result_error("invalid_request", "invalid_request")
+		os.exit(0)
+	end
+	local ok, text = bounded_exec({ "/usr/bin/python3", "-EsB", "/usr/lib/be14-ucg/mlo_radio.py", name },
+		STATUS_TIMEOUT, true)
+	local decoded, view = pcall(cjson.decode, text or "")
+	if ok and decoded and type(view) == "table" and type(view.bssid) == "string" then
+		emit({ ok = true, radio = view })
+	else
+		result_error("unavailable", "unavailable")
+	end
+	os.exit(0)
 end
 
 local payload_keys = (action == "status" or action == "recover" or action == "recover-startup") and {} or

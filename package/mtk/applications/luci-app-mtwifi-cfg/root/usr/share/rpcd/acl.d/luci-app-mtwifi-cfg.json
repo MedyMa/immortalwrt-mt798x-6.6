@@ -2,6 +2,7 @@
 	"luci-app-mtwifi-cfg": {
 		"description": "Grant access to mtwifi configuration and MLO management",
 		"read": {
+			"uci": ["be14_afc"],
 			"file": {
 				"/sbin/l1util": ["exec"],
 				"/usr/sbin/mtwifi-links": ["exec"],
@@ -11,6 +12,7 @@
 			}
 		},
 		"write": {
+			"uci": ["be14_afc"],
 			"file": {
 				"/usr/sbin/iwpriv": ["exec"],
 				"/usr/sbin/mwctl": ["exec"],

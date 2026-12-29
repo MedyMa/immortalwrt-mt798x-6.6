@@ -227,7 +227,7 @@ end
 --   3. devs.devname_ridx[devname] similar to devs.ifnameridx, but use devname.
 --      devname = INDEX#_value.mainidx(.subidx)
 -- Using *_ridx do not need to handle name=k1;k2 case of DBDC card.
-function l1dat_parser.load_l1_profile(path, unclaimed, claimed)
+function l1dat_parser.load_l1_profile(path, unclaimed, claimed, physical)
     local devs = setmetatable({}, {__index=
                      function(tbl, key)
                            --local util = require("luci.util")
@@ -375,6 +375,12 @@ function l1dat_parser.load_l1_profile(path, unclaimed, claimed)
                 devs[ridx][dev.mesh_ifname..i] = dev
             end
         end
+    end
+
+    -- Read-only preflight needs canonical bindings even when two UCI aliases
+    -- compete for the same slot. Only the filtered map below grants ownership.
+    if physical then
+        for name, dev in pairs(devs[dridx]) do physical[name] = dev end
     end
 
     -- Preserve UCI radio names when returning from the new manager to WEXT.

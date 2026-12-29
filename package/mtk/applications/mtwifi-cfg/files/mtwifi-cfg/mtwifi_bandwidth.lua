@@ -26,6 +26,11 @@ function M.bss_mode(radio, cap)
     return modes[family], family
 end
 
+function M.mu_prefixes(family, be14)
+    if family == "EHT" and not be14 then return "PpMuMimo", "PpOfdma" end
+    if family == "EHT" or family == "HE" then return "MuMimo", "MuOfdma" end
+end
+
 local function channels(step, ...)
     local result = {}
     local ranges = { ... }
@@ -176,15 +181,30 @@ local function center80(band, channel)
     end
 end
 
-function M.pp240_supported(dev, band, dats)
-    if band ~= "6g" or not dev or dev.INDEX ~= "MT7990" or tonumber(dats.PPEnable) ~= 1 then
-        return false
-    end
+local function pp240_unavailable(dev, band, dats)
+    if not dev then return "requires_ap_without_apcli" end
+    if band ~= "6g" or dev.INDEX ~= "MT7990" then return "unsupported_radio" end
+    if dats.PPEnable == nil then return "pp_configuration_unknown" end
+    if tonumber(dats.PPEnable) ~= 1 then return "pp_disabled" end
     local abi = io.open("/sys/module/mt_wifi/parameters/be14_pp240_abi", "r")
-    if not abi then return false end
+    if not abi then return "pp_driver_abi_unavailable" end
     local version = abi:read("*l")
     abi:close()
-    return version == "1"
+    if version ~= "1" then return "unsupported_pp_driver_abi" end
+end
+
+function M.pp240_supported(dev, band, dats)
+    return not pp240_unavailable(dev, band, dats)
+end
+
+local function pp240_blocked(dats)
+    for country in tostring(dats.PPBlackList or ""):gmatch("[^;]+") do
+        if country:upper() == tostring(dats.CountryCode):upper() then return true end
+    end
+end
+
+local function pp240_bitmap(primary, center)
+    return primary < center and 61440 or 15
 end
 
 function M.apply(config, dats, dev)
@@ -235,12 +255,8 @@ function M.apply(config, dats, dev)
         if not center or not M.pp240_supported(dev, config.band, dats) then
             return nil, "240 MHz requires a fixed, permitted 6 GHz EHT320 AP and static PP support"
         end
-        for country in tostring(dats.PPBlackList or ""):gmatch("[^;]+") do
-            if country:upper() == tostring(dats.CountryCode):upper() then
-                return nil, "preamble puncturing unavailable in this country"
-            end
-        end
-        dats.Eht240Bitmap = primary < center and 61440 or 15
+        if pp240_blocked(dats) then return nil, "preamble puncturing unavailable in this country" end
+        dats.Eht240Bitmap = pp240_bitmap(primary, center)
     elseif dats.Eht240Bitmap ~= nil then
         dats.Eht240Bitmap = 0
     end
@@ -269,6 +285,74 @@ function M.apply(config, dats, dev)
     if split then dats.VHT_BW = 3 end
 
     return true, nil, wmode
+end
+
+-- Check the existing DAT against its own primary, even if a pending UCI
+-- change would move to the other overlapping block.
+local function bitmap_issue(dats)
+    if dats.Eht240Bitmap == nil then return end
+    local mask = tonumber(dats.Eht240Bitmap)
+    if not mask or mask < 0 or mask > 65535 or mask % 1 ~= 0 then return "invalid_bitmap" end
+    if mask == 0 then return end
+    local primary, layout = tonumber(dats.Channel), tonumber(dats.Eht320Layout)
+    local center = primary and (layout == 1 or layout == 2) and center320(primary, layout)
+    if not center or tonumber(dats.EHT_ApBw) ~= 4 then return "requires_fixed_eht320" end
+    local bit = (primary - center + 30) / 4
+    if math.floor(mask / 2^bit) % 2 == 1 then return "primary_punctured" end
+    if mask ~= pp240_bitmap(primary, center) then return "invalid_edge_bitmap" end
+end
+
+-- The country table, ACS primary list and live channel list have different
+-- meanings. A punctured edge still requires all sixteen permitted channels.
+-- Never predict an automatic selection or infer a running bitmap from DAT.
+function M.preview320(config, dats, dev, live, acs)
+    local mode = tostring(config.htmode or "")
+    local pp = config.eht240 == true or tonumber(config.eht240) == 1
+    if config.band ~= "6g" or (not mode:match("^EHT320") and not pp and
+        (dats.Eht240Bitmap == nil or tonumber(dats.Eht240Bitmap) == 0)) then return end
+    local layout = tonumber(mode:match("^EHT320%-([12])$")) or 0
+    local primary = tonumber(config.channel)
+    local automatic = config.channel == "auto"
+    local available = channel_index(radio_channels("6g", dats))
+    local info = { htmode = mode, primary_channel = primary or config.channel, requested_layout = layout,
+        puncture_requested = pp, candidates = {}, region_known = available ~= nil,
+        driver_channels_known = live ~= nil, runtime_bitmap = "unknown",
+        dat_primary_channel = tonumber(dats.Channel), dat_layout = tonumber(dats.Eht320Layout),
+        dat_bitmap = tonumber(dats.Eht240Bitmap), dat_bitmap_issue = bitmap_issue(dats) }
+    if pp then
+        info.puncture_excluded = (automatic or layout == 0) and "requires_fixed_eht320" or
+            (pp240_blocked(dats) and "pp_country_blocked") or pp240_unavailable(dev, config.band, dats)
+    end
+    local allowed = acs and acs ~= "" and channel_set("6g", acs, false) or nil
+    for index = 0, 5 do
+        local first, variant = 1 + index * 32, 1 + index % 2
+        local center = first + 30
+        if automatic or (primary and center320(primary, variant) == center) then
+            local row = { center_channel = center, layout = variant }
+            if not automatic and pp then row.bitmap = pp240_bitmap(primary, center) end
+            if layout ~= 0 and layout ~= variant then row.excluded = "other_layout"
+            elseif not available then row.excluded = "region_unknown"
+            elseif not has_block(available, first, 16) then row.excluded = "region_forbidden"
+            elseif not has_block(live, first, 16) then
+                row.excluded, row.unavailable_channels = "missing_driver_subchannel", {}
+                for channel = first, first + 60, 4 do
+                    if not live[channel] then
+                        row.unavailable_channels[#row.unavailable_channels + 1] = channel
+                    end
+                end
+            elseif info.puncture_excluded then row.excluded = info.puncture_excluded
+            elseif automatic and acs == false then row.excluded = "invalid_acs_configuration"
+            elseif automatic and allowed then
+                row.excluded = "no_eligible_acs_primary"
+                for channel = first, first + 60, 4 do
+                    if allowed[channel] then row.excluded = nil; break end
+                end
+            end
+            info.candidates[#info.candidates + 1] = row
+        end
+    end
+    if #info.candidates == 0 then info.excluded = "primary_outside_320_blocks" end
+    return info
 end
 
 return M
