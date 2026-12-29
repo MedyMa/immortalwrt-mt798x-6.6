@@ -1,0 +1,155 @@
+Subject: [PATCH] mt_wifi7: validate EMLSR membership and stop reporting clean MLO startup as errors
+
+Check the receiving AP and the current BSS manager association before
+updating SR. Reject bitmap bits outside the AP link table. Keep real
+allocation failures and TID repairs visible, downgrade routine traces.
+
+--- a/mt_wifi/common/action.c
++++ b/mt_wifi/common/action.c
+@@ -1982,4 +1982,17 @@
+ 			}
+ 
++			/* Check the receiving link while its MLD is still under RCU. */
++			if (wdev->wdev_type == WDEV_TYPE_AP) {
++				u8 id = READ_ONCE(pEntry->mlo.link_info.link_id);
++
++				if (!READ_ONCE(mld_entry->valid) || id >= MLD_LINK_MAX ||
++				    READ_ONCE(mld_entry->link_entry[id]) != pEntry ||
++				    pEntry->wdev != wdev || pEntry->Sst != SST_ASSOC ||
++				    !MAC_ADDR_EQUAL(eht_prot_act->Hdr.Addr2, pEntry->Addr)) {
++					mt_rcu_read_unlock();
++					return;
++				}
++			}
++
+ 			mld_link_num = mld_entry->link_num;
+ 			mld_sta_idx = mld_entry->mld_sta_idx;
+@@ -2050,7 +2063,7 @@
+ 			eml_op.priv_ptr = (void *)pEntry;
+ 
+-			MTWF_DBG(pAd, DBG_CAT_PROTO, CATPROTO_EHT, DBG_LVL_ERROR,
++			MTWF_DBG(pAd, DBG_CAT_PROTO, CATPROTO_EHT, DBG_LVL_DEBUG,
+ 				"[EML Op Notif] mld_sta_idx=%d, EMLSR_en=%d, EMLSR_bmap=0x%x, token=%d\n",
+ 				eml_op.mld_sta_idx, eml_op.emlsr_en, eml_op.eml_link_bmap,
+ 				eml_op.dialog_token);
+ 
+--- a/mt_wifi/common/bss_mngr/bss_mngr.c
++++ b/mt_wifi/common/bss_mngr/bss_mngr.c
+@@ -62,7 +62,7 @@
+ 	for (bssidx = 0; bssidx < BMGR_MAX_BSS_CNT; bssidx++) {
+ 		if (!bss_idx_assigned(bssidx)) {
+ 			bss_idx_set(bssidx);
+-			MTWF_DBG(NULL, DBG_CAT_MLO, CATMLO_BMGR, DBG_LVL_WARN,
++			MTWF_DBG(NULL, DBG_CAT_MLO, CATMLO_BMGR, DBG_LVL_DEBUG,
+ 					 ": found non-occupied bssidx:%d\n",
+ 					  bssidx);
+ 			break;
+@@ -72,6 +72,6 @@
+-	if (!BMGR_VALID_BSS_IDX(bssidx))
++	if (!BMGR_VALID_BSS_IDX(bssidx)) {
+ 		bssidx = BMGR_INVALID_BSS_IDX;
+-
+-	MTWF_DBG(NULL, DBG_CAT_MLO, CATMLO_BMGR, DBG_LVL_ERROR, ": bssidx [%d]\n", bssidx);
++		MTWF_DBG(NULL, DBG_CAT_MLO, CATMLO_BMGR, DBG_LVL_ERROR, ": bssidx [%d]\n", bssidx);
++	}
+ 
+ 	return bssidx;
+@@ -183,7 +183,7 @@
+ 	for (mld_grp = base; mld_grp < BMGR_MAX_MLD_GRP_CNT; mld_grp++) {
+ 		if (!mld_grp_assigned(mld_grp)) {
+ 			mld_grp_set(mld_grp);
+-			MTWF_DBG(NULL, DBG_CAT_MLO, CATMLO_BMGR, DBG_LVL_WARN,
++			MTWF_DBG(NULL, DBG_CAT_MLO, CATMLO_BMGR, DBG_LVL_DEBUG,
+ 					 ": found non-occupied mld_grp:%d\n",
+ 					  mld_grp);
+ 			break;
+@@ -193,7 +193,8 @@
+ 	if (!BMGR_VALID_MLD_GRP_IDX(mld_grp))
+ 		mld_grp = BMGR_INVALID_MLD_GRP;
+ 
+ err:
+-	MTWF_DBG(NULL, DBG_CAT_MLO, CATMLO_BMGR, DBG_LVL_ERROR, "mld_grp [%d]\n", mld_grp);
++	if (!BMGR_VALID_MLD_GRP_IDX(mld_grp))
++		MTWF_DBG(NULL, DBG_CAT_MLO, CATMLO_BMGR, DBG_LVL_ERROR, "mld_grp [%d]\n", mld_grp);
+ 	return mld_grp;
+ }
+@@ -1909,6 +1910,7 @@
+ 	}
+ 	unmapped_tid = ~(mapped_tid);
+-	MTWF_DBG(NULL, DBG_CAT_MLO, CATMLO_BMGR, DBG_LVL_WARN,
++	if (unmapped_tid)
++		MTWF_DBG(NULL, DBG_CAT_MLO, CATMLO_BMGR, DBG_LVL_WARN,
+ 			"[%d] unmapped_tid(0x%x)\n", entry->bss_idx, unmapped_tid);
+ 
+ 	/* apply non-mapped TID to all links */
+@@ -3116,8 +3118,8 @@
+ 	int ret = NDIS_STATUS_FAILURE;
+ 
+ 	if (entry) {
+-		MTWF_DBG(NULL, DBG_CAT_MLO, CATMLO_BMGR, DBG_LVL_ERROR, "[%d]\n",
++		MTWF_DBG(NULL, DBG_CAT_MLO, CATMLO_BMGR, DBG_LVL_DEBUG, "[%d]\n",
+ 				 entry->bss_idx);
+ 
+ #ifdef DOT11_EHT_BE
+ 		/* sync mld relation */
+@@ -3277,8 +3279,8 @@
+ 	struct repting_rnr_info *rnr_info = NULL;
+ 	u8 bss_idx = BMGR_INVALID_BSS_IDX;
+ 
+-	MTWF_DBG(NULL, DBG_CAT_MLO, CATMLO_BMGR, DBG_LVL_ERROR,
++	MTWF_DBG(NULL, DBG_CAT_MLO, CATMLO_BMGR, DBG_LVL_DEBUG,
+ 			"===> netdev(%02d) (%s)\n",
+ 			RtmpOsGetNetIfIndex(pNetDev), RtmpOsGetNetDevName(pNetDev));
+ 
+ 	if (entry) {
+@@ -3354,8 +3356,8 @@
+ 	bss_mngr_update_iob_disc();
+ #endif
+ 
+-	MTWF_DBG(NULL, DBG_CAT_MLO, CATMLO_BMGR, DBG_LVL_ERROR,
++	MTWF_DBG(NULL, DBG_CAT_MLO, CATMLO_BMGR, DBG_LVL_DEBUG,
+ 			"<=== entry = %p(bss_idx_tx = %d) (dev_cnt = %d)\n",
+ 			entry, entry->bss_idx_tx, BSS_MNGR_ENTRY_CNT);
+ 
+ 	return NDIS_STATUS_SUCCESS;
+@@ -7156,9 +7158,18 @@
+ 			mld->mld_grp);
+ 		return;
+ 	}
+ 
++	/* A station index can be reused after a link leaves the MLD. */
++	if (entry->link_id >= BSS_MNGR_MAX_BAND_NUM ||
++	    bmgr_sta->mld_grp_idx != mld->mld_grp ||
++	    !bmgr_sta->mld_link[entry->link_id].active ||
++	    !eml_op->priv_ptr ||
++	    bmgr_sta->mld_link[entry->link_id].priv_ptr != eml_op->priv_ptr)
++		return;
++
+ 	if (eml_op->emlsr_en) {
+-		if (!eml_op->eml_link_bmap)
++		if (!eml_op->eml_link_bmap ||
++		    eml_op->eml_link_bmap >= BIT(BSS_MNGR_MAX_BAND_NUM))
+ 			valid_update = FALSE;
+ 		for (link = 0; link < BSS_MNGR_MAX_BAND_NUM; link++) {
+ 			if (eml_op->eml_link_bmap & BIT(link)) {
+@@ -7172,7 +7183,9 @@
+ 				/* associated link && support EMLSR */
+ 				mld_entry = GET_BSS_ENTRY_BY_IDX(mld_bss_idx);
+ 				if (!BMGR_VALID_MLO_BSS_ENTRY(mld_entry) ||
++					mld_entry->mld_ptr != mld || mld_entry->link_id != link ||
++					!bmgr_sta->mld_link[link].priv_ptr ||
+ 					!bmgr_sta->mld_link[link].active) {
+ 					valid_update = FALSE;
+ 					break;
+ 				}
+--- a/mt_wifi/common/bss_mngr/bss_mngr_main.c
++++ b/mt_wifi/common/bss_mngr/bss_mngr_main.c
+@@ -1482,7 +1482,7 @@
+ 	if (wdev) {
+ 		if (wdev->wdev_type == WDEV_TYPE_AP) {
+-			MTWF_DBG(NULL, DBG_CAT_MLO, CATMLO_BMGR, DBG_LVL_ERROR,
++			MTWF_DBG(NULL, DBG_CAT_MLO, CATMLO_BMGR, DBG_LVL_DEBUG,
+ 					"wdev(%d)\n", wdev->wdev_idx);
+ 			bss_mngr_fill_bss_info(wdev, &dev_reg_info);
+ 			ret = bmgr_ops.bmgr_bss_reg(wdev->if_dev, &dev_reg_info);
+ 		}

@@ -1,7 +1,12 @@
 #include <ctype.h>
 #include <errno.h>
+#include <fcntl.h>
 #include <inttypes.h>
 #include <stddef.h>
+#include <sys/file.h>
+#include <sys/stat.h>
+#include <time.h>
+#include <unistd.h>
 #include "iwinfo.h"
 #include "iwinfo_wext.h"
 #include "mtwifi.h"
@@ -1882,8 +1887,140 @@ static int mtk_scanlist_parse_page(char *data, size_t data_len,
 	return 0;
 }
 
+struct mtk_scan_target {
+	int radio;
+	int index;
+	int band;
+	int channel;
+};
+
+static int mtk_scan_binding(const char *dev, const char *ifname)
+{
+	struct uci_section *s, *other;
+	struct uci_element *e;
+	const char *phy, *owner, *value;
+	int ret = -1;
+
+	/* A direct BSS or APCLI name selects that live netdev explicitly. */
+	if (mtk_is_ifname(dev))
+		return strcmp(dev, ifname);
+	s = iwinfo_uci_get_radio(dev, "mtwifi");
+	if (!s)
+		goto out;
+	phy = uci_lookup_option_string(uci_ctx, s, "phy");
+	owner = uci_lookup_option_string(uci_ctx, s, "devname");
+	value = uci_lookup_option_string(uci_ctx, s, "disabled");
+	if (value && (!strcmp(value, "1") || !strcmp(value, "true") ||
+		      !strcmp(value, "on") || !strcmp(value, "yes")))
+		goto out;
+	if (!phy || strcmp(phy, ifname))
+		goto out;
+	uci_foreach_element(&s->package->sections, e) {
+		other = uci_to_section(e);
+		if (other == s || strcmp(other->type, "wifi-device"))
+			continue;
+		value = uci_lookup_option_string(uci_ctx, other, "type");
+		if (!value || strcmp(value, "mtwifi"))
+			continue;
+		value = uci_lookup_option_string(uci_ctx, other, "disabled");
+		if (value && (!strcmp(value, "1") || !strcmp(value, "true") ||
+			      !strcmp(value, "on") || !strcmp(value, "yes")))
+			continue;
+		value = uci_lookup_option_string(uci_ctx, other, "phy");
+		if (value && !strcmp(phy, value))
+			goto out;
+		value = uci_lookup_option_string(uci_ctx, other, "devname");
+		if (owner && *owner && value && !strcmp(owner, value))
+			goto out;
+	}
+	ret = 0;
+out:
+	iwinfo_uci_free();
+	return ret;
+}
+
+/* SiteSurvey takes an interface, not a radio index. Check the binding
+ * again after the wait so a reload cannot relabel another radio's dump. */
+static int mtk_scan_target_get(const char *dev, const char *ifname,
+			       struct mtk_scan_target *target)
+{
+	struct ifreq ifr = {};
+	int configured = -1;
+
+	if (mtk_scan_binding(dev, ifname) || !mtk_is_ifup(ifname))
+		return -1;
+	strcpy(ifr.ifr_name, ifname);
+	if (iwinfo_ioctl(SIOCGIFINDEX, &ifr) < 0 || ifr.ifr_ifindex <= 0)
+		return -1;
+	target->index = ifr.ifr_ifindex;
+	target->radio = -1;
+	mtk_get_band_from_uci(dev, &configured);
+	if (mtk_get_radio_band(ifname, &target->band)) {
+		/* Older WEXT builds only expose the configured band. */
+		target->band = configured;
+	} else if (configured >= 0 && configured != target->band) {
+		return -1;
+	}
+	if (mtk_get_channel(ifname, &target->channel))
+		target->channel = 0;
+	if (!strncmp(ifname, "ra", 2) &&
+	    !access("/sys/module/mt_wifi/parameters/be14_outcome_abi", F_OK)) {
+		struct iwreq wrq = {};
+		unsigned char policy[144] = {};
+
+		wrq.u.data.flags = 0x4d43;
+		wrq.u.data.pointer = policy;
+		wrq.u.data.length = sizeof(policy);
+		if (mtk_ioctl(ifname, RTPRIV_IOCTL_GET_MAC_TABLE_STRUCT, &wrq) < 0 ||
+		    wrq.u.data.flags != 0x4d43 || wrq.u.data.length != sizeof(policy) ||
+		    memcmp(policy, "BWP3", 4) ||
+		    policy[143] >= 3 || !policy[10] || target->channel != policy[10] ||
+		    target->band < 0 || (target->band == MTK_CH_BAND_6G) != !!policy[12])
+			return -1;
+		target->radio = policy[143];
+	}
+	return 0;
+}
+
+static int mtk_scan_same(const struct mtk_scan_target *a, const struct mtk_scan_target *b)
+{
+	return a->radio == b->radio && a->index == b->index &&
+	       a->band == b->band && a->channel == b->channel;
+}
+
+struct mtk_scan_stamp {
+	struct mtk_scan_target target;
+	int64_t started_ms;
+};
+
+/* AP, secondary BSS and APCLI in the same WEXT namespace serialize
+ * requests. Only the identical netdev may reuse its driver's last dump. */
+static int mtk_scan_lock(const char *ifname)
+{
+	const char *suffix = ifname + (ifname[0] == 'r' ? 2 : 5);
+	char path[64];
+	struct stat st;
+	int fd;
+
+	snprintf(path, sizeof(path), "/var/run/iwinfo-mtk-scan-%c.lock",
+		 isdigit((unsigned char)*suffix) ? '0' : *suffix);
+	fd = open(path, O_RDWR | O_CREAT | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK, 0600);
+	if (fd < 0)
+		return -1;
+	if (fstat(fd, &st) || !S_ISREG(st.st_mode) || st.st_nlink != 1 ||
+	    st.st_uid != geteuid() || (st.st_mode & 0077) ||
+	    flock(fd, LOCK_EX | LOCK_NB)) {
+		close(fd);
+		return -1;
+	}
+	return fd;
+}
+
 static int mtk_get_scanlist(const char *dev, char *buf, int *len)
 {
+	struct mtk_scan_stamp last, now = {};
+	struct mtk_scan_target check;
+	struct timespec ts;
 	struct iwreq scan_wrq = {};
 	char scan_cmd[1536] = "SiteSurvey=";
 	char *data = NULL;
@@ -1898,28 +2035,47 @@ static int mtk_get_scanlist(const char *dev, char *buf, int *len)
 	int requested_index = 0;
 	int total = -1;
 	int page_total;
-	int next_index;
+	int next_index = -1;
 	int ret = -1;
-
-	if (mtk_dev2phy(dev, ifname))
-		return -1;
+	int lock_fd, reuse = 0;
 
 	*len = 0;
+	if (mtk_dev2phy(dev, ifname) || !mtk_is_ifname(ifname))
+		return -1;
+
+	lock_fd = mtk_scan_lock(ifname);
+	if (lock_fd < 0)
+		return -1;
+	if (mtk_scan_target_get(dev, ifname, &now.target) ||
+	    clock_gettime(CLOCK_BOOTTIME, &ts))
+		goto out;
+	now.started_ms = (int64_t)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
+	reuse = pread(lock_fd, &last, sizeof(last), 0) == sizeof(last) &&
+		mtk_scan_same(&now.target, &last.target) &&
+		now.target.band >= 0 && now.target.channel > 0 &&
+		last.started_ms > 0 && last.started_ms <= now.started_ms &&
+		now.started_ms - last.started_ms < 8000;
 	output_cap = entry_cap * sizeof(struct iwinfo_scanlist_entry);
 
 	data = (char *)malloc(data_len + 1);
 	if (!data)
-		return -1;
-
-	radio_band = -1;
-	mtk_get_band(dev, &radio_band);
-
-	scan_wrq.u.data.pointer = scan_cmd;
-	scan_wrq.u.data.length = (uint16_t)(sizeof("SiteSurvey=") - 1);
-	if (mtk_ioctl(ifname, RTPRIV_IOCTL_SET, &scan_wrq) < 0)
 		goto out;
 
-	sleep(5);
+	radio_band = now.target.band;
+	if (!reuse) {
+		if (ftruncate(lock_fd, 0))
+			goto out;
+		scan_wrq.u.data.pointer = scan_cmd;
+		if (now.target.radio >= 0)
+			snprintf(scan_cmd, sizeof(scan_cmd), "SiteSurveyRadio=%d-%d-%d-%d",
+				 now.target.radio, now.target.index, now.target.channel, radio_band);
+		scan_wrq.u.data.length = (uint16_t)strlen(scan_cmd);
+		if (mtk_ioctl(ifname, RTPRIV_IOCTL_SET, &scan_wrq) < 0)
+			goto out;
+
+		if (sleep(5))
+			goto out;
+	}
 
 	while (total < 0 || requested_index < total) {
 		if (++page_count > MTK_SCANLIST_MAX_BSS)
@@ -1986,6 +2142,15 @@ static int mtk_get_scanlist(const char *dev, char *buf, int *len)
 	*len = (int)output_len;
 	ret = 0;
 out:
+	if (!ret && (mtk_scan_target_get(dev, ifname, &check) ||
+		     !mtk_scan_same(&now.target, &check)))
+		ret = -1;
+	/* Only complete dumps are reusable. A short stamp is ignored on read. */
+	if (!ret && !reuse && *len > 0 && total > 0 && next_index >= total) {
+		ssize_t written = pwrite(lock_fd, &now, sizeof(now), 0);
+		(void)written;
+	}
+	close(lock_fd);
 	if (ret < 0)
 		*len = 0;
 	free(data);

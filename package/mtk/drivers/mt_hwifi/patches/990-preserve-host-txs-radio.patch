@@ -1,0 +1,20 @@
+Subject: [PATCH] hwifi: carry the MPDU radio in two TXS padding bytes
+
+--- a/mt_wifi/include/hw_ctrl/wlan_tr.h
++++ b/mt_wifi/include/hw_ctrl/wlan_tr.h
+@@ -287,5 +287,7 @@
+ struct txs_info_t {
+ 	u8 txs_sts;
+ 	u8 pid;
++	u8 be14_band;
++	u8 be14_valid;
+ 	u32 tr_delay; /* in usecs */
+ };
+--- a/wlan_hwifi/chips/bmac_connac.c
++++ b/wlan_hwifi/chips/bmac_connac.c
+@@ -1834,3 +1834,5 @@
+ 		txs_info.tr_delay = tr_delay * BMAC_TXS_TR_DELAY_UNIT;
++		txs_info.be14_band = GET_FIELD(WF_DS_TXS_MPDU_DW02_BAND, txs_dw2);
++		txs_info.be14_valid = txs_info.be14_band < 3 ? 0xb7 : 0;
+ 
+ 		mtk_mac_txs_handler(dev, txs_info);

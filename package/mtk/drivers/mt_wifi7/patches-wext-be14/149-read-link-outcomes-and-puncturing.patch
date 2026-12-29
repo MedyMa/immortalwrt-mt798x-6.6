@@ -1,0 +1,120 @@
+Subject: [PATCH] mt_wifi7: version completion and operating DSCB diagnostics
+
+--- a/mt_wifi/ap/ap_cfg.c
++++ b/mt_wifi/ap/ap_cfg.c
+@@ -24955,3 +24955,5 @@
+ #define BE14_EML_FLAG 0x4d40
+ #define BE14_PEER_CAPS_FLAG 0x4d41
++#define BE14_OUTCOME_FLAG 0x4d42
++#define BE14_POLICY_V3_FLAG 0x4d43
+ extern u8 be14_eml_dw29(RTMP_ADAPTER *pAd, u16 idx, const u8 *peer);
+@@ -25034,6 +25036,34 @@
++/* Report the EHT advertisement only on the active 320 MHz channel.
++ * During a CSA there may be two different advertised bitmaps. */
++static void be14_dscb(PRTMP_ADAPTER ad, struct wifi_dev *ap, u8 *out)
++{
++	struct freq_oper oper = {0};
++	int primary;
++	u16 mask;
++
++	out[143] = hc_get_hw_band_idx(ad);
++	if (!WMODE_CAP_BE_6G(ap->PhyMode) || READ_ONCE(ap->csa_count) ||
++	    wlan_config_get_eht_csa_dscb_enable(ap) ||
++	    hc_radio_query_by_wdev(ap, &oper) != HC_STATUS_OK ||
++	    oper.bw != BW_320 || oper.prim_ch != out[10] ||
++	    oper.cen_ch_1 < 31 || oper.cen_ch_1 > 191 || (oper.cen_ch_1 - 31) % 32)
++		return;
++	primary = (int)oper.prim_ch - oper.cen_ch_1 + 30;
++	if (primary < 0 || primary > 60 || primary % 4)
++		return;
++	mask = wlan_config_get_eht_dscb_enable(ap) ?
++		wlan_config_get_eht_dis_subch_bitmap(ap) : 0;
++	if (mask & BIT(primary / 4))
++		return;
++	out[140] = mask;
++	out[141] = mask >> 8;
++	out[142] = oper.cen_ch_1;
++}
++
+ static INT be14_policy_snapshot(PRTMP_ADAPTER ad, RTMP_IOCTL_INPUT_STRUCT *wrq,
+ 	struct wifi_dev *ap)
+ {
+-	u8 buf[140] = { 'B', 'W', 'P', '1' }, check[140] = { 'B', 'W', 'P', '1' };
+-	bool extended = wrq->u.data.flags == BE14_POLICY_V2_FLAG;
+-	unsigned int len = extended ? sizeof(buf) : 114;
++	u8 buf[144] = { 'B', 'W', 'P', '1' }, check[144] = { 'B', 'W', 'P', '1' };
++	bool live = wrq->u.data.flags == BE14_POLICY_V3_FLAG;
++	bool extended = live || wrq->u.data.flags == BE14_POLICY_V2_FLAG;
++	unsigned int len = live ? sizeof(buf) : extended ? 140 : 114;
+@@ -25050,4 +25080,8 @@
+ 	if (extended) {
+ 		buf[3] = check[3] = '2';
+ 		be14_fw_snapshot(ad, buf);
++		if (live) {
++			buf[3] = check[3] = '3';
++			be14_dscb(ad, ap, buf);
++		}
+ 	}
+@@ -25058,3 +25092,5 @@
+ 	if (extended)
+ 		be14_fw_snapshot(ad, check);
++	if (live)
++		be14_dscb(ad, ap, check);
+ 	if (memcmp(buf, check, len))
+@@ -25159,5 +25195,7 @@
+ #if defined(MT7990) && defined(HWIFI_SUPPORT)
+-	bool peer_caps = wrq && wrq->u.data.flags == BE14_PEER_CAPS_FLAG;
++	bool outcomes = wrq && wrq->u.data.flags == BE14_OUTCOME_FLAG;
++	bool peer_caps = outcomes || (wrq && wrq->u.data.flags == BE14_PEER_CAPS_FLAG);
+ 	bool extended = peer_caps || (wrq && wrq->u.data.flags == BE14_EML_FLAG);
+ #else
++	bool outcomes = false;
+ 	bool peer_caps = false;
+@@ -25187,3 +25225,3 @@
+ 	if (details)
+-		stride += BE14_DETAILS_SIZE + (peer_caps ? 4 : extended ? 3 : 0);
++		stride += BE14_DETAILS_SIZE + (outcomes ? 29 : peer_caps ? 4 : extended ? 3 : 0);
+ 	if (mpdu)
+@@ -25206,3 +25244,3 @@
+-	memcpy(buf, peer_caps ? "BMLB" : extended ? "BMLA" : details ? "BML9" :
++	memcpy(buf, outcomes ? "BMLC" : peer_caps ? "BMLB" : extended ? "BMLA" : details ? "BML9" :
+ 	       inform6 ? "BML8" : dual ? "BML7" : mpdu ? "BML6" : air ? "BML5" :
+ 	       uplink ? "BML4" : stats ? "BML3" : "BML2", 4);
+@@ -25260,3 +25298,19 @@
+ 				if (peer_caps)
+ 					row[50] = READ_ONCE(m->be14_peer_links);
++				if (outcomes && gen && gen <= U32_MAX) {
++					u64 ok = atomic64_read(&e->be14_mgmt_ok);
++					u64 err = atomic64_read(&e->be14_mgmt_error);
++
++					if (smp_load_acquire(&e->be14_completion_sample) == stamp) {
++						u64 drops = atomic64_read(&e->be14_drops);
++
++						row[51] |= 1;
++						be14_store_le64(row + 52, drops >> 32 == gen ? (u32)drops : 0);
++					}
++					if (ok >> 32 == gen || err >> 32 == gen) {
++						row[51] |= 2;
++						be14_store_le64(row + 60, ok >> 32 == gen ? (u32)ok : 0);
++						be14_store_le64(row + 68, err >> 32 == gen ? (u32)err : 0);
++					}
++				}
+ 			}
+@@ -25515,3 +25569,4 @@
+                 if (wrq && (wrq->u.data.flags == BE14_POLICY_FLAG ||
++                            wrq->u.data.flags == BE14_POLICY_V3_FLAG ||
+                             wrq->u.data.flags == BE14_POLICY_V2_FLAG)) {
+                         Status = be14_policy_snapshot(pAd, wrq, pData);
+@@ -25530,3 +25585,4 @@
+ #if defined(MT7990) && defined(HWIFI_SUPPORT)
++                            wrq->u.data.flags == BE14_OUTCOME_FLAG ||
+                             wrq->u.data.flags == BE14_PEER_CAPS_FLAG ||
+                             wrq->u.data.flags == BE14_EML_FLAG ||
+--- a/mt_wifi/os/linux/rt_main_dev.c
++++ b/mt_wifi/os/linux/rt_main_dev.c
+@@ -92,2 +92,5 @@
+ MODULE_PARM_DESC(be14_peer_caps_abi, "Read-only BMLB peer simultaneous-link capability");
++static unsigned int be14_outcome_abi = 1;
++module_param_cb(be14_outcome_abi, &be14_identity_abi_ops, &be14_outcome_abi, 0444);
++MODULE_PARM_DESC(be14_outcome_abi, "Read-only BMLC and BWP3 diagnostics");
+ #endif

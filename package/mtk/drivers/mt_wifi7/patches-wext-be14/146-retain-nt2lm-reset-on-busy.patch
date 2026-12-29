@@ -1,0 +1,82 @@
+Subject: [PATCH] mt_wifi7: preserve NT2LM recovery intent on enqueue failure
+
+A teardown can discard both contracts before the hardware control queue
+accepts the default map. Keep only a retry bit, never a stale WCID or
+bitmap. Rebuild from live peers on the next control transition under
+nt2lm_lock. Forgetting the peer cancels this bit along with its serials.
+
+--- a/mt_wifi/include/bss_mngr.h
++++ b/mt_wifi/include/bss_mngr.h
+@@ -1007,3 +1007,4 @@
+ 	u8 inbound;
+ 	u8 default_map;
++	u8 restore_pending;
+ 	u8		in_nego_tid;			/* in nego. tid */
+--- a/mt_wifi/feature/t2lm/t2lm.c
++++ b/mt_wifi/feature/t2lm/t2lm.c
+@@ -2454,4 +2454,6 @@
+ 	p->wdev = wdev;
+ 	nt2lm_links(p, sta);
++	if (p->pending->serial && time_after_eq(jiffies, p->pending->expires))
++		memset(p->pending, 0, sizeof(*p->pending));
+ 	for (i = 0; i < MLD_LINK_MAX; i++)
+ 		if (p->link[i] == e)
+@@ -2585,5 +2587,6 @@
+ 	struct nt2lm_contract_t restore = {0};
+ 	u8 allowed[MLD_LINK_MAX], i;
+-	bool active = p->active->in_nego_tid;
++	bool active = p->active->in_nego_tid || p->active->restore_pending;
++	int ret;
+-
++
+ 	memset(p->pending, 0, sizeof(*p->pending));
+@@ -2599,4 +2602,7 @@
+ 		restore.tid_map_dl[i] = restore.tid_map_ul[i] = allowed[i];
+ 	}
+-	return nt2lm_program(p, &restore);
++	ret = nt2lm_program(p, &restore);
++	if (ret)
++		p->active->restore_pending = 1;
++	return ret;
+ }
+@@ -2638,4 +2644,5 @@
+ 	nt2lm_links(&p, sta);
+-	if (!((p.active->link_id_bitmap | p.pending->link_id_bitmap) & removed))
++	if (!p.active->restore_pending &&
++	    !((p.active->link_id_bitmap | p.pending->link_id_bitmap) & removed))
+ 		goto out;
+ 	for (i = 0; i < MLD_LINK_MAX; i++) {
+@@ -2667,5 +2674,7 @@
+ 	mutex_lock(&nt2lm_lock);
+ 	nt2lm_links(&p, sta);
+-	if (p.active->in_nego_tid) {
++	if (p.active->restore_pending)
++		ret = nt2lm_reset(&p);
++	else if (p.active->in_nego_tid) {
+ 		ret = nt2lm_program(&p, p.active);
+ 		if (ret == -ESTALE)
+@@ -2799,5 +2808,6 @@
+ 	mutex_lock(&nt2lm_lock);
+ 	e = nt2lm_lookup(&p, wdev, wcid);
+-	if (e && p.pending->serial && time_before(jiffies, p.pending->expires))
++	if (e && (p.pending->serial ||
++		  (p.active->restore_pending && nt2lm_reset(&p))))
+ 		ret = -EBUSY;
+ 	else if (e && c && !nt2lm_prepare(&p, c)) {
+@@ -2821,5 +2831,7 @@
+ 	mutex_lock(&nt2lm_lock);
+ 	e = nt2lm_lookup(&p, wdev, wcid);
+-	if (e && p.active->in_nego_tid) {
++	if (e && p.active->restore_pending)
++		ret = nt2lm_reset(&p);
++	else if (e && p.active->in_nego_tid) {
+ 		ret = nt2lm_send(&p, e, EHT_PROT_ACT_T2LM_TEARDOWN, p.active, MLME_SUCCESS);
+ 		if (!ret)
+@@ -2890,5 +2902,6 @@
+ 		c.inbound = 1;
+ 		c.expires = jiffies + 5 * HZ;
+-		status = (p.pending->serial && time_before(jiffies, p.pending->expires)) ||
++		status = p.pending->serial ||
++			(p.active->restore_pending && nt2lm_reset(&p)) ||
+ 			nt2lm_parse(&p, &c, f->data + 1, len - 1) ?
+ 			MLME_DENIED_TID_TO_LINK_MAPPING : MLME_SUCCESS;

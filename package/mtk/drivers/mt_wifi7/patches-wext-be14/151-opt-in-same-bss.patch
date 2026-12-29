@@ -1,0 +1,48 @@
+Subject: [PATCH] mt_wifi7: let an isolated test AP request guarded bridge hairpin learning
+
+--- a/mt_wifi/ap/ap_cfg.c
++++ b/mt_wifi/ap/ap_cfg.c
+@@ -310,3 +310,28 @@
+ INT Set_NoForwarding_Proc(RTMP_ADAPTER *pAd, RTMP_STRING *arg);
++#if defined(CONFIG_NF_HNAT_CT_SOURCES) && defined(MT7990) && defined(HWIFI_SUPPORT)
++extern bool nf_hnat_bss_policy(struct net_device *port, bool enable);
++static INT be14_bss_hairpin(RTMP_ADAPTER *ad, RTMP_STRING *arg)
++{
++	POS_COOKIE obj = (POS_COOKIE)ad->OS_Cookie;
++	BSS_STRUCT *bss;
++
++	if (!capable(CAP_NET_ADMIN) || !obj || !arg || (strcmp(arg, "0") && strcmp(arg, "1")) ||
++	    (obj->ioctl_if_type != INT_MAIN && obj->ioctl_if_type != INT_MBSSID) ||
++	    (unsigned int)obj->ioctl_if >= ad->ApCfg.BssidNum ||
++	    (unsigned int)obj->ioctl_if >= MAX_BEACON_NUM)
++		return FALSE;
++	bss = &ad->ApCfg.MBSSID[obj->ioctl_if];
++	if (*arg == '1' && (bss->IsolateInterStaTraffic || bss->wdev.wdev_type != WDEV_TYPE_AP
++#ifdef HOSTAPD_HS_R2_SUPPORT
++	    || bss->HotSpotCtrl.HotSpotEnable
++#endif
++#ifdef VLAN_SUPPORT
++	    || bss->wdev.bVLAN_Tag || ad->CommonCfg.bEnableVlan
++#endif
++	    ))
++		return FALSE;
++	return nf_hnat_bss_policy(bss->wdev.if_dev, *arg == '1');
++}
++#endif
+ 
+ INT Set_NoForwardingBTNSSID_Proc(RTMP_ADAPTER *pAd, RTMP_STRING *arg);
+@@ -999,2 +1024,5 @@
+ 	{"NoForwarding",				Set_NoForwarding_Proc},
++#if defined(CONFIG_NF_HNAT_CT_SOURCES) && defined(MT7990) && defined(HWIFI_SUPPORT)
++	{"BssHairpin",				be14_bss_hairpin},
++#endif
+ 	{"NoForwardingBTNBSSID",		Set_NoForwardingBTNSSID_Proc},
+@@ -12401,4 +12429,8 @@
+ 	NoForwarding = os_str_tol(arg, 0, 10);
+ 
++#if defined(CONFIG_NF_HNAT_CT_SOURCES) && defined(MT7990) && defined(HWIFI_SUPPORT)
++	if (NoForwarding == 1)
++		nf_hnat_bss_policy(pAd->ApCfg.MBSSID[ifIndex].wdev.if_dev, false);
++#endif
+ 	if (NoForwarding == 1)
+ 		pAd->ApCfg.MBSSID[ifIndex].IsolateInterStaTraffic = TRUE;

@@ -7,7 +7,7 @@ include $(TOPDIR)/rules.mk
 include $(INCLUDE_DIR)/kernel.mk
 
 PKG_NAME:=mt_wifi7
-PKG_RELEASE:=59
+PKG_RELEASE:=65
 P4REV:=
 PKG_VERSION:=TEST
 PKG_SOURCE_URL:=
@@ -339,7 +339,7 @@ ifeq ($(BE14_IDENTITY),y)
 endif
   CATEGORY:=MTK Properties
   TITLE:=MTK wifi7 AP driver
-  DEPENDS:=blkid +MTK_WIFI7_CFG80211_SUPPORT:kmod-cfg80211 \
+  DEPENDS:=blkid +KERNEL_NF_HNAT_CT_SOURCES:kmod-nf-conntrack +MTK_WIFI7_CFG80211_SUPPORT:kmod-cfg80211 \
 	+MTK_WIFI7_OSAL_SUPPORT:kmod-mt_wifi_osal \
 	+!MTK_WIFI7_OSAL_SUPPORT:kmod-mt_wifi_cmn
 ifeq ($(CONFIG_MTK_CONNINFRA_APSOC),y)

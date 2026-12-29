@@ -1,0 +1,121 @@
+Subject: [PATCH] mt_wifi7: qualify terminal drops and host management TX by association
+
+--- a/mt_wifi/include/hw_ctrl/wlan_tr.h
++++ b/mt_wifi/include/hw_ctrl/wlan_tr.h
+@@ -287,5 +287,7 @@
+ struct txs_info_t {
+ 	u8 txs_sts;
+ 	u8 pid;
++	u8 be14_band;
++	u8 be14_valid;
+ 	u32 tr_delay; /* in usecs */
+ };
+--- a/mt_wifi/include/common/mgmt/mgmt_entrytb.h
++++ b/mt_wifi/include/common/mgmt/mgmt_entrytb.h
+@@ -936,6 +936,23 @@
+ 	u64 be14_mpdu_sample, be14_completion_sample;
++	atomic64_t be14_drops, be14_mgmt_ok, be14_mgmt_error;
+ #endif
+ } MAC_TABLE_ENTRY, *PMAC_TABLE_ENTRY;
+ #ifdef DOT11_EHT_BE
++/* Pack generation and saturating count into a single atomic update. A
++ * stale completion can never reset a newer generation's count. */
++static inline void be14_count_tx(MAC_TABLE_ENTRY *e, u64 stamp, atomic64_t *counter)
++{
++	u64 gen = stamp >> 2, old, next;
++
++	if (!gen || gen > U32_MAX || (stamp & 3) != 2)
++		return;
++	do {
++		old = atomic64_read(counter);
++		if ((old >> 32) > gen || atomic64_read(&e->be14_assoc_stamp) != stamp)
++			return;
++		next = (old >> 32) == gen ? old + ((u32)old != U32_MAX) : (gen << 32) | 1;
++	} while (atomic64_cmpxchg(counter, old, next) != old);
++}
++
+ void be14_mlo_changed(MAC_TABLE_ENTRY *entry);
+ #endif
+--- a/mt_wifi/hw_ctrl/hwifi_main.c
++++ b/mt_wifi/hw_ctrl/hwifi_main.c
+@@ -2310,4 +2310,6 @@
+-	if (tx->stat == 1)
++	if (tx->stat == 1) {
+ 		atomic_long_inc(&bss->tx_final_drops);
++		be14_count_tx(e, stamp, &e->be14_drops);
++	}
+ 	smp_store_release(&e->be14_completion_sample, stamp);
+ }
+--- a/mt_wifi/include/txs.h
++++ b/mt_wifi/include/txs.h
+@@ -55,3 +55,8 @@
+ 	/* container for storing txs result from hwifi */
+ 	struct txs_info_t *txs_info;
++#ifdef DOT11_EHT_BE
++	u64 stamp, ticket;
++	u8 peer[6], link;
++	unsigned long issued;
++#endif
+ };
+--- a/mt_wifi/common/cmm_data.c
++++ b/mt_wifi/common/cmm_data.c
+@@ -999,3 +999,24 @@
+ 	if (Callback) {
++#if defined(DOT11_EHT_BE) && defined(MT7990) && defined(HWIFI_SUPPORT)
++		Callback->stamp = 0;
++		if (Length >= sizeof(*pHead) && pHead->FC.Type == FC_TYPE_MGMT &&
++		    wdev->wdev_type == WDEV_TYPE_AP && !(pHead->Addr1[0] & 1)) {
++			MAC_TABLE_ENTRY *peer = MacTableLookup(pAd, pHead->Addr1);
++
++			if (peer && IS_ENTRY_CLIENT(peer) && peer->wdev == wdev &&
++			    peer->Sst == SST_ASSOC && peer->mlo.mlo_en) {
++				u64 stamp = atomic64_read_acquire(&peer->be14_assoc_stamp);
++
++				Callback->link = peer->mlo.link_info.link_id;
++				Callback->ticket = READ_ONCE(peer->be14_group_token);
++				COPY_MAC_ADDR(Callback->peer, pHead->Addr1);
++				Callback->issued = jiffies;
++				if (Callback->link < MLD_LINK_MAX && Callback->ticket &&
++				    MAC_ADDR_EQUAL(peer->Addr, Callback->peer) &&
++				    (stamp & 3) == 2 && stamp == atomic64_read(&peer->be14_assoc_stamp))
++					Callback->stamp = stamp;
++			}
++		}
++#endif
+ 		// assign PID and add {PID, Callback} to queue
+ 		Status = TxsInsertCbEntry(pAd, Callback, &pid);
+--- a/mt_wifi/common/txs.c
++++ b/mt_wifi/common/txs.c
+@@ -197,2 +197,12 @@
++#if defined(DOT11_EHT_BE) && defined(MT7990) && defined(HWIFI_SUPPORT)
++	/* Reject ambiguous PID reuse for diagnostics only. Never delay TX. */
++	{
++		static unsigned long last[256];
++		unsigned long prev = xchg(&last[*pid], jiffies);
++
++		if (prev && time_before(jiffies, prev + 10 * HZ))
++			Callback->stamp = 0;
++	}
++#endif
+ 	os_alloc_mem(NULL, (UCHAR **)&pElem, sizeof(struct TXS_CB_LIST_ENTRY));
+ 	if (pElem == NULL) {
+@@ -325,2 +335,19 @@
++#if defined(DOT11_EHT_BE) && defined(MT7990) && defined(HWIFI_SUPPORT)
++	if (Callback && Callback->stamp && pAd && txs_info.be14_valid == 0xb7 &&
++	    txs_info.be14_band == hc_get_hw_band_idx(pAd) &&
++	    time_before(jiffies, Callback->issued + HZ) &&
++	    (txs_info.txs_sts == TXS_STS_OK || txs_info.txs_sts == TXS_STS_NG)) {
++		MAC_TABLE_ENTRY *peer = MacTableLookup(pAd, Callback->peer);
++
++		if (peer && peer->pAd == pAd && IS_ENTRY_CLIENT(peer) &&
++		    peer->Sst == SST_ASSOC && peer->mlo.mlo_en &&
++		    peer->mlo.link_info.link_id == Callback->link &&
++		    peer->mlo.link_info.link_sts != LINK_STS_REMOVE &&
++		    MAC_ADDR_EQUAL(peer->Addr, Callback->peer) &&
++		    READ_ONCE(peer->be14_group_token) == Callback->ticket)
++			be14_count_tx(peer, Callback->stamp, txs_info.txs_sts == TXS_STS_OK ?
++				      &peer->be14_mgmt_ok : &peer->be14_mgmt_error);
++	}
++#endif
+ 	os_alloc_mem(NULL, (UCHAR **)&(Callback->txs_info), sizeof(struct txs_info_t));
+ 	if (Callback->txs_info == NULL) {

@@ -1,0 +1,267 @@
+Subject: [PATCH] keep private WEXT AFC read-only and preserve LPI operation
+
+--- a/mt_wifi/ap/ap_data.c
++++ b/mt_wifi/ap/ap_data.c
+@@ -3382,11 +3382,15 @@
+ #endif /* SW_CONNECT_SUPPORT */
+ 
+ #ifdef CONFIG_6G_AFC_SUPPORT
+-	if (!afc_check_tx_enable(pAd, wdev)) {
+-		RELEASE_NDIS_PACKET(pAd, tx_blk->pPacket, NDIS_STATUS_FAILURE);
++	/* WEXT cannot validate a restored RUN. Keep LPI off the logged
++	 * per-packet path and discard a blocked batch as a whole. */
++	if (wdev && WMODE_CAP_6G(wdev->PhyMode) &&
++	    unlikely(READ_ONCE(pAd->afc_ctrl.stop_latched) ||
++		     READ_ONCE(pAd->afc_ctrl.AfcStateMachine.CurrState) >= AFC_HOLD)) {
++		ap_tx_packet_list_free(pAd, tx_blk, NDIS_STATUS_FAILURE);
+ 		return NDIS_STATUS_FAILURE;
+ 	}
+ #endif /*CONFIG_6G_AFC_SUPPORT*/
+ 
+ 	if (!wdev) {
+ 		tr_cnt->tx_invalid_wdev += ap_tx_packet_list_free(pAd, tx_blk, NDIS_STATUS_FAILURE);
+
+--- a/mt_wifi/common/afc.c
++++ b/mt_wifi/common/afc.c
+@@ -1132 +1132 @@ static VOID afc_table_update_tx_pwr_limits(struct _RTMP_ADAPTER *pAd)
+-	memset(&g_afc_channel_pwr[0][0], 0, sizeof(g_afc_channel_pwr));
++	memset(g_afc_channel_pwr, 0, sizeof(g_afc_channel_pwr));
+@@ -1814,12 +1814,12 @@
+ 	if (oper->ch_band != CMD_CH_BAND_6G)
+ 		return;
+ 
+-	if (!IS_AFC_ENABLED(pAd) || IS_MAP_ENABLE(pAd)) {
+-		MTWF_DBG(pAd, DBG_CAT_PROTO, CATPROTO_AFC, DBG_LVL_WARN,
+-					 "::AFC is not Enabled(%ld)\n",
+-					 pAd->afc_ctrl.AfcStateMachine.CurrState);
+-		return;
+-	}
++	if (!IS_AFC_ENABLED(pAd))
++		return;
++#ifdef MAP_SUPPORT
++	if (IS_MAP_ENABLE(pAd))
++		return;
++#endif
+ 
+ 	MTWF_PRINT("%s(): Save Params\n", __func__);
+ 	MTWF_DBG(pAd, DBG_CAT_PROTO, CATPROTO_AFC, DBG_LVL_INFO,
+@@ -2933,6 +2933,7 @@
+ 	}
+ }
+ 
++#ifdef RT_CFG80211_SUPPORT
+ int nl80211_afc_daemon_channel_info(struct _RTMP_ADAPTER *pAd, struct wiphy *wiphy)
+ {
+ 	struct afc_device_info *afc_data;
+@@ -3006,6 +3007,7 @@
+ 	afc_data = NULL;
+ 	return Status;
+ }
++#endif /* RT_CFG80211_SUPPORT */
+ 
+ UINT8 afc_get_channel_index(UINT8 u1DesiredChannel)
+ {
+@@ -3323,6 +3325,6 @@
+ INT afc_check_req_condition(IN PRTMP_ADAPTER pAd)
+ {
+ 
+-	if (pAd->CommonCfg.AcsAfterAfc == FALSE)
++	if (!IS_AFC_RUN_STATE(pAd) || !pAd->CommonCfg.AcsAfterAfc)
+ 		return TRUE;
+ 	if (strncmp((RTMP_STRING *) pAd->CommonCfg.CountryCode, "US", 2) &&
+@@ -3410,11 +3412,14 @@
+ 	POS_COOKIE pObj = (POS_COOKIE) pAd->OS_Cookie;
+ 	UINT32 ifIndex = 0;
+ 	struct wifi_dev *wdev;
+ 
+-	if (pObj->ioctl_if < 0)
+-		return TRUE;
+-
+-	ifIndex = pObj->ioctl_if;
++	if (!IS_AFC_RUN_STATE(pAd))
++		return TRUE;
++	if (!pObj)
++		return FALSE;
++	ifIndex = pObj->ioctl_if;
++	if (ifIndex >= pAd->ApCfg.BssidNum)
++		return FALSE;
+ 	/*check 6G band */
+ 	wdev = &pAd->ApCfg.MBSSID[ifIndex].wdev;
+ 	if (!WMODE_CAP_6G(wdev->PhyMode))
+@@ -3621,6 +3626,8 @@
+ INT afc_use_acs_switch_channel(IN PRTMP_ADAPTER pAd, UINT ifIndex)
+ {
+-
++#ifndef RT_CFG80211_SUPPORT
++	return FALSE;
++#else
+ 	struct wifi_dev *wdev;
+ 	AUTO_CH_CTRL *pAutoChCtrl = HcGetAutoChCtrl(pAd);
+ 	BOOLEAN orig_scan = pAutoChCtrl->AutoChSelCtrl.PartialScanACS;
+@@ -3640,6 +3647,7 @@
+ 		return TRUE;
+ 	} else
+ 		return FALSE;
++#endif
+ }
+ 
+ INT afc_switch_channel(IN PRTMP_ADAPTER pAd, UINT ifIndex)
+@@ -3687,8 +3695,8 @@
+ INT afc_beacon_init_handler(IN PRTMP_ADAPTER pAd, IN struct wifi_dev *wdev)
+ {
+-	MTWF_DBG(pAd, DBG_CAT_PROTO, CATPROTO_AFC, DBG_LVL_ERROR,
+-		": CurrState: %ld, bAfcBeaconInit= %d\n",
+-		pAd->afc_ctrl.AfcStateMachine.CurrState, pAd->afc_ctrl.bAfcBeaconInit);
+-	if (IS_AFC_HOLD_STATE(pAd) && (!pAd->afc_ctrl.bAfcBeaconInit) && (pAd->CommonCfg.AfcDeviceType != AFC_LP_SP_COEX)) {
++	if (!wdev || !WMODE_CAP_6G(wdev->PhyMode))
++		return TRUE;
++	if (READ_ONCE(pAd->afc_ctrl.stop_latched) ||
++	    READ_ONCE(pAd->afc_ctrl.AfcStateMachine.CurrState) >= AFC_HOLD) {
+ 		wdev->bAllowBeaconing = FALSE;
+ 		return FALSE;
+@@ -3697,19 +3705,4 @@
+ 	return TRUE;
+ }
+ 
+-INT afc_check_tx_enable(IN PRTMP_ADAPTER pAd, IN struct wifi_dev *wdev)
+-{
+-	if ((wdev) && (WMODE_CAP_6G(wdev->PhyMode)) && IS_AFC_HOLD_STATE(pAd)
+-		&& (pAd->CommonCfg.AfcDeviceType == AFC_STANDARD_POWER_DEVICE)) {
+-		MTWF_DBG(pAd, DBG_CAT_PROTO, CATPROTO_AFC, DBG_LVL_INFO,
+-		": Tx is disabled\n");
+-		return FALSE;
+-	}
+-
+-	MTWF_DBG(pAd, DBG_CAT_PROTO, CATPROTO_AFC, DBG_LVL_INFO,
+-	": Tx is enabled\n");
+-
+-	return TRUE;
+-}
+-
+ VOID afc_update_txpwr_envelope_params(
+@@ -3775,10 +3768,17 @@
+ 
+ INT afc_bcn_check(IN PRTMP_ADAPTER pAd)
+ {
+ 	POS_COOKIE pObj = (POS_COOKIE) pAd->OS_Cookie;
+-	UINT32 ifIndex = pObj->ioctl_if;
+-	struct wifi_dev *wdev;
+-
++	UINT32 ifIndex;
++	struct wifi_dev *wdev;
++
++	if (!IS_AFC_HOLD_STATE(pAd))
++		return TRUE;
++	if (!pObj)
++		return FALSE;
++	ifIndex = pObj->ioctl_if;
++	if (ifIndex >= pAd->ApCfg.BssidNum)
++		return FALSE;
+ 	wdev = &pAd->ApCfg.MBSSID[ifIndex].wdev;
+ 
+ 	if (IS_AFC_HOLD_STATE(pAd) &&
+@@ -3801,9 +3801,6 @@
+ }
+ VOID afc_send_daemon_stop_event(IN PRTMP_ADAPTER pAd, IN struct wifi_dev *wdev)
+ {
+-	MTWF_DBG(pAd, DBG_CAT_PROTO, CATPROTO_AFC, DBG_LVL_ERROR,
+-	"--->\n");
+-
+-	if ((WMODE_CAP_6G(wdev->PhyMode)) && !IS_AFC_DISABLE_STATE(pAd)) {
++	if (wdev && WMODE_CAP_6G(wdev->PhyMode) && IS_AFC_ENABLED(pAd)) {
+ 		_is_afc_stop = TRUE;
+ 		afc_set_wdev_to_hold(pAd, wdev);
+@@ -3907,7 +3904,13 @@
+ 	IN struct wifi_dev *wdev)
+ {
+ 	UINT8 u1Status = TRUE;
+ 
++	/* Online inquiries never authorize a firmware power change. */
++	if (pAd->CommonCfg.AfcDeviceType == AFC_NON_STANDARD_POWER_DEVICE) {
++		WRITE_ONCE(pAd->afc_ctrl.AfcStateMachine.CurrState, AFC_DISABLE);
++		return;
++	}
++
+ 	/*After bootup, if Region is FCC, Country code is US
+ 	   and device type is standard power,
+ 	   enter AFC_HOLD state, else AFC_DISABLE
+@@ -4138,6 +4141,6 @@
+ 	pAd->afc_response_data.response_code = AFC_RESPONSE_INIT_VALUE;
+ 	os_zero_mem(&(_afc_switch_chan_params), sizeof(_afc_switch_chan_params));
+ 	afc_state_machine_init(pAd, &pAd->afc_ctrl.AfcStateMachine, pAd->afc_ctrl.AfcFunc);
+-	MTWF_DBG(pAd, DBG_CAT_PROTO, CATPROTO_AFC, DBG_LVL_ERROR, ": AFC Init Settings\n");
++	pAd->afc_response_data.expiry_time = 0;
+ }
+ 
+
+--- a/mt_wifi/include/afc.h
++++ b/mt_wifi/include/afc.h
+@@ -380,7 +380,6 @@
+ INT afc_check_valid_channel_by_bw(struct _RTMP_ADAPTER *pAd, UCHAR Channel, UINT8 u1Bw);
+ INT afc_switch_channel(struct _RTMP_ADAPTER *pAd, UINT ifIndex);
+ VOID afc_initiate_request_to_daemon(struct _RTMP_ADAPTER *pAd, IN struct wifi_dev *wdev);
+-INT afc_check_tx_enable(IN struct _RTMP_ADAPTER *pAd, IN struct wifi_dev *wdev);
+ VOID afc_update_txpwr_envelope_params(struct wifi_dev *wdev, UINT8 *tx_pwr_bw, UINT8 u1NValue, UINT8 txpwr_interpretation);
+ INT afc_bcn_check(IN struct _RTMP_ADAPTER *pAd);
+ INT is_afc_in_run_state(IN struct _RTMP_ADAPTER *pAd);
+
+--- a/mt_wifi/profiles/cmm_profile.c
++++ b/mt_wifi/profiles/cmm_profile.c
+@@ -5503,32 +5503,9 @@
+ 		if (RTMPGetKeyParameter("PSC_ACS", tmpbuf, 10, pBuffer, TRUE))
+ 			auto_ch_select_PSC_cfg(pAd, tmpbuf);
+ #ifdef CONFIG_6G_AFC_SUPPORT
+-		if (RTMPGetKeyParameter("AfcDeviceType", tmpbuf, 32, pBuffer, TRUE))
+-			rtmp_read_afc_device_type_param(pAd, tmpbuf);
+-		if (RTMPGetKeyParameter("AfcSpBwDup", tmpbuf, 32, pBuffer, TRUE))
+-			rtmp_read_afc_dup_en_param(pAd, tmpbuf);
+-		if (RTMPGetKeyParameter("AfcFreqrange", tmpbuf, 128, pBuffer, TRUE))
+-			rtmp_read_afc_freq_range_param(pAd, tmpbuf);
+-		if (RTMPGetKeyParameter("ACSAfterAFC", tmpbuf, 32, pBuffer, TRUE))
+-			rtmp_read_acs_after_afc_param(pAd, tmpbuf);
+-		if (RTMPGetKeyParameter("AfcSpectrumType", tmpbuf, 32, pBuffer, TRUE))
+-			rtmp_read_afc_spectrum_type_param(pAd, tmpbuf);
+-		if (RTMPGetKeyParameter("AfcOpClass131", tmpbuf, 128, pBuffer, TRUE))
+-			rtmp_read_afc_opclass_131_param(pAd, tmpbuf);
+-		if (RTMPGetKeyParameter("AfcOpClass132", tmpbuf, 128, pBuffer, TRUE))
+-			rtmp_read_afc_opclass_132_param(pAd, tmpbuf);
+-		if (RTMPGetKeyParameter("AfcOpClass133", tmpbuf, 128, pBuffer, TRUE))
+-			rtmp_read_afc_opclass_133_param(pAd, tmpbuf);
+-		if (RTMPGetKeyParameter("AfcOpClass134", tmpbuf, 128, pBuffer, TRUE))
+-			rtmp_read_afc_opclass_134_param(pAd, tmpbuf);
+-		if (RTMPGetKeyParameter("AfcOpClass135", tmpbuf, 128, pBuffer, TRUE))
+-			rtmp_read_afc_opclass_135_param(pAd, tmpbuf);
+-		if (RTMPGetKeyParameter("AfcOpClass136", tmpbuf, 128, pBuffer, TRUE))
+-			rtmp_read_afc_opclass_136_param(pAd, tmpbuf);
+-		if (RTMPGetKeyParameter("AfcOpClass137", tmpbuf, 128, pBuffer, TRUE))
+-			rtmp_read_afc_opclass_137_param(pAd, tmpbuf);
+-		if (RTMPGetKeyParameter("AfcDGgainOffset", tmpbuf, 128, pBuffer, TRUE))
+-			rtmp_read_afc_DGgain_offset_param(pAd, tmpbuf);
++		/* A saved vendor test profile is not an AFC grant. */
++		pAd->CommonCfg.AfcDeviceType = AFC_NON_STANDARD_POWER_DEVICE;
++		pAd->CommonCfg.AcsAfterAfc = FALSE;
+ #endif /*CONFIG_6G_AFC_SUPPORT*/
+ #endif
+ #endif/* CONFIG_AP_SUPPORT */
+
+--- a/mt_wifi/protocol/mgmt_phy.c
++++ b/mt_wifi/protocol/mgmt_phy.c
+@@ -175,11 +175,14 @@
+ #endif /* DOT11_EHT_BE */
+ 
+ #ifdef CONFIG_6G_AFC_SUPPORT
+-	afc_update_txpwr_envelope_params(wdev, &(tpe_ie->max_tx_pwr[0]), u1NValue, u1TxPwrInterpretation);
+-	if (bw_diff > 0) {
+-		for (len = u1NValue+2; len <= u1NValue+u1KValue+1; len++)
+-			tpe_ie->max_tx_pwr[len] = tpe_ie->max_tx_pwr[0];
++	if (is_afc_in_run_state(ad)) {
++		afc_update_txpwr_envelope_params(wdev, tpe_ie->max_tx_pwr,
++						 u1NValue, u1TxPwrInterpretation);
++		if (bw_diff > 0 && u1KValue && u1NValue + 1 + u1KValue < MAX_TX_POWER_COUNT) {
++			for (len = u1NValue + 2; len <= u1NValue + u1KValue + 1; len++)
++				tpe_ie->max_tx_pwr[len] = tpe_ie->max_tx_pwr[0];
++		}
+ 	}
+ #endif /*CONFIG_6G_AFC_SUPPORT*/
+ 
+ 	len = 1 + len;

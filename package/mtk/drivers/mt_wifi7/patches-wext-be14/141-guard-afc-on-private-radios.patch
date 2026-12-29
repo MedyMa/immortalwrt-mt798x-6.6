@@ -2,16 +2,27 @@ Subject: [PATCH] quarantine expired and untrusted SP state on the radio worker
 
 --- a/mt_wifi/ap/ap_cfg.c
 +++ b/mt_wifi/ap/ap_cfg.c
-@@ -2455,7 +2455,6 @@
+@@ -2454,19 +2454,5 @@
+ 	{"ixia_round_reset", Set_ixia_round_reset_Proc},
  #endif
- #ifdef CONFIG_6G_AFC_SUPPORT
+-#ifdef CONFIG_6G_AFC_SUPPORT
 -	{"AFCtest",		afc_test_mode},
 -	{"AFCBeaconBW",		afc_set_beacon_bw},
 -	{"afcparams",		afc_cmd_set_afc_params},
-+	/* No test grants or raw power tables on the production WEXT path. */
-+	{"AFCBeaconBW",		afc_set_beacon_bw},
- 	{"afcevents",		set_afc_event},
- 	{"AfcDeviceType",	set_afc_device_type},
+-	{"afcevents",		set_afc_event},
+-	{"AfcDeviceType",	set_afc_device_type},
+-	{"AfcSpectrumType",	set_afc_spectrum_type},
+-	{"AfcFreqrange",	set_afc_freq_range},
+-	{"AfcOpClass131",	set_afc_op_class131},
+-	{"AfcOpClass132",	set_afc_op_class132},
+-	{"AfcOpClass133",	set_afc_op_class133},
+-	{"AfcOpClass134",	set_afc_op_class134},
+-	{"AfcOpClass136",	set_afc_op_class136},
+-	{"AfcOpClass137",	set_afc_op_class137},
+-#endif /*CONFIG_6G_AFC_SUPPORT*/
++	/* WEXT exposes AFC diagnostics only, never test grants or setters. */
+ #ifdef WIFI_UNIFIED_COMMAND
+ 	{"mloagctx", Set_MloAgcTx_Proc},
 
 --- a/mt_wifi/ap/ap.c
 +++ b/mt_wifi/ap/ap.c

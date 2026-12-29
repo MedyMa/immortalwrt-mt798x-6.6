@@ -1,0 +1,206 @@
+Subject: [PATCH] mt_wifi7: retire stale wireless destinations on link changes
+
+--- a/mt_wifi/include/common/mgmt/mgmt_entrytb.h
++++ b/mt_wifi/include/common/mgmt/mgmt_entrytb.h
+@@ -933,8 +933,11 @@
+ 	u64 be14_bytes_sample, be14_packets_sample, be14_retries_sample;
+ 	u64 be14_mpdu_sample, be14_completion_sample;
+ #endif
+ } MAC_TABLE_ENTRY, *PMAC_TABLE_ENTRY;
++#ifdef DOT11_EHT_BE
++void be14_mlo_changed(MAC_TABLE_ENTRY *entry);
++#endif
+ 
+ struct mld_mac_table_entry_t {
+ };
+ 
+--- a/mt_wifi/common/mgmt/mgmt_entrytb.c
++++ b/mt_wifi/common/mgmt/mgmt_entrytb.c
+@@ -3917,8 +3917,63 @@
+ 		}
+ 	}
+ }
+ 
++#ifdef CONFIG_NF_HNAT_CT_SOURCES
++extern void nf_hnat_mlo_change(const u8 *addr);
++#endif
++
++/* Only MLD writers may read the previously published owner. During a
++ * rebind the live mlo fields may already refer to a different peer.
++ */
++static void be14_retire_previous(MAC_TABLE_ENTRY *entry, const u8 *next)
++{
++#ifdef CONFIG_NF_HNAT_CT_SOURCES
++	u8 old[MAC_ADDR_LEN];
++
++	COPY_MAC_ADDR(old, entry->be14_published_owner);
++	if ((old[0] & 1) || MAC_ADDR_EQUAL(old, ZERO_MAC_ADDR) ||
++	    (next && !memcmp(old, next, MAC_ADDR_LEN)))
++		return;
++	nf_hnat_mlo_change(old);
++	if (IS_ENTRY_CLIENT(entry) && memcmp(old, entry->Addr, MAC_ADDR_LEN))
++		nf_hnat_mlo_change(entry->Addr);
++#endif
++}
++
++/* Never retain station pointers in the hardware retirement queue. */
++void be14_mlo_changed(MAC_TABLE_ENTRY *entry)
++{
++#ifdef CONFIG_NF_HNAT_CT_SOURCES
++	struct mld_entry_t *m;
++	u8 addr[MAC_ADDR_LEN], peer[MAC_ADDR_LEN];
++	unsigned int i;
++
++	if (!entry || !IS_ENTRY_CLIENT(entry) || !entry->mlo.mlo_en)
++		return;
++	COPY_MAC_ADDR(addr, entry->mlo.mld_addr);
++	if ((addr[0] & 1) || MAC_ADDR_EQUAL(addr, ZERO_MAC_ADDR))
++		return;
++	COPY_MAC_ADDR(peer, entry->Addr);
++	nf_hnat_mlo_change(addr);
++	if (memcmp(peer, addr, MAC_ADDR_LEN))
++		nf_hnat_mlo_change(peer);
++	mt_rcu_read_lock();
++	m = rcu_dereference(entry->mld_entry);
++	if (m && !memcmp(addr, m->addr, MAC_ADDR_LEN)) {
++		for (i = 0; i < MLD_LINK_MAX; i++) {
++			MAC_TABLE_ENTRY *link = READ_ONCE(m->link_entry[i]);
++
++			if (link && link != entry && IS_ENTRY_CLIENT(link) &&
++			    !memcmp(addr, link->mlo.mld_addr, MAC_ADDR_LEN) &&
++			    memcmp(addr, link->Addr, MAC_ADDR_LEN))
++				nf_hnat_mlo_change(link->Addr);
++		}
++	}
++	mt_rcu_read_unlock();
++#endif
++}
++
+ void update_link_mld_entry(struct mld_entry_t *mld_entry)
+ {
+ 	u8 i = 0;
+ 	struct _MAC_TABLE_ENTRY *pEntry = NULL;
+@@ -3941,14 +3996,27 @@
++			be14_retire_previous(pEntry, mld_entry->addr);
+ 			COPY_MAC_ADDR(pEntry->be14_published_owner, mld_entry->addr);
+ 			rcu_assign_pointer(pEntry->mld_entry, mld_entry);
+ 		}
+ 	}
++	/* The setup link may already be gone. Pick a surviving member. */
++	for (i = 0; i < MLD_LINK_MAX; i++) {
++		pEntry = mld_entry->link_entry[i];
++		if (pEntry && IS_ENTRY_CLIENT(pEntry) && pEntry->mlo.mlo_en &&
++		    !memcmp(pEntry->mlo.mld_addr, mld_entry->addr, MAC_ADDR_LEN)) {
++			be14_mlo_changed(pEntry);
++			break;
++		}
++	}
+ }
+ 
+ void remove_link_mld_entry(struct _MAC_TABLE_ENTRY *pEntry)
+ {
+ 	if (!pEntry)
+ 		return;
++	be14_retire_previous(pEntry, IS_ENTRY_CLIENT(pEntry) && pEntry->mlo.mlo_en ?
++			      pEntry->mlo.mld_addr : NULL);
++	be14_mlo_changed(pEntry);
+ 	be14_new_binding(pEntry);
+ 	NdisZeroMemory(pEntry->be14_published_owner, MAC_ADDR_LEN);
+ 	rcu_assign_pointer(pEntry->mld_entry, NULL);
+ }
+--- a/mt_wifi/common/bss_mngr/bss_mngr_main.c
++++ b/mt_wifi/common/bss_mngr/bss_mngr_main.c
+@@ -980,8 +980,9 @@
+ 
+ 		/* update StaRec */
+ 		sta_rec_ctrl.WlanIdx = pEntry->wcid;
+ 		arch_ops->archUpdateEMLOp(ad, &sta_rec_ctrl);
++		be14_mlo_changed(pEntry);
+ 
+ 		/* send response */
+ 		if (eml_op->eml_omn_en) {
+ 			if (MlmeAllocateMemory(ad, &pOutBuffer) != NDIS_STATUS_SUCCESS) {
+@@ -1207,8 +1208,9 @@
+ 		if (mlo_info->is_setup_link_entry)
+ 			*last_setup_link_entry = entry;
+ 		if (rm_link_id_bitmap & BIT(link_id)) {
+ 			link_info->link_sts = LINK_STS_REMOVE;
++			be14_mlo_changed(entry);
+ 			if (mlo_info->is_setup_link_entry) {
+ 				mlo_info->is_setup_link_entry = 0;
+ 				*is_rm_link_on_setup_link = 1;
+ 			}
+--- a/mt_wifi/feature/t2lm/t2lm.c
++++ b/mt_wifi/feature/t2lm/t2lm.c
+@@ -1370,8 +1370,9 @@
+ 	struct bmgr_mld_link *mld_link = NULL;
+ 	MAC_TABLE_ENTRY *pEntry = NULL;
+ 	struct eht_link_t *link_info = NULL;
+ 	u8 link_id = 0;
++	MAC_TABLE_ENTRY *changed = NULL;
+ 
+ 	if (!mld_sta || !mld_sta->valid) {
+ 		ret = -EINVAL;
+ 		goto err;
+@@ -1385,12 +1386,17 @@
+ 		pEntry = mld_link->priv_ptr;
+ 		if (!pEntry)
+ 			continue;
+ 		link_info = &pEntry->mlo.link_info;
++		if (!changed && (link_info->tid_map_dl != tid_map_dl[link_id] ||
++		    link_info->tid_map_ul != tid_map_ul[link_id]))
++			changed = pEntry;
+ 		link_info->tid_map_dl = tid_map_dl[link_id];
+ 		link_info->tid_map_ul = tid_map_ul[link_id];
+ 		link_info->link_sts = tid_2_link_sts(link_info->tid_map_dl, link_info->tid_map_ul);
+ 	}
++	if (changed)
++		be14_mlo_changed(changed);
+ 
+ 	return ret;
+ err:
+ 	MTWF_DBG(NULL, DBG_CAT_MLO, CATMLO_T2LM, DBG_LVL_ERROR,
+@@ -1506,8 +1512,10 @@
+ 				ret = -EINVAL;
+ 				goto err;
+ 			}
+ 		} else {
++			MAC_TABLE_ENTRY *changed = NULL;
++
+ 			for (link_id = 0; link_id < BSS_MNGR_MAX_BAND_NUM; link_id++) {
+ 				mld_link = &mld_sta->mld_link[link_id];
+ 				if (!mld_link->active)
+ 					continue;
+@@ -1516,12 +1524,17 @@
+ 					continue;
+ 				link_info = &pEntry->mlo.link_info;
+ 				if (link_info->link_sts == LINK_STS_REMOVE)
+ 					continue;
++				if (!changed && (link_info->tid_map_dl != at2lm_contract->tid_map[link_id] ||
++				    link_info->tid_map_ul != at2lm_contract->tid_map[link_id]))
++					changed = pEntry;
+ 				link_info->tid_map_dl = at2lm_contract->tid_map[link_id];
+ 				link_info->tid_map_ul = at2lm_contract->tid_map[link_id];
+ 				link_info->link_sts = tid_2_link_sts(link_info->tid_map_dl, link_info->tid_map_ul);
+ 			}
++			if (changed)
++				be14_mlo_changed(changed);
+ 		}
+ 	}
+ 
+ 	return ret;
+@@ -2576,8 +2589,14 @@
+ 			continue;
+ 		l->tid_map_dl = c->tid_map_dl[i];
+ 		l->tid_map_ul = c->tid_map_ul[i];
+ 		l->link_sts = tid_2_link_sts(l->tid_map_dl, l->tid_map_ul);
++	}
++	for (i = 0; i < MLD_LINK_MAX; i++) {
++		if (p->link[i]) {
++			be14_mlo_changed(p->link[i]);
++			break;
++		}
+ 	}
+ 	return 0;
+ }
+ 
