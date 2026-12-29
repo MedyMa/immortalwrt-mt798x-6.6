@@ -1,0 +1,21 @@
+# SPDX-License-Identifier: GPL-2.0-only
+# Loaded only by the policy supervisor inside its own inet table.
+
+flowtable mtk_hnat_sw {
+	hook ingress priority filter + 1;
+	devices = $hnat_ports;
+	counter;
+}
+
+chain mtk_hnat_fallback {
+	type filter hook forward priority filter + 10; policy accept;
+	meta mark != 0 return
+	ct mark != 0 return
+	ct state != established return
+	ct status dnat return
+	meta l4proto != { tcp, udp } return
+	th dport 53 return
+	th sport 53 return
+	iifname $hnat_lan oifname $hnat_wan flow add @mtk_hnat_sw
+	iifname $hnat_wan oifname $hnat_lan flow add @mtk_hnat_sw
+}

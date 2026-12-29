@@ -1,0 +1,213 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-only
+# One process owns one marked table. Never change fw4 or its global offload
+# options. Unsupported configurations keep the private hardware path.
+set -f
+export LC_ALL=C
+export PATH=/usr/sbin:/usr/bin:/sbin:/bin
+umask 077
+gate=/sys/module/nf_conntrack/parameters/hnat_sw_generation
+table=mtk_hnat_auto
+marker=mtk_hnat_owner_v1
+dir=$(mktemp -d /tmp/hnat-sw.XXXXXX) || exit 1
+current=
+armed=
+
+owned() {
+	nft list chain inet "$table" "$marker" >/dev/null 2>&1
+}
+
+withdraw() {
+	if [ -n "$armed" ] || [ -n "$current" ] || [ "${1:-}" = startup ]; then
+		[ ! -w "$gate" ] || echo 0 >"$gate"
+		if owned && ! nft delete table inet "$table" 2>/dev/null; then
+			return 1
+		fi
+	fi
+	current=
+	armed=
+}
+
+cleanup() {
+	withdraw
+	rm -f "$dir/rules" "$dir/add" "$dir/tables"
+	rmdir "$dir"
+}
+
+trap 'exit 0' INT TERM HUP
+trap cleanup EXIT
+withdraw startup || exit 1
+
+port() {
+	local dev qdisc vlan knob path
+	dev=$(ubus call "network.interface.$1" status | jsonfilter -e '@.l3_device') || return 1
+	case "$dev" in
+		eth[0-9]|lan[0-9]|wan) [ -d "/sys/class/net/$dev/device" ] || return 1;;
+		br-lan|br-wan)
+			# Routed IP at the bridge master only. Never attach at
+			# ingress on individual wireless, tagged or DSA slaves.
+			read -r vlan <"/sys/class/net/$dev/bridge/vlan_filtering" || return 1
+			[ "$vlan" = 0 ] || return 1
+			for knob in iptables ip6tables; do
+				path=/proc/sys/net/bridge/bridge-nf-call-$knob
+				[ ! -e "$path" ] || [ "$(cat "$path")" = 0 ] || return 1
+				path=/sys/class/net/$dev/bridge/nf_call_$knob
+				[ ! -e "$path" ] || [ "$(cat "$path")" = 0 ] || return 1
+			done;;
+		*) return 1;;
+	esac
+	[ ! -e "/sys/class/net/$dev/master" ] &&
+		[ "$(cat "/sys/class/net/$dev/carrier")" = 1 ] || return 1
+	qdisc=$(tc qdisc show dev "$dev") || return 1
+	[ -n "$qdisc" ] || return 1
+	if echo "$qdisc" | grep -Evq '^qdisc (mq|noqueue|pfifo_fast|fq_codel) '; then
+		return 1
+	fi
+	echo "$dev"
+}
+
+eligible() {
+	local cfg
+	[ -w "$gate" ] && [ -d /sys/module/mtkhnat ] &&
+		[ "$(cat /proc/sys/net/netfilter/nf_conntrack_acct)" = 1 ] || return 1
+	# Unknown rules or topology are never a reason to bypass netfilter.
+	# network.lan.hnat_sw=0 disables even the plain two-port case.
+	case "$(uci -q get network.lan.hnat_sw || echo auto)" in auto|1) ;; *) return 1;; esac
+	# The package registers its reload hook even on plain LAN. Only that
+	# exact, dormant include can be present; audit its live nft sets too.
+	cfg=$(uci -q show firewall) || return 1
+	printf '%s\n' "$cfg" | awk -v q="'" '
+		/^firewall[.]vlan_bridge(=|[.])/ {
+			if ($0=="firewall.vlan_bridge=include") hook++
+			else if ($0=="firewall.vlan_bridge.type=" q "script" q) script++
+			else if ($0=="firewall.vlan_bridge.path=" q "/usr/libexec/vlan-bridge-fw4" q) path++
+			else if ($0=="firewall.vlan_bridge.fw4_compatible=" q "1" q) compat++
+			else bad=1
+			next
+		}
+		/=(include|ipset|redirect|nat|helper)$/ { bad=1 }
+		/[.]flow_offloading(_hw)?=/ {
+			split($0,kv,"=")
+			if (kv[2]!=q "0" q && kv[2]!=q "off" q && kv[2]!=q "false" q && kv[2]!=q "no" q) bad=1
+		}
+		END { exit (bad || ((hook || script || path || compat) &&
+			(hook!=1 || script!=1 || path!=1 || compat!=1))) }
+	' || return 1
+	if [ -e /etc/config/vlan_bridge ]; then
+		[ "$(uci -q get vlan_bridge.policy.enabled)" = 0 ] || return 1
+	fi
+	[ ! -e /var/run/vlan-bridge ] && [ ! -e /var/run/vlan-bridge.changing ] || return 1
+	for svc in passwall passwall2 sqm qos mwan3 pbr; do
+		if [ -s "/etc/config/$svc" ]; then
+			cfg=$(uci -q show "$svc") || return 1
+			if echo "$cfg" | grep -Eq "\.(enable|enabled|acl_enable)='(1|true|on|yes)'"; then
+				return 1
+			fi
+		fi
+	done
+	lan=$(port lan) && wan=$(port wan) && [ "$lan" != "$wan" ]
+}
+
+audit() {
+	nft list tables >"$dir/tables" || return 1
+	grep -qx 'table inet fw4' "$dir/tables" || return 1
+	if grep -Evq "^table inet (fw4|$table)$" "$dir/tables"; then
+		return 1
+	fi
+	nft -s list table inet fw4 >"$dir/rules" || return 1
+	# Require the established verdict in the actual forwarding chain.
+	# Input/output verdicts cannot authorize a routed flow.
+	# A second filter hook is normal for fw4 MSS clamping. Only
+	# SYN-only maxseg rules (or empty chains) may coexist here.
+	awk '
+		!NF { next }
+		$1 == "set" && $2 ~ /^vlan_bridge_(forward|proxy|addr)$/ {
+			inset=$2
+			next
+		}
+		inset {
+			if ($1=="type" && $2=="ifname" && NF==2) empty[inset]++
+			else if ($1=="}") inset=""
+			else if (NF) bad=1
+			next
+		}
+		$1 == "chain" { name = $2; inspect = 0; next }
+		$1 == "}" { name = ""; inspect = 0; next }
+		{
+			sub(/[[:space:]]+comment "[^"]*"[[:space:]]*$/, "")
+			$1=$1
+		}
+		# These are the only inert proxy/mark rules permitted ahead of
+		# the normal established verdict. Never trust the rule comments.
+		name=="forward" && !checked && empty["vlan_bridge_forward"]==1 &&
+		/^iifname @vlan_bridge_forward oifname @vlan_bridge_forward meta mark 0x52343046 meta mark set (0x0+|0) counter accept$/ { next }
+		name=="input" && empty["vlan_bridge_proxy"]==1 &&
+		/^iifname @vlan_bridge_proxy meta l4proto \{ (tcp, udp|udp, tcp) \} socket transparent 1 counter accept$/ { next }
+		/flowtable|flow (add|offload)|tproxy|redirect|queue|(^| )(mark|notrack|helper|dscp|quota|meter|dup|fwd|secmark) |hook (ingress|egress)|passwall|mwan|pbr/ { bad=1 }
+		$1 == "type" && $3 == "hook" && $4 ~ /^(pre|post)routing$|^forward$/ {
+			if ($2 == "nat" && $4 != "forward")
+				next
+			if ($2 != "filter")
+				bad = 1
+			if ($4 == "forward" && name == "forward" && $6 == "filter;") {
+				base++
+				next
+			}
+			if ($7 != "policy" || $8 != "accept;" || ($4 == "forward" && (name != "mangle_forward" || $6 != "mangle;")))
+				bad = 1
+			inspect = 1
+			next
+		}
+		inspect && NF {
+			if (name != "mangle_forward" && name != "mangle_postrouting")
+				bad = 1
+			if ($0 !~ /^[[:space:]]*((iifname|oifname) "[a-zA-Z0-9_.-]+" )?tcp flags syn \/ (syn,fin,rst|fin,syn,rst|syn,rst|rst,syn) tcp option maxseg size set rt mtu$/)
+				bad = 1
+			next
+		}
+		name == "forward" && base && !checked && NF {
+			checked = 1
+			ok = ($0 ~ /^[[:space:]]*ct state (established,related|related,established) accept$/)
+			ok = ok || ($0 ~ /^[[:space:]]*ct state vmap [{] established : accept, related : accept(, invalid : drop)? [}]$/)
+		}
+		END { exit !(ok && !bad && !inset && base == 1) }
+	' "$dir/rules" || return 1
+}
+
+reconcile() {
+	local lan wan gen key svc
+	eligible || return 1
+	key="$lan:$wan"
+	read -r gen <"$gate" || return 1
+	[ "$gen" -gt 0 ] || return 1
+	if [ "$current" = "$key" ] && [ "$gen" = "$armed" ]; then
+		echo "$gen" >"$gate"
+		return $?
+	fi
+	withdraw || return 1
+	audit || return 1
+	# create (not add) protects an unrelated table with the same name.
+	cat >"$dir/add" <<EOF
+define hnat_ports = { "$lan", "$wan" }
+define hnat_lan = "$lan"
+define hnat_wan = "$wan"
+create table inet $table
+table inet $table {
+	chain $marker {}
+	include "/usr/share/mtk-hnat/mtk-hnat-sw.nft"
+}
+EOF
+	nft -c -f "$dir/add" && nft -f "$dir/add" || return 1
+	current="$key"
+	# Check again after our own transaction. The kernel rejects a stale
+	# permit and invalidates existing leases on the next nft commit.
+	read -r gen <"$gate" && [ "$gen" -gt 0 ] && owned && audit || return 1
+	echo "$gen" >"$gate" || return 1
+	armed="$gen"
+}
+
+while :; do
+	reconcile || withdraw
+	sleep 10 &
+	wait "$!"
+done

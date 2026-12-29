@@ -108,7 +108,7 @@ Signed-off-by: Bo-Cun Chen <bc-bocun.chen@mediatek.com>
 +	}
 +}
 +
-+void mtk_ppe_cache_clear(struct mtk_ppe *ppe)
++static void mtk_ppe_cache_clear(struct mtk_ppe *ppe)
 +{
 +	static const u32 mask = MTK_PPE_ALERT_TCP_FIN_RST_SYN |
 +				MTK_PPE_MD_TOAP_BYP_CRSN0 |

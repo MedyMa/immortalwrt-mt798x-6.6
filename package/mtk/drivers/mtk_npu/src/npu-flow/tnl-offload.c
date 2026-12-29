@@ -209,6 +209,24 @@ out:
 	return ret;
 }
 
+/* Process only new offload requests. No NPU tunnel allocation and no
+ * per-packet readiness check for a plain GMAC pair. */
+static bool flow_unicast(struct net_device *in, struct net_device *out)
+{
+	struct net_device *upper;
+	struct list_head *iter;
+
+	if (in == out || !flow_underlay(in) || !flow_underlay(out) ||
+	    !netif_device_present(in) || !netif_device_present(out))
+		return false;
+	/* Called under RCU. Reject VLAN and other stacked users too. */
+	netdev_for_each_upper_dev_rcu(in, upper, iter)
+		return false;
+	netdev_for_each_upper_dev_rcu(out, upper, iter)
+		return false;
+	return mtk_npu_is_ready() && mtk_npu_mcu_alive();
+}
+
 static bool flow_supported(enum net_device_path_type type)
 {
 	struct npu_tnl_type *protocol;
@@ -286,6 +304,7 @@ static void flow_unbind(void *owner)
 
 static const struct mtk_npu_flow_ops flow_ops = {
 	.supported = flow_supported,
+	.unicast = flow_unicast,
 	.prepare = flow_prepare,
 	.bind = flow_bind,
 	.unbind = flow_unbind,

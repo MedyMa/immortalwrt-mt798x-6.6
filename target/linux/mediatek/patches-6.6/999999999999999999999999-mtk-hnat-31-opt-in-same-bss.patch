@@ -1,0 +1,37 @@
+Subject: [PATCH] mediatek: permit lab hairpin pairs through existing WHNAT checks
+
+--- a/drivers/net/ethernet/mediatek/mtk_hnat/hnat_nf_hook.c
++++ b/drivers/net/ethernet/mediatek/mtk_hnat/hnat_nf_hook.c
+@@ -1878,3 +1878,4 @@
+-		valid = in && in != port && netif_running(br) && netif_running(in) &&
++		valid = in && (in != port || hnat_bss_pair(port, eth_hdr(skb))) &&
++			netif_running(br) && netif_running(in) &&
+ 			netif_is_bridge_port(in) && !is_vlan_dev(port) &&
+ 			(pin->vlan_bridge_wire ?
+@@ -3271,4 +3272,5 @@
+-			if (pin.ingress <= 0 || pin.ingress == pin.port)
++			if (pin.ingress <= 0 || (pin.ingress == pin.port &&
++			    !hnat_bss_pair(dev_get_by_index_rcu(&init_net, pin.port), eth)))
+ 				return hnat_diag_skip(skb, HNAT_DIAG_VLAN_POLICY);
+ 			ether_addr_copy(pin.smac, eth->h_source);
+ 			if (!hnat_vlan_bridge_pin(&pin, path == HNAT_PATH_VLAN_BRIDGE4 ||
+@@ -5540,4 +5542,5 @@
+-	if (!in || in == port || !netif_is_bridge_port(in) ||
++	if (!in || (in == port && !hnat_bss_pair(port, eth_hdr(skb))) ||
++	    !netif_is_bridge_port(in) ||
+ 	    netdev_master_upper_dev_get_rcu(in) != br ||
+ 	    !hnat_bridge_egress(in, eth_hdr(skb)->h_source, &frame->vlans)) {
+ 		atomic64_inc(&h->v6_br_ingress_miss[ppe]);
+@@ -5750,4 +5753,5 @@
+-	    !in || in == out || !netif_is_bridge_port(in) ||
++	    !in || (in == out && !hnat_bss_pair(out, eth_hdr(skb))) ||
++	    !netif_is_bridge_port(in) ||
+ 	    netdev_master_upper_dev_get_rcu(in) != br ||
+ 	    (!IS_WHNAT(in) && !IS_WHNAT(out)) ||
+ 	    !hnat_bridge_egress(in, eth_hdr(skb)->h_source, &vlans) ||
+@@ -5890,4 +5894,4 @@
+ 			    ((IS_WHNAT(port) || (in && IS_WHNAT(in))) &&
+-			     (!in || in == port ||
++			     (!in || (in == port && !hnat_bss_pair(port, eth_hdr(skb))) ||
+ 			      (!frame.vlan_bridge && (is_vlan_dev(in) || is_vlan_dev(port))) ||
+ 			      frame.vlans.count || !netif_is_bridge_port(in) ||

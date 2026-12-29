@@ -38,6 +38,7 @@ struct mtk_hnat *hnat_priv;
 #define HNAT_ROAM_MAX_PENDING 128U
 
 struct hnat_roam_work {
+	struct list_head waiting;
 	struct work_struct work;
 	u8 mac[ETH_ALEN];
 };
@@ -515,12 +516,46 @@ static void hnat_roam_recover(void)
 	queue_work(hnat_roam_wq, &hnat_roam_recovery_work);
 }
 
+/* Coalesce duplicate MLD/link/FDB notifications only until the scan
+ * starts. A change during a scan needs a fresh pass over earlier slots.
+ * Never hold this lock during a PPE walk or hardware invalidation.
+ */
+static LIST_HEAD(hnat_roam_waiting);
+static DEFINE_SPINLOCK(hnat_roam_lock);
+
+static bool hnat_roam_claim(struct hnat_roam_work *roam)
+{
+	struct hnat_roam_work *other;
+	unsigned long flags;
+
+	spin_lock_irqsave(&hnat_roam_lock, flags);
+	list_for_each_entry(other, &hnat_roam_waiting, waiting) {
+		if (ether_addr_equal(other->mac, roam->mac)) {
+			spin_unlock_irqrestore(&hnat_roam_lock, flags);
+			return false;
+		}
+	}
+	list_add_tail(&roam->waiting, &hnat_roam_waiting);
+	spin_unlock_irqrestore(&hnat_roam_lock, flags);
+	return true;
+}
+
+static void hnat_roam_unclaim(struct hnat_roam_work *roam)
+{
+	unsigned long flags;
+
+	spin_lock_irqsave(&hnat_roam_lock, flags);
+	list_del(&roam->waiting);
+	spin_unlock_irqrestore(&hnat_roam_lock, flags);
+}
+
 static void hnat_roam_work_handler(struct work_struct *work)
 {
 	struct hnat_roam_work *roam = container_of(work, struct hnat_roam_work, work);
 	int matched;
 
 	/* Generation fencing may skip a matching slot that has been relearned. */
+	hnat_roam_unclaim(roam);
 	matched = entry_delete_by_mac(roam->mac);
 	if (matched > 0)
 		atomic64_add(matched, &hnat_roam_matches);
@@ -568,8 +603,14 @@ static int hnat_roam_switchdev_event(struct notifier_block *nb,
 
 	ether_addr_copy(roam->mac, fdb_info->addr);
 	INIT_WORK(&roam->work, hnat_roam_work_handler);
+	if (!hnat_roam_claim(roam)) {
+		atomic_dec(&hnat_roam_pending);
+		kfree(roam);
+		return NOTIFY_DONE;
+	}
 	atomic64_inc(&hnat_roam_queued);
 	if (!queue_work(hnat_roam_wq, &roam->work)) {
+		hnat_roam_unclaim(roam);
 		atomic64_dec(&hnat_roam_queued);
 		atomic_dec(&hnat_roam_pending);
 		atomic64_inc(&hnat_roam_queue_failed);

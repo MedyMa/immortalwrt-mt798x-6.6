@@ -1,0 +1,140 @@
+Subject: [PATCH] mediatek: keep native unicast and tunnel PPE ownership separate
+
+--- a/drivers/net/ethernet/mediatek/mtk_ppe.c
++++ b/drivers/net/ethernet/mediatek/mtk_ppe.c
+@@ -748,4 +748,9 @@
+ #if IS_ENABLED(CONFIG_NET_MEDIATEK_NPU_FLOW)
++	/* A plain flow can age before its software destroy. Its old hash
++	 * cannot be used to clear a subsequently installed tunnel. */
++	if (!entry->npu.entry && entry->hash != 0xffff && ppe->npu_owner &&
++	    ppe->npu_owner[entry->hash])
++		entry->hash = 0xffff;
+ 	if (entry->npu.entry) {
+ 		entry->npu_retired = true;
+ 		hlist_del_init(&entry->list);
+@@ -825,5 +830,9 @@
+ 	if (hash == 0xffff)
+ 		return false;
+ #if IS_ENABLED(CONFIG_NET_MEDIATEK_NPU_FLOW)
++	if (!entry->npu.entry && ppe->npu_owner && ppe->npu_owner[hash]) {
++		entry->hash = 0xffff;
++		return false;
++	}
+ 	if (entry->npu.entry &&
+ 	    (!ppe->npu_owner || ppe->npu_owner[hash] != entry)) {
+@@ -920,3 +929,50 @@
+ #if IS_ENABLED(CONFIG_NET_MEDIATEK_NPU_FLOW)
++#include <linux/moduleparam.h>
++/* Count only a readback of BIND with matching keys. These are binding
++ * events, not packets, bytes, unique flows or proof of MCU execution. */
++static atomic64_t native_v4, native_v6, native_tunnel, native_miss;
++
++static void mtk_native_observe(struct mtk_ppe *ppe, struct mtk_flow_entry *owner,
++			       u16 hash)
++{
++	struct mtk_foe_entry *hw = mtk_foe_get_entry(ppe, hash);
++	struct mtk_foe_entry copy = {};
++	int len, type;
++
++	len = mtk_flow_entry_match_len(ppe->eth, &owner->data);
++	if (len <= 0 || len > sizeof(copy))
++		return;
++	dma_rmb();
++	memcpy(&copy, hw, len);
++	if (FIELD_GET(MTK_FOE_IB1_STATE, copy.ib1) != MTK_FOE_STATE_BIND ||
++	    mtk_get_ib1_pkt_type(ppe->eth, copy.ib1) !=
++	    mtk_get_ib1_pkt_type(ppe->eth, owner->data.ib1) ||
++	    !mtk_flow_entry_match(ppe->eth, owner, &copy, len) ||
++	    READ_ONCE(hw->ib1) != copy.ib1) {
++		atomic64_inc(&native_miss);
++		return;
++	}
++	type = mtk_get_ib1_pkt_type(ppe->eth, copy.ib1);
++	if (owner->npu.entry)
++		atomic64_inc(&native_tunnel);
++	else if (type == MTK_PPE_PKT_TYPE_IPV4_HNAPT)
++		atomic64_inc(&native_v4);
++	else if (type == MTK_PPE_PKT_TYPE_IPV6_ROUTE_5T)
++		atomic64_inc(&native_v6);
++}
++
++static int mtk_native_flow_get(char *buf, const struct kernel_param *kp)
++{
++	return scnprintf(buf, PAGE_SIZE,
++		"ppe_v4=%lld ppe_v6=%lld tunnel=%lld unconfirmed=%lld\n",
++		atomic64_read(&native_v4), atomic64_read(&native_v6),
++		atomic64_read(&native_tunnel), atomic64_read(&native_miss));
++}
++
++static const struct kernel_param_ops native_flow_ops = {
++	.get = mtk_native_flow_get,
++};
++module_param_cb(native_flow_stats, &native_flow_ops, NULL, 0400);
++
+ static void __mtk_npu_flow_claim(struct mtk_ppe *ppe,
+ 				 struct mtk_flow_entry *owner, u16 hash)
+@@ -1128,4 +1184,5 @@
+ 			entry->hash = hash;
+ 			__mtk_foe_entry_commit(ppe, &entry->data, hash, entry);
++			mtk_native_observe(ppe, entry, hash);
+ 			mtk_npu_flow_unlock(&guard);
+ 			found = true;
+@@ -1137,5 +1194,8 @@
+ #endif
+ 		entry->hash = hash;
+ 		__mtk_foe_entry_commit(ppe, &entry->data, hash, entry);
++#if IS_ENABLED(CONFIG_NET_MEDIATEK_NPU_FLOW)
++		mtk_native_observe(ppe, entry, hash);
++#endif
+ 		found = true;
+ 	}
+--- a/include/net/mtk_npu_flow.h
++++ b/include/net/mtk_npu_flow.h
+@@ -33,3 +33,4 @@
+ 	bool (*bind)(const struct mtk_npu_flow_token *token, void **owner);
+ 	void (*unbind)(void *owner);
++	bool (*unicast)(struct net_device *in, struct net_device *out);
+ };
+@@ -45,3 +46,4 @@
+ bool mtk_npu_flow_supported(enum net_device_path_type type);
++bool mtk_npu_flow_unicast(struct net_device *in, struct net_device *out);
+ int mtk_npu_flow_prepare(const struct net_device_path *path,
+ 			 struct mtk_npu_flow_token *token);
+--- a/net/core/dev.c
++++ b/net/core/dev.c
+@@ -214,4 +214,18 @@
+ EXPORT_SYMBOL_GPL(mtk_npu_flow_supported);
+ 
++bool mtk_npu_flow_unicast(struct net_device *in, struct net_device *out)
++{
++	const struct mtk_npu_flow_ops *ops;
++	bool ok = false;
++
++	rcu_read_lock_bh();
++	ops = rcu_dereference_bh(mtk_npu_flow_ops);
++	if (ops && ops->unicast && in && out && in != out)
++		ok = ops->unicast(in, out);
++	rcu_read_unlock_bh();
++	return ok;
++}
++EXPORT_SYMBOL_GPL(mtk_npu_flow_unicast);
++
+ int mtk_npu_flow_prepare(const struct net_device_path *path,
+ 			 struct mtk_npu_flow_token *token)
+--- a/drivers/net/ethernet/mediatek/mtk_ppe_offload.c
++++ b/drivers/net/ethernet/mediatek/mtk_ppe_offload.c
+@@ -619,3 +619,14 @@
++#if IS_ENABLED(CONFIG_NET_MEDIATEK_NPU_FLOW)
++	/* The independent backend has no firmware ID for ordinary IP.
++	 * Keep native PPE keys and counters. Decline unknown paths before
++	 * programming a port, leaving the Linux flowtable in charge. */
++	if (!data.npu.entry &&
++	    (offload_type == MTK_PPE_PKT_TYPE_IPV4_HNAPT ||
++	     offload_type == MTK_PPE_PKT_TYPE_IPV6_ROUTE_5T) &&
++	    (!mtk_is_netsys_v3_or_greater(eth) || data.vlan.num ||
++	     data.pppoe.num || !mtk_npu_flow_unicast(idev, odev)))
++		return -EOPNOTSUPP;
++#endif
+ 	err = mtk_flow_set_output_device(eth, &foe, idev, odev, f,
+ 					 data.eth.h_dest, &wed_index, dscp);
+ 	if (err)

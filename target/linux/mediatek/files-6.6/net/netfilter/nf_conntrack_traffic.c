@@ -3,6 +3,7 @@
  * No packet hook, counter reset or hardware register access is added here.
  */
 #include <linux/atomic.h>
+#include <linux/export.h>
 #include <linux/fs.h>
 #include <linux/jiffies.h>
 #include <linux/ktime.h>
@@ -14,6 +15,72 @@
 #include <net/net_namespace.h>
 #include <net/netfilter/nf_conntrack_acct.h>
 #include <net/netfilter/nf_conntrack_zones.h>
+#include <net/netfilter/nf_hnat_arbiter.h>
+
+#ifdef CONFIG_NF_HNAT_CT_SOURCES
+#include <linux/moduleparam.h>
+struct nf_hnat_arbiter nf_hnat_arb;
+EXPORT_SYMBOL_GPL(nf_hnat_arb);
+
+/* Wi-Fi owns the address only for the duration of this call. */
+void nf_hnat_mlo_change(const u8 *addr)
+{
+	const struct nf_hnat_provider *provider;
+
+	rcu_read_lock();
+	provider = rcu_dereference(nf_hnat_arb.provider);
+	if (provider && provider->mlo_change)
+		provider->mlo_change(addr);
+	rcu_read_unlock();
+}
+EXPORT_SYMBOL(nf_hnat_mlo_change);
+
+bool nf_hnat_bss_policy(struct net_device *port, bool enable)
+{
+	const struct nf_hnat_provider *provider;
+	bool ok = false;
+
+	rcu_read_lock();
+	provider = rcu_dereference(nf_hnat_arb.provider);
+	if (port && provider && provider->bss_policy)
+		ok = provider->bss_policy(port, enable);
+	rcu_read_unlock();
+	return ok;
+}
+EXPORT_SYMBOL(nf_hnat_bss_policy);
+
+#if IS_ENABLED(CONFIG_NF_TABLES)
+static int hnat_rules_get(char *buf, const struct kernel_param *kp)
+{
+	return scnprintf(buf, PAGE_SIZE, "%u\n", smp_load_acquire(&init_net.nft.hnat_generation));
+}
+
+static int hnat_rules_set(const char *val, const struct kernel_param *kp)
+{
+	u32 gen;
+
+	if (kstrtou32(val, 10, &gen))
+		return -EINVAL;
+	if (!gen || !nf_hnat_armed() || gen != READ_ONCE(nf_hnat_arb.ruleset)) {
+		WRITE_ONCE(nf_hnat_arb.ruleset, 0);
+		atomic_inc(&nf_hnat_arb.epoch);
+	}
+	if (!gen)
+		return 0;
+	if (gen != smp_load_acquire(&init_net.nft.hnat_generation))
+		return -EAGAIN;
+	WRITE_ONCE(nf_hnat_arb.expires, jiffies + 30 * HZ);
+	smp_store_release(&nf_hnat_arb.ruleset, gen);
+	return 0;
+}
+
+static const struct kernel_param_ops hnat_rules_ops = {
+	.set = hnat_rules_set,
+	.get = hnat_rules_get,
+};
+module_param_cb(hnat_sw_generation, &hnat_rules_ops, NULL, 0600);
+#endif
+#endif
 
 #ifdef CONFIG_NF_CONNTRACK_PROCFS
 #define CT_CLOSED_CAPACITY 2048

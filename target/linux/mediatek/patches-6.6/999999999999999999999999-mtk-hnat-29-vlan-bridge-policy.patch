@@ -40,16 +40,21 @@ invalidation path without overwriting the system PassWall policy.
  void hnat_bridge6_rx_show(struct seq_file *m);
 --- a/drivers/net/ethernet/mediatek/mtk_hnat/hnat_account.c
 +++ b/drivers/net/ethernet/mediatek/mtk_hnat/hnat_account.c
-@@ -69,7 +69,7 @@
+@@ -69,7 +69,12 @@
  	struct foe_entry identity;
  	unsigned int dir;
  	unsigned long seen;
 -	bool prefill, routed, bridge6;
-+	bool prefill, routed, bridge6, vlan_bridge;
++	bool prefill, routed, bridge6, vlan_bridge, delta_down;
++	u16 delta_vid;
++	u32 delta_ifindex;
++#ifdef CONFIG_NF_HNAT_CT_SOURCES
++	u32 vlan_serial, vlan_epoch, vlan_ruleset;
++#endif
  };
  struct hnat_slot {
  	struct bridge_sample *bridge;
-@@ -877,7 +877,7 @@
+@@ -877,7 +882,7 @@
  	const struct nf_conntrack_tuple *tuple;
  	const struct hnat_info_blk2 *ib;
  
@@ -58,7 +63,7 @@ invalidation path without overwriting the system PassWall policy.
  	    o->net != &init_net || o->zone.id ||
  	    o->rx_cookie || o->tx_cookie || nf_ct_is_dying(o->ct) ||
  	    e->bfib1.sta || e->bfib1.ps || e->bfib1.psn || e->bfib1.mc ||
-@@ -1173,11 +1173,12 @@
+@@ -1173,11 +1178,12 @@
  	struct hnat_accounting d;
  	enum ip_conntrack_info info = saved_info;
  	struct nf_conn *ct = skb ? nf_ct_get(skb, &info) : saved_ct;
@@ -73,15 +78,17 @@ invalidation path without overwriting the system PassWall policy.
  	u64 rx_cookie = hnat_pppoe_ingress(skb);
  	struct foe_entry *foe;
  	int err;
-@@ -1212,6 +1213,7 @@
+@@ -1212,6 +1218,9 @@
  			o->prefill = prefill;
  			o->routed = routed && passwall_candidate(entry);
  			o->bridge6 = bridge6;
 +			o->vlan_bridge = vlan_bridge;
++			if (vlan_bridge)
++				delta_tag_owner(o, skb);
  			o->seen = jiffies;
  			owner_get_vifs(o, skb, out);
  			o->rx_cookie = rx_cookie;
-@@ -1244,7 +1246,12 @@
+@@ -1244,7 +1253,19 @@
  		return true; /* reset, stop, or a manual write racing a Wi-Fi prefill */
  	}
  	/* Do not downgrade a tracked bridge to an ownerless Wi-Fi prefill. */
@@ -89,39 +96,54 @@ invalidation path without overwriting the system PassWall policy.
 +	if ((bridge6 && ct && !o) ||
 +	    (vlan_bridge && (!o || !o->routed || READ_ONCE(h->vlan_bridge_retiring))) ||
 +	    (confirm && s->owner && s->owner->vlan_bridge &&
-+	     (!passwall_candidate(entry) || READ_ONCE(h->vlan_bridge_retiring)))) {
++	     (!skb || skb->mark || skb->sk || !passwall_candidate(entry) ||
++	      READ_ONCE(h->vlan_bridge_retiring)))) {
++#ifdef CONFIG_NF_HNAT_CT_SOURCES
++		if (vlan_bridge && !confirm && !o && ct &&
++		    !READ_ONCE(h->vlan_bridge_retiring) &&
++		    READ_ONCE(h->passwall_policy) != U32_MAX)
++			nf_hnat_vlan_failure(ct, ppe, CTINFO2DIR(info), HNAT_BUSY);
++#endif
 +		if (o)
 +			call_rcu(&o->rcu, owner_free);
  		p->untracked++;
  		spin_unlock_bh(&p->lock);
  		return true;
-@@ -2222,7 +2229,7 @@
+@@ -2222,7 +2243,7 @@
   * owners in both directions, even those that previously had no mark.
   * This is not a conntrack flush. Unrelated L2 and tunnel owners stay live.
   */
 -static unsigned int passwall_retire(struct mtk_hnat *h, u32 ppe)
-+static unsigned int passwall_retire(struct mtk_hnat *h, u32 ppe, bool vlan_bridge_only)
++static unsigned int passwall_retire(struct mtk_hnat *h, u32 ppe, bool *vlan_retry)
  {
  	struct hnat_account_ppe *p = &h->account->ppe[ppe];
  	unsigned int slot, retired = 0;
-@@ -2238,6 +2245,7 @@
+@@ -2238,6 +2259,15 @@
  		spin_lock(&p->lock);
  		o = s->owner;
++		/* Never acknowledge a skipped VLAN owner as drained. Do not
++		 * invalidate a slot which no longer belongs to this generation.
++		 */
++		if (vlan_retry && o && o->vlan_bridge &&
++		    (p->paused || p->clearing || !o->routed ||
++		     (!o->prefill && e->bfib1.state == BIND &&
++		      (!passwall_candidate(e) || !owner_matches(h, ppe, slot)))))
++			*vlan_retry = true;
  		if (p->paused || p->clearing || !o || !o->routed ||
-+		    (vlan_bridge_only && !o->vlan_bridge) ||
++		    (vlan_retry && !o->vlan_bridge) ||
  		    (nf_ct_protonum(o->ct) != IPPROTO_TCP &&
  		     nf_ct_protonum(o->ct) != IPPROTO_UDP))
  			goto next;
-@@ -2288,7 +2296,7 @@
+@@ -2288,7 +2318,7 @@
  		WRITE_ONCE(h->passwall_policy, U32_MAX);
  		synchronize_net();
  		for (ppe = 0; ppe < h->account->ppe_num; ppe++)
 -			count += passwall_retire(h, ppe);
-+			count += passwall_retire(h, ppe, false);
++			count += passwall_retire(h, ppe, NULL);
  		WRITE_ONCE(h->passwall_retired, count);
  	}
  	WRITE_ONCE(h->passwall_policy, (u32)value);
-@@ -2297,10 +2305,37 @@
+@@ -2297,10 +2327,38 @@
  }
  DEFINE_DEBUGFS_ATTRIBUTE(passwall_fops, passwall_get, passwall_set, "%llu\n");
  
@@ -132,6 +154,7 @@ invalidation path without overwriting the system PassWall policy.
 +static int hnat_vlan_bridge_retire(void *data, u64 value)
 +{
 +	struct mtk_hnat *h = data;
++	bool retry = false;
 +	u32 ppe;
 +
 +	if (!capable(CAP_NET_ADMIN))
@@ -144,10 +167,10 @@ invalidation path without overwriting the system PassWall policy.
 +	WRITE_ONCE(h->vlan_bridge_retiring, true);
 +	synchronize_net();
 +	for (ppe = 0; ppe < h->account->ppe_num; ppe++)
-+		passwall_retire(h, ppe, true);
++		passwall_retire(h, ppe, &retry);
 +	WRITE_ONCE(h->vlan_bridge_retiring, false);
 +	hnat_account_admin_unlock();
-+	return 0;
++	return retry ? -EAGAIN : 0;
 +}
 +DEFINE_DEBUGFS_ATTRIBUTE(hnat_vlan_bridge_fops, NULL, hnat_vlan_bridge_retire, "%llu\n");
 +
@@ -278,7 +301,7 @@ invalidation path without overwriting the system PassWall policy.
  			      frame.vlans.count || !netif_is_bridge_port(in) ||
  			      !master || !netif_is_bridge_master(master) || br_vlan_enabled(master) ||
  			      netdev_master_upper_dev_get_rcu(in) != master ||
-@@ -5723,6 +5753,24 @@
+@@ -5723,6 +5753,32 @@
  			whnat_event(skb, fdb_ok);
  			if (IS_WHNAT(port))
  				whnat_event(skb, fdb_wifi);
@@ -294,8 +317,16 @@ invalidation path without overwriting the system PassWall policy.
 +				    !(skb_dst(skb)->flags & DST_FAKE_RTABLE))
 +					return hnat_diag_skip(skb, HNAT_DIAG_VLAN_POLICY);
 +				candidate = &hnat_priv->foe_table_cpu[skb_hnat_ppe(skb)][skb_hnat_entry(skb)];
-+				if (is_hnat_info_filled(skb) || entry_hnat_is_bound(candidate))
++				if (is_hnat_info_filled(skb))
 +					return 0;
++				if (entry_hnat_is_bound(candidate)) {
++#if defined(CONFIG_NF_HNAT_CT_SOURCES) && defined(CONFIG_MEDIATEK_NETSYS_V3)
++					/* Never overwrite the busy FOE. The packet
++					 * continues through the current bridge TX. */
++					hnat_vlan_reject(skb, HNAT_COLLISION);
++#endif
++					return 0;
++				}
 +				out = route_out = skb->dev;
 +				hw_path.dev = hw_path.virt_dev = skb->dev;
 +				fn = NULL;
@@ -303,7 +334,7 @@ invalidation path without overwriting the system PassWall policy.
  		}
  #if defined(CONFIG_MEDIATEK_NETSYS_V3)
  		/* Keep VLAN, PPPoE, TOPS and translated traffic on their existing
-@@ -5733,7 +5781,7 @@
+@@ -5733,7 +5789,7 @@
  			     (skb_dst(skb)->flags & DST_FAKE_RTABLE)))) {
  			u32 ppe = skb_hnat_ppe(skb);
  			bool native = !frame.vlans.count && !frame.pppoe_sid &&

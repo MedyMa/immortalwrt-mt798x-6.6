@@ -44,6 +44,9 @@ config MTK_NPU_24_10_FLOW_BACKEND
 	default n
 	help
 	  Optional alternative to vendor HNAT, using the native PPE driver.
+	  Plain IP unicast uses native PPE rules, never a synthetic tunnel ID.
+	  native_ports reports currently eligible GMACs. native_flow_stats
+	  separates verified plain bindings from NPU tunnel bindings.
 	  Supports plain IPv4 PPTP and L2TPv2 over the Ethernet GMAC2/GMAC3
 	  underlay. Select kmod-npu-flow and disable vendor HNAT and drivers
 	  which require it. HNAT remains the main router backend for GRETAP,
