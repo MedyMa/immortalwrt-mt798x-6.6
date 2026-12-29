@@ -8,7 +8,12 @@ umask 077
 . /usr/libexec/vlan-bridge-common.sh
 
 fail() { printf '%s\n' "$1" >&2; exit 1; }
-[ "$#" -eq 5 ] || fail 'Usage: vlan-bridge-prepare NETWORK BRIDGE VID GATEWAY PASSWALL'
+plan=0
+if [ "$#" -eq 6 ] && [ "$6" = --plan ]; then
+	plan=1
+elif [ "$#" -ne 5 ]; then
+	fail 'Usage: vlan-bridge-prepare NETWORK BRIDGE VID GATEWAY PASSWALL [--plan]'
+fi
 net=$1 br=$2 vid=$3 gw=$4 pw=$5
 valid_network "$net" || fail 'Invalid or reserved network name'
 valid_bridge "$br" || fail 'Invalid or reserved bridge name'
@@ -21,10 +26,13 @@ sys=/sys/class/net
 backup=/var/run/vlan-bridge-backup
 
 exec 9>/var/run/vlan-bridge.lock
-flock -x 9 || fail 'Cannot lock bridge configuration'
+flock -w 5 9 || fail 'Cannot lock bridge configuration'
 
 clean_uci() {
 	local pkg changes
+	for pkg in network vlan_bridge; do
+		[ ! -e "/var/run/uci/$pkg" ] || fail 'Runtime override masks bridge configuration'
+	done
 	for pkg in network vlan_bridge dhcp firewall wireless; do
 		[ -f "/etc/config/$pkg" ] || continue
 		changes=$(uci -q changes "$pkg") || fail 'Cannot read pending changes'
@@ -43,12 +51,14 @@ fi
 if [ -e "$sys/$br" ]; then
 	[ -d "$sys/$br/brif/$tag" ] && [ "$(cat "$sys/$br/bridge/vlan_filtering")" = 0 ] ||
 		fail 'Existing device is not the requested VLAN bridge'
-	case "$(cat "$sys/$br/ifalias")" in ''|"vlan-bridge:$vid") ;; *) fail 'Bridge has a custom alias' ;; esac
+	case "$(cat "$sys/$br/ifalias")" in ''|"vlan-bridge:$vid"|"vlan-proxy:$vid") ;; *) fail 'Bridge has a custom alias' ;; esac
 fi
 
 # Stage with a private UCI config directory and delta path. Only the final
 # renames touch /etc/config. Retain one pre-change copy until reboot.
-tmp=$(mktemp -d /etc/config/.vlan-bridge.XXXXXX) || fail 'Cannot create staging directory'
+work=/etc/config
+[ "$plan" = 0 ] || work=/var/run
+tmp=$(mktemp -d "$work/.vlan-bridge.XXXXXX") || fail 'Cannot create staging directory'
 publishing=0
 cleanup() {
 	if [ "$publishing" = 1 ]; then
@@ -68,10 +78,22 @@ for pkg in network vlan_bridge; do
 	cp -p "/etc/config/$pkg" "$tmp/old/$pkg"
 	cp -p "$tmp/old/$pkg" "$tmp/$pkg"
 done
-stage() { uci -q -c "$tmp" -P "$tmp/delta" "$@"; }
+# -P silently disables commit. Use -t and keep writes inside the private copy.
+stage() { uci -q -c "$tmp" -C "" -t "$tmp/delta" "$@"; }
 get() { stage get "$1" || :; }
-put() { stage set "$1=$2" || fail 'Cannot stage UCI value'; }
-drop() { stage delete "$1" || fail 'Cannot remove owned UCI value'; }
+# The RPC worker replays only these validated edits in its own rpcd session.
+# Never expose the source files or import unrelated sections into the plan.
+record() {
+	[ "$plan" = 0 ] || printf '%s\t%s\t%s\n' "$1" "$2" "$3" >>"$tmp/plan"
+}
+put() {
+	stage set "$1=$2" || fail 'Cannot stage UCI value'
+	record set "$1" "$2"
+}
+drop() {
+	stage delete "$1" || fail 'Cannot remove owned UCI value'
+	record delete "$1" ''
+}
 expect() { [ "$(get "$1")" = "$2" ] || fail 'Network settings changed or conflict with this policy'; }
 expect vlan_bridge.policy policy
 stage show network > "$tmp/sections" || fail 'Cannot parse network configuration'
@@ -165,7 +187,18 @@ done
 
 iface="network.$net"
 iface6="network.$net6"
-base='device|proto|auto|description|force_link'
+if [ "$plan" = 1 ]; then
+	case "$(get "$iface.auto")" in ''|1|yes|true|on) ;; *) fail 'Target autostart is disabled' ;; esac
+fi
+# A matching receipt in both packages proves creation, even when a
+# bridge device is anonymous and UCI renumbers it after an upgrade.
+own() {
+	local nonce
+	read -r nonce </proc/sys/kernel/random/uuid || fail 'Cannot record bridge ownership'
+	put "$1.vlan_bridge_owner" "$nonce"
+	put "vlan_bridge.policy.created_$2" "$nonce"
+}
+base='device|proto|auto|description|force_link|vlan_bridge_owner'
 v4opts='defaultroute|peerdns|delegate|classlessroute|iface6rd'
 v6opts='defaultroute|peerdns|delegate|reqaddress|reqprefix'
 if [ "$old_pw" = 1 ]; then
@@ -201,14 +234,18 @@ else
 		fi
 		put "$iface" interface
 		put "$iface.device" "$br"
+		own "$iface" network
 	fi
 fi
 if [ -z "$dev" ]; then
 	dev=$(stage add network device) || fail 'Cannot stage bridge'
+	record add "network.$dev" device
 	put "network.$dev.name" "$br"
 	put "network.$dev.type" bridge
+	own "network.$dev" device
 	# netifd resolves a dotted port as 802.1Q on its existing parent.
 	stage add_list "network.$dev.ports=$tag" || fail 'Cannot stage tagged uplink'
+	record list "network.$dev.ports" "$tag"
 fi
 
 if [ "$pw" = 1 ]; then
@@ -270,10 +307,15 @@ put vlan_bridge.policy.enabled 1
 clean_uci
 for pkg in network vlan_bridge; do
 	stage commit "$pkg" || fail 'Failed to stage configuration'
+	[ ! -s "$tmp/delta/$pkg" ] || fail 'Uncommitted bridge configuration'
 	stage show "$pkg" >/dev/null || fail 'Invalid staged configuration'
 done
 expect "$iface.device" "$br"
+expect vlan_bridge.policy.network "$net"
 expect vlan_bridge.policy.bridge "$br"
+expect vlan_bridge.policy.vid "$vid"
+expect vlan_bridge.policy.gateway "$gw"
+expect vlan_bridge.policy.passwall "$pw"
 expect vlan_bridge.policy.enabled 1
 if [ "$pw" = 1 ]; then
 	expect "$iface.proto" dhcp
@@ -289,6 +331,11 @@ clean_uci
 for pkg in network vlan_bridge; do
 	cmp -s "$tmp/old/$pkg" "/etc/config/$pkg" || fail 'Configuration changed during preparation'
 done
+if [ "$plan" = 1 ]; then
+	printf 'device\t%s\t%s\n' "$dev" "$br"
+	cat "$tmp/plan"
+	exit 0
+fi
 if ! cmp -s "$tmp/old/network" "$tmp/network" || ! cmp -s "$tmp/old/vlan_bridge" "$tmp/vlan_bridge"; then
 	[ ! -L "$backup" ] || fail 'Invalid backup path'
 	mkdir -p "$backup"

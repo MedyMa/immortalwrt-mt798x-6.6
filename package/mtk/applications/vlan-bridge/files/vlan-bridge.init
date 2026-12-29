@@ -5,10 +5,30 @@ STOP=08
 
 USE_PROCD=1
 
+# rpcd emits config.change on apply and on its independent timed rollback.
+service_triggers() {
+	procd_add_reload_trigger vlan_bridge
+}
+
+boot() {
+	# Only an actual boot may retry the configuration inherited at startup.
+	VLAN_BOOT=1
+	start "$@"
+}
+
 start_service() {
+	local stamp
+	if [ "${VLAN_BOOT:-}" = 1 ] && [ "$(uci -q get vlan_bridge.policy.enabled)" = 1 ]; then
+		stamp=$(sha256sum /etc/config/network /etc/config/vlan_bridge /etc/config/wireless) || stamp=
+		if [ -n "$stamp" ]; then
+			procd_open_instance startup
+			procd_set_param command /usr/libexec/vlan-bridge startup "$stamp"
+			procd_close_instance
+		fi
+	fi
 	if [ "$(uci -q get vlan_bridge.policy.enabled)" = 1 ] &&
 	   [ "$(uci -q get vlan_bridge.policy.passwall)" = 1 ]; then
-		procd_open_instance
+		procd_open_instance watch
 		procd_set_param command /usr/libexec/vlan-bridge watch
 		procd_set_param respawn
 		procd_close_instance
