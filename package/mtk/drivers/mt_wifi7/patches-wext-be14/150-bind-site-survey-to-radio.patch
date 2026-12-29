@@ -24,7 +24,7 @@ Subject: [PATCH] mt_wifi7: bind site survey to an explicit radio and live AP
 +	if (!ap || ap->wdev_type != WDEV_TYPE_AP || !ap->if_dev ||
 +	    ((struct net_device *)ap->if_dev)->ifindex != index || !netif_running(ap->if_dev) ||
 +	    !channel || channel != ap->channel || band != wlan_operate_get_ch_band(ap) ||
-+	    READ_ONCE(ap->csa_count) || ScanRunning(ad) ||
++	    READ_ONCE(ap->csa_count) || scan_in_run_state(ad, ap) ||
 +	    (dot11h && READ_ONCE(dot11h->ChannelMode) != CHAN_NORMAL_MODE))
 +		return FALSE;
 +	return Set_SiteSurvey_Proc(ad, "");
