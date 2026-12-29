@@ -1,0 +1,20 @@
+msgid ""
+msgstr ""
+"Language: zh_Hans\n"
+"Content-Type: text/plain; charset=UTF-8\n"
+"Plural-Forms: nplurals=1; plural=0;\n"
+
+msgid "Hardware acceleration engines"
+msgstr "硬件加速引擎"
+
+msgid "Sampling…"
+msgstr "正在采样…"
+
+msgid "Last sample"
+msgstr "上次采样"
+
+msgid "Sample expired"
+msgstr "采样过期"
+
+msgid "Unavailable"
+msgstr "不可用"
