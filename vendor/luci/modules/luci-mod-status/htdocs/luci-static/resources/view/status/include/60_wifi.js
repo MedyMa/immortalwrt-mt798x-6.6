@@ -291,6 +291,7 @@ return baseclass.extend({
 
 			for (var k = 0; k < networks[i].assoclist.length; k++) {
 				var bss = networks[i].assoclist[k];
+				if (stationHints.hidden && stationHints.hidden(stationhints, networks[i], bss.mac)) continue;
 				var hint = stationHints.render(hosthints, stationhints, bss.mac, networks[i]);
 
 				var icon;

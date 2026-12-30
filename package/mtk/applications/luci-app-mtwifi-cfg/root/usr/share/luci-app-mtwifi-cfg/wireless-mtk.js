@@ -2386,6 +2386,7 @@ return view.extend({
 
 		for (var i = 0; i < data[4].length; i++) {
 			var bss = data[4][i];
+			if (stationHints.hidden && stationHints.hidden(stationhints, bss.network, bss.mac)) continue;
 			var hint = bss.network.getMode() == 'ap'
 				? stationHints.render(hosts, stationhints, bss.mac, bss.network)
 				: { host: '-', badge: '' };

@@ -121,8 +121,8 @@ return baseclass.extend({
 	// A complete UniFi census needs no extra driver query. On a partial
 	// census read BML1 once, only for an MLO AP with an unmatched station.
 	async supplement(data, networks, lists) {
-		if (!data?.hints) return;
-		const missing = networks.some((net, i) => {
+		if (!data) return;
+		const missing = data.hints && networks.some((net, i) => {
 			const rows = lists ? lists[i] : net.assoclist;
 			if (!rows?.length || net.getMode() !== 'ap' || net.isDisabled()) return false;
 			const ap = uci.get('wireless', net.sid || net.getName()) || net.ubus('net', 'config');
@@ -130,6 +130,39 @@ return baseclass.extend({
 				!stationHint(data, net, (sta.mac || '').toUpperCase()));
 		});
 		if (missing) Object.assign(data, await this.links(data.hints));
+		// Keep the raw association lists for radio counts and disconnect actions.
+		// A secondary link may report only a default RX rate and TX attempts.
+		const measured = new Map(), pending = [];
+		data.hiddenLinks = new Set();
+		networks.forEach((net, i) => {
+			const rows = lists ? lists[i] : net.assoclist;
+			if (!rows?.length || net.getMode() !== 'ap' || net.isDisabled()) return;
+			const ssid = net.getActiveSSID();
+			const config = uci.get('wireless', net.sid || net.getName()) || net.ubus('net', 'config');
+			const group = config && groupId(config);
+			if (!group || !ssid || config.ssid !== ssid) return;
+			for (const sta of rows) {
+				const mac = (sta.mac || '').toUpperCase();
+				const hint = stationHint(data, net, mac);
+				const owner = hint ? (hint.mlo === true && hint.source_mac) :
+					linkOwner(data.aliases, net, net.getActiveBSSID(), mac);
+				if (typeof owner !== 'string' || !hwaddr.test(owner.toLowerCase())) continue;
+				const key = JSON.stringify([group, ssid, owner.toLowerCase()]);
+				const port = net.getIfname();
+				if (sta.signal < 0 && sta.signal > -127 && sta.rx?.packets > 0)
+					measured.set(key, port);
+				else if ((!sta.signal || sta.signal <= -127) && sta.rx?.packets === 0 &&
+				         sta.tx?.rate === 0 && !sta.rx.bytes && !sta.tx.bytes)
+					pending.push([key, port, mac]);
+			}
+		});
+		for (const [key, port, mac] of pending)
+			if (measured.has(key) && measured.get(key) !== port)
+				data.hiddenLinks.add(port + '/' + mac);
+	},
+
+	hidden(data, net, mac) {
+		return data?.hiddenLinks?.has(net.getIfname() + '/' + mac.toUpperCase());
 	},
 
 	async links(hints) {
