@@ -2,7 +2,7 @@ Subject: [PATCH] wifi7: deliver local LAN router advertisements
 
 --- a/mt_wifi/common/cmm_data.c
 +++ b/mt_wifi/common/cmm_data.c
-@@ -1303,6 +1303,160 @@
+@@ -1303,6 +1303,198 @@
  	return ret;
  }
  
@@ -14,6 +14,7 @@ Subject: [PATCH] wifi7: deliver local LAN router advertisements
 +	static const u8 all_nodes[16] = { 0xff, 2, [15] = 1 };
 +	static const u8 da[ETH_ALEN] = { 0x33, 0x33, 0, 0, 0, 1 };
 +	struct net_device *br, *dev = wdev->if_dev;
++	u8 header[40 + 16];
 +	const u8 *ip;
 +	u16 len;
 +	bool local;
@@ -23,15 +24,21 @@ Subject: [PATCH] wifi7: deliver local LAN router advertisements
 +	    (READ_ONCE(wdev->forbid_data_tx) & (1UL << MSDU_FORBID_CONNECTION_NOT_READY)) ||
 +#ifdef VLAN_SUPPORT
 +	    wdev->bVLAN_Tag || wdev->VLAN_VID ||
++	    READ_ONCE(wdev->VLAN_Policy[TX_VLAN]) != VLAN_TX_ALLOW ||
 +#endif
-+	    wdev->PortSecured != WPA_802_1X_PORT_SECURED || skb->skb_iif ||
++#ifdef CONFIG_VLAN_GTK_SUPPORT
++	    READ_ONCE(wdev->vlan_cnt) ||
++#endif
++	    skb->skb_iif ||
 +	    skb_headlen(skb) < ETH_HLEN || skb_vlan_tag_present(skb))
 +		return false;
-+	if (!READ_ONCE(dev->br_mcast_to_ucast) || skb_headlen(skb) < ETH_HLEN + 40 + 16 ||
++	if (!READ_ONCE(dev->br_mcast_to_ucast) || skb->len < ETH_HLEN + sizeof(header) ||
 +	    memcmp(skb->data, da, ETH_ALEN) || skb->data[12] != 0x86 ||
 +	    skb->data[13] != 0xdd)
 +		return false;
-+	ip = skb->data + ETH_HLEN;
++	ip = skb_header_pointer(skb, ETH_HLEN, sizeof(header), header);
++	if (!ip)
++		return false;
 +	len = (ip[4] << 8) | ip[5];
 +	if ((ip[0] >> 4) != 6 || len < 16 || len != skb->len - ETH_HLEN - 40 ||
 +	    ip[6] != IPPROTO_ICMPV6 || ip[7] != 255 ||
@@ -48,19 +55,56 @@ Subject: [PATCH] wifi7: deliver local LAN router advertisements
 +	return local;
 +}
 +
-+static noinline bool be14_deliver_discovery(RTMP_ADAPTER *ad, struct wifi_dev *wdev, PNDIS_PACKET pkt)
++/* The BMC agent can be on an idle radio. Check the actual associated
++ * peer on each target instead of the source BSS's authorization flag.
++ * MacTabLock and RCU held. Only the setup link sends to the MLD DA.
++ */
++static bool be14_ra_peer(MAC_TABLE_ENTRY *e, u8 *addr)
++{
++	struct mld_entry_t *m = rcu_dereference(e->mld_entry);
++	u64 stamp, token;
++	u8 id;
++
++	if (!IS_ENTRY_MLO(e)) {
++		if (m)
++			return false;
++		memcpy(addr, e->Addr, ETH_ALEN);
++		return true;
++	}
++	stamp = (u64)atomic64_read_acquire(&e->be14_assoc_stamp);
++	token = READ_ONCE(e->be14_group_token);
++	if ((stamp & 3) != 2 || !(stamp >> 2) || !m || !READ_ONCE(m->valid) ||
++	    !READ_ONCE(e->mlo.is_setup_link_entry) ||
++	    READ_ONCE(m->setup_link_wcid) != e->wcid ||
++	    !be14_group_alive(m->mld_sta_idx, token) ||
++	    !is_valid_ether_addr(m->addr) ||
++	    memcmp(m->addr, e->be14_assoc_owner, ETH_ALEN))
++		return false;
++	id = READ_ONCE(e->mlo.link_info.link_id);
++	if (id >= MLD_LINK_MAX || id != READ_ONCE(m->setup_link_id) ||
++	    READ_ONCE(m->link_entry[id]) != e)
++		return false;
++	memcpy(addr, e->be14_assoc_owner, ETH_ALEN);
++	smp_rmb();
++	return (u64)atomic64_read(&e->be14_assoc_stamp) == stamp &&
++		rcu_dereference(e->mld_entry) == m &&
++		READ_ONCE(e->be14_group_token) == token &&
++		be14_group_alive(m->mld_sta_idx, token);
++}
++
++static noinline void be14_deliver_discovery(RTMP_ADAPTER *ad, struct wifi_dev *wdev, PNDIS_PACKET pkt)
 +{
 +	u8 peers[32][ETH_ALEN];
 +	struct sk_buff *copies[ARRAY_SIZE(peers)];
 +	unsigned int n = 0, i;
-+	bool retry = false;
 +
 +	if (!be14_local_discovery(wdev, RTPKT_TO_OSPKT(pkt)))
-+		return false;
++		return;
 +
-+	/* Snapshot only this BSS. Keep normal group delivery for mixed MLO,
-+	 * dynamic VLAN, four-address and large BSS configurations. */
++	/* Keep the original group packet for affiliates and transitions.
++	 * A single such peer must not suppress copies for the rest of the BSS. */
 +	NdisAcquireSpinLock(ad->MacTabLock);
++	mt_rcu_read_lock();
 +	for (i = 1; VALID_UCAST_ENTRY_WCID(ad, i); i++) {
 +		MAC_TABLE_ENTRY *e = entry_get(ad, i);
 +		STA_TR_ENTRY *tr;
@@ -78,33 +122,35 @@ Subject: [PATCH] wifi7: deliver local LAN router advertisements
 +			continue;
 +		tr = tr_entry_get(ad, i);
 +		if (!tr || e->wcid != i || !is_valid_ether_addr(e->Addr) ||
-+		    tr->PortSecured != WPA_802_1X_PORT_SECURED ||
 +#ifdef DYNAMIC_VLAN_SUPPORT
 +		    e->vlan_id ||
 +#endif
 +#ifdef A4_CONN
 +		    IS_ENTRY_A4(e) || e->roaming_entry ||
 +#endif
-+		    IS_ENTRY_MLO(e) || n == ARRAY_SIZE(peers)) {
++		    n == ARRAY_SIZE(peers)) {
 +			n = 0;
 +			break;
 +		}
++		if (READ_ONCE(tr->PortSecured) != WPA_802_1X_PORT_SECURED ||
++		    !be14_ra_peer(e, peers[n]))
++			continue;
 +		/* During reassociation two WCIDs can briefly identify one peer. */
 +		for (j = 0; j < n; j++)
-+			if (!memcmp(peers[j], e->Addr, ETH_ALEN))
++			if (!memcmp(peers[j], peers[n], ETH_ALEN))
 +				break;
 +		if (j != n) {
 +			n = 0;
 +			break;
 +		}
-+		memcpy(peers[n], e->Addr, ETH_ALEN);
 +		n++;
 +	}
++	mt_rcu_read_unlock();
 +	NdisReleaseSpinLock(ad->MacTabLock);
 +	if (!n)
-+		return false;
++		return;
 +
-+	/* Prepare the entire batch before consuming anything. */
++	/* Never edit the shared BMC frame or any of its clones. */
 +	for (i = 0; i < n; i++) {
 +		OS_PKT_COPY(pkt, copies[i]);
 +		if (!copies[i])
@@ -115,26 +161,18 @@ Subject: [PATCH] wifi7: deliver local LAN router advertisements
 +	}
 +	if (!be14_local_discovery(wdev, RTPKT_TO_OSPKT(pkt)))
 +		goto discard;
-+	for (i = 0; i < n; i++) {
-+		int rc = send_data_pkt_exec(ad, wdev, copies[i]);
-+
-+		/* REQUEUE transfers ownership to the station delay queue. */
-+		if (rc != NDIS_STATUS_SUCCESS && rc != NDIS_STATUS_PKT_REQUEUE)
-+			retry = true;
-+	}
-+	/* Prefer one normal group fallback to stranding an associated
-+	 * peer on partial failure. Never retry an enqueued unicast. */
-+	if (retry)
-+		return false;
-+	RELEASE_NDIS_PACKET(ad, pkt, NDIS_STATUS_SUCCESS);
-+	return true;
++	/* Queue acceptance is not over-the-air delivery. The caller still
++	 * submits the original multicast via the vendor DTIM path. Each
++	 * send_data_pkt_exec consumes its own copy, including on failure. */
++	for (i = 0; i < n; i++)
++		send_data_pkt_exec(ad, wdev, copies[i]);
++	return;
 +
 +discard:
 +	while (i) {
 +		i--;
 +		RELEASE_NDIS_PACKET(ad, copies[i], NDIS_STATUS_FAILURE);
 +	}
-+	return false;
 +}
 +
 +/* Only consider copies already selected by the vendor BMC agent.
@@ -163,42 +201,39 @@ Subject: [PATCH] wifi7: deliver local LAN router advertisements
  INT send_data_pkt(RTMP_ADAPTER *pAd, struct wifi_dev *wdev, PNDIS_PACKET pkt)
  {
  	INT ret = NDIS_STATUS_SUCCESS;
-@@ -1359,6 +1513,11 @@
+@@ -1359,6 +1551,11 @@
  		UINT8 agent_bss = 0;
  		struct wifi_dev *wdev_list[BSS_MNGR_MAX_BAND_NUM] = {NULL};
  		PNDIS_PACKET pkt_list[BSS_MNGR_MAX_BAND_NUM] = {NULL};
 +#if defined(MT7990) && defined(HWIFI_SUPPORT) && defined(DOT11_EHT_BE) && \
 +	defined(CONFIG_AP_SUPPORT) && defined(NETDEV_HAS_BR_MCAST_TO_UCAST)
-+		bool local_discovery = (pkt_va[0] == 0x33 || pkt_va[0] == 0xff) && IS_MT7990(pAd) &&
++		bool local_discovery = pkt_va[0] == 0x33 && IS_MT7990(pAd) &&
 +			be14_local_discovery(wdev, RTPKT_TO_OSPKT(pkt));
 +#endif
  
  		ap_group_frame_sn(pAd, wdev, pkt, &mld, &agent_bss, wdev_list, pkt_list);
  
-@@ -1375,6 +1534,15 @@
+@@ -1375,6 +1572,12 @@
  					if (!target_wdev || !target_pkt)
  						continue;
  					target_ad = target_wdev->sys_handle;
 +#if defined(MT7990) && defined(HWIFI_SUPPORT) && defined(DOT11_EHT_BE) && \
 +	defined(CONFIG_AP_SUPPORT) && defined(NETDEV_HAS_BR_MCAST_TO_UCAST)
 +					if (local_discovery && IS_MT7990(target_ad) &&
-+					    be14_discovery_link(wdev, target_wdev) &&
-+					    be14_deliver_discovery(target_ad, target_wdev, target_pkt)) {
-+						ret = NDIS_STATUS_SUCCESS;
-+						continue;
-+					}
++					    be14_discovery_link(wdev, target_wdev))
++						be14_deliver_discovery(target_ad, target_wdev, target_pkt);
 +#endif
  					ret = send_data_pkt_exec(target_ad, target_wdev, target_pkt);
  				}
  			} else {
-@@ -1383,6 +1551,11 @@
+@@ -1383,6 +1586,11 @@
  
  			return ret;
  		}
 +#if defined(MT7990) && defined(HWIFI_SUPPORT) && defined(DOT11_EHT_BE) && \
 +	defined(CONFIG_AP_SUPPORT) && defined(NETDEV_HAS_BR_MCAST_TO_UCAST)
-+		if (local_discovery && be14_deliver_discovery(pAd, wdev, pkt))
-+			return NDIS_STATUS_SUCCESS;
++		if (local_discovery)
++			be14_deliver_discovery(pAd, wdev, pkt);
 +#endif
  	}
  
