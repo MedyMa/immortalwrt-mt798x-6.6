@@ -109,17 +109,21 @@ local function group_reserved()
     if not ok or type(state) ~= "table" or type(state.groups) ~= "table" then return true end
     for _, record in pairs(state.groups) do
         -- An old CLI journal can outlive a native LuCI close. Only release
-        -- its reservation once every managed field is back at its original.
+        -- a fully restored member or a later standalone rename, never a
+        -- pending recovery. Old wireless packages still require an exact match.
         if type(record) ~= "table" or record.phase ~= "applied" or type(record.members) ~= "table"
             or #record.members < 2 or type(record.original) ~= "table" then return true end
         for _, m in ipairs(record.members) do
             if type(m) ~= "table" or type(m.section) ~= "string" then return true end
             local original = record.original[m.section]
-            if type(original) ~= "table" or not cursor:get("wireless", m.section) then return true end
+            if type(original) ~= "table" or cursor:get("wireless", m.section) ~= "wifi-iface" then return true end
             for _, key in ipairs({"ssid", "mldgroup", "mlo"}) do
                 local f = original[key]
                 if type(f) ~= "table" or type(f.present) ~= "boolean"
-                    or cursor:get("wireless", m.section, key) ~= (f.present and f.value or nil) then return true end
+                    or (f.present and type(f.value) ~= "string") then return true end
+                if cursor:get("wireless", m.section, key) ~= (f.present and f.value or nil)
+                    and not (key == "ssid" and defs.standalone_rename
+                        and defs.standalone_rename(cursor, m, record)) then return true end
             end
         end
     end

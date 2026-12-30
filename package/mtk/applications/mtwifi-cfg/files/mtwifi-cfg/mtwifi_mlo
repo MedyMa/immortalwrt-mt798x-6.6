@@ -141,66 +141,15 @@ local function check_radios(c, members)
 	return true
 end
 
-local function normalize_names(value)
-	local names, seen = {}, {}
-	if type(value) == "table" then
-		for _, item in ipairs(value) do
-			if type(item) == "string" and item ~= "" and not seen[item] then seen[item] = true; names[#names + 1] = item end
-		end
-	elseif type(value) == "string" then
-		for item in value:gmatch("%S+") do if not seen[item] then seen[item] = true; names[#names + 1] = item end end
-	end
-	table.sort(names)
-	return names
-end
-
-local function network_signature(c, iface)
-	local names = normalize_names(iface.network)
-	if #names == 0 then return nil end
-	local rows = {}
-	for _, name in ipairs(names) do
-		if not name:match("^[%w_.%-]+$") then return nil end
-		local network = c:get_all("network", name)
-		if not network or network[".type"] ~= "interface" then return nil end
-		local device, ifname = normalize_names(network.device), normalize_names(network.ifname)
-		if #device == 0 and #ifname == 0 then return nil end
-		rows[#rows + 1] = { name, scalar(network.proto) or "", table.concat(device, " "), table.concat(ifname, " "), scalar(network.type) or "" }
-	end
-	return cjson.encode(rows)
-end
-
--- Keep controller and separate direct SSIDs out of local MLO operations,
--- including recovery of saved groups after an upgrade.
-local function reserved(iface)
-	return iface.be14_ucg_managed or iface.be14_ucg_mlo or iface.be14_ucg_scheduled
-		or iface.be14_direct or iface.be14_native_trial
-end
+local normalize_names = defs.normalize_names
+local network_signature = defs.network_signature
+local reserved = defs.mlo_reserved
+local interface_identity = defs.interface_identity
+local same_identity = defs.same_identity
 
 local function pending_changes(c)
 	local changes = c:changes("wireless")
 	return type(changes) == "table" and next(changes) ~= nil
-end
-
-local function interface_identity(c, section)
-	local iface = c:get_all("wireless", section)
-	if not iface or reserved(iface) or iface[".type"] ~= "wifi-iface" or type(iface.device) ~= "string" or iface.device == "" then return nil end
-	local device = c:get_all("wireless", iface.device)
-	local network = network_signature(c, iface)
-	if not device or not network then return nil end
-	return { section_type = iface[".type"], mode = scalar(iface.mode) or "", device = iface.device,
-		device_type = scalar(device.type) or "", htmode = scalar(device.htmode) or "",
-		band = scalar(device.band) or "", network = network }
-end
-
-local function same_identity(c, member)
-	local expected = member and member.identity
-	local actual = member and interface_identity(c, member.section)
-	if type(expected) ~= "table" or not actual then return false end
-	for _, key in ipairs({ "section_type", "mode", "device", "device_type", "htmode", "band" }) do
-		if actual[key] ~= expected[key] then return false end
-	end
-	if actual.network ~= expected.network then return false end
-	return true, actual.network
 end
 
 local function all_identities_match(c, members)
@@ -313,6 +262,21 @@ local function all_match(c, members, snapshots)
 	return true
 end
 
+local function retired_member(c, member, record)
+	local name = member.section
+	local original = record.original[name]
+	if type(original) ~= "table" or c:get("wireless", name) ~= "wifi-iface" then return false end
+	for _, key in ipairs(MANAGED) do
+		local field = original[key]
+		if type(field) ~= "table" or type(field.present) ~= "boolean" or
+			(field.present and type(field.value) ~= "string") then return false end
+	end
+	if same_fields(c, name, original) then return true end
+	if not defs.standalone_rename(c, member, record) then return false end
+	return same_fields(c, name, { ssid = capture_fields(c, name).ssid,
+		mldgroup = original.mldgroup, mlo = original.mlo })
+end
+
 -- LuCI keeps the restore point in the same UCI transaction as the SSIDs.
 -- rpcd can discard or roll back the entire group without a second commit.
 local function load_state()
@@ -360,7 +324,7 @@ local function load_state()
 			for _, m in ipairs(old.members) do
 				if type(m) ~= "table" or type(m.section) ~= "string" then return nil, "state_corrupt" end
 				if not (native and native.original[m.section]) and
-					not same_fields(c, m.section, old.original[m.section]) then retired = false end
+					not retired_member(c, m, old) then retired = false end
 			end
 			if retired then table.remove(state.groups, i) end
 		end

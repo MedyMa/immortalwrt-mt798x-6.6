@@ -345,4 +345,90 @@ function mtwifi_defs.country_region(country, band)
     if band == "6g" then return (country == "00" or full_band_6g[country]) and 0 or 1 end
 end
 
+local function scalar(value)
+    if value == nil then return nil end
+    if type(value) == "boolean" then return value and "1" or "0" end
+    return tostring(value)
+end
+
+local function normalize_names(value)
+    local names, seen = {}, {}
+    if type(value) == "table" then
+        for _, item in ipairs(value) do
+            if type(item) == "string" and item ~= "" and not seen[item] then seen[item] = true; names[#names + 1] = item end
+        end
+    elseif type(value) == "string" then
+        for item in value:gmatch("%S+") do if not seen[item] then seen[item] = true; names[#names + 1] = item end end
+    end
+    table.sort(names)
+    return names
+end
+
+local function network_signature(c, iface)
+    local names = normalize_names(iface.network)
+    if #names == 0 then return nil end
+    local rows = {}
+    for _, name in ipairs(names) do
+        if not name:match("^[%w_.%-]+$") then return nil end
+        local network = c:get_all("network", name)
+        if not network or network[".type"] ~= "interface" then return nil end
+        local device, ifname = normalize_names(network.device), normalize_names(network.ifname)
+        if #device == 0 and #ifname == 0 then return nil end
+        rows[#rows + 1] = { name, scalar(network.proto) or "", table.concat(device, " "), table.concat(ifname, " "), scalar(network.type) or "" }
+    end
+    return require("cjson").encode(rows)
+end
+
+-- Keep controller and separate direct SSIDs out of local MLO operations,
+-- including recovery of saved groups after an upgrade.
+local function reserved(iface)
+    return iface.be14_ucg_managed or iface.be14_ucg_mlo or iface.be14_ucg_scheduled
+        or iface.be14_direct or iface.be14_native_trial
+end
+
+local function interface_identity(c, section)
+    local iface = c:get_all("wireless", section)
+    if not iface or reserved(iface) or iface[".type"] ~= "wifi-iface" or type(iface.device) ~= "string" or iface.device == "" then return nil end
+    local device = c:get_all("wireless", iface.device)
+    local network = network_signature(c, iface)
+    if not device or not network then return nil end
+    return { section_type = iface[".type"], mode = scalar(iface.mode) or "", device = iface.device,
+        device_type = scalar(device.type) or "", htmode = scalar(device.htmode) or "",
+        band = scalar(device.band) or "", network = network }
+end
+
+local function same_identity(c, member)
+    local expected = member and member.identity
+    local actual = member and interface_identity(c, member.section)
+    if type(expected) ~= "table" or not actual then return false end
+    for _, key in ipairs({ "section_type", "mode", "device", "device_type", "htmode", "band" }) do
+        if actual[key] ~= expected[key] then return false end
+    end
+    if actual.network ~= expected.network then return false end
+    return true, actual.network
+end
+
+mtwifi_defs.normalize_names = normalize_names
+mtwifi_defs.network_signature = network_signature
+mtwifi_defs.mlo_reserved = reserved
+mtwifi_defs.interface_identity = interface_identity
+mtwifi_defs.same_identity = same_identity
+
+-- LuCI cannot delete a legacy CLI journal before rpcd confirms Apply.
+-- A subsequent standalone rename must not resurrect a closed group.
+-- The caller still requires an exact match for both original MLO flags.
+function mtwifi_defs.standalone_rename(c, member, record)
+    if record.phase ~= "applied" or tonumber(record.id) ~= 1 or
+        type(record.ssid) ~= "string" or not same_identity(c, member) then return false end
+    local name = member.section
+    local ssid = c:get("wireless", name, "ssid")
+    local group = c:get("wireless", name, "mldgroup")
+    local flag = c:get("wireless", name, "mlo")
+    return type(ssid) == "string" and #ssid > 0 and #ssid <= 32 and
+        not ssid:find("[%z\r\n]") and ssid ~= record.ssid and
+        not c:get("wireless", name, "mtk_mlo_origin") and
+        (not group or group == "" or group == "0") and
+        (not flag or flag == "" or flag == "0" or flag == "false" or flag == "off" or flag == "no")
+end
+
 return mtwifi_defs
