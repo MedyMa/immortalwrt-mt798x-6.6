@@ -134,6 +134,14 @@ struct link {
 	uint64_t rx, tx, rx_packets, tx_packets;
 };
 
+/* Use the same counter contract for netlink snapshots and one-second
+ * reads. Do not attribute a partial radio set to a live bridge. */
+static bool complete_counters(const struct link *p)
+{
+	return p->sampled && p->rx < SAFE_INT && p->tx < SAFE_INT &&
+	       p->rx_packets < SAFE_INT && p->tx_packets < SAFE_INT;
+}
+
 static Json *reading(const struct link *p, uint64_t stamp, bool full, bool radio)
 {
 	Json *row = json_object_new_object();
@@ -177,8 +185,10 @@ static void attach_radios(Json *port, const struct link *aps_seen[3], uint64_t s
 		text(port, "name", "三频汇总");
 		num(port, "index", 0);
 		num(port, "sampled", stamp);
-		num(port, "rx", rx);
-		num(port, "tx", tx);
+		if (rx < SAFE_INT && tx < SAFE_INT) {
+			num(port, "rx", rx);
+			num(port, "tx", tx);
+		}
 		if (full) {
 			flag(port, "up", true);
 			flag(port, "sample", false);
@@ -240,21 +250,22 @@ static void live_counters(struct link *links, size_t n)
 	fclose(f);
 }
 
-static void live_uplink(struct link *link, const struct role *wan, unsigned index)
+static void live_uplink(struct link *link, const struct role *wan, unsigned index,
+                        const struct link *primary)
 {
+	if (!wan->up) return;
 	struct link parent = {0};
-	if (!wan->up || !index || !live_link(&parent, wan->name, wan->index)) return;
+	if (primary->index == wan->index && eq(primary->name, wan->name))
+		parent = *primary;
+	else if (!live_link(&parent, wan->name, wan->index))
+		return;
 	if (index == wan->index) { *link = parent; return; }
-	char dir[64];
-	snprintf(dir, sizeof(dir), NET "%s/brif", wan->name);
-	DIR *d = opendir(dir);
-	if (!d) return;
-	struct dirent *entry;
-	while ((entry = readdir(d))) {
-		const char *name = entry->d_name;
-		if (wired_name(name) && device(name) == index && live_link(link, name, index)) break;
-	}
-	closedir(d);
+	/* Resolve only the requested index. Check bridge membership both
+	 * before and after reading counters to handle hotplug and renames. */
+	char name[IFNAMSIZ];
+	if (if_indextoname(index, name) && wired_name(name) && !wireless_name(name) &&
+	    bridge_port(wan->name, name))
+		live_link(link, name, index);
 }
 
 static Json *rates_read(Json *in)
@@ -279,7 +290,7 @@ static Json *rates_read(Json *in)
 		struct role *r = &s.role[role];
 		if (!ok || !r->up || (role == 2 && radio_role(&s) != role) ||
 		    !live_link(main_port, r->name, r->index)) return out;
-		if (hint > 0 && role < 2) live_uplink(wire, &s.role[1], hint);
+		if (hint > 0 && role < 2) live_uplink(wire, &s.role[1], hint, main_port);
 	}
 	if (wireless) {
 		EACH(i, aps)
@@ -288,10 +299,10 @@ static Json *rates_read(Json *in)
 	}
 	live_counters(links, wireless ? 5 : 2);
 	uint64_t stamp = now_ms();
-	if (!total && (!main_port->sampled || if_nametoindex(main_port->name) != main_port->index)) return out;
+	if (!total && (!complete_counters(main_port) || if_nametoindex(main_port->name) != main_port->index)) return out;
 	if (wireless) {
 		EACH(i, aps)
-			if (!radios[i]->sampled || device(aps[i]) != radios[i]->index ||
+			if (!complete_counters(radios[i]) || device(aps[i]) != radios[i]->index ||
 			    (!total && !bridge_port(main_port->name, aps[i]))) return out;
 	}
 	if (!total) {
@@ -301,8 +312,9 @@ static Json *rates_read(Json *in)
 	}
 	if (wireless) attach_radios(out, radios, stamp, false);
 	const struct role *wan = &s.role[1];
-	if (wire->sampled && if_nametoindex(wan->name) == wan->index && if_nametoindex(wire->name) == wire->index &&
-	    (wire->index == wan->index || bridge_port(wan->name, wire->name))) {
+	if (complete_counters(wire) && (role == 1 || if_nametoindex(wan->name) == wan->index) &&
+	    (wire->index == wan->index || (if_nametoindex(wire->name) == wire->index &&
+	     bridge_port(wan->name, wire->name)))) {
 		Json *row = reading(wire, stamp, false, false);
 		text(row, "parent", wan->name);
 		num(row, "parent_index", wan->index);
@@ -392,6 +404,7 @@ static bool link_dump(struct links *all)
 		struct sockaddr_nl peer = {0};
 		socklen_t addrlen = sizeof(peer);
 		ssize_t len = recvfrom(fd, buf.bytes, sizeof(buf.bytes), MSG_TRUNC, (void *)&peer, &addrlen);
+		if (len < 0 && errno == EINTR) continue;
 		if (len <= 0 || (size_t)len > sizeof(buf.bytes) || peer.nl_pid) goto done;
 		for (struct nlmsghdr *msg = (void *)buf.bytes; NLMSG_OK(msg, len); msg = NLMSG_NEXT(msg, len)) {
 			if (msg->nlmsg_seq != 1 || (msg->nlmsg_flags & NLM_F_DUMP_INTR)) goto done;
@@ -500,12 +513,11 @@ static Json *port_status(struct ubus_context *bus, bool isolated, Json **wire, c
 		radio[i] = find_link(&all, aps[i]);
 		if (!radio[i] || !radio[i]->up) { live = false; continue; }
 		indices[i] = radio[i]->index;
-		if (!radio[i]->sampled || radio[i]->rx >= SAFE_INT || radio[i]->tx >= SAFE_INT ||
-		    radio[i]->rx_packets >= SAFE_INT || radio[i]->tx_packets >= SAFE_INT) complete = false;
+		if (!complete_counters(radio[i])) complete = false;
 	}
 	if (!resolved && !live) return isolated_ports(isolated);
 	Json *ports = json_object_new_object();
-	int selected = live ? radio_role(&s) : -1;
+	int selected = live && complete ? radio_role(&s) : -1;
 	if (selected >= 0) {
 		EACH(i, aps)
 			if (radio[i]->master != s.master) selected = -1;

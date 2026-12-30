@@ -86,14 +86,30 @@ static Json *core_present(void)
 	bool complete = true, found = false;
 	struct dirent *entry;
 	unsigned count = 0;
-	while ((entry = readdir(proc))) {
+	for (;;) {
+		errno = 0;
+		entry = readdir(proc);
+		if (!entry) {
+			if (errno) complete = false;
+			break;
+		}
 		const char *pid = entry->d_name;
-		if (pid[strspn(pid, "0123456789")]) continue;
+		if (*pid < '0' || *pid > '9' || pid[strspn(pid, "0123456789")]) continue;
 		if (++count > 512) { complete = false; break; }
-		char path[sizeof(entry->d_name) + 16], name[129];
-		snprintf(path, sizeof(path), "/proc/%s/comm", pid);
-		if (!read_text(path, name, sizeof(name)) || !name[0]) complete = false;
-		if (eq(name, "sing-box\n") || eq(name, "singbox\n")) { found = true; break; }
+		char path[sizeof(entry->d_name) + 6], name[129];
+		snprintf(path, sizeof(path), "%s/comm", pid);
+		int fd = openat(dirfd(proc), path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
+		if (fd < 0) {
+			if (errno != ENOENT && errno != ESRCH) complete = false;
+			continue;
+		}
+		/* procfs emits comm in one record. A task can exit mid-scan. */
+		ssize_t n;
+		do { n = read(fd, name, sizeof(name)); } while (n < 0 && errno == EINTR);
+		if (!n || (n < 0 && errno != ENOENT && errno != ESRCH)) complete = false;
+		close(fd);
+		if ((n == 9 && !memcmp(name, "sing-box\n", 9)) ||
+		    (n == 8 && !memcmp(name, "singbox\n", 8))) { found = true; break; }
 	}
 	closedir(proc);
 	return found || complete ? json_object_new_boolean(found) : NULL;

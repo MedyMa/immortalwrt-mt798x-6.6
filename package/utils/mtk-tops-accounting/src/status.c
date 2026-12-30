@@ -57,7 +57,7 @@ static const char *read_node(const char *path, size_t limit, bool device_tree)
 	alarm(2);
 	fd = open(path, O_RDONLY | O_CLOEXEC);
 	if (fd < 0)
-		error = "missing";
+		error = errno == ENOENT || errno == ENOTDIR ? "missing" : "read_exit_1";
 	while (fd >= 0 && len <= limit && !expired) {
 		ssize_t n = read(fd, buf + len, limit + 1 - len);
 		if (n == 0)
@@ -253,9 +253,14 @@ static const char *sample(unsigned int cores[5])
 	if (read_node(NPU "telemetry-capabilities", 128, false) ||
 	    strcmp(buf, "schema=1 mailbox_bounded=1 utilization_cores=5"))
 		return "driver_unsupported";
-	bool precise = access(NPU "cpu-utilization-milli", F_OK) == 0;
-	const char *error = read_node(precise ? NPU "cpu-utilization-milli" :
-				      NPU "cpu-utilization", 512, false);
+	bool precise = true;
+	const char *error = read_node(NPU "cpu-utilization-milli", 512, false);
+	/* Only older drivers lack the precise endpoint. Never issue another
+	 * firmware request after a timeout, malformed reply or I/O failure. */
+	if (error && !strcmp(error, "missing")) {
+		precise = false;
+		error = read_node(NPU "cpu-utilization", 512, false);
+	}
 	if (error)
 		return !strcmp(error, "truncated") ? "oversized" :
 		       !strcmp(error, "missing") ? "missing" : "read_failed";
@@ -316,10 +321,11 @@ static Json *npu_state(void)
 
 	if (!glob(MCU "state", 0, NULL, &paths)) {
 		for (size_t i = 0; i < paths.gl_pathc; i++) {
-			if (access(paths.gl_pathv[i], R_OK))
+			const char *failure = read_node(paths.gl_pathv[i], 1024, false);
+			if (failure && !strcmp(failure, "missing"))
 				continue;
 			present = true;
-			error = read_node(paths.gl_pathv[i], 1024, false);
+			error = failure;
 			if (!error) {
 				Json *state = parse_node(), *r, *a, *t;
 				if (!state)

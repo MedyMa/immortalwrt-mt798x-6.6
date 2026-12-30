@@ -74,7 +74,7 @@ static bool matches(Json *row, int pid, Json *ports, const char *wifi)
 	bool following = DPDK_RADIO && yes(row, "follow_wifi");
 	if (pid <= 0 || count_of(row, "pid") != pid || count_of(row, "time") < 0 ||
 	    (!eq(source, "lan") && !eq(source, "wan") && !eq(source, MIRROR) &&
-	     !(following && eq(source, "apbridge"))) || !valid_sample(field(row, "stats"))) return false;
+	     !(following && eq(source, "apbridge")))) return false;
 	Json *port = field(ports, source);
 	if (!yes(port, "sample") || count_of(row, "index") <= 0 ||
 	    count_of(row, "index") != count_of(port, "index") ||
@@ -100,7 +100,8 @@ static Json *pending_sample(int pid)
 	if (pid <= 0 || !read_text(SAMPLE, raw, sizeof(raw))) return NULL;
 	Json *row = parse_object(raw);
 	int64_t stamp = count_of(row, "time");
-	if (stamp >= 0 && count_of(row, "pid") == pid && now_ms() - (uint64_t)stamp < 8000)
+	if (stamp >= 0 && count_of(row, "pid") == pid && now_ms() - (uint64_t)stamp < 8000 &&
+	    valid_sample(field(row, "stats")))
 		return row;
 	json_object_put(row);
 	return NULL;
@@ -178,7 +179,7 @@ static Json *parse_ledger(char *raw)
 				uint64_t value;
 				if ((seen[engine] & (1u << i)) || !kv || !decimal(kv, &value) ||
 				    value >= SAFE_INT || totals[i]+value >= SAFE_INT) return NULL;
-				if (i == 8) limit = COUNT(keys);
+				if (i >= 8) limit = COUNT(keys);
 				seen[engine] |= 1u << i;
 				rows[engine][i] = value;
 				totals[i] += value;

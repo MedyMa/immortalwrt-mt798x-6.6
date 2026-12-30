@@ -77,14 +77,21 @@ static Json *passwall(void)
 static Json *eip_status(void)
 {
 	Json *out = json_object_new_object();
-	bool loaded = directory(EIP);
+	struct stat before, after;
+	bool loaded = !stat(EIP, &before) && S_ISDIR(before.st_mode);
 	flag(out, "loaded", loaded);
 	flag(out, "af_alg", directory("/sys/module/algif_aead"));
 	flag(out, "sa_valid", false);
 	if (!loaded) return out;
 	inline_counts(out, false);
 	char data[257], *v[7];
-	if (!read_text(EIP "/parameters/gcm_stats", data, sizeof(data))) return out;
+	bool sampled = read_text(EIP "/parameters/gcm_stats", data, sizeof(data));
+	if (stat(EIP, &after) || before.st_ino != after.st_ino) {
+		/* Never mix live counters from different driver generations. */
+		json_object_put(out);
+		return NULL;
+	}
+	if (!sampled) return out;
 	const char *state = gcm_row(data, v);
 	if (!state) return out;
 	const char *const keys[] = {"enc","dec","bytes","bad_tag","faults","rejected","pending"};
@@ -105,7 +112,10 @@ static const char *npu_state(void)
 	struct availability query = {.kind = 1};
 	int fd = open("/dev/npu-dpdk", O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
 	if (fd < 0) return "error";
-	int rc = ioctl(fd, _IOWR('N', 4, struct availability), &query);
+	int rc;
+	do {
+		rc = ioctl(fd, _IOWR('N', 4, struct availability), &query);
+	} while (rc < 0 && errno == EINTR);
 	close(fd);
 	return rc ? "error" : query.available ? "available" : "full";
 }

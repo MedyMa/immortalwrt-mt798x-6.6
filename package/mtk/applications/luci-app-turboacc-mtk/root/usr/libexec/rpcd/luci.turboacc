@@ -213,7 +213,12 @@ local methods = {
 			if fd then
 				for line in fd:lines() do
 					local i = string.find(line, "=")
-					if i then
+					if line == "STATS_VERSION=2" then
+						ppe_stat.STATS_VERSION = "2"
+					elseif ppe_stat.STATS_VERSION == "2" then
+						local key, value = line:match("^([A-Z0-9_]+)=(%d+)$")
+						if key then ppe_stat[key] = value end
+					elseif i then
 						local key = (string.sub(line, 1, i - 1):gsub("^%s+", ""):gsub("%s+$", ""))
 						local value = (string.sub(line, i + 1):gsub("^%s+", ""):gsub("%s+$", ""))
 						local ppe, kind = key:match("^[Pp][Pp][Ee]%s*(%d+)%s*[_%-%s%.]*(.+)$")
@@ -249,7 +254,20 @@ local methods = {
 				fd:close()
 			end
 
-			if ppe_stat.PPE_NUM then
+			if ppe_stat.STATS_VERSION == "2" then
+				-- A busy or resetting PPE omits its counters. Never turn
+				-- that into a valid zero or total a partial snapshot.
+				local count = tonumber(ppe_stat.PPE_NUM)
+				for index = 0, (count or 0) - 1 do
+					local suffix = "_PPE" .. index
+					if ppe_stat["AVAILABLE" .. suffix] ~= "1" or
+					   not ppe_stat["ALL" .. suffix] or not ppe_stat["BIND" .. suffix] or
+					   not ppe_stat["IPV6" .. suffix] then
+						ppe_stat.PPE_NUM = nil
+						break
+					end
+				end
+			elseif ppe_stat.PPE_NUM then
 				local count = tonumber(ppe_stat.PPE_NUM) or 0
 				for index = 0, count - 1 do
 					ppe_stat["BIND_PPE" .. index] = ppe_stat["BIND_PPE" .. index] or "0"
