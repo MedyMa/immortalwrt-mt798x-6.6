@@ -215,9 +215,6 @@ return baseclass.extend({
 			typeof hint.source_mac === 'string' && hwaddr.test(hint.source_mac.toLowerCase());
 		const stationMlo = (verified || !!owner) && hwaddr.test(link.toLowerCase()) &&
 			net.getMode() === 'ap' && !net.isDisabled();
-		// The network column describes the AP even for single-link clients.
-		// Never infer a station's MLD identity from its SSID.
-		const apMlo = !stationMlo && this.isMloAP(net, net.getActiveSSID() || net.getSSID());
-		return { host, badge: (stationMlo || apMlo) ? mloBadge(stationMlo) : '' };
+		return { host, badge: stationMlo ? mloBadge(true) : '' };
 	}
 });
