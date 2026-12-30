@@ -599,6 +599,7 @@ INT receive_qos_action_frame(RTMP_ADAPTER *pAd, struct wifi_dev *wdev,
 {
 	char *buf = NULL;
 	struct wapp_event *event = NULL;
+	size_t frame_offset;
 	struct wapp_qos_action_frame *req_data = NULL;
 	UINT16 buflen = 0;
 
@@ -609,9 +610,9 @@ INT receive_qos_action_frame(RTMP_ADAPTER *pAd, struct wifi_dev *wdev,
 #ifndef offsetof
 #define offsetof(TYPE, MEMBER)  ((size_t)&((TYPE *)0)->MEMBER)
 #endif
-	if (frm_len > (sizeof(*event) -
-			offsetof(struct wapp_event, data) -
-			offsetof(struct wapp_qos_action_frame, frm))) {
+	frame_offset = offsetof(struct wapp_event, data) +
+		       offsetof(struct wapp_qos_action_frame, frm);
+	if (frame_offset > sizeof(*event) || frm_len > sizeof(*event) - frame_offset) {
 		MTWF_DBG(NULL, DBG_CAT_PROTO, CATPROTO_QOS_MAP, DBG_LVL_ERROR,
 			"%s, action frame length(%lu) exceed length of wapp_event(%lu).\n",
 			__func__, (offsetof(struct wapp_qos_action_frame, frm) + frm_len), sizeof(*event));
@@ -635,7 +636,8 @@ INT receive_qos_action_frame(RTMP_ADAPTER *pAd, struct wifi_dev *wdev,
 	req_data->frm_len = frm_len;
 	req_data->chan = channel;
 
-	NdisCopyMemory(req_data->frm, frm, frm_len);
+	/* The variable-length frame occupies the remaining WAPP event buffer. */
+	NdisCopyMemory(buf + frame_offset, frm, frm_len);
 	MTWF_DBG(NULL, DBG_CAT_PROTO, CATPROTO_QOS_MAP, DBG_LVL_INFO,
 		"to wapp, src mac:%02x:%02x:%02x:%02x:%02x:%02x, frm_len:%lu, buflen:%d\n",
 		PRINT_MAC(req_data->src), frm_len, buflen);
