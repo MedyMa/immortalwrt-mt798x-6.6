@@ -1,8 +1,8 @@
-Subject: [PATCH] wifi7: deliver local LAN router advertisements
+Subject: [PATCH] wifi7: deliver local LAN IPv6 router advertisements and neighbor solicitations
 
 --- a/mt_wifi/common/cmm_data.c
 +++ b/mt_wifi/common/cmm_data.c
-@@ -1303,6 +1303,196 @@
+@@ -1303,6 +1303,220 @@
  	return ret;
  }
  
@@ -12,7 +12,7 @@ Subject: [PATCH] wifi7: deliver local LAN router advertisements
 +static bool be14_local_discovery(struct wifi_dev *wdev, struct sk_buff *skb)
 +{
 +	static const u8 all_nodes[16] = { 0xff, 2, [15] = 1 };
-+	static const u8 da[ETH_ALEN] = { 0x33, 0x33, 0, 0, 0, 1 };
++	static const u8 solicited[13] = { 0xff, 2, [11] = 1, [12] = 0xff };
 +	struct net_device *br, *dev = wdev->if_dev;
 +	u8 header[40 + 16];
 +	const u8 *ip;
@@ -23,7 +23,8 @@ Subject: [PATCH] wifi7: deliver local LAN router advertisements
 +	    !netif_is_bridge_port(dev) || !netif_running(dev) || !netif_carrier_ok(dev) ||
 +	    (READ_ONCE(wdev->forbid_data_tx) & (1UL << MSDU_FORBID_CONNECTION_NOT_READY)) ||
 +#ifdef VLAN_SUPPORT
-+	    wdev->bVLAN_Tag || wdev->VLAN_VID ||
++	    /* VLANTag=1 alone inserts no tag with VID 0 and TX_ALLOW. */
++	    READ_ONCE(wdev->VLAN_VID) ||
 +	    READ_ONCE(wdev->VLAN_Policy[TX_VLAN]) != VLAN_TX_ALLOW ||
 +#endif
 +#ifdef CONFIG_VLAN_GTK_SUPPORT
@@ -33,7 +34,7 @@ Subject: [PATCH] wifi7: deliver local LAN router advertisements
 +	    skb_headlen(skb) < ETH_HLEN || skb_vlan_tag_present(skb))
 +		return false;
 +	if (!READ_ONCE(dev->br_mcast_to_ucast) || skb->len < ETH_HLEN + sizeof(header) ||
-+	    memcmp(skb->data, da, ETH_ALEN) || skb->data[12] != 0x86 ||
++	    skb->data[1] != 0x33 || skb->data[12] != 0x86 ||
 +	    skb->data[13] != 0xdd)
 +		return false;
 +	ip = skb_header_pointer(skb, ETH_HLEN, sizeof(header), header);
@@ -43,8 +44,26 @@ Subject: [PATCH] wifi7: deliver local LAN router advertisements
 +	if ((ip[0] >> 4) != 6 || len < 16 || len != skb->len - ETH_HLEN - 40 ||
 +	    ip[6] != IPPROTO_ICMPV6 || ip[7] != 255 ||
 +	    ip[8] != 0xfe || (ip[9] & 0xc0) != 0x80 ||
-+	    memcmp(ip + 24, all_nodes, 16) || ip[40] != 134 || ip[41])
++	    memcmp(skb->data + 2, ip + 36, 4) || ip[41])
 +		return false;
++	if (ip[40] == 134) {
++		if (memcmp(ip + 24, all_nodes, 16))
++			return false;
++	} else if (ip[40] == 135) {
++		u8 buf[16];
++		const u8 *target;
++
++		/* Only link-local router probes for global unicast targets.
++		 * Never copy DAD, forwarded discovery or arbitrary multicast. */
++		if (len < 24 || memcmp(ip + 24, solicited, sizeof(solicited)))
++			return false;
++		target = skb_header_pointer(skb, ETH_HLEN + 48, sizeof(buf), buf);
++		if (!target || (target[0] & 0xe0) != 0x20 ||
++		    memcmp(ip + 37, target + 13, 3))
++			return false;
++	} else {
++		return false;
++	}
 +
 +	mt_rcu_read_lock();
 +	br = netdev_master_upper_dev_get_rcu(dev);
@@ -56,7 +75,7 @@ Subject: [PATCH] wifi7: deliver local LAN router advertisements
 +}
 +
 +/* MacTabLock and RCU held. Only the setup link sends to the MLD DA. */
-+static bool be14_ra_peer(MAC_TABLE_ENTRY *e, u64 stamp, u8 *addr)
++static bool be14_nd_peer(MAC_TABLE_ENTRY *e, u64 stamp, u8 *addr)
 +{
 +	struct mld_entry_t *m = rcu_dereference(e->mld_entry);
 +	u64 token;
@@ -90,7 +109,7 @@ Subject: [PATCH] wifi7: deliver local LAN router advertisements
 +		be14_group_alive(m->mld_sta_idx, token);
 +}
 +
-+static bool be14_ra_direct(MAC_TABLE_ENTRY *e, u16 wcid)
++static bool be14_nd_direct(MAC_TABLE_ENTRY *e, u16 wcid)
 +{
 +	return e->wcid == wcid &&
 +#ifdef DYNAMIC_VLAN_SUPPORT
@@ -102,8 +121,11 @@ Subject: [PATCH] wifi7: deliver local LAN router advertisements
 +		is_valid_ether_addr(e->Addr);
 +}
 +
-+static noinline void be14_deliver_lan_ra(RTMP_ADAPTER *ad, struct wifi_dev *wdev, PNDIS_PACKET pkt)
++static noinline void be14_deliver_lan_nd(RTMP_ADAPTER *ad, struct wifi_dev *wdev, PNDIS_PACKET pkt)
 +{
++	static DEFINE_RATELIMIT_STATE(ns_limit, HZ, 48);
++	u8 type;
++	struct sk_buff *skb = RTPKT_TO_OSPKT(pkt);
 +	struct {
 +		u64 stamp;
 +		u16 wcid;
@@ -111,7 +133,9 @@ Subject: [PATCH] wifi7: deliver local LAN router advertisements
 +	} peers[32];
 +	unsigned int n = 0, i;
 +
-+	if (!be14_local_discovery(wdev, RTPKT_TO_OSPKT(pkt)))
++	if (!be14_local_discovery(wdev, skb) ||
++	    skb_copy_bits(skb, ETH_HLEN + 40, &type, 1) ||
++	    (type == 135 && !__ratelimit(&ns_limit)))
 +		return;
 +
 +	/* Keep the original group packet for affiliates and transitions.
@@ -132,7 +156,7 @@ Subject: [PATCH] wifi7: deliver local LAN router advertisements
 +#endif
 +		if (!IS_ENTRY_CLIENT(e) || e->Sst != SST_ASSOC)
 +			continue;
-+		if (e->pAd != ad || !be14_ra_direct(e, i)) {
++		if (e->pAd != ad || !be14_nd_direct(e, i)) {
 +			n = 0;
 +			break;
 +		}
@@ -143,7 +167,7 @@ Subject: [PATCH] wifi7: deliver local LAN router advertisements
 +			break;
 +		}
 +		peers[n].stamp = (u64)atomic64_read_acquire(&e->be14_assoc_stamp);
-+		if (!be14_ra_peer(e, peers[n].stamp, peers[n].addr))
++		if (!be14_nd_peer(e, peers[n].stamp, peers[n].addr))
 +			continue;
 +		/* During reassociation two WCIDs can briefly identify one peer. */
 +		for (j = 0; j < n; j++)
@@ -177,9 +201,9 @@ Subject: [PATCH] wifi7: deliver local LAN router advertisements
 +		mt_rcu_read_lock();
 +		e = entry_get(ad, peers[i].wcid);
 +		ready = e && e->pAd == ad && e->wdev == wdev && IS_ENTRY_CLIENT(e) &&
-+			e->Sst == SST_ASSOC && be14_ra_direct(e, peers[i].wcid) &&
++			e->Sst == SST_ASSOC && be14_nd_direct(e, peers[i].wcid) &&
 +			READ_ONCE(e->tr_entry.PortSecured) == WPA_802_1X_PORT_SECURED &&
-+			be14_ra_peer(e, peers[i].stamp, addr) &&
++			be14_nd_peer(e, peers[i].stamp, addr) &&
 +			!memcmp(addr, peers[i].addr, ETH_ALEN) &&
 +			(u64)atomic64_read(&e->be14_assoc_stamp) == peers[i].stamp;
 +		mt_rcu_read_unlock();
@@ -199,8 +223,7 @@ Subject: [PATCH] wifi7: deliver local LAN router advertisements
  INT send_data_pkt(RTMP_ADAPTER *pAd, struct wifi_dev *wdev, PNDIS_PACKET pkt)
  {
  	INT ret = NDIS_STATUS_SUCCESS;
-@@ -1359,5 +1549,13 @@
- 		UINT8 agent_bss = 0;
+@@ -1360,4 +1574,12 @@
  		struct wifi_dev *wdev_list[BSS_MNGR_MAX_BAND_NUM] = {NULL};
  		PNDIS_PACKET pkt_list[BSS_MNGR_MAX_BAND_NUM] = {NULL};
 +#if defined(MT7990) && defined(HWIFI_SUPPORT) && defined(DOT11_EHT_BE) && \
@@ -209,7 +232,7 @@ Subject: [PATCH] wifi7: deliver local LAN router advertisements
 +		 * discard their original below and the agent may not get a
 +		 * copy at all. Keep the vendor multicast sequence untouched. */
 +		if (pkt_va[0] == 0x33 && IS_MT7990(pAd))
-+			be14_deliver_lan_ra(pAd, wdev, pkt);
++			be14_deliver_lan_nd(pAd, wdev, pkt);
 +#endif
  
  		ap_group_frame_sn(pAd, wdev, pkt, &mld, &agent_bss, wdev_list, pkt_list);
