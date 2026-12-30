@@ -21,8 +21,9 @@ function readHints() {
 	return pendingHints;
 }
 
-function mloBadge() {
+function mloBadge(station = false) {
 	return E('span', {
+		title: station ? 'MLO STA' : 'MLO AP',
 		style: 'display:inline-block;vertical-align:middle;margin-inline-start:5px;padding:1px 6px;' +
 			'border-radius:4px;background:#ded1fa;color:#392260;font-size:11px;font-weight:700;line-height:1.35;white-space:nowrap'
 	}, 'MLO');
@@ -63,14 +64,14 @@ return baseclass.extend({
 			(!net.isDisabled() && !!net.getChannel() && !!bssid && bssid !== '00:00:00:00:00:00');
 	},
 
-	ssid(net, label) {
+	isMloAP(net, label) {
 		const id = net.sid || net.getName();
 		const local = uci.get('wireless', id);
 		const config = local || net.ubus('net', 'config');
 		if (!config || net.getMode() !== 'ap' || net.isDisabled() || !label || label !== config.ssid)
-			return label;
+			return false;
 		const group = groupId(config);
-		if (!group) return label;
+		if (!group) return false;
 
 		// A single legacy flag, mismatched names or mixed owners are not an MLD.
 		// Read-only sessions may only have the live netifd configuration.
@@ -84,7 +85,11 @@ return baseclass.extend({
 				new Set(links.map(v => v.device)).size === links.length &&
 				links.every(v => v.ssid === label && v.be14_ucg_mlo === config.be14_ucg_mlo);
 		}
-		return enabled ? E('span', {}, [label, mloBadge()]) : label;
+		return enabled;
+	},
+
+	ssid(net, label) {
+		return this.isMloAP(net, label) ? E('span', {}, [label, mloBadge()]) : label;
 	},
 
 	async fetch() {
@@ -175,8 +180,11 @@ return baseclass.extend({
 		// BML1 fallback contains MLO peers only, even when link == owner.
 		const verified = hint?.mlo === true && !!hint.ifname && !!hint.ssid &&
 			typeof hint.source_mac === 'string' && hwaddr.test(hint.source_mac.toLowerCase());
-		const showBadge = (verified || !!owner) && hwaddr.test(link.toLowerCase()) &&
+		const stationMlo = (verified || !!owner) && hwaddr.test(link.toLowerCase()) &&
 			net.getMode() === 'ap' && !net.isDisabled();
-		return { host, badge: showBadge ? mloBadge() : '' };
+		// The network column describes the AP even for single-link clients.
+		// Never infer a station's MLD identity from its SSID.
+		const apMlo = !stationMlo && this.isMloAP(net, net.getActiveSSID() || net.getSSID());
+		return { host, badge: (stationMlo || apMlo) ? mloBadge(stationMlo) : '' };
 	}
 });
