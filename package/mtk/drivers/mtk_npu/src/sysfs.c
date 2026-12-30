@@ -65,6 +65,17 @@ static ssize_t state_show(struct device *dev, struct device_attribute *attr, cha
 				break;
 		}
 	}
+
+	/* A reset can start during the walk. Publish the readiness flags and
+	 * the complete proof together, never an unverified slot or generation.
+	 */
+	ready = mtk_npu_is_ready();
+	alive = mtk_npu_mcu_alive();
+	if (slot >= 0 && (!ready || !alive || !mtk_npu_tnl_offload_ready())) {
+		slot = -1;
+		generation = 0;
+		ifindex = 0;
+	}
 	return sysfs_emit(buf,
 		"{\"schema\":1,\"firmware_ready\":%s,\"mcu_alive\":%s,"
 		"\"registered_tunnel_types\":%u,\"host_counter_unit\":\"events\","
@@ -74,8 +85,7 @@ static ssize_t state_show(struct device *dev, struct device_attribute *attr, cha
 		"\"verification_scope\":\"rx_dma_tunnel_reason_5s\"}\n",
 		ready ? "true" : "false", alive ? "true" : "false",
 		mtk_npu_tnl_type_get_offload_num(),
-		slot >= 0 && mtk_npu_tnl_offload_ready() && mtk_npu_is_ready() &&
-		mtk_npu_mcu_alive() ? "true" : "false", slot, generation, ifindex);
+		slot >= 0 ? "true" : "false", slot, generation, ifindex);
 }
 
 static ssize_t fw_log_level_show(struct device *dev, struct device_attribute *attr, char *buf)
