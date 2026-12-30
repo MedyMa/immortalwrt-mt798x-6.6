@@ -153,7 +153,7 @@
  		}
  		spin_unlock(&delta_lock);
  	}
-@@ -781,57 +830,99 @@
+@@ -781,57 +830,103 @@
  	memcpy(&foe->bfib1, &first, sizeof(first));
  }
  
@@ -282,8 +282,12 @@
  		atomic_inc(&p->ps_returned);
 +		if (p->ps_once) {
 +			spin_lock(&delta_lock);
-+			if (ps_current(p->ps_epoch) && observing->once && observing->ps_state == 3)
++			if (ps_current(p->ps_epoch) && observing->once && observing->ps_state == 3) {
 +				observing->ps_copies++;
++				if (observing->ps_token && observing->ps_copies == 1 &&
++				    time_before(jiffies, p->ps_until))
++					observing->ps_bitmap = ps_train_bit(skb, observing->ps_token);
++			}
 +			spin_unlock(&delta_lock);
 +		}
 +	}
@@ -292,7 +296,7 @@
  	return true;
  }
  
-@@ -1582,7 +1673,14 @@
+@@ -1582,7 +1677,14 @@
  	ppe_count = min_t(u32, h->ppe_num,
  		min_t(u32, ctx->ppe_num, min_t(u32, MAX_PPE_NUM, CFG_PPE_NUM)));
  	slot_count = min(h->foe_etry_num, ctx->slot_count);
@@ -308,7 +312,7 @@
  		for (n = 0; n < ppe_count; n++)
  			ps_expire(h, n);
  	if (!ppe_count || !slot_count || !READ_ONCE(h->nf_stat_en))
-@@ -1935,6 +2033,17 @@
+@@ -1935,6 +2037,17 @@
  	seq_printf(m, "poll_interval_ms=%u poll_slot_budget=%u poll_service_budget_ns=%llu\n",
  		   account_poll_interval_ms, account_poll_budget,
  		   HNAT_ACCOUNT_POLL_TIME_NS);
@@ -326,7 +330,7 @@
  	seq_puts(m, "coverage=software_epochs; hardware_same_tuple_reuse_and_final_tail_unproven\n");
  	seq_puts(m, "rule_diff=packet_snapshot; early_raw_zero; keepalive_rule_attribution_estimate\n");
  	for (ppe = 0; ppe < min_t(u32, h->ppe_num,
-@@ -1946,9 +2055,9 @@
+@@ -1946,9 +2059,9 @@
  		snap = *p;
  		active = bitmap_weight(p->poll_active, h->account->slot_count);
  		spin_unlock_bh(&p->lock);

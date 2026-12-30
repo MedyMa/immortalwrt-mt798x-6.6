@@ -3,6 +3,9 @@
  * only actual MIB drains, including the final drain before slot retirement.
  * A window owns no conntrack references and never drives the MIB itself. */
 #include <linux/hash.h>
+#include <linux/ip.h>
+#include <linux/ipv6.h>
+#include <linux/skbuff.h>
 #include <linux/of.h>
 #include <linux/file.h>
 #include <linux/uaccess.h>
@@ -26,6 +29,7 @@ struct delta_window {
 	bool once;
 	unsigned long probe_until;
 	struct flow_delta row[DELTA_BUCKETS][DELTA_WAYS];
+	u32 ps_token, ps_bitmap;
 };
 
 static DEFINE_SPINLOCK(delta_lock);
@@ -187,6 +191,7 @@ free:
  * binds this reader to a freshly opened TDMA observation, not a global
  * ready flag. Stop, timeout and NPU faults revoke the RX epoch. */
 extern u32 mtk_npu_mirror_rx_generation(struct file *file);
+extern u32 mtk_npu_mirror_train_generation(struct file *file, u32 token);
 extern unsigned int hnat_ps_flow_stride;
 
 /* A runtime grant belongs to one open ledger, for one RX epoch. No
@@ -238,6 +243,75 @@ static bool ps_current(u32 epoch)
 	       observing->rx_generation(NULL) == epoch;
 }
 
+#if defined(CONFIG_MEDIATEK_NETSYS_V3)
+/* hnat_copy_tuple() already checked IP addresses, fragments and ports.
+ * Match the firmware train format. Check at most one complete sample
+ * per grant, in bounded chunks, without exporting any payload. */
+static u16 ps_train_port(u32 token)
+{
+	return 49152 + (token & 0x3fff);
+}
+
+static u32 ps_train_bit(const struct sk_buff *skb, u32 token)
+{
+	struct {
+		__be16 src, dst, len, check;
+		u8 magic[2];
+		__le32 token, seq, payload;
+	} __packed hdr;
+	static const u16 sizes[] = { 58, 134, 518, 1410 };
+	int off = skb_network_offset(skb);
+	__le32 words[16];
+	unsigned int i, n, len, iplen;
+	u32 seq, pattern;
+
+	if (skb->protocol == htons(ETH_P_IP)) {
+		struct iphdr ip;
+
+		if (skb_copy_bits(skb, off, &ip, sizeof(ip)) || ip.ihl != 5 ||
+		    ip.protocol != IPPROTO_UDP || ntohs(ip.tot_len) < sizeof(ip))
+			return 0;
+		iplen = ntohs(ip.tot_len) - sizeof(ip);
+		off += sizeof(ip);
+	} else if (skb->protocol == htons(ETH_P_IPV6)) {
+		struct ipv6hdr ip6;
+
+		if (skb_copy_bits(skb, off, &ip6, sizeof(ip6)) || ip6.nexthdr != IPPROTO_UDP)
+			return 0;
+		iplen = ntohs(ip6.payload_len);
+		off += sizeof(ip6);
+	} else {
+		return 0;
+	}
+	if (skb_copy_bits(skb, off, &hdr, sizeof(hdr)) ||
+	    hdr.src != htons(ps_train_port(token)) || hdr.dst != htons(47988) ||
+	    hdr.magic[0] != 'T' || hdr.magic[1] != 'D' || le32_to_cpu(hdr.token) != token)
+		return 0;
+	seq = le32_to_cpu(hdr.seq);
+	len = ntohs(hdr.len);
+	if (seq >= 32 || len != sizes[seq & 3] || iplen != len ||
+	    le32_to_cpu(hdr.payload) != len - 8)
+		return 0;
+
+	pattern = token ^ (seq * 0x01010101U);
+	off += sizeof(hdr);
+	len -= sizeof(hdr);
+	while (len) {
+		n = min_t(unsigned int, len, sizeof(words));
+		if (skb_copy_bits(skb, off, words, n))
+			return 0;
+		for (i = 0; i < n / sizeof(*words); i++) {
+			pattern += 0x9e3779b9U;
+			if (le32_to_cpu(words[i]) != pattern)
+				return 0;
+		}
+		off += n;
+		len -= n;
+	}
+	return BIT(seq);
+}
+#endif
+
 /* Return only this reader's observation. Code 1: waiting, 2: no flow,
  * 3: PS set, 4: PS cleared, 5: binding changed, 6: cleanup uncertain. */
 static long ps_result(struct delta_window *w, unsigned long arg)
@@ -264,8 +338,9 @@ static long delta_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
 	struct delta_window *w = s->private;
 	u32 (*query)(struct file *);
 	struct file *rx;
-	u32 request[2], epoch;
-	bool once = cmd == _IOW('R', 0x78, __u32[2]);
+	u32 request[3] = {}, epoch;
+	bool train = cmd == _IOW('R', 0x78, __u32[3]);
+	bool once = train || cmd == _IOW('R', 0x78, __u32[2]);
 	int ret = -ESTALE;
 
 	/* A v1 reader must never see a direction it cannot parse. Opt in
@@ -289,8 +364,10 @@ static long delta_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
 		return -ENOTTY;
 	if (once ? !ps_runtime_ok(file_inode(file)->i_private) : !hnat_ps_flow_stride)
 		return -EOPNOTSUPP;
-	if (copy_from_user(request, (void __user *)arg, sizeof(request)))
+	if (copy_from_user(request, (void __user *)arg, _IOC_SIZE(cmd)))
 		return -EFAULT;
+	if (train && !request[2])
+		return -EINVAL;
 	if (request[1] >= 95000)
 		return -EAGAIN;
 	rx = fget(request[0]);
@@ -301,10 +378,25 @@ static long delta_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
 		fput(rx);
 		return -EOPNOTSUPP;
 	}
-	epoch = query(rx);
+	if (train) {
+		u32 (*check)(struct file *, u32);
+
+		check = symbol_get(mtk_npu_mirror_train_generation);
+		if (!check) {
+			symbol_put(mtk_npu_mirror_rx_generation);
+			fput(rx);
+			return -EOPNOTSUPP;
+		}
+		epoch = check(rx, request[2]);
+		symbol_put(mtk_npu_mirror_train_generation);
+	} else {
+		epoch = query(rx);
+	}
 	fput(rx);
 	spin_lock_bh(&delta_lock);
 	ret = ps_grant(w, query, epoch, once);
+	if (!ret && train)
+		w->ps_token = request[2];
 	spin_unlock_bh(&delta_lock);
 	if (ret)
 		symbol_put(mtk_npu_mirror_rx_generation);

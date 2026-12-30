@@ -14,7 +14,7 @@ Subject: [PATCH] mediatek: report per-window PPE sampling candidates and wireles
  		struct delta_window *w;
  
  		spin_lock(&delta_lock);
-@@ -827,6 +828,24 @@
+@@ -827,6 +828,37 @@
  		    time_before(jiffies, w->expires) && ps_current(w->rx_epoch) &&
  		    (w->once ? (!w->ps_state && !ps_busy && !ps_blocked) :
  			       (hnat_ps_flow_stride && !p->ps_armed))) {
@@ -27,11 +27,24 @@ Subject: [PATCH] mediatek: report per-window PPE sampling candidates and wireles
 +					u32 dp = IS_IPV4_HNAPT(entry) ? entry->ipv4_hnapt.iblk2.dp :
 +						 entry->ipv6_5t_route.iblk2.dp;
 +
++					bool wifi = first.sp == NR_WDMA0_PORT || first.sp == NR_WDMA1_PORT ||
++						    first.sp == NR_WDMA2_PORT || dp == NR_WDMA0_PORT ||
++						    dp == NR_WDMA1_PORT || dp == NR_WDMA2_PORT;
++
 +					w->ps_eligible++;
-+					if (first.sp == NR_WDMA0_PORT || first.sp == NR_WDMA1_PORT ||
-+					    first.sp == NR_WDMA2_PORT || dp == NR_WDMA0_PORT ||
-+					    dp == NR_WDMA1_PORT || dp == NR_WDMA2_PORT)
++					if (wifi)
 +						w->ps_wireless++;
++					/* Explicit train only. Never sample an unrelated hashed
++					 * candidate or change the original forwarding port. */
++					if (w->ps_token)
++						selected = wifi && first.udp && o->dir == IP_CT_DIR_ORIGINAL &&
++							(IS_IPV4_HNAPT(entry) ?
++							 !entry->ipv4_hnapt.tops_entry && !entry->ipv4_hnapt.cdrt_id &&
++							 entry->ipv4_hnapt.sport == ps_train_port(w->ps_token) &&
++							 entry->ipv4_hnapt.dport == 47988 :
++							 !entry->ipv6_5t_route.tops_entry && !entry->ipv6_5t_route.cdrt_id &&
++							 entry->ipv6_5t_route.sport == ps_train_port(w->ps_token) &&
++							 entry->ipv6_5t_route.dport == 47988);
 +				}
 +			}
 +			if (!selected)
@@ -39,7 +52,7 @@ Subject: [PATCH] mediatek: report per-window PPE sampling candidates and wireles
  			if (w->once) {
  				ps_busy = true;
  				w->ps_state = 3;
-@@ -848,6 +867,7 @@
+@@ -848,6 +880,7 @@
  			spin_unlock(&delta_lock);
  			return;
  		}
@@ -49,7 +62,7 @@ Subject: [PATCH] mediatek: report per-window PPE sampling candidates and wireles
  #ifdef CONFIG_MTK_HNAT_WDMA_COPY
 --- a/drivers/net/ethernet/mediatek/mtk_hnat/hnat_delta.h
 +++ b/drivers/net/ethernet/mediatek/mtk_hnat/hnat_delta.h
-@@ -23,6 +23,7 @@
+@@ -26,6 +26,7 @@
  	bool sealed, has_bridge, allow_bridge, local_tuples;
  	u32 (*rx_generation)(struct file *);
  	u32 rx_epoch, ps_state, ps_ppe, ps_copies;
@@ -57,7 +70,7 @@ Subject: [PATCH] mediatek: report per-window PPE sampling candidates and wireles
  	bool once;
  	unsigned long probe_until;
  	struct flow_delta row[DELTA_BUCKETS][DELTA_WAYS];
-@@ -252,9 +253,9 @@
+@@ -326,9 +327,9 @@
  
  /* Return only this reader's observation. Code 1: waiting, 2: no flow,
   * 3: PS set, 4: PS cleared, 5: binding changed, 6: cleanup uncertain. */
@@ -66,11 +79,11 @@ Subject: [PATCH] mediatek: report per-window PPE sampling candidates and wireles
 -	u32 result[4];
 +static long ps_result(struct delta_window *w, unsigned int cmd, unsigned long arg)
 +{
-+	u32 result[7];
++	u32 result[9];
  
  	spin_lock_bh(&delta_lock);
  	if (!w->once) {
-@@ -266,8 +267,11 @@
+@@ -340,8 +341,13 @@
  					 ps_current(w->rx_epoch)) ? 1 : 2);
  	result[2] = w->ps_ppe;
  	result[3] = w->ps_copies;
@@ -79,19 +92,22 @@ Subject: [PATCH] mediatek: report per-window PPE sampling candidates and wireles
 +	result[4] = w->ps_published;
 +	result[5] = w->ps_eligible;
 +	result[6] = w->ps_wireless;
++	result[7] = w->ps_token;
++	result[8] = w->ps_bitmap;
 +	spin_unlock_bh(&delta_lock);
 +	return copy_to_user((void __user *)arg, result, _IOC_SIZE(cmd)) ? -EFAULT : 0;
  }
  
  static long delta_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
-@@ -295,8 +299,9 @@
+@@ -370,8 +376,10 @@
  	}
  	if (!capable(CAP_NET_ADMIN))
  		return -EPERM;
 -	if (cmd == _IOR('R', 0x79, __u32[4]))
 -		return ps_result(w, arg);
-+	/* Preserve the original four-word result for existing readers. */
-+	if (cmd == _IOR('R', 0x79, __u32[4]) || cmd == _IOR('R', 0x79, __u32[7]))
++	/* Preserve four- and seven-word results for existing readers. */
++	if (cmd == _IOR('R', 0x79, __u32[4]) || cmd == _IOR('R', 0x79, __u32[7]) ||
++	    cmd == _IOR('R', 0x79, __u32[9]))
 +		return ps_result(w, cmd, arg);
  	if (!once && cmd != _IOW('R', 0x75, __u32[2]))
  		return -ENOTTY;

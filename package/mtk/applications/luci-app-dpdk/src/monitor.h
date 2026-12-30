@@ -244,7 +244,7 @@ static Json *probe_status(Json *row, Json *hw)
 			else if (eq(phase, "running") && age >= 13000) text(job, "state", "unknown");
 			else if (eq(phase, "queued") || eq(phase, "running")) state = "busy";
 			/* Never include local-only observations, packet data or receipt identifiers. */
-			if (!json_object_get_boolean(field(job, "unicast")) && !has(job, "asm_source")) {
+			if (!json_object_get_boolean(field(job, "unicast")) && !has(job, "mirror") && !has(job, "asm_source")) {
 				const char *const private[] = {"token","selection","window","request_id","arm_id",
 				                               "rx_witness","rx_train","ring_read_ms"};
 				if (has(job, "token")) flag(job, "train", true);

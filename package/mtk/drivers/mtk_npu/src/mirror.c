@@ -188,6 +188,12 @@ static struct rx_report rx_totals;
  * four network-order octets as a little-endian word, as read by RX. */
 #define RX_ASM_SET _IOW('R', 0x7a, __u32[3])
 #define RX_ASM_GET _IOR('R', 0x7b, __u32[10])
+/* Immutable while the RX observer is installed. This controls only the
+ * private header sample, never the forwarding or the original DMA ring. */
+static unsigned int rx_sample_shift;
+module_param(rx_sample_shift, uint, 0444);
+MODULE_PARM_DESC(rx_sample_shift, "TDMA sample one in 2^n completions per ring (0..8)");
+
 static u32 rx_asm_source;
 static bool rx_unicast;
 static u32 rx_token;
@@ -219,14 +225,27 @@ u32 mtk_npu_mirror_rx_generation(struct file *file)
 	return generation;
 }
 EXPORT_SYMBOL_GPL(mtk_npu_mirror_rx_generation);
+
+/* Only a fresh, 1:1 marked unicast window can authorize a targeted PS
+ * sample. No legacy, multicast or classifier-only session qualifies. */
+u32 mtk_npu_mirror_train_generation(struct file *file, u32 token)
+{
+	u32 generation = 0;
+
+	mutex_lock(&mirror_lock);
+	if (file && file == rx_owner && token && rx_token == token &&
+	    !rx_unicast && !rx_asm_source && !rx_sample_shift &&
+	    available() && mtk_npu_fw_rx_capable() &&
+	    ktime_get_ns() - rx_start < NSEC_PER_SEC &&
+	    readl(npu.base + RX_CONTROL) == rx_generation)
+		generation = rx_generation;
+	mutex_unlock(&mirror_lock);
+	return generation;
+}
+EXPORT_SYMBOL_GPL(mtk_npu_mirror_train_generation);
+
 static void rx_timeout(struct work_struct *work);
 static DECLARE_DELAYED_WORK(rx_watchdog, rx_timeout);
-
-/* Immutable while the RX observer is installed. This controls only the
- * private header sample, never the forwarding or the original DMA ring. */
-static unsigned int rx_sample_shift;
-module_param(rx_sample_shift, uint, 0444);
-MODULE_PARM_DESC(rx_sample_shift, "TDMA sample one in 2^n completions per ring (0..8)");
 
 struct rx_sample {
 	u32 generation, frames, bytes, classes, wdma, ipv4, ipv6, arp, vlan;

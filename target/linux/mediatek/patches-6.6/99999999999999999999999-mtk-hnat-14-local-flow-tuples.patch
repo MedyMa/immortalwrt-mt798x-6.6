@@ -1,6 +1,6 @@
 --- a/drivers/net/ethernet/mediatek/mtk_hnat/hnat_delta.h
 +++ b/drivers/net/ethernet/mediatek/mtk_hnat/hnat_delta.h
-@@ -20,7 +20,7 @@
+@@ -23,7 +23,7 @@
  struct delta_window {
  	unsigned long expires;
  	u64 start, ms, bytes, packets, skipped, missed, reads, skipped_packets;
@@ -9,7 +9,7 @@
  	u32 (*rx_generation)(struct file *);
  	u32 rx_epoch, ps_state, ps_ppe, ps_copies;
  	bool once;
-@@ -70,6 +70,15 @@
+@@ -74,6 +74,15 @@
  		t = &o->ct->tuplehash[IP_CT_DIR_ORIGINAL].tuple;
  		id = nf_ct_get_id(o->ct);
  		dir = o->dir;
@@ -25,7 +25,7 @@
  	}
  	if ((t->src.l3num != AF_INET && t->src.l3num != AF_INET6) ||
  	    (t->dst.protonum != IPPROTO_TCP && t->dst.protonum != IPPROTO_UDP))
-@@ -150,7 +159,7 @@
+@@ -154,7 +163,7 @@
  	return 0;
  }
  
@@ -34,7 +34,7 @@
  {
  	struct delta_window *w;
  	int ret;
-@@ -162,6 +171,9 @@
+@@ -166,6 +175,9 @@
  	w = kvzalloc(sizeof(*w), GFP_KERNEL);
  	if (!w)
  		return -ENOMEM;
@@ -44,7 +44,7 @@
  	ret = single_open(file, delta_show, w);
  	if (ret)
  		goto free;
-@@ -325,6 +337,16 @@
+@@ -417,6 +429,16 @@
  	return single_release(inode, file);
  }
  
@@ -61,7 +61,7 @@
  const struct file_operations hnat_delta_fops = {
  	.owner = THIS_MODULE,
  	.open = delta_open,
-@@ -332,3 +354,11 @@
+@@ -424,3 +446,11 @@
  	.unlocked_ioctl = delta_ioctl,
  	.release = delta_release,
  };

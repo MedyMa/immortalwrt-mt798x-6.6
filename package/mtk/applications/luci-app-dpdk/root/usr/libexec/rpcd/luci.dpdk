@@ -1197,7 +1197,7 @@ def probe_status(record, hw):
     job = probe_read(session)
     if job and job['state'] in ('queued', 'running'):
         gate = 'busy'
-    if job and (job.get('unicast') or 'asm_source' in job):
+    if job and (job.get('unicast') or job.get('mirror') or 'asm_source' in job):
         job = None  # Local-only counters do not belong in LuCI status.
     if job and 'token' in job:
         job.pop('token')
@@ -1210,7 +1210,9 @@ def probe_status(record, hw):
     return dict(gate=gate, last=job)
 
 
-def train_request(unicast=False, *, asm_source=None):
+def train_request(unicast=False, *, asm_source=None, mirror=False):
+    if mirror and (unicast or asm_source is not None):
+        raise ValueError('Incompatible probe modes')
     # The isolated HNAT split tool supplies a network-order IPv4 byte
     # sequence packed as a little-endian word. No public RPC or auto-arm.
     if asm_source is not None and (unicast or type(asm_source) is not int or
@@ -1221,7 +1223,7 @@ def train_request(unicast=False, *, asm_source=None):
     if request is not None and not re.fullmatch('[0-9a-f]{32}', request):
         raise ValueError('无效请求编号')
     # Local root diagnostic only, never an RPC. Share the existing queue
-    # with the PPE probe, but do not touch PPE or request a second RX fd.
+    # with the PPE probe. Only verify-mirror may request PS on the train.
     with open(LOCK, 'a') as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         mode, pid = service()
@@ -1239,6 +1241,8 @@ def train_request(unicast=False, *, asm_source=None):
                 (old and old['state'] in ('running', 'queued')) or
                 pair_active() or dma_reserved()):
             raise ValueError('需要已就绪的 LAN/WAN 旁路、1:1 RX、空闲窗口及低于 95% 的负载')
+        if mirror and probe_gate(record, ppe_snapshot()) != 'ready':
+            raise ValueError('PPE sampling unavailable')
         token = int.from_bytes(os.urandom(4), 'little')
         if not token:
             raise ValueError('请重新生成测试编号')
@@ -1246,6 +1250,8 @@ def train_request(unicast=False, *, asm_source=None):
         job = dict(session=session, stamp=stamp, state='queued', token=token)
         if request:
             job['request_id'] = request
+        if mirror:
+            job['mirror'] = True
         if unicast:
             job['unicast'] = True
         if asm_source is not None:
@@ -1255,10 +1261,15 @@ def train_request(unicast=False, *, asm_source=None):
     while time.monotonic() * 1000 - stamp < PROBE_TTL + 6000:
         row = probe_read(session)
         if (not row or row.get('token') != token or row['stamp'] != stamp or
-                row.get('request_id') != request or row.get('asm_source') != asm_source):
+                row.get('request_id') != request or row.get('asm_source') != asm_source or
+                row.get('mirror', False) is not mirror):
             raise ValueError('监测会话已变化')
         if not unicast and row.get('armed') and row['state'] == 'running' and not announced:
+            if mirror and row.get('ps_armed') is not True:
+                raise ValueError('PPE train not armed')
             ack = dict(token=token, state='armed')
+            if mirror:
+                ack.update(sport=49152 + (token & 0x3fff), dport=47988)
             if request:
                 if not row.get('arm_id'):
                     raise ValueError('监测进程缺少本次接收窗口凭据')
@@ -1268,8 +1279,11 @@ def train_request(unicast=False, *, asm_source=None):
         if row['state'] not in ('queued', 'running'):
             if unicast:
                 return {k: v for k, v in row.items() if k not in ('session', 'stamp', 'armed', 'token')}
-            if not announced and row['state'] in ('seen','absent','invalid','unobserved','limited'):
+            if not announced and (row['state'] in ('seen','absent','invalid','unobserved','limited') or
+                                  (mirror and 'mirror_receipt' in row)):
                 raise ValueError('接收窗口已结束，未确认发包时机')
+            if mirror and 'mirror_receipt' not in row:
+                raise ValueError('No validated PPE receipt: ' + row['state'])
             export_train_rings(row)
             witness = row.pop('rx_witness', None)
             if request and witness:
@@ -1609,6 +1623,9 @@ def take_probe(session):
 def start_probe(job, ledger, rx, load, load_at, stopping, guard=None):
     import struct
     job['state'] = 'waiting'
+    if job.get('mirror') and (ledger is None or 'token' not in job or
+                              job.get('unicast') or 'asm_source' in job):
+        return
     if ((ledger is None and 'token' not in job) or rx is None or type(load) is not int or
             not 0 <= load < 95000 or load_at is None or stopping()):
         return
@@ -1657,6 +1674,10 @@ def start_probe(job, ledger, rx, load, load_at, stopping, guard=None):
                 else:
                     cmd = 0x4008527c if job.get('unicast') else 0x4008527a
                     fcntl.ioctl(rx.fileno(), cmd, struct.pack('=II', token, fresh))
+                    if job.get('mirror'):
+                        # No fallback to sampling unrelated flows on old kernels.
+                        fcntl.ioctl(ledger, 0x400c5278, struct.pack('=III', rx.fileno(), fresh, token))
+                        job['ps_armed'] = True
                 if job.get('request_id'):
                     # Fresh for every successful arm, even within one worker session.
                     import hashlib
@@ -1669,6 +1690,38 @@ def start_probe(job, ledger, rx, load, load_at, stopping, guard=None):
         return True
     except (OSError, ValueError):
         job['state'] = 'refused'
+
+
+def mirror_result(job, ledger):
+    # The PS return and TDMA mark must belong to this fd pair and this
+    # grant. A clean PS receipt alone says nothing about TDMA or delivery.
+    import struct
+    job['tdma_state'] = job['state']
+    job['state'] = 'unknown'
+    if ledger is None or not job.get('ps_armed'):
+        return
+    try:
+        raw = fcntl.ioctl(ledger, 0x80245279, bytes(36))
+        gen, code, ppe, copies, published, eligible, wifi, token, bits = struct.unpack('=9I', raw)
+    except (OSError, struct.error):
+        return
+    if (not 0 < gen < 0xffffffff or gen != job.get('generation') or token != job['token'] or
+            code not in (2, 3, 4, 5, 6) or ppe > 2 or not wifi <= eligible <= published or
+            (code == 2 and (ppe or copies)) or (code != 2 and not wifi) or
+            (bits and (not copies or bits & (bits - 1)))):
+        return
+    rings = job.get('window', {}).get('rings', {})
+    rx = job.get('window', {}).get('unicast_copy', {})
+    sampled = code == 4 and bool(bits)
+    matched = (sampled and job['tdma_state'] == 'seen' and not job.get('duplicates') and
+               bool(rings.get('marked')) and rx.get('frames', 0) >= job['unique'] and
+               bool(bits & (job['up'] | job['down'] | job['peer'])))
+    job['mirror_receipt'] = dict(ppe=ppe if code != 2 else None, code=code, copies=copies,
+                                 published=published, eligible=eligible, wireless=wifi,
+                                 sequence=bits.bit_length()-1 if bits else None,
+                                 ppe_sample_verified=sampled, same_sequence=matched)
+    job['state'] = ('matched' if matched else 'sampled' if sampled else
+                    {2: 'miss', 3: 'pending', 4: 'unmatched', 5: 'changed', 6: 'unsafe'}[code])
 
 
 def probe_result(ledger):
@@ -1789,12 +1842,14 @@ def finish_probe(job, ledger, hardware, rx=None):
                                 read_train_rings(job, rx)
             except (OSError, AttributeError, ValueError, struct.error):
                 pass  # Older RX drivers only return cursor masks.
+    if job.get('mirror'):
+        mirror_result(job, ledger)
     try:
         with open(LOCK, 'a') as lock:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
             current = probe_read(job['session'])
             if (current and current['stamp'] == job['stamp'] and current['state'] == 'running' and
-                    all(current.get(k) == job.get(k) for k in ('token', 'request_id', 'arm_id', 'asm_source', 'unicast'))):
+                    all(current.get(k) == job.get(k) for k in ('token', 'request_id', 'arm_id', 'asm_source', 'unicast', 'mirror'))):
                 probe_write(job)
     except OSError:
         pass  # The consumed request remains non-replayable.
@@ -2012,7 +2067,7 @@ def monitor_loop(key):
                         job = take_probe(session)
                         if job:
                             permitted = start_probe(
-                                job, ledger, rx if copies or 'token' in job else None,
+                                job, ledger, rx if copies or ('token' in job and not job.get('mirror')) else None,
                                 load, load_at, lambda: stopping, guard)
                         else:
                             permitted = arm_probe(ledger, rx, load, load_at, lambda: stopping, guard)
@@ -2833,9 +2888,10 @@ if __name__ == '__main__':
         if rules is None:
             sys.exit('Cannot read or parse /etc/dpdk-flow.rules')
         print(bank.hex())
-    elif sys.argv[1:] in (['verify-tdma'], ['observe-unicast']):
+    elif sys.argv[1:] in (['verify-tdma'], ['observe-unicast'], ['verify-mirror']):
         try:
-            print(json.dumps(train_request(unicast=sys.argv[1] == 'observe-unicast')), flush=True)
+            print(json.dumps(train_request(unicast=sys.argv[1] == 'observe-unicast',
+                                           mirror=sys.argv[1] == 'verify-mirror')), flush=True)
         except (OSError, ValueError, subprocess.SubprocessError) as exc:
             sys.exit(str(exc))
     elif sys.argv[1:] == ['restore']:
