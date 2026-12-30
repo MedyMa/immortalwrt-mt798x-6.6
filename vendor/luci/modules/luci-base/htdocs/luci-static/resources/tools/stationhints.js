@@ -12,6 +12,15 @@ const callHints = rpc.declare({
 });
 const hwaddr = /^([0-9a-f]{2}:){5}[0-9a-f]{2}$/;
 
+// The overview loads leases and stations together. Share only the in-flight
+// RPC, so the next poll never reuses a departed station's identity.
+let pendingHints;
+function readHints() {
+	if (!pendingHints)
+		pendingHints = L.resolveDefault(callHints(), null).finally(() => { pendingHints = null; });
+	return pendingHints;
+}
+
 function mloBadge() {
 	return E('span', {
 		style: 'display:inline-block;vertical-align:middle;margin-inline-start:5px;padding:1px 6px;' +
@@ -79,8 +88,29 @@ return baseclass.extend({
 	},
 
 	async fetch() {
-		const hints = await L.resolveDefault(callHints(), null);
+		const hints = await readHints();
 		return hints ? { hints } : this.links(null);
+	},
+
+	async leaseNames() {
+		const names = new Map();
+		for (const row of Object.values(await readHints() || {})) {
+			const owner = typeof row?.source_mac === 'string' && row.source_mac.toLowerCase();
+			const name = typeof row?.name === 'string' && row.name.trim();
+			if (!owner || !hwaddr.test(owner) || !row.ifname || !row.ssid ||
+			    !name || /^[?*-]$/.test(name) || name.toLowerCase() === owner ||
+			    !Array.isArray(row.ipaddrs))
+				continue;
+
+			// Only confirmed addresses of the owner, never a temporary MLO
+			// link MAC or an unverified IP hint. Suppress conflicting names.
+			for (const ip of row.ipaddrs) {
+				if (!ip || name === ip) continue;
+				const key = owner.toUpperCase() + '/' + ip;
+				names.set(key, names.has(key) && names.get(key) !== name ? null : name);
+			}
+		}
+		return names;
 	},
 
 	// A complete UniFi census needs no extra driver query. On a partial
