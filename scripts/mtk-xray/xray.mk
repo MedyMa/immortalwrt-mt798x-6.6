@@ -19,7 +19,7 @@ ifeq ($(MTK_XRAY),)
 $(warning Xray EIP-197 disabled for $(PKG_VERSION)-$(PKG_RELEASE) (Naive=$(CONFIG_XRAY_CORE_NAIVE)); using the original package)
 else
 MTK_XRAY_DIR := $(TOPDIR)/scripts/mtk-xray
-MTK_SHARED := $(TOPDIR)/package/mtk/applications/mihomo-eip197/files
+MTK_SHARED := $(TOPDIR)/package/mtk/applications/luci-app-eip197/mihomo/files
 PKG_FILE_DEPENDS += $(MTK_XRAY_DIR) $(MTK_SHARED)
 PKG_BUILD_DEPENDS := $(patsubst golang/host,$(MTK_GO_HOST),$(PKG_BUILD_DEPENDS))
 MTK_XRAY_HELLO := $(filter 26.11.9-6 26.11.9-7,$(MTK_XRAY))

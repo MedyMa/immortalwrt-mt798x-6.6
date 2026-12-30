@@ -2,18 +2,20 @@
 include $(TOPDIR)/rules.mk
 PKG_NAME:=luci-app-eip197
 PKG_VERSION:=1.0
-PKG_RELEASE:=46
+PKG_RELEASE:=47
 PKG_LICENSE:=GPL-2.0-only
 PKG_BUILD_DEPENDS:=mtk-rate-history
 PKG_FILE_DEPENDS:=$(CURDIR)/htdocs $(CURDIR)/root $(CURDIR)/src
+PKG_CONFIG_DEPENDS+=CONFIG_PACKAGE_luci-app-openclash
 include $(INCLUDE_DIR)/package.mk
+MTK_MI_R4:=$(filter y,$(CONFIG_TARGET_mediatek_filogic_DEVICE_bananapi_bpi-r4) $(CONFIG_TARGET_mediatek_filogic_a73_DEVICE_bananapi_bpi-r4))
 
 define Package/luci-app-eip197
   SECTION:=luci
   CATEGORY:=LuCI
   SUBMENU:=3. Applications
   TITLE:=LuCI MTK EIP-197
-  DEPENDS:=@TARGET_mediatek @aarch64 +mtk-rate-history +luci-base +rpcd +libjson-c +libuci +libopenssl +uci +python3-light +python3-openssl +ubox +kmod-tls
+  DEPENDS:=@TARGET_mediatek @aarch64 +mtk-rate-history +luci-base +rpcd +libjson-c +libuci +libopenssl +uci +python3-light +python3-openssl +ubox +kmod-tls +(PACKAGE_luci-app-openclash&&TARGET_mediatek_filogic_DEVICE_bananapi_bpi-r4||PACKAGE_luci-app-openclash&&TARGET_mediatek_filogic_a73_DEVICE_bananapi_bpi-r4):mihomo
 endef
 
 define Build/Prepare
@@ -52,6 +54,7 @@ fi
 endef
 
 define Package/luci-app-eip197/install
+	$(if $(and $(MTK_MI_R4),$(filter y,$(CONFIG_PACKAGE_luci-app-openclash))),$(INSTALL_DIR) $(1)/etc/openclash/core && $(LN) /usr/libexec/mihomo $(1)/etc/openclash/core/clash_meta)
 	$(INSTALL_DIR) $(1)/lib/upgrade/keep.d
 	$(INSTALL_DATA) ./root/lib/upgrade/keep.d/luci-app-eip197 $(1)/lib/upgrade/keep.d/
 	$(INSTALL_DIR) $(1)/etc/config $(1)/etc/init.d

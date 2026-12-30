@@ -37,6 +37,7 @@ EXCLUDE_DIRS:= \
 SDK_DIRS = \
 		$(STAGING_SUBDIR_HOST) \
 		$(STAGING_SUBDIR_TOOLCHAIN) \
+		package/mtk/applications/luci-app-eip197/mihomo \
 		package/mtk/applications/luci-app-eip197/sing-box/mtk-trojan.mk \
 		package/mtk/applications/luci-app-eip197/sing-box/mtk-trojan.patch \
 		package/mtk/applications/luci-app-eip197/sing-box/mtk-vision.patch \

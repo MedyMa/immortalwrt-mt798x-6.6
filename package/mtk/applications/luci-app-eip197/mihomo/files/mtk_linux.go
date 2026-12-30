@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-// Compiled inside the pinned MetaCubeX TLS modules. No TLS state leaves
+// Compiled inside the pinned TLS implementations. No TLS state leaves
 // this package. Use only on BPI-R4 arm64 and Linux amd64 test hosts.
 package tls
 

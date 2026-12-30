@@ -14,6 +14,10 @@ ifeq ($(PKG_NAME):$(firstword $(filter y,$(CONFIG_TARGET_mediatek_filogic) $(CON
   endif
 endif
 
+ifeq ($(PKG_NAME),mihomo)
+  include $(TOPDIR)/package/mtk/applications/luci-app-eip197/mihomo/core.mk
+endif
+
 ifneq ($(filter xray-core Xray-core,$(PKG_NAME)),)
   include $(TOPDIR)/scripts/mtk-xray/xray.mk
 endif
