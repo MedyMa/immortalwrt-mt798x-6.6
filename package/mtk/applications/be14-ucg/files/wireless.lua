@@ -87,6 +87,21 @@ local function controller_mlo(c)
         and c.mldgroup == "1" and not iface_disabled(c.mlo)
 end
 
+-- Only export the old SSID and member count, never the restoration blob.
+local function report_origin(ap, c, device)
+    if type(c.mtk_mlo_origin) ~= "string" then return end
+    local ok, rec = pcall(json.decode, c.mtk_mlo_origin)
+    if not ok or type(rec) ~= "table" or rec.ssid ~= ap.essid or (rec.count ~= 2 and rec.count ~= 3)
+        or type(rec.member) ~= "table" or rec.member.section ~= ap.section or rec.member.device ~= device
+        or type(rec.member.identity) ~= "table" or rec.member.identity.device ~= device
+        or type(rec.original) ~= "table" then return end
+    local old = rec.original.ssid
+    if type(old) == "table" and old.present == true and type(old.value) == "string"
+        and #old.value >= 1 and #old.value <= 32 and not old.value:find("[%z\r\n]") then
+        ap.original_essid, ap.original_members = old.value, rec.count
+    end
+end
+
 local function group_reserved()
     local path = "/etc/mtwifi-cfg/mlo-groups.json"
     if not fs.stat(path) then return false end
@@ -786,7 +801,7 @@ local function snapshot()
                                 and not c.be14_ucg_scheduled and not previous_networks[section] then
                                 ap.inform_binding = "local"
                                 if grouped then ap.inform_mlo = c.encryption end
-                                -- Only an independently running standalone local AP can
+                                -- A standalone AP or a verified complete local group can
                                 -- opt in to statistical association with a WLAN.
                                 local function off(v)
                                     return v == nil or v == "0" or v == 0 or v == false or v == "false" or v == "no" or v == "off"
@@ -812,6 +827,7 @@ local function snapshot()
                                     and (ap.standalone or grouped) and not c.be14_direct
                                     and not c.be14_native and not c.be14_native_trial then
                                     ap.lan_primary = true
+                                    if grouped then report_origin(ap, c, name) end
                                     if not ap.channel and main.bssid == info.bssid and main.ssid == observed then
                                         ap.channel = main.channel
                                     end

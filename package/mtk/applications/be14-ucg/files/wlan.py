@@ -110,7 +110,7 @@ def wlan_choices(mapping):
     return [dict(id=ident, ssid=ssid, bands=bands) for (ident, ssid), bands in sorted(choices.items())]
 
 
-def automatic_choices(msg, mapping):
+def automatic_choices(msg, mapping, mlo_offers=None):
     result = []
     for choice in wlan_choices(mapping):
         ident = choice["id"]
@@ -129,6 +129,20 @@ def automatic_choices(msg, mapping):
             eligible.append(band)
         if eligible:
             result.append(dict(choice, bands=eligible))
+        if mlo_offers is None or len(eligible) < 2 or len(eligible) != len(choice["bands"]):
+            continue
+        # Check the complete authenticated offer together. A shared SSID or
+        # a per-band policy check alone does not establish one controller MLD.
+        group = {b: dict(eligible=True, mlo_capable=True, section=None, device=None) for b in eligible}
+        try:
+            _, targets = plan(rows, dict(bindings=group, automatic=True, management_network=None), ident)
+        except ValueError:
+            continue
+        if all(t.get("mlo_status") == "configured" and t["settings"]["ssid"] == choice["ssid"]
+               for t in targets.values()):
+            # Never persist the planned settings or credentials for reporting.
+            mode = targets[eligible[0]]["settings"]["encryption"]
+            mlo_offers.append(dict(choice, bands=sorted(eligible), encryption=mode))
     return result
 
 

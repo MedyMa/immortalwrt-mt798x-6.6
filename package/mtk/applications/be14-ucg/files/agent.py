@@ -368,10 +368,19 @@ def local_report_candidates(snapshot, state):
     ports = Counter(a["name"] for a in aps)
     macs = Counter(a.get("bssid") for a in aps)
     candidates = {}
+    # The overview's mlo_enabled flag is not part of an inform snapshot.
+    # inform_mlo requires agreement between UCI, netifd and the live DAT.
+    members = [a for a in aps if a.get("inform_mlo") or a.get("identity_network")]
+    primary = lan_candidates(snapshot, state) if members else set()
+    grouped = {}
     for ap in aps:
         band, ssid, bssid = ap["radio"], ap["essid"], ap.get("bssid")
+        group = (ap.get("inform_mlo") in ("sae", "sae+ccmp", "owe", "owe+ccmp")
+                 and ap.get("identity_network") == "lan" and (ap["name"], bssid) in primary
+                 and not ap.get("standalone"))
         if (band not in BANDS.values() or ap.get("inform_binding") != "local"
-                or ap.get("standalone") is not True or ap.get("identity_network") or ap.get("inform_mlo")
+                or (not group and (ap.get("standalone") is not True or ap.get("identity_network")
+                                   or ap.get("inform_mlo")))
                 or not ap.get("address_device") or not ap.get("address_network")
                 or not ap.get("section") or not unicast(bssid) or macs[bssid] != 1
                 or ports[ap["name"]] != 1 or names[band, ssid] != 1):
@@ -386,9 +395,25 @@ def local_report_candidates(snapshot, state):
         offers = [o for o in choices if isinstance(o, dict) and isinstance(o.get("bands"), list)
                   and o.get("id") == ident and o.get("ssid") == ssid and band in o["bands"]]
         if len(offers) == 1:
-            candidates[band, ssid] = {k: ap[k] for k in (
+            pin = {k: ap[k] for k in (
                 "section", "name", "bssid", "radio", "essid", "address_network", "address_device")}
-            candidates[band, ssid]["id"] = ident
+            pin["id"] = ident
+            if group:
+                grouped[band, ssid] = dict(pin, mlo=ap["inform_mlo"])
+            else:
+                candidates[band, ssid] = pin
+    if (len(members) == len(grouped) and len(members) in (2, 3) and not state.get("pending")
+            and len({a["section"] for a in members}) == len(members)
+            and len({a["radio"] for a in members}) == len(members)
+            and len({(p["id"], p["essid"], p["mlo"]) for p in grouped.values()}) == 1):
+        pin = next(iter(grouped.values()))
+        bands = sorted(a["radio"] for a in members)
+        offers = state.get("report_mlo_wlans")
+        offer = dict(id=pin["id"], ssid=pin["essid"], bands=bands, encryption=pin["mlo"].split("+")[0])
+        if isinstance(offers, list) and offers.count(offer) == 1:
+            for pin in grouped.values():
+                pin["members"] = bands
+            candidates.update(grouped)
     return candidates
 
 
@@ -396,6 +421,9 @@ def pin_local_reports(snapshot, state, requested):
     candidates = local_report_candidates(snapshot, state)
     if not requested or any(key not in candidates for key in requested) or len(set(requested)) != len(requested):
         raise ValueError("local WLAN association is incomplete or ambiguous")
+    group = {key for key, pin in candidates.items() if "mlo" in pin}
+    if group.intersection(requested) and not group.issubset(requested):
+        raise ValueError("link all local MLO members together")
     return [candidates[key] for key in requested]
 
 
@@ -423,6 +451,25 @@ def native_default_ports(snapshot):
     return {(a["name"], a["bssid"]) for a in native}
 
 
+def _merged_local_pins(snapshot, pins, group):
+    # An existing opt-in follows only the exact interfaces merged by LuCI.
+    # Old IDs never go on the air or into the new inform. Keep the saved
+    # split pins untouched so leaving the group resumes normal matching.
+    by_section = {ap.get("section"): ap for ap in snapshot["aps"]}
+    for p in group.values():
+        ap = by_section[p["section"]]
+        if ap.get("original_members") != len(group) or not ap.get("original_essid"):
+            return False
+        prior = [item for item in pins if isinstance(item, dict) and item.get("section") == p["section"]]
+        if len(prior) != 1 or not valid_wlan_id(prior[0].get("id")):
+            return False
+        old = {k: v for k, v in p.items() if k not in ("mlo", "members")}
+        old.update(essid=ap["original_essid"], id=prior[0]["id"])
+        if prior[0] != old:
+            return False
+    return True
+
+
 def linked_local_reports(snapshot, state):
     """Resolve existing statistical pins without changing their saved network."""
     pins = state.get("local_reports")
@@ -430,7 +477,14 @@ def linked_local_reports(snapshot, state):
         return {}
     upstream = native_default_ports(snapshot)
     linked = {}
-    for key, current in local_report_candidates(snapshot, state).items():
+    candidates = local_report_candidates(snapshot, state)
+    group = {key: p for key, p in candidates.items() if "mlo" in p}
+    if group and (all(pins.count(p) == 1 for p in group.values()) or
+                  _merged_local_pins(snapshot, pins, group)):
+        linked.update(group)
+    for key, current in candidates.items():
+        if "mlo" in current:
+            continue
         matches = pins.count(current)
         # Only compare against the old LAN for pin matching. Driver verification,
         # lease lookup and per-association rate baselines use the live bridge.
@@ -475,11 +529,21 @@ def attach_local_reports(snapshot, state, payload, identity, candidates):
         return
     idle = {a["name"]: a["local_idle"] for a in snapshot["aps"] if isinstance(a.get("local_idle"), dict)}
     verified = getattr(identity, "local_ports", ())
+    group = {key: p for key, p in candidates.items() if "mlo" in p}
+    # Validate every target before assigning the first ID. A changing
+    # member suppresses the alias, not the remaining verified station data.
+    if group:
+        ready = {(v["radio"], v["essid"], v["name"], v["bssid"])
+                 for v in payload.get("vap_table", ())
+                 if "id" not in v and (v["name"], v["bssid"]) in lan
+                 and isinstance(v.get("sta_table"), list) and len(v["sta_table"]) == v.get("num_sta")}
+        if any((*key, p["name"], p["bssid"]) not in ready for key, p in group.items()):
+            candidates = {key: p for key, p in candidates.items() if key not in group}
     for v in payload.get("vap_table", ()):
         pin = candidates.get((v["radio"], v["essid"]))
         port = (v["name"], v["bssid"])
         if (not (port in lan or port in native or (port in verified and pin))
-                or (pin and port not in verified)
+                or (pin and port not in (lan if "mlo" in pin else verified))
                 or "id" in v or "num_sta" not in v
                 or not isinstance(v.get("sta_table"), list) or len(v["sta_table"]) != v["num_sta"]
                 or (pin and (pin["name"], pin["bssid"]) != port)):
@@ -528,7 +592,7 @@ def station_report(snapshot, state, mac, surveys=None, netdev=None):
                        if a.get("identity_network")}
     wireless = wireless_report(snapshot, state.get("report_wlans", {}), surveys, netdev)
     candidates = linked_local_reports(snapshot, state)
-    wireless.local_pins = {(p["name"], p["bssid"]) for p in candidates.values()}
+    wireless.local_pins = {(p["name"], p["bssid"]) for p in candidates.values() if "mlo" not in p}
     wireless.lan_candidates = lan_candidates(snapshot, state)
     wireless.native_candidates = native_default_ports(snapshot)
     if wireless.lan_candidates:
@@ -577,6 +641,23 @@ def station_report(snapshot, state, mac, surveys=None, netdev=None):
     return msg
 
 
+_mlo_inventory_retry = None
+
+
+def request_mlo_inventory(snapshot, state, mac):
+    global _mlo_inventory_retry
+    if ("report_mlo_wlans" in state or snapshot.get("wlan_id") or snapshot.get("bindings")
+            or "pending" in state or state.get("adopted_mac") != mac
+            or not any(a.get("lan_primary") and a.get("inform_mlo") for a in snapshot.get("aps", ()))):
+        return False
+    scope = report_scope(state, mac)
+    now = time.monotonic()
+    if _mlo_inventory_retry and _mlo_inventory_retry[0] == scope and now < _mlo_inventory_retry[1]:
+        return False
+    _mlo_inventory_retry = scope, now + 300
+    return True
+
+
 def report(snapshot, state):
     mac = inform_mac(snapshot, state, {})
     ipaddress.IPv4Address(snapshot["ip"])
@@ -616,8 +697,11 @@ def report(snapshot, state):
         if snapshot.get("automatic") and any(b.get("be14_ucg_managed") != "1" for band, b in snapshot["bindings"].items()
                                              if band not in state.get("inactive_bands", [])):
             requested = True
-        if (requested or "automatic_wlans" not in state or state.get("wlan_model") != MODEL) and (
-                state["gcm"] or state["url"].startswith("https://")):
+        # A pre-upgrade catalogue lacks group evidence. Reuse the normal full
+        # inventory request only for a local group, outside provisioning.
+        if (state["gcm"] or state["url"].startswith("https://")) and (
+                requested or "automatic_wlans" not in state or state.get("wlan_model") != MODEL
+                or request_mlo_inventory(snapshot, state, mac)):
             msg["cfgversion"] = "0"
     return msg
 
@@ -1619,10 +1703,12 @@ def handle(msg, state, snap, authenticated=False):
         return 5
     if authenticated:
         learned = report_wlans(msg)
-        offers = automatic_choices(msg, learned)
+        mlo_offers = []
+        offers = automatic_choices(msg, learned, mlo_offers)
         if (state.get("report_wlans") != learned or state.get("automatic_wlans") != offers or
-                state.get("wlan_model") != MODEL):
-            state.update(report_wlans=learned, automatic_wlans=offers, wlan_model=MODEL)
+                state.get("report_mlo_wlans") != mlo_offers or state.get("wlan_model") != MODEL):
+            state.update(report_wlans=learned, automatic_wlans=offers, wlan_model=MODEL,
+                         report_mlo_wlans=mlo_offers)
             save(state)
     if bool(wlan_id) != bool(snap["bindings"]):
         raise ValueError("configure the WLAN ID and its local sections together")

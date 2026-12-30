@@ -1167,6 +1167,54 @@ def _digest(parts):
     return hashlib.sha256(json.dumps(parts, separators=(",", ":")).encode()).hexdigest()
 
 
+def _complete_lan_affiliates(vaps, lan, proof, before, after):
+    """Supplement a successful but short WEXT list from two matching BML reads.
+
+    Never reconstruct a setup link, an ordinary station or a failed query.
+    These rows still pass the normal ownership, realm and whole-MLD checks.
+    """
+    setups, missing = set(), []
+    for v in vaps:
+        p, stations = _port(v), v.get("sta_table")
+        if (not p or p[:2] not in lan or not isinstance(stations, list)
+                or p not in before or p not in after or before[p][1] != after[p]
+                or after[p][1] != ("br-lan", None)):
+            continue
+        binding = proof.get(p[:2])
+        if (not binding or binding[0] != "local" or not binding[1] or binding[2] != "br-lan"
+                or before[p][0] != ("lan", binding)):
+            continue
+        prior, current = before[p][1][3], after[p][3]
+        if not current or not getattr(current, "link_counts", None):
+            continue
+        seen = {s.get("mac") for s in stations if isinstance(s, dict)}
+        if len(seen) != len(stations) or not seen.issubset(current):
+            continue
+        for link, (role, owner, gen, ticket) in current.items():
+            if role != 2 or not gen or not ticket:
+                continue
+            count = current.link_counts.get(link)
+            if count not in (2, 3) or getattr(prior, "link_counts", {}).get(link) != count:
+                continue
+            key = (owner, ticket, count, p[2], binding, after[p][2])
+            if link in current.setup or link in prior.setup:
+                if link in seen and link in current.setup and link in prior.setup:
+                    setups.add(key)
+                continue
+            if link in seen:
+                continue
+            first, last = (t.metrics.get(link, {}) for t in (prior, current))
+            if all(k in first and k in last and last[k] >= first[k] for k in ("rx_bytes", "tx_bytes")):
+                missing.append((key, v, link))
+    for key, v, link in missing:
+        if key in setups:
+            row = dict(mac=link, vap_name=v["name"], radio=v["radio"])
+            if v.get("channel"):
+                row["channel"] = v["channel"]
+            v["sta_table"].append(row)
+            v["num_sta"] = len(v["sta_table"])
+
+
 def _setup_link(group, vaps, before, after):
     setup = []
     for i, _, link, *_ in group:
@@ -1402,6 +1450,8 @@ class InformIdentity:
         after = self._snapshot(ports)
         self.sampled = time.monotonic()
         proof = getattr(report, "bindings", {}) if self.controller else {}
+        if lan and any(binding[1] for binding in proof.values()):
+            _complete_lan_affiliates(vaps, lan, proof, before, after)
 
         def realm_for(vap, port, scope):
             network = static_networks.get(port[:2])
