@@ -11,6 +11,8 @@ ifneq ($(word 2,$(MTK_GO_DEPS)),)
   # Ambiguous selection: leave the upstream build untouched.
 else ifneq ($(filter-out golang/host,$(MTK_GO_DEPS)),)
   MTK_GO_RECIPE := $(wildcard $(MTK_GO_FEED)/$(patsubst %/host,%,$(MTK_GO_DEPS))/Makefile)
+else ifneq ($(strip $(MTK_GO_PREFERRED)),)
+  MTK_GO_RECIPE := $(MTK_GO_PREFERRED)
 else ifneq ($(wildcard $(MTK_GO_FEED)/golang[0-9]*/Makefile),)
   MTK_GO_DEFAULT := $(strip $(GO_DEFAULT_VERSION))
   ifeq ($(MTK_GO_DEFAULT),)
