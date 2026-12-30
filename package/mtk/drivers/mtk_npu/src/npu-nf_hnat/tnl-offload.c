@@ -279,12 +279,6 @@ static inline void mtk_npu_nf_hnat_tnl_info_preserve(struct npu_tnl_type *tnl_ty
 	if (old->cdrt_idx)
 		new->cdrt_idx = old->cdrt_idx;
 
-	/* restore mtu if old parameter already setup */
-	if (old->params.mtu && old->params.mtu != tnl_type->max_mtu)
-		new->params.mtu = old->params.mtu;
-	else
-		new->params.mtu = tnl_type->max_mtu;
-
 	/* we can only get ttl from encapsulation */
 	if (new->params.network.ip.ttl == 128 && old->params.network.ip.ttl != 0)
 		new->params.network.ip.ttl = old->params.network.ip.ttl;
@@ -388,6 +382,10 @@ static int mtk_npu_nf_hnat_tnl_info_setup(struct npu_tnl_input *tnl_input,
 	tnl_info->ops = &hnat_tnl_info_ops;
 
 	mtk_npu_nf_hnat_tnl_info_preserve(tnl_type, &tnl_info->cache, tnl_params);
+	/* Resolve the effective inner MTU before comparing either direction.
+	 * Mutating cache after the comparison could strand a changed MTU
+	 * without a generation bump or a firmware update. */
+	tnl_params->params.mtu = min_t(unsigned int, READ_ONCE(dev->mtu), tnl_type->max_mtu);
 
 	has_diff = egress_diff || memcmp(&tnl_info->cache, tnl_params, sizeof(*tnl_params));
 	if (has_diff) {
@@ -398,8 +396,6 @@ static int mtk_npu_nf_hnat_tnl_info_setup(struct npu_tnl_input *tnl_input,
 	}
 
 	if (skb_hnat_is_decap(skb)) {
-		/* the net_device is used to forward pkt to decap'ed inf when Rx */
-		tnl_info->cache.params.mtu = READ_ONCE(skb->dev->mtu);
 		if (!tnl_info_decap_is_enable(tnl_info)) {
 			if (!++tnl_info->generation)
 				tnl_info->generation++;
@@ -421,6 +417,7 @@ static int mtk_npu_nf_hnat_tnl_info_setup(struct npu_tnl_input *tnl_input,
 		mtk_npu_tnl_info_submit_no_tnl_lock(tnl_info);
 	/* Do not publish a PPE binding while firmware synchronization is pending. */
 	if (!(tnl_info->status & TNL_STA_UPDATED) ||
+	    tnl_info->synced_generation != tnl_info->generation ||
 	    (tnl_info->status & (TNL_STA_UPDATING | TNL_STA_QUEUED)) ||
 	    memcmp(&tnl_info->cache, &tnl_info->tnl_params, sizeof(tnl_info->cache)))
 		ret = -EAGAIN;
@@ -845,6 +842,7 @@ static bool mtk_npu_rx_bind_lock(const struct mtk_npu_rx_meta *meta,
 	    (info->status & (TNL_STA_UPDATING | TNL_STA_QUEUED |
 			    TNL_STA_DELETING | TNL_STA_DELETING_SKIP_PCE)) ||
 	    !tnl_info_decap_is_enable(info) ||
+	    memcmp(&info->cache, &info->tnl_params, sizeof(info->cache)) ||
 	    (info->dev->type == ARPHRD_PPP &&
 	     !ppp_netdev_tunnel_offload_allowed(info->dev))) {
 		spin_unlock_bh(&info->lock);

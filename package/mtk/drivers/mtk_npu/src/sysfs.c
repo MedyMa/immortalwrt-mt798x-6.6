@@ -29,14 +29,53 @@ static const char *npu_role_name[__NPU_ROLE_TYPE_MAX] = {
  */
 static ssize_t state_show(struct device *dev, struct device_attribute *attr, char *buf)
 {
+	bool ready = mtk_npu_is_ready(), alive = mtk_npu_mcu_alive();
+	unsigned int i, ifindex = 0;
+	u64 generation = 0;
+	int slot = -1;
+
+	/* Only the RX tunnel-reason path records these returns. Neither mailbox
+	 * activity nor a synchronized binding proves that a packet was handled.
+	 */
+	if (ready && alive && mtk_npu_tnl_offload_ready()) {
+		for (i = 0; i < CONFIG_NPU_TNL_NUM; i++) {
+			struct npu_tnl_info *info = mtk_npu_tnl_info_get_by_idx(i);
+			unsigned long flags;
+
+			if (IS_ERR_OR_NULL(info))
+				continue;
+			spin_lock_irqsave(&info->lock, flags);
+			if (info->dev && netif_running(info->dev) &&
+			    (info->status & TNL_STA_UPDATED) &&
+			    !(info->status & (TNL_STA_UNINIT | TNL_STA_UPDATING |
+					      TNL_STA_QUEUED | TNL_STA_DELETING |
+					      TNL_STA_DELETING_SKIP_PCE)) &&
+			    info->generation && info->generation == info->synced_generation &&
+			    info->generation == info->rx_generation &&
+			    info->rx_packets && info->rx_frame_bytes &&
+			    jiffies - info->rx_last < 5 * HZ &&
+			    tnl_info_decap_is_enable(info) &&
+			    !memcmp(&info->tnl_params, &info->cache, sizeof(info->cache))) {
+				slot = i;
+				generation = info->generation;
+				ifindex = info->dev->ifindex;
+			}
+			spin_unlock_irqrestore(&info->lock, flags);
+			if (slot >= 0)
+				break;
+		}
+	}
 	return sysfs_emit(buf,
 		"{\"schema\":1,\"firmware_ready\":%s,\"mcu_alive\":%s,"
 		"\"registered_tunnel_types\":%u,\"host_counter_unit\":\"events\","
 		"\"traffic_byte_source\":\"PPE_MIB_to_conntrack\","
-		"\"packet_offload_verified\":false}\n",
-		mtk_npu_is_ready() ? "true" : "false",
-		mtk_npu_mcu_alive() ? "true" : "false",
-		mtk_npu_tnl_type_get_offload_num());
+		"\"packet_offload_verified\":%s,\"verified_tunnel\":%d,"
+		"\"verified_generation\":\"%llu\",\"verified_ifindex\":%u,"
+		"\"verification_scope\":\"rx_dma_tunnel_reason_5s\"}\n",
+		ready ? "true" : "false", alive ? "true" : "false",
+		mtk_npu_tnl_type_get_offload_num(),
+		slot >= 0 && mtk_npu_tnl_offload_ready() && mtk_npu_is_ready() &&
+		mtk_npu_mcu_alive() ? "true" : "false", slot, generation, ifindex);
 }
 
 static ssize_t fw_log_level_show(struct device *dev, struct device_attribute *attr, char *buf)

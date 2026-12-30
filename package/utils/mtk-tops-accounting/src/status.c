@@ -311,10 +311,61 @@ static Json *utilization(bool ready, bool standalone)
 	return u;
 }
 
-static Json *npu_state(void)
+/* Join three snapshots using the full identity. Fail closed on churn, old
+ * drivers, truncated input or setup-only evidence. No byte totals are added.
+ */
+static bool recent_return(Json *state, Json *tunnels, Json *dma, Json *out)
+{
+	Json *ok, *slot, *gen, *iface, *scope;
+	uint64_t value;
+	int i;
+
+	if (!field(state, "packet_offload_verified", json_type_boolean, &ok) ||
+	    !json_object_get_boolean(ok) ||
+	    !field(state, "verification_scope", json_type_string, &scope) ||
+	    strcmp(json_object_get_string(scope), "rx_dma_tunnel_reason_5s") ||
+	    !field(state, "verified_tunnel", json_type_int, &slot) ||
+	    !field(state, "verified_ifindex", json_type_int, &iface) ||
+	    !field(state, "verified_generation", json_type_string, &gen) ||
+	    !decimal(json_object_get_string(gen), UINT64_MAX, &value) || !value ||
+	    json_object_get_int64(iface) <= 0)
+		return false;
+
+	for (i = 0; i < 2; i++) {
+		Json *src = i ? dma : tunnels;
+		Json *rows = json_object_object_get(src, "entries");
+		Json *coverage = json_object_object_get(src, i ? "read_coverage" : "coverage");
+		bool matched = false;
+
+		if (strcmp(json_object_get_string(coverage), "complete"))
+			return false;
+		for (size_t j = 0; j < json_object_array_length(rows); j++) {
+			Json *r = json_object_array_get_idx(rows, j);
+			if (json_object_get_int64(json_object_object_get(r, "index")) != json_object_get_int64(slot) ||
+			    json_object_get_int64(json_object_object_get(r, "ifindex")) != json_object_get_int64(iface) ||
+			    strcmp(json_object_get_string(json_object_object_get(r, "generation")), json_object_get_string(gen)))
+				continue;
+			if (!i)
+				matched = json_object_get_boolean(json_object_object_get(r, "synchronized")) &&
+					  json_object_get_boolean(json_object_object_get(r, "decapsulation"));
+			else
+				matched = decimal(json_object_get_string(json_object_object_get(r, "rx_packets")), UINT64_MAX, &value) && value &&
+					  decimal(json_object_get_string(json_object_object_get(r, "rx_bytes")), UINT64_MAX, &value) && value;
+			break;
+		}
+		if (!matched)
+			return false;
+	}
+	number(out, "verified_tunnel", json_object_get_int(slot));
+	number(out, "verified_ifindex", json_object_get_int(iface));
+	text(out, "verified_generation", json_object_get_string(gen));
+	return true;
+}
+
+static Json *npu_state(Json *tunnels, Json *dma)
 {
 	glob_t paths = {0};
-	bool present = false, ready = false, alive = false;
+	bool present = false, ready = false, alive = false, verified = false;
 	int types = 0;
 	const char *error = "missing";
 	Json *out = object();
@@ -340,6 +391,7 @@ static Json *npu_state(void)
 					ready = json_object_get_boolean(r);
 					alive = json_object_get_boolean(a);
 					types = json_object_get_int(t);
+					verified = ready && alive && types && recent_return(state, tunnels, dma, out);
 				}
 				json_object_put(state);
 			}
@@ -368,7 +420,8 @@ static Json *npu_state(void)
 	flag(out, "mcu_alive", alive);
 	number(out, "registered_tunnel_types", types);
 	text(out, "coverage", error ? error : "complete");
-	flag(out, "packet_offload_verified", false);
+	flag(out, "packet_offload_verified", verified);
+	text(out, "verification_scope", "rx_dma_tunnel_reason_5s");
 	put(out, "utilization", utilization(ready && alive, false));
 	return out;
 }
@@ -560,13 +613,13 @@ static Json *accounting(void)
 
 static Json *status(void)
 {
-	Json *out = object();
+	Json *out = object(), *tunnels = entries(false), *dma = entries(true);
 	number(out, "schema", 4);
 	read_text(SYSROOT "/proc/device-tree/model", 257, true);
 	text(out, "platform", strlen(buf) > 256 ? "" : buf);
-	put(out, "npu", npu_state());
-	put(out, "tunnels", entries(false));
-	put(out, "dataplane", entries(true));
+	put(out, "npu", npu_state(tunnels, dma));
+	put(out, "tunnels", tunnels);
+	put(out, "dataplane", dma);
 	put(out, "accounting", accounting());
 	put(out, "flow_diagnostics", optional(HNAT "flow_diagnostics", 65536, "hnat_owner_ledger"));
 	put(out, "firmware_communication", optional(NPU "communication", 4096, "host_mailbox_transport"));

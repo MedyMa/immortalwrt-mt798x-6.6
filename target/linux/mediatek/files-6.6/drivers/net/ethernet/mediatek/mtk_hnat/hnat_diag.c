@@ -28,7 +28,7 @@ struct hnat_diag_row {
 	int npu_error;
 	bool npu_observed;
 	u8 paths;
-	bool used, linked;
+	bool used, linked, tx_link;
 };
 static DEFINE_SPINLOCK(diag_lock);
 static struct hnat_diag_row diag_rows[HNAT_DIAG_ENTRIES];
@@ -244,6 +244,15 @@ void hnat_diag_bind(struct nf_conn *ct, u8 info, u32 ppe, u32 slot,
 		r->slot = slot;
 		r->foe_generation = generation;
 		r->linked = true;
+		r->tx_link = false;
+#if defined(CONFIG_MEDIATEK_NETSYS_V3)
+		/* Associate only an encapsulation lease with its published
+		 * TOPS slot. Later diagnostic notes may also refer to RX. */
+		if (candidate && !prefill && (r->paths & 1) &&
+		    r->tunnel >= 0 && r->tunnel_generation &&
+		    entry->ipv4_hnapt.tops_entry == r->tunnel + 32)
+			r->tx_link = true;
+#endif
 		r->reason = prefill ? HNAT_DIAG_PREFILL : HNAT_DIAG_BOUND;
 		r->error = 0;
 		strscpy(r->function, "hnat_account_commit", sizeof(r->function));
@@ -256,7 +265,7 @@ bool hnat_diag_npu_entry(const struct foe_entry *entry)
 {
 #if defined(CONFIG_MEDIATEK_NETSYS_V3)
 	/* NETSYSv3 TPORT selectors: TDMA direct=4, TDMA via QDMA=5. */
-	return IS_IPV4_HNAPT(entry) && entry->ipv4_hnapt.tops_entry &&
+	return IS_IPV4_HNAPT(entry) && entry->ipv4_hnapt.tops_entry >= 32 &&
 		(entry->ipv4_hnapt.tport_id == 4 || entry->ipv4_hnapt.tport_id == 5);
 #else
 	return false;
@@ -359,6 +368,11 @@ int hnat_diag_show(struct seq_file *s, void *unused)
 			   now - row.seen_ms, reasons[row.reason], row.error,
 			   sample.valid ? "true" : "false", sample.available ? "true" : "false",
 			   sample.npu_path ? "true" : "false");
+		/* A live, generation-checked owner has accumulated real PPE
+		 * counts on the TDMA path. This is not an NPU TX completion. */
+		seq_printf(s, ",\"ppe_to_npu_counted\":%s",
+			   row.linked && row.tx_link && sample.valid && sample.available &&
+			   sample.npu_path && sample.packets && sample.bytes ? "true" : "false");
 		if (row.candidate_ppe >= 0)
 			seq_printf(s, ",\"candidate_ppe\":%d,\"candidate_foe\":%d",
 				   row.candidate_ppe, row.candidate_slot);

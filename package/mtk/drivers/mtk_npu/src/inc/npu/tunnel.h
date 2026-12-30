@@ -13,6 +13,7 @@
 #include <linux/if_ether.h>
 #include <net/netfilter/nf_flow_table.h>
 #include <linux/ip.h>
+#include <linux/jiffies.h>
 #include <linux/kthread.h>
 #include <linux/netdevice.h>
 #include <linux/refcount.h>
@@ -152,6 +153,7 @@ struct npu_tnl_info {
 	u64 sync_target_generation, synced_generation;
 	/* Validated TOPS RX DMA returns, not all packets forwarded in hardware. */
 	u64 rx_generation, rx_packets, rx_frame_bytes;
+	unsigned long rx_last;
 	int last_sync_error;
 	u8 sync_stage;
 	spinlock_t lock;
@@ -172,6 +174,7 @@ static inline void npu_tnl_record_rx_no_lock(struct npu_tnl_info *info, u32 byte
 	}
 	info->rx_packets++;
 	info->rx_frame_bytes += bytes;
+	info->rx_last = jiffies;
 }
 
 /*
