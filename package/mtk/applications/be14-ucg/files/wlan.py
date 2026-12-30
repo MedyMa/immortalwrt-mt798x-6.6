@@ -274,8 +274,10 @@ def group_links(requested, expected, snapshot, wlan_id):
         return
     members = [b for b in requested if snapshot["bindings"][b].get("mlo_capable")]
     settings = [expected[b]["settings"] for b in members]
-    if snapshot.get("mlo_busy"):
-        status = "busy"
+    if snapshot.get("mlo_busy") or snapshot.get("stale_mlo"):
+        # Do not turn a rejected controller MLD into ordinary secondary APs.
+        # policy_plan() can still process withdrawals in closing-only mode.
+        raise ValueError("MLO group unavailable")
     elif len(members) < 2:
         status = "links"
     elif (len({requested[b] for b in members}) != 1 or

@@ -1,6 +1,7 @@
 'use strict';
 'require baseclass';
 'require fs';
+'require uci';
 'require rpc';
 
 const callHints = rpc.declare({
@@ -26,63 +27,109 @@ function linkOwner(aliases, net, bssid, link) {
 	return owner && (prefix + owner) in aliases && aliases[prefix + owner] !== owner ? null : owner;
 }
 
-return baseclass.extend({
-	ssid(net, label) {
-		// Read-only overview users may only have the runtime AP configuration.
-		const ssid = net.get('ssid');
-		const config = ssid == null ? net.ubus('net', 'config') : null;
-		if (net.getMode() !== 'ap' || net.isDisabled() || !label || label !== (ssid ?? config?.ssid))
-			return label;
+function groupId(config) {
+	const id = config.mldgroup;
+	if (id == null || id === '')
+		return [true, 1, '1', 'true', 'yes', 'on'].includes(config.mlo) ? 1 : 0;
+	return !Array.isArray(id) && /^\d+$/.test(id) && +id <= 16 ? +id : 0;
+}
 
-		// An explicit group (including zero) overrides the legacy MLO flag.
-		const group = config ? config.mldgroup : net.get('mldgroup');
-		const enabled = group == null || group === ''
-			? [true, 1, '1', 'true', 'yes', 'on'].includes(config ? config.mlo : net.get('mlo'))
-			: !Array.isArray(group) && /^\d+$/.test(group) && +group > 0 && +group <= 16;
+function activeAP(config) {
+	return config.mode === 'ap' && ![true, 1, '1', 'true', 'on', 'yes'].includes(config.disabled);
+}
+
+function stationHint(data, net, link) {
+	const entry = data?.hints?.[link];
+	return entry?.source_mac && entry.ifname === net?.getIfname?.() &&
+		entry.ssid === net?.getActiveSSID?.() ? entry : null;
+}
+
+return baseclass.extend({
+	visible(net) {
+		// A withdrawn controller VAP may still have a slot but no live BSS.
+		const id = net.sid || net.getName();
+		if (!/^be14_ucg_/.test(id) && net.get('be14_ucg_managed') !== '1') return true;
+		const bssid = net.getActiveBSSID();
+		return !!net.assoclist?.length ||
+			(!net.isDisabled() && !!net.getChannel() && !!bssid && bssid !== '00:00:00:00:00:00');
+	},
+
+	ssid(net, label) {
+		const id = net.sid || net.getName();
+		const local = uci.get('wireless', id);
+		const config = local || net.ubus('net', 'config');
+		if (!config || net.getMode() !== 'ap' || net.isDisabled() || !label || label !== config.ssid)
+			return label;
+		const group = groupId(config);
+		if (!group) return label;
+
+		// A single legacy flag, mismatched names or mixed owners are not an MLD.
+		// Read-only sessions may only have the live netifd configuration.
+		let enabled = !local;
+		if (local) {
+			const links = uci.sections('wireless', 'wifi-iface').filter(v =>
+				activeAP(v) && groupId(v) === group &&
+				uci.get('wireless', v.device, 'type') === 'mtwifi' &&
+				uci.get('wireless', v.device, 'disabled') !== '1');
+			enabled = links.length >= 2 && links.length <= 3 &&
+				new Set(links.map(v => v.device)).size === links.length &&
+				links.every(v => v.ssid === label && v.be14_ucg_mlo === config.be14_ucg_mlo);
+		}
 		return enabled ? E('span', {}, [label, mloBadge()]) : label;
 	},
 
 	async fetch() {
-		// The AP census also sees addresses absent from local DHCP on a
-		// bridged VLAN. Do not override a partial census with a second one.
 		const hints = await L.resolveDefault(callHints(), null);
-		if (hints)
-			return { hints };
+		return hints ? { hints } : this.links(null);
+	},
 
+	// A complete UniFi census needs no extra driver query. On a partial
+	// census read BML1 once, only for an MLO AP with an unmatched station.
+	async supplement(data, networks, lists) {
+		if (!data?.hints) return;
+		const missing = networks.some((net, i) => {
+			const rows = lists ? lists[i] : net.assoclist;
+			if (!rows?.length || net.getMode() !== 'ap' || net.isDisabled()) return false;
+			const ap = uci.get('wireless', net.sid || net.getName()) || net.ubus('net', 'config');
+			return ap && groupId(ap) && rows.some(sta =>
+				!stationHint(data, net, (sta.mac || '').toUpperCase()));
+		});
+		if (missing) Object.assign(data, await this.links(data.hints));
+	},
+
+	async links(hints) {
 		const aliases = Object.create(null);
 		try {
 			const res = await fs.exec('/usr/sbin/mtwifi-links', []);
-			if (res.code !== 0) return {};
+			if (res.code !== 0) return { hints };
 			const rows = JSON.parse(res.stdout);
-			if (!Array.isArray(rows) || rows.length > 544) return {};
+			if (!Array.isArray(rows) || rows.length > 544) return { hints };
 			for (const row of rows) {
-				if (!Array.isArray(row) || row.length !== 4) return {};
+				if (!Array.isArray(row) || row.length !== 4) return { hints };
 				const [port, ap, link, owner] = row;
 				if (!/^ra[ix]?[0-9]{1,2}$/.test(port) ||
 				    ![ap, link, owner].every(addr => typeof addr === 'string' && hwaddr.test(addr)))
-					return {};
+					return { hints };
 				const key = [port, ap, link].join('/');
 				aliases[key] = key in aliases && aliases[key] !== owner ? null : owner;
 			}
 		} catch (_) {
-			return {};
+			return { hints };
 		}
-		return { aliases };
+		return { hints, aliases };
 	},
 
 	render(hosts, data, mac, net) {
 		const link = (mac || '').toUpperCase();
-		const entry = data?.hints?.[link];
-		const hint = entry?.source_mac && entry.ifname === net?.getIfname?.() &&
-			entry.ssid === net?.getActiveSSID?.() ? entry : null;
+		const hint = stationHint(data, net, link);
 		// BML1 is scoped to the live AP. Auto-assigned BSSIDs can be absent
 		// from UCI. Resolve once for both lease lookup and affiliation.
-		const owner = data?.aliases && linkOwner(data.aliases, net, net.getActiveBSSID(), link);
+		const owner = !hint && data?.aliases && linkOwner(data.aliases, net, net.getActiveBSSID(), link);
 		if (owner === null)
 			return { host: E('span', {}, document.createTextNode('?')), badge: '' };
 
 		// Never look up a temporary MLO link MAC in historical leases.
-		const addr = hint?.source_mac || owner?.toUpperCase() || link;
+		const addr = hint?.source_mac || (owner && owner.toUpperCase()) || link;
 		const mlo = hint?.mlo || addr !== link;
 		let name = !mlo && hosts.getHostnameByMACAddr(link);
 		if (!name || name === '?' || name.toUpperCase() === link)

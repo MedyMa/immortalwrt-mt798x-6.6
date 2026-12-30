@@ -1019,11 +1019,31 @@ local function validate_mld_groups(cfg, quiet)
         end
     end
 
+    -- rpcd and the controller can commit concurrently. Do not send a
+    -- combined local/controller group to the vendor profile writer.
+    local owners, mixed = {}, false
     -- Other radios are not part of the current netifd JSON. Their persisted
     -- UCI AP order corresponds to compact AP BSSID slots; use their DAT token
     -- when group aliases are absent, then compare the values this writer maps.
     cursor:foreach("wireless", "wifi-iface", function(iface)
         local device = iface.device
+        if type(device) == "table" then
+            if #device ~= 1 then
+                local id = mld_group(iface)
+                if iface.mode == "ap" and id and affected[id] then mixed = true end
+                return
+            end
+            device = device[1]
+        end
+        if iface.mode == "ap" and type(device) == "string" and
+            cursor:get("wireless", device, "type") == "mtwifi" then
+            local id = mld_group(iface)
+            if id and affected[id] then
+                local owner = iface.be14_ucg_mlo or ""
+                if owners[id] and owners[id] ~= owner then mixed = true end
+                owners[id] = owner
+            end
+        end
         if device and device ~= current_device and iface.mode == "ap" and
             cursor:get("wireless", device, "type") == "mtwifi" and
             not mld_disabled(cursor:get("wireless", device, "disabled")) then
@@ -1035,6 +1055,7 @@ local function validate_mld_groups(cfg, quiet)
         end
     end)
 
+    if mixed then return false end
     for device, aps in pairs(other_aps) do
         local dev = l1dat.devname_ridx[device]
         local profile = dev and load_profile(dev.profile_path) or {}

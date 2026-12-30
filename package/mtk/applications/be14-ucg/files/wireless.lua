@@ -91,7 +91,47 @@ local function group_reserved()
     local path = "/etc/mtwifi-cfg/mlo-groups.json"
     if not fs.stat(path) then return false end
     local ok, state = pcall(json.decode, fs.readfile(path) or "")
-    return not ok or type(state) ~= "table" or type(state.groups) ~= "table" or next(state.groups) ~= nil
+    if not ok or type(state) ~= "table" or type(state.groups) ~= "table" then return true end
+    for _, record in pairs(state.groups) do
+        -- An old CLI journal can outlive a native LuCI close. Only release
+        -- its reservation once every managed field is back at its original.
+        if type(record) ~= "table" or record.phase ~= "applied" or type(record.members) ~= "table"
+            or #record.members < 2 or type(record.original) ~= "table" then return true end
+        for _, m in ipairs(record.members) do
+            if type(m) ~= "table" or type(m.section) ~= "string" then return true end
+            local original = record.original[m.section]
+            if type(original) ~= "table" or not cursor:get("wireless", m.section) then return true end
+            for _, key in ipairs({"ssid", "mldgroup", "mlo"}) do
+                local f = original[key]
+                if type(f) ~= "table" or type(f.present) ~= "boolean"
+                    or cursor:get("wireless", m.section, key) ~= (f.present and f.value or nil) then return true end
+            end
+        end
+    end
+    return false
+end
+
+-- rpcd uses a separate delta directory per session. A plain UCI cursor
+-- cannot see a local MLO group between Save and Apply. Check only on writes.
+local function pending_local_group()
+    local root = "/var/run/rpcd/"
+    local dirs = fs.dir(root)
+    if not dirs then return false end
+    for dir in dirs do
+        if dir:match("^uci%-%w+$") and fs.stat(root .. dir .. "/wireless") then
+            local pending = uci.cursor(nil, root .. dir)
+            local busy = false
+            pending:foreach("wireless", "wifi-iface", function(v)
+                if v.mode == "ap" and not controller_mlo(v) and (v.mtk_mlo_origin
+                    or (tonumber(v.mldgroup) or 0) > 0
+                    or ((not v.mldgroup or v.mldgroup == "") and iface_disabled(v.mlo))) then
+                    busy = true
+                end
+            end)
+            if busy then return true end
+        end
+    end
+    return false
 end
 
 local function profile_group(dev, iface, profile, ssid)
@@ -614,6 +654,11 @@ local function snapshot()
                 -- netifd also accepts list device. Only observe an unbound local
                 -- singleton. Never broaden slot selection or provisioning.
                 local listed = type(device) == "table"
+                if automatic and (device == name or (listed and device[1] == name)) and not controller_mlo(c)
+                    and (c.mtk_mlo_origin or (tonumber(c.mldgroup) or 0) > 0
+                         or ((not c.mldgroup or c.mldgroup == "") and iface_disabled(c.mlo))) then
+                    mlo_busy = true
+                end
                 if listed then
                     if not measuring or req.direct or device[1] ~= name or next(device) ~= 1
                         or next(device, 1) ~= nil or owned[section] or previous_networks[section]
@@ -927,6 +972,14 @@ elseif req.op == "replace" or req.op == "release_stale_mlo" then
     local normal = uci.cursor()
     assert(not next(normal:changes("wireless") or {}), "pending local wireless edits")
     local state = snapshot()
+    if automatic and req.op == "replace" and req.group_fields and not state.mlo_busy then
+        for _, change in pairs(req.changes) do
+            if change.after.be14_ucg_mlo then
+                state.mlo_busy = pending_local_group()
+                break
+            end
+        end
+    end
     if req.op == "release_stale_mlo" then
         assert(automatic and state.wlan_id ~= "", "automatic WLAN binding required")
         local remaining = {}

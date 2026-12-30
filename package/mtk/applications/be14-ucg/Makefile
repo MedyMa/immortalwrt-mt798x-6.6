@@ -2,7 +2,7 @@ include $(TOPDIR)/rules.mk
 
 PKG_NAME:=be14-ucg
 PKG_VERSION:=1.0
-PKG_RELEASE:=110
+PKG_RELEASE:=111
 PKG_LICENSE:=GPL-2.0-or-later
 PKG_FILE_DEPENDS:=$(CURDIR)/src $(CURDIR)/files
 

@@ -213,7 +213,7 @@ local function all_identities_match(c, members)
 	return network ~= nil, network
 end
 
-local function load_state()
+local function disk_state()
 	local file = io.open(STATE_FILE, "r")
 	if not file then return { version = 1, groups = {} } end
 	local data = file:read("*a")
@@ -311,6 +311,65 @@ local function all_match(c, members, snapshots)
 		if not same_fields(c, member.section, snapshots[member.section]) then return false end
 	end
 	return true
+end
+
+-- LuCI keeps the restore point in the same UCI transaction as the SSIDs.
+-- rpcd can discard or roll back the entire group without a second commit.
+local function load_state()
+	local state, err = disk_state()
+	if not state then return nil, err end
+	local c, native, bad = cursor()
+	c:foreach("wireless", "wifi-iface", function(iface)
+		local raw = iface.mtk_mlo_origin
+		if not raw then return end
+		local ok, item = pcall(cjson.decode, raw)
+		local name = iface[".name"]
+		if not ok or type(item) ~= "table" or type(item.member) ~= "table" or
+			item.member.section ~= name or type(item.member.identity) ~= "table" or
+			type(item.member.device) ~= "string" or item.member.device ~= item.member.identity.device or
+			type(item.original) ~= "table" or type(item.ssid) ~= "string" or
+			#item.ssid < 1 or #item.ssid > 32 or item.ssid:find("[%z\r\n]") or
+			(item.count ~= 2 and item.count ~= 3) then bad = true; return end
+		for _, key in ipairs(MANAGED) do
+			local f = item.original[key]
+			if type(f) ~= "table" or type(f.present) ~= "boolean" or
+				(f.present and type(f.value) ~= "string") then bad = true; return end
+		end
+		local original = item.original
+		local group, valid = group_value(original.mldgroup.present and original.mldgroup.value or nil,
+			original.mlo.present and original.mlo.value or nil)
+		if not valid or group ~= 0 then bad = true; return end
+		native = native or { id = 1, phase = "applied", native = true, members = {},
+			ssid = item.ssid, count = item.count, original = {}, expected = {} }
+		if native.ssid ~= item.ssid or native.count ~= item.count then bad = true; return end
+		native.members[#native.members + 1] = item.member
+		native.original[name] = item.original
+		native.expected[name] = { ssid = { present = true, value = item.ssid },
+			mldgroup = { present = true, value = "1" }, mlo = { present = true, value = "1" } }
+	end)
+	if bad or (native and #native.members ~= native.count) then return nil, "state_corrupt" end
+	-- Old CLI records may be edited or closed through LuCI. Preserve any
+	-- outstanding recovery and records for unrelated interfaces.
+	for i = #state.groups, 1, -1 do
+		local old = state.groups[i]
+		if type(old) ~= "table" or type(old.members) ~= "table" or
+			type(old.original) ~= "table" or type(old.expected) ~= "table" then return nil, "state_corrupt" end
+		if old.phase == "applied" and tonumber(old.id) == 1 then
+			-- A later group may reuse only some radios from the closed one.
+			local retired = true
+			for _, m in ipairs(old.members) do
+				if type(m) ~= "table" or type(m.section) ~= "string" then return nil, "state_corrupt" end
+				if not (native and native.original[m.section]) and
+					not same_fields(c, m.section, old.original[m.section]) then retired = false end
+			end
+			if retired then table.remove(state.groups, i) end
+		end
+	end
+	if native then
+		if #state.groups > 0 then return nil, "conflict" end
+		state.groups[1] = native
+	end
+	return state
 end
 
 local function all_members_match_any(c, members, snapshots_list)
@@ -563,7 +622,7 @@ local function current_groups(state, c)
 		if record.id then owned[tonumber(record.id)] = record end
 	end
 	c:foreach("wireless", "wifi-iface", function(iface)
-		if iface.mode == "ap" and iface.device and c:get("wireless", iface.device, "type") == "mtwifi" then
+		if iface.mode == "ap" and type(iface.device) == "string" and c:get("wireless", iface.device, "type") == "mtwifi" then
 			local group, valid = group_value(iface.mldgroup, iface.mlo)
 			if valid and group and group > 0 then used[group] = true end
 		end
@@ -685,6 +744,9 @@ local function build_status()
 			}
 		end
 		local phase = record.phase
+		if record.native and not conflict then
+			record.runtime_confirmed = runtime_matches(record.members, record.expected)
+		end
 		local state_name = conflict and "conflict" or
 			((phase == "restore_failed" or phase == "edit_failed" or phase == "restoring") and "restore_failed" or
 			(phase == "applied" and "saved" or phase))
@@ -699,7 +761,7 @@ local function build_status()
 	end
 	local inventory = {}
 	c:foreach("wireless", "wifi-iface", function(iface)
-		if iface.mode ~= "ap" or not iface.device then return end
+		if iface.mode ~= "ap" or type(iface.device) ~= "string" then return end
 		if c:get("wireless", iface.device, "type") ~= "mtwifi" then return end
 		local legacy = (iface.mldgroup == nil or iface.mldgroup == "") and disabled(iface.mlo)
 		local device, htmode = device_info(c, iface[".name"])
@@ -730,6 +792,20 @@ local function find_group(state, id)
 	return nil
 end
 
+local function foreign_group(c, owner)
+	local local_members, busy = {}, false
+	for _, m in ipairs(owner and owner.members or {}) do local_members[m.section] = true end
+	c:foreach("wireless", "wifi-iface", function(iface)
+		if iface.mode ~= "ap" then return end
+		local device = iface.device
+		if type(device) == "string" and c:get("wireless", device, "type") ~= "mtwifi" then return end
+		local group, valid = group_value(iface.mldgroup, iface.mlo)
+		if not valid or (group > 0 and not local_members[iface[".name"]]) or
+			(iface.be14_ucg_mlo and iface.be14_ucg_mlo ~= "") then busy = true end
+	end)
+	return busy
+end
+
 local function preview(payload, c, state)
 	c, state = c or cursor(), state or load_state()
 	if not state then return { ok = false, code = "state_corrupt", message = "state_corrupt" } end
@@ -744,6 +820,10 @@ local function preview(payload, c, state)
 		for _, member in ipairs(record.members) do expected[member.section] = true end
 		for _, section in ipairs(payload.members or {}) do if not expected[section] then return { ok = false, code = "invalid_member", message = "invalid_member" } end end
 		allow_owned = true
+	end
+	if (not allow_owned and #state.groups > 0) or
+		foreign_group(c, allow_owned and find_group(state, payload.group_id)) then
+		return { ok = false, code = "group_limit" }
 	end
 	local members, err = selected_aps(c, payload.members, allow_owned, state)
 	if not members then
@@ -1033,6 +1113,25 @@ local function retire_peer_signature(state)
 	return not changed or save_state(state)
 end
 
+-- Only return managed options and restore metadata. The authenticated
+-- LuCI session owns Save, Apply and rollback.
+local function stage_changes(c, record, closing)
+	local target = closing and record.original or record.expected
+	if not target_groups_available(c, record, target) then return { ok = false, code = "conflict" } end
+	local writes = {}
+	for _, member in ipairs(record.members) do
+		local name = member.section
+		local origin
+		if not closing then
+			origin = cjson.encode({ member = member, original = record.original[name],
+				count = #record.members, ssid = record.ssid })
+		end
+		writes[#writes + 1] = { section = name, before = capture_fields(c, name),
+			after = target[name], origin = origin }
+	end
+	return { ok = true, writes = writes }
+end
+
 local function control(action, payload)
 	if not acquire_lock() then return { ok = false, code = "busy", message = "busy" } end
 	local ok, result = pcall(function()
@@ -1040,6 +1139,10 @@ local function control(action, payload)
 		if not state then return { ok = false, code = err, message = err } end
 		if (action ~= "recover-startup" or #pending_records(state) > 0) and pending_changes(cursor()) then
 			return { ok = false, code = "pending_changes", message = "pending_changes" }
+		end
+		if state.groups[1] and state.groups[1].native and not payload.stage then
+			if action == "recover-startup" or action == "recover" then return { ok = true, state = "clean" } end
+			return { ok = false, code = "conflict" }
 		end
 		if action == "recover-startup" then
 			if not retire_peer_signature(state) then return { ok = false, code = "state_write_failed" } end
@@ -1049,7 +1152,7 @@ local function control(action, payload)
 		if action == "recover" then return recover_pending(state, true) end
 		local pending = pending_records(state)
 		if #pending > 0 then
-			if action == "close" and #pending == 1 and tonumber(payload.id) == tonumber(pending[1].record.id) then
+			if not payload.stage and action == "close" and #pending == 1 and tonumber(payload.id) == tonumber(pending[1].record.id) then
 				return recover_pending(state, true)
 			end
 			return { ok = false, code = "pending_recovery", message = "pending_recovery" }
@@ -1071,6 +1174,7 @@ local function control(action, payload)
 					mldgroup = { present = true, value = tostring(id) }, mlo = { present = true, value = "1" } }
 			end
 			state.groups[#state.groups + 1] = record
+			if payload.stage then return stage_changes(c, record, false) end
 			local success, failure = persist_and_reload(state, record, plan)
 			if success == nil then return { ok = false, code = failure, message = failure } end
 			if not success then
@@ -1098,6 +1202,7 @@ local function control(action, payload)
 			end
 			record.phase, record.action, record.operation, record.previous, record.precondition = "applying", "apply", "edit", previous, previous
 			record.ssid = payload.ssid
+			if payload.stage then return stage_changes(c, record, false) end
 			local success, failure = persist_and_reload(state, record, plan)
 			if success == nil then return { ok = false, code = failure, message = failure } end
 			if not success then
@@ -1117,6 +1222,7 @@ local function control(action, payload)
 			local allowed = { record.expected, record.original }
 			if record.previous then allowed[#allowed + 1] = record.previous end
 			if not all_members_match_any(c, record.members, allowed) then return { ok = false, code = "conflict", message = "external_change_detected" } end
+			if payload.stage then return stage_changes(c, record, true) end
 			record.operation = "close"
 			local restored, restore_error = restore_snapshots(state, record, record.original, allowed, true)
 			if not restored then
@@ -1175,6 +1281,10 @@ local payload_keys = (action == "status" or action == "recover" or action == "re
 	(action == "create" and { members = true, ssid = true, revision = true } or
 	(action == "edit" and { id = true, members = true, ssid = true, revision = true } or
 	((action == "close" or action == "poll") and { id = true } or {}))))
+if action == "create" or action == "edit" or action == "close" then
+	payload_keys.stage = true
+	if payload.stage ~= nil and payload.stage ~= true then result_error("invalid_request", "invalid_request"); os.exit(0) end
+end
 for key in pairs(payload) do
 	if not payload_keys[key] then result_error("invalid_request", "invalid_request"); os.exit(0) end
 end
