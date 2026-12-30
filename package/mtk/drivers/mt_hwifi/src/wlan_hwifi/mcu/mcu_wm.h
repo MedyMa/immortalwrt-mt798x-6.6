@@ -65,9 +65,6 @@ extern const struct mtk_mcu_ops mtk_wm_ops;
 #define PATCH_SECINFO_ENC_SCRAMBLE_CR_MASK	GENMASK(7, 0)
 #define PATCH_SECINFO_ENC_AES_KEY_MASK		GENMASK(7, 0)
 
-#define PACH_MAX_N_SECTION		0xFFFFFFFF
-#define PACH_MAX_LEN			0xFFFFFFFF
-
 /**
  * enum mcu_wm_opts - WM options
  * @WM_OPT_BYPASS_WA: wm mcu use for decision send by pass wa command or not at fwdl.

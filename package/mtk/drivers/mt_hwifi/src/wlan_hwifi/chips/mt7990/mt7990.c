@@ -1440,6 +1440,7 @@ static void mt7990_fw_hdr_prepare(struct mtk_chip_drv *drv)
 	mcu_info->fw_hdr[MCU_FW_MODE_TESTMODE] = mt7990_FirmwareImage_Testmode_1_1;
 	mcu_info->fw_hdr_len[MCU_FW_MODE_TESTMODE] = sizeof(mt7990_FirmwareImage_Testmode_1_1);
 	mcu_info->rom_patch_hdr = mt7990_rom_patch_1_1;
+	mcu_info->rom_patch_hdr_len = sizeof(mt7990_rom_patch_1_1);
 	mcu_info->applied_method = HEADER_METHOD;
 
 	/* WA */

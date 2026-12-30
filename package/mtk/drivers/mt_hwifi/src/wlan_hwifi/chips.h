@@ -124,6 +124,7 @@ enum SER_LV_10_0_EVT {
  */
 struct mtk_chip_mcu_info {
 	enum mtk_mcu_load_method applied_method;
+	u32 rom_patch_hdr_len;
 	char *fw[MCU_FW_MODE_MAX];
 	enum mtk_mcu_fw_mode fw_mode;
 	char *rom_patch;

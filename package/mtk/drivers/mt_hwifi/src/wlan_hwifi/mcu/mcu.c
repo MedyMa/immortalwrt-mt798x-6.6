@@ -410,6 +410,7 @@ mcu_entry_init(struct mtk_hw_dev *dev, struct mtk_mcu_entry *mcu_entry, enum mtk
 		mcu_entry->fw_ram_hdr_len[MCU_FW_MODE_TESTMODE] =
 			mcu_info->fw_hdr_len[MCU_FW_MODE_TESTMODE];
 		mcu_entry->fw_patch = mcu_info->rom_patch_hdr;
+		mcu_entry->fw_patch_hdr_len = mcu_info->rom_patch_hdr_len;
 	} else {
 		mcu_entry->fw_ram[MCU_FW_MODE_NORMALMODE] =
 			mcu_info->fw[MCU_FW_MODE_NORMALMODE];

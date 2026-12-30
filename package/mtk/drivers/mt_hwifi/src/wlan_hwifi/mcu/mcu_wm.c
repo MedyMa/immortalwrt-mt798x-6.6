@@ -284,15 +284,52 @@ exit:
 	return mode;
 }
 
+/* ROM patches start with a big-endian section table, unlike RAM images
+ * with a trailer. Check every section before the first download request.
+ */
+static bool
+mcu_wm_patch_layout_valid(const struct mcu_patch_hdr *hdr, size_t size)
+{
+	const struct mcu_patch_sec *sec;
+	size_t payload;
+	u32 count, i;
+
+	if (!hdr || size < sizeof(*hdr))
+		return false;
+
+	count = be32_to_cpu(hdr->desc.n_region);
+	if (!count || count > (size - sizeof(*hdr)) / sizeof(*sec))
+		return false;
+
+	payload = sizeof(*hdr) + count * sizeof(*sec);
+	sec = (const void *)(hdr + 1);
+	for (i = 0; i < count; i++, sec++) {
+		u32 off = be32_to_cpu(sec->offs);
+		u32 span = be32_to_cpu(sec->size);
+		u32 len = be32_to_cpu(sec->info.len);
+		u32 addr = be32_to_cpu(sec->info.addr);
+
+		/* The transfer uses info.len (int), not the stored section size. */
+		if ((be32_to_cpu(sec->type) & PATCH_SEC_TYPE_MASK) != PATCH_SEC_TYPE_INFO ||
+		    off < payload || off > size || span > size - off ||
+		    !len || len > span || len > INT_MAX || len > U32_MAX - addr)
+			return false;
+	}
+
+	return true;
+}
+
 static int
 mcu_wm_load_patch(struct mtk_hw_dev *dev, struct mtk_mcu_entry *mcu_entry)
 {
 	const struct mcu_patch_hdr *hdr;
+	const struct mcu_patch_sec *sec;
 	const struct firmware *fw = NULL;
-	int i, sem;
+	const u8 *data;
+	size_t size;
+	u32 i, n_region;
+	int sem;
 	int ret = 0;
-	const char *data_ptr = NULL;
-	u32 n_region = 0;
 
 	sem = mcu_wm_patch_sem_ctrl(dev, 1);
 
@@ -311,57 +348,30 @@ mcu_wm_load_patch(struct mtk_hw_dev *dev, struct mtk_mcu_entry *mcu_entry)
 		if (ret)
 			goto out;
 
-		if (!fw || !mcu_fw_layout_valid(fw->data, fw->size)) {
-			dev_err(dev->dev, "Invalid firmware\n");
-			ret = -EINVAL;
-			goto out;
-		}
-
-		hdr = (const struct mcu_patch_hdr *)(fw->data);
-		data_ptr = fw->data;
+		data = fw ? fw->data : NULL;
+		size = fw ? fw->size : 0;
 	} else {
-		hdr = (const struct mcu_patch_hdr *)(mcu_entry->fw_patch);
-		data_ptr = mcu_entry->fw_patch;
-		if (!hdr) {
-			dev_err(dev->dev, "Invalid firmware\n");
-			ret = -EINVAL;
-			goto out;
-		}
+		data = (const u8 *)mcu_entry->fw_patch;
+		size = mcu_entry->fw_patch_hdr_len;
 	}
 
-	dev_err(dev->dev, "HW/SW Version: 0x%x, Build Time: %.16s\n",
-		 be32_to_cpu(hdr->hw_sw_ver), hdr->build_date);
-
-	n_region = be32_to_cpu(hdr->desc.n_region);
-	if (n_region > PACH_MAX_N_SECTION) {
-		dev_err(dev->dev, "n_region error\n");
+	hdr = (const void *)data;
+	if (!mcu_wm_patch_layout_valid(hdr, size)) {
+		dev_err(dev->dev, "Invalid WM ROM patch layout (%zu bytes)\n", size);
 		ret = -EINVAL;
 		goto out;
 	}
 
-	for (i = 0; i < n_region; i++) {
-		struct mcu_patch_sec *sec;
-		const u8 *dl;
-		u32 len, addr, sec_info;
+	dev_info(dev->dev, "HW/SW Version: 0x%x, Build Time: %.16s\n",
+		 be32_to_cpu(hdr->hw_sw_ver), hdr->build_date);
 
-		sec = (struct mcu_patch_sec *)(data_ptr + sizeof(*hdr) +
-						  i * sizeof(*sec));
-		if ((be32_to_cpu(sec->type) & PATCH_SEC_TYPE_MASK) !=
-		    PATCH_SEC_TYPE_INFO) {
-			ret = -EINVAL;
-			goto out;
-		}
-
-		addr = be32_to_cpu(sec->info.addr);
-		len = be32_to_cpu(sec->info.len);
-		if (len > PACH_MAX_LEN) {
-			dev_err(dev->dev, "len error\n");
-			ret = -EINVAL;
-			goto out;
-		}
-
-		sec_info = be32_to_cpu(sec->info.sec_info);
-		dl = data_ptr + be32_to_cpu(sec->offs);
+	n_region = be32_to_cpu(hdr->desc.n_region);
+	sec = (const void *)(hdr + 1);
+	for (i = 0; i < n_region; i++, sec++) {
+		const u8 *dl = data + be32_to_cpu(sec->offs);
+		u32 len = be32_to_cpu(sec->info.len);
+		u32 addr = be32_to_cpu(sec->info.addr);
+		u32 sec_info = be32_to_cpu(sec->info.sec_info);
 
 		ret = mcu_wm_init_download(dev, addr, len,
 			mcu_wm_gen_patch_dl_mode(sec_info),
@@ -691,21 +701,13 @@ mcu_wm_fwdl_patch(struct mtk_hw_dev *dev, struct mtk_mcu_entry *mcu_entry)
 	int ret;
 
 	if (!mcu_entry->need_patch)
-		goto end;
+		return 0;
 
 	ret = mtk_hw_check_fwdl_state(dev, FW_STATE_FW_DOWNLOAD);
-
 	if (ret)
-		goto err;
+		return ret;
 
-	ret = mcu_wm_load_patch(dev, mcu_entry);
-
-	if (ret)
-		goto err;
-end:
-	return 0;
-err:
-	return -EPERM;
+	return mcu_wm_load_patch(dev, mcu_entry);
 }
 
 static int

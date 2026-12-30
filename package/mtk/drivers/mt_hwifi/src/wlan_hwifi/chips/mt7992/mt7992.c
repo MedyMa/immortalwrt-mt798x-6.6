@@ -1585,12 +1585,14 @@ static void mt7992_fw_hdr_prepare(struct mtk_chip_drv *drv)
 	mcu_info->fw_hdr_len[MCU_FW_MODE_TESTMODE] =
 		mt7992_FirmwareImage_Testmode_1_1_len[drv->sdb_band_sel-1];
 	mcu_info->rom_patch_hdr = mt7992_rom_patch_1_1[drv->sdb_band_sel-1];
+	mcu_info->rom_patch_hdr_len = mt7992_rom_patch_1_1_len[drv->sdb_band_sel-1];
 #else
 	mcu_info->fw_hdr[MCU_FW_MODE_NORMALMODE] = mt7992_FirmwareImage_1_1;
 	mcu_info->fw_hdr_len[MCU_FW_MODE_NORMALMODE] = sizeof(mt7992_FirmwareImage_1_1);
 	mcu_info->fw_hdr[MCU_FW_MODE_TESTMODE] = mt7992_FirmwareImage_Testmode_1_1;
 	mcu_info->fw_hdr_len[MCU_FW_MODE_TESTMODE] = sizeof(mt7992_FirmwareImage_Testmode_1_1);
 	mcu_info->rom_patch_hdr = mt7992_rom_patch_1_1;
+	mcu_info->rom_patch_hdr_len = sizeof(mt7992_rom_patch_1_1);
 #endif
 	mcu_info->applied_method = HEADER_METHOD;
 
@@ -1711,13 +1713,14 @@ static int __init mtk_chip_mt7992_init(void)
 #ifdef CONFIG_HWIFI_HIF_NPU
 	drv->bus_cfg.bus_type = MTK_BUS_NPU;
 #endif
-#ifdef CONFIG_HWIFI_FW_HDR_SUPPORT
-	mt7992_fw_hdr_prepare(drv);
-#endif /* CONFIG_HWIFI_FW_HDR_SUPPORT */
 	ret = mt7992_drv_sanity_check(drv);
 	if (ret)
 		return ret;
 
+#ifdef CONFIG_HWIFI_FW_HDR_SUPPORT
+	/* Validate sdb_band_sel before indexing the image and length tables. */
+	mt7992_fw_hdr_prepare(drv);
+#endif /* CONFIG_HWIFI_FW_HDR_SUPPORT */
 	return mtk_chip_register(drv);
 }
 
