@@ -13,6 +13,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 #include <unistd.h>
 
 #ifndef SYSROOT
@@ -265,7 +266,7 @@ static const char *sample(unsigned int cores[5])
 		return !strcmp(error, "truncated") ? "oversized" :
 		       !strcmp(error, "missing") ? "missing" : "read_failed";
 	char *next = strchr(buf, '\n');
-	if (!next || trailing > 1)
+	if (!next || trailing != 1)
 		return "invalid";
 	*next++ = 0;
 	if (strcmp(buf, "CPU Utilization:"))
@@ -418,7 +419,8 @@ static Json *npu_state(Json *tunnels, Json *dma)
 	flag(out, "status_node_present", present);
 	flag(out, "firmware_ready", ready);
 	flag(out, "mcu_alive", alive);
-	number(out, "registered_tunnel_types", types);
+	if (!error)
+		number(out, "registered_tunnel_types", types);
 	text(out, "coverage", error ? error : "complete");
 	flag(out, "packet_offload_verified", verified);
 	text(out, "verification_scope", "rx_dma_tunnel_reason_5s");
@@ -507,6 +509,9 @@ static Json *entries(bool dma)
 {
 	static const char tunnels[] = "# schema=1 max_tunnels=32 snapshot=per_entry unit=metadata";
 	static const char dataplane[] = "# schema=1 source=rx_dma_tunnel_reason coverage=cpu_returns unit=inner_frame_bytes";
+	const char *columns = dma ? "# index generation ifindex rx_packets rx_bytes" :
+		"# index generation ifindex type ipproto sip sport dip dport encap decap synchronized";
+	bool heading = false;
 	struct metadata pending[META_COUNT] = {0};
 	const char *error = dma ? read_node(NPU "dataplane", 8192, false)
 				: read_node(NPU "tunnels", 16384, false);
@@ -518,6 +523,19 @@ static Json *entries(bool dma)
 		*next++ = 0;
 	if (!error && strcmp(buf, dma ? dataplane : tunnels))
 		error = "unsupported_schema";
+	if (!error && trailing != 1)
+		error = trailing ? "invalid" : "truncated";
+	/* A schema line alone cannot prove the table is empty. Legacy
+	 * producers can omit column names when they supply actual rows. */
+	if (!error && next && !strncmp(next, "# index", 7)) {
+		size_t len = strcspn(next, "\n");
+		if (len != strlen(columns) || memcmp(next, columns, len))
+			error = "unsupported_schema";
+		else {
+			heading = true;
+			next = next[len] ? next + len + 1 : NULL;
+		}
+	}
 	while (!error && next) {
 		char *line = next, *f[12];
 		next = strchr(line, '\n');
@@ -527,6 +545,8 @@ static Json *entries(bool dma)
 		if (!n)
 			continue;
 		if (f[0][0] == '#') {
+			if (n > 1 && (!strcmp(f[1], "index") || !strncmp(f[1], "schema=", 7)))
+				bad++;
 			if (!dma && n > 1 && !strcmp(f[0], "#")) {
 				int kind = !strcmp(f[1], "cls") ? CLASSIFIER :
 					   !strcmp(f[1], "crypto") ? CRYPTO :
@@ -539,8 +559,8 @@ static Json *entries(bool dma)
 		uint64_t index;
 		const char *name = NULL;
 		if (n != (dma ? 5u : 12u) || !decimal(f[0], 31, &index) ||
-		    (seen & (UINT32_C(1) << index)) || !generation(f[1]) ||
-		    !decimal(f[2], INT32_MAX, NULL) ||
+		    (seen & (UINT32_C(1) << index)) || !generation(f[1]) || !strcmp(f[1], "0") ||
+		    !decimal(f[2], INT32_MAX, NULL) || (dma && !strcmp(f[2], "0")) ||
 		    (dma ? !generation(f[3]) || !generation(f[4]) : !(name = protocol(f)))) {
 			bad++;
 			memset(pending, 0, sizeof(pending));
@@ -574,6 +594,8 @@ static Json *entries(bool dma)
 		bad += !!pending[k].field[0];
 	if (bad)
 		error = "invalid_entries";
+	else if (!error && !heading && !seen)
+		error = "incomplete";
 	if (dma) {
 		number(out, "schema", 1);
 		text(out, "source", "rx_dma_tunnel_reason");
@@ -584,30 +606,329 @@ static Json *entries(bool dma)
 		text(out, "snapshot", "per_entry_software");
 		text(out, "unit", "metadata");
 		number(out, "capacity", 32);
-		number(out, "count", json_object_array_length(rows));
-		number(out, "synchronized_count", synced);
+		if (!error) {
+			number(out, "count", json_object_array_length(rows));
+			number(out, "synchronized_count", synced);
+		}
 	}
 	put(out, "entries", rows);
 	text(out, dma ? "read_coverage" : "coverage", error ? error : "complete");
-	number(out, "invalid_entries", bad);
+	if (!error || bad)
+		number(out, "invalid_entries", bad);
 	return out;
+}
+
+/* Outstanding CT credits can make this a strict inequality. Check each
+ * subtraction before computing it, even for full-width counter values.
+ */
+static bool ledger_fits(uint64_t mib, uint64_t ct, uint64_t bridge, uint64_t discarded,
+			uint64_t unowned, uint64_t prefill, uint64_t no_ct)
+{
+	return unowned <= discarded && prefill <= discarded - unowned &&
+	       no_ct == discarded - unowned - prefill &&
+	       ct <= mib && bridge <= mib - ct && discarded <= mib - ct - bridge;
+}
+
+/* Validate only the shared accounting fields. Additional diagnostic lines
+ * (including arb_ppe and IPv6 subsets) never contribute a second credit.
+ * The caller has already copied the unmodified text into the JSON object.
+ */
+static const char *ledger_coverage(void)
+{
+	enum {
+		MIB_BYTES, CT_BYTES, BRIDGE_BYTES, DISCARDED_BYTES,
+		UNOWNED_BYTES, PREFILL_BYTES, NO_CT_BYTES,
+		MIB_PACKETS, CT_PACKETS, BRIDGE_PACKETS, DISCARDED_PACKETS,
+		UNOWNED_PACKETS, PREFILL_PACKETS, NO_CT_PACKETS,
+		ACTIVE, PAUSED, QUARANTINE
+	};
+	static const char *const fields[] = {
+		[MIB_BYTES] = "mib_read_bytes", [CT_BYTES] = "ct_written_bytes",
+		[BRIDGE_BYTES] = "bridge_bytes", [DISCARDED_BYTES] = "discarded_bytes",
+		[UNOWNED_BYTES] = "unowned_bytes", [PREFILL_BYTES] = "prefill_bytes",
+		[NO_CT_BYTES] = "no_ct_bytes",
+		[MIB_PACKETS] = "mib_read_packets", [CT_PACKETS] = "ct_written_packets",
+		[BRIDGE_PACKETS] = "bridge_packets", [DISCARDED_PACKETS] = "discarded_packets",
+		[UNOWNED_PACKETS] = "unowned_packets", [PREFILL_PACKETS] = "prefill_packets",
+		[NO_CT_PACKETS] = "no_ct_packets",
+		[ACTIVE] = "poll_active_owned_slots", [PAUSED] = "paused",
+		[QUARANTINE] = "quarantine", "read_error",
+		"unknown_loss_events", "stale_owner_events", "baseline_rejected",
+		"bridge_active", "bridge_stale", "bridge_nomem"
+	};
+	static const char count[] = "ipv6_account_engines=";
+	static const char total[] = "poll_active_owned_slots_total=";
+	static const char period[] = "poll_nominal_round_ms=";
+	static const char enabled[] = "poll_enabled=";
+	static const char freshness[] = "poll_freshness=nominal_round_is_not_a_deadline; "
+					"time_budget_contention_and_keepalive_change_sample_gaps";
+	static const char epoch_key[] = "ipv6_account_epoch=";
+	static const char polling_key[] = "ipv6_account_polling=";
+	uint64_t polling = 0, initial_poll = UINT64_MAX, epoch = 0;
+	uint64_t row[3][LEN(fields)] = {{0}}, engines = 0, slots = 0, sum = 0;
+	unsigned int seen[3] = {0};
+	bool footer = false, paused = false, quarantine = false;
+	char *save = NULL, *line;
+
+	if (!*buf || *buf == '\n' || trailing > 1)
+		return "invalid";
+	if (!trailing)
+		return "truncated";
+	if (!strcmp(buf, "experimental_enabled=0"))
+		return "disabled";
+	line = strtok_r(buf, "\n", &save);
+	if (!line || strcmp(line, "experimental_enabled=1"))
+		return "unsupported_schema";
+	while ((line = strtok_r(NULL, "\n", &save))) {
+		if (footer) {
+			if (strcmp(line, freshness) || strtok_r(NULL, "\n", &save))
+				return "invalid";
+			break;
+		}
+		if (!strncmp(line, epoch_key, sizeof(epoch_key) - 1)) {
+			if (epoch || !decimal(line + sizeof(epoch_key) - 1, UINT64_MAX, &epoch) || !epoch)
+				return "invalid";
+		} else if (!strncmp(line, polling_key, sizeof(polling_key) - 1)) {
+			if (initial_poll != UINT64_MAX || !decimal(line + sizeof(polling_key) - 1, 1, &initial_poll))
+				return "invalid";
+		} else if (!strncmp(line, count, sizeof(count) - 1)) {
+			if (engines || !decimal(line + sizeof(count) - 1, LEN(row), &engines) || !engines)
+				return "invalid";
+		} else if (!strncmp(line, total, sizeof(total) - 1)) {
+			char *f[3];
+			if (words(line, f, LEN(f)) != LEN(f) ||
+			    !decimal(f[0] + sizeof(total) - 1, UINT32_MAX, &slots) ||
+			    strncmp(f[1], period, sizeof(period) - 1) ||
+			    !decimal(f[1] + sizeof(period) - 1, UINT64_MAX, NULL) ||
+			    strncmp(f[2], enabled, sizeof(enabled) - 1) ||
+			    !decimal(f[2] + sizeof(enabled) - 1, 1, &polling))
+				return "invalid";
+			footer = true;
+		} else if (!strncmp(line, "ppe=", 4)) {
+			char *rest = NULL, *p = strtok_r(line, " \t", &rest);
+			uint64_t id;
+			if (!engines)
+				return "incomplete";
+			if (!decimal(p + 4, engines - 1, &id))
+				return "invalid";
+			if (!rest || !rest[strspn(rest, " \t")])
+				return "invalid";
+			while ((p = strtok_r(NULL, " \t", &rest))) {
+				char *v = strchr(p, '=');
+				if (!v || v == p || !v[1] || !strncmp(p, "ppe=", 4))
+					return "invalid";
+				*v++ = 0;
+				for (size_t i = 0; i < LEN(fields); i++) {
+					if (strcmp(p, fields[i]))
+						continue;
+					if ((seen[id] & (1u << i)) || !decimal(v, UINT64_MAX, &row[id][i]))
+						return "invalid";
+					seen[id] |= 1u << i;
+					break;
+				}
+			}
+		} else if (!strncmp(line, "experimental_enabled=", sizeof("experimental_enabled=") - 1)) {
+			return "invalid";
+		}
+	}
+	if (!engines || !epoch || initial_poll == UINT64_MAX || !footer || !line)
+		return "incomplete";
+	for (size_t i = 0; i < engines; i++) {
+		const uint64_t *r = row[i];
+		if (seen[i] != (1u << LEN(fields)) - 1)
+			return "incomplete";
+		if (!ledger_fits(r[MIB_BYTES], r[CT_BYTES], r[BRIDGE_BYTES], r[DISCARDED_BYTES],
+				 r[UNOWNED_BYTES], r[PREFILL_BYTES], r[NO_CT_BYTES]) ||
+		    !ledger_fits(r[MIB_PACKETS], r[CT_PACKETS], r[BRIDGE_PACKETS], r[DISCARDED_PACKETS],
+				 r[UNOWNED_PACKETS], r[PREFILL_PACKETS], r[NO_CT_PACKETS]))
+			return "inconsistent";
+		if (r[ACTIVE] > UINT32_MAX || r[PAUSED] > 1 || r[QUARANTINE] > 1)
+			return "invalid";
+		sum += r[ACTIVE];
+		paused |= r[PAUSED] != 0;
+		quarantine |= r[QUARANTINE] != 0;
+	}
+	if (slots != sum || initial_poll != polling)
+		return "inconsistent";
+	if (quarantine || paused)
+		return quarantine ? "quarantined" : "paused";
+	return polling ? "complete" : "poll_disabled";
 }
 
 static Json *accounting(void)
 {
 	Json *out = object();
 	const char *error = read_node(SYSROOT "/proc/sys/net/netfilter/nf_conntrack_acct", 32, false);
-	flag(out, "conntrack_accounting_enabled", !error && !strcmp(buf, "1"));
+	if (!error && (trailing > 1 || (strcmp(buf, "0") && strcmp(buf, "1"))))
+		error = "invalid";
+	if (!error)
+		flag(out, "conntrack_accounting_enabled", !strcmp(buf, "1"));
 	text(out, "conntrack_setting_coverage", error ? error : "complete");
 	/* Three PPE rows include the per-stage IPv6 and WHNAT counters. */
 	error = read_text(HNAT "accounting", 32768, false);
-	text(out, "hnat_ledger_coverage", error ? error : "complete");
 	text(out, "hnat_ledger_snapshot", buf);
+	text(out, "hnat_ledger_coverage", error ? error : ledger_coverage());
 	text(out, "app_byte_source", "conntrack_delta");
 	text(out, "wan_byte_source", "interface_counters");
 	text(out, "tops_counter_unit", "setup_events");
 	flag(out, "add_tops_events_to_byte_totals", false);
 	flag(out, "lossless_hardware_tail_proven", false);
+	return out;
+}
+
+/* Explicit local inspection only. Opening tops_snapshot renews a diagnostic
+ * lease, so neither the normal status path nor a periodic cache opens it.
+ * The five-line prefix contains no endpoint keys or subscriber addresses. */
+static const char *snapshot_prefix(char **lines, size_t count)
+{
+	size_t start = 0, done = 0, len = 0;
+	const char *error = NULL;
+
+	expired = 0;
+	alarm(2);
+	int fd = open(HNAT "tops_snapshot", O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
+	if (fd < 0)
+		error = errno == ENOENT ? "missing" : "unavailable";
+	while (fd >= 0 && done < count && len < 2048 && !expired && !error) {
+		ssize_t n = read(fd, buf + len, 2048 - len);
+		if (n < 0 && errno == EINTR)
+			continue;
+		if (n <= 0) {
+			error = n ? "unavailable" : "truncated";
+			break;
+		}
+		size_t end = len + (size_t)n;
+		for (; len < end && done < count; len++) {
+			if (buf[len] == '\n') {
+				buf[len] = 0;
+				lines[done++] = buf + start;
+				start = len + 1;
+				if (done == 2 && !strcmp(lines[1], "ready=0 seq=0 rates=unknown"))
+					count = 2;
+			} else if (buf[len] < ' ' || (unsigned char)buf[len] > 126) {
+				error = "invalid";
+				break;
+			}
+		}
+	}
+	if (fd >= 0)
+		close(fd);
+	alarm(0);
+	if (expired)
+		return "timeout";
+	return error ? error : done == count ? NULL : "truncated";
+}
+
+static bool snapshot_fields(char *line, const char *const *names, char **v, size_t count)
+{
+	if (words(line, v, count) != count)
+		return false;
+	for (size_t i = 0; i < count; i++) {
+		size_t n = strlen(names[i]);
+		if (strncmp(v[i], names[i], n) || v[i][n] != '=' || !v[i][n + 1])
+			return false;
+		v[i] += n + 1;
+	}
+	return true;
+}
+
+/* Caller bounds ns to [1, 3e9]. Divide first to avoid u64 wrap. */
+static bool snapshot_rate(uint64_t delta, uint64_t ns, const char *value)
+{
+	const uint64_t sec = 1000000000;
+	uint64_t whole = delta / ns;
+	uint64_t rem = (delta % ns) * sec / ns;
+	uint64_t rate;
+
+	if (whole > (UINT64_MAX - rem) / sec)
+		return false;
+	return !value || (decimal(value, UINT64_MAX, &rate) && rate == whole * sec + rem);
+}
+
+static const char *snapshot_total(Json *out)
+{
+	const char *const meta[] = { "ready", "seq", "epoch_ns", "start_ns", "end_ns",
+		"interval_ns", "age_ns", "max_age_ns", "rates", "reason" };
+	const char *const quality[] = { "lost_events", "delta_lost_events", "overflow",
+		"delta_overflow", "keys_per_group", "ways" };
+	const char *const totals[] = { "group", "key", "dir", "bytes", "packets",
+		"delta_bytes", "delta_packets", "Bps", "pps" };
+	char *lines[5] = {0}, *m[LEN(meta)], *q[LEN(quality)], *t[LEN(totals)];
+	uint64_t stamp[8], health[LEN(quality)], values[4];
+	struct timespec ts;
+	const char *err = snapshot_prefix(lines, LEN(lines));
+	if (err)
+		return err;
+	if (strcmp(lines[0], "version=1 source=host_ppe_deltas scope=init_net_zone0_routed_tcp_udp "
+	                    "key_tuple=original comparison_only=1 clock=boottime"))
+		return "unsupported";
+	if (!lines[2])
+		return "warming";
+	if (strcmp(lines[3], "totals=observed_since_epoch deltas=observed_since_previous_snapshot "
+	                    "rate_units=bytes_packets_per_second rounding=floor "
+	                    "no_sample=unknown groups=independent other=bucket_full rate_basis=read_clear_deltas") ||
+	    !snapshot_fields(lines[1], meta, m, LEN(m)) || !snapshot_fields(lines[2], quality, q, LEN(q)) ||
+	    !snapshot_fields(lines[4], totals, t, LEN(t)) ||
+	    strcmp(t[0], "total") || strcmp(t[1], "all") || strcmp(t[2], "both"))
+		return "invalid";
+	for (size_t i = 0; i < LEN(stamp); i++)
+		if (!decimal(m[i], UINT64_MAX, &stamp[i]))
+			return "invalid";
+	for (size_t i = 0; i < LEN(health); i++)
+		if (!decimal(q[i], UINT64_MAX, &health[i]))
+			return "invalid";
+	for (size_t i = 0; i < LEN(values); i++)
+		if (!decimal(t[i + 3], UINT64_MAX, &values[i]))
+			return "invalid";
+	if (stamp[0] != 1 || !stamp[1] || !stamp[2] || stamp[2] > stamp[3] ||
+	    stamp[3] > stamp[4] || stamp[4] - stamp[3] != stamp[5] || stamp[7] != 3000000000ULL ||
+	    health[0] < health[1] || health[2] > 1 || health[3] > health[2] ||
+	    values[2] > values[0] || values[3] > values[1])
+		return "invalid";
+	if (clock_gettime(CLOCK_BOOTTIME, &ts))
+		return "clock_error";
+	uint64_t now = (uint64_t)ts.tv_sec * 1000000000 + ts.tv_nsec;
+	if (now < stamp[4] || now - stamp[4] > stamp[7] || stamp[6] > stamp[7])
+		return "stale";
+
+	const char *reason = stamp[1] == 1 ? "baseline" :
+		!stamp[5] || stamp[5] > stamp[7] ? "gap" :
+		health[1] ? "missing_input" :
+		!values[2] && !values[3] ? "no_sample" :
+		health[3] || !snapshot_rate(values[2], stamp[5], NULL) ||
+		!snapshot_rate(values[3], stamp[5], NULL) ? "overflow" : NULL;
+
+	bool measured = !reason;
+	if (reason) {
+		if (strcmp(m[8], "unknown") || strcmp(m[9], reason) ||
+		    strcmp(t[7], "unknown") || strcmp(t[8], "unknown"))
+			return "inconsistent";
+	} else if (strcmp(m[8], "observed") || strcmp(m[9], "ok") ||
+	           !snapshot_rate(values[2], stamp[5], t[7]) ||
+	           !snapshot_rate(values[3], stamp[5], t[8])) {
+		return "inconsistent";
+	}
+	/* Preserve full u64 precision. Snapshot time and epoch belong together. */
+	for (size_t i = 1; i < LEN(meta); i++)
+		text(out, meta[i], m[i]);
+	for (size_t i = 0; i < 4; i++)
+		text(out, quality[i], q[i]);
+	for (size_t i = 3; i < (measured ? LEN(totals) : 7); i++)
+		text(out, totals[i], t[i]);
+	return measured ? "observed" : "unknown";
+}
+
+static Json *snapshot_status(void)
+{
+	Json *out = object();
+	number(out, "schema", 1);
+	text(out, "source", "host_ppe_deltas");
+	text(out, "scope", "init_net_zone0_routed_tcp_udp");
+	text(out, "clock", "boottime");
+	text(out, "rate_basis", "read_clear_deltas");
+	flag(out, "comparison_only", true);
+	const char *coverage = snapshot_total(out);
+	text(out, "coverage", coverage);
 	return out;
 }
 
@@ -636,7 +957,8 @@ int main(int argc, char **argv)
 		return 1;
 	const char *base = strrchr(argv[0], '/');
 	base = base ? base + 1 : argv[0];
-	Json *out = !strcmp(base, "mtk-npu-usage") ? utilization(true, true) : status();
+	Json *out = !strcmp(base, "mtk-npu-usage") ? utilization(true, true) :
+		argc == 2 && !strcmp(argv[1], "--snapshot") ? snapshot_status() : status();
 	const char *data = json_object_to_json_string_ext(out, JSON_C_TO_STRING_PLAIN);
 	int rc = !data || puts(data) == EOF;
 	json_object_put(out);

@@ -132,31 +132,66 @@ static bool probing(int pid)
 	return busy;
 }
 
+/* Read the current kernel's complete partition, keeping the compact
+ * pre-epoch format for older images. No counter here is additive to a
+ * monitor sample. Unsettled CT credits can leave a positive remainder. */
 static Json *parse_ledger(char *raw)
 {
+	enum { LED_MIB, LED_CT, LED_SLOTS, LED_ERRORS, LED_LOSS, LED_UNOWNED, LED_PAUSED, LED_QUARANTINE,
+	       LED_BRIDGE, LED_BR_ACTIVE, LED_BR_STALE, LED_BR_NOMEM, LED_DISCARD, LED_PREFILL, LED_NO_CT,
+	       LED_PKT_MIB, LED_PKT_CT, LED_PKT_BRIDGE, LED_PKT_DISCARD, LED_PKT_UNOWNED, LED_PKT_PREFILL, LED_PKT_NO_CT };
 	const char *const keys[] = {"mib_read_bytes", "ct_written_bytes", "poll_active_owned_slots",
 		"read_error", "unknown_loss_events", "unowned_bytes", "paused", "quarantine",
-		"bridge_bytes", "bridge_active", "bridge_stale", "bridge_nomem"};
-	uint64_t rows[3][COUNT(keys)] = {0}, totals[COUNT(keys)] = {0};
-	unsigned seen[3] = {0}, ppes = 0, ps = 0, busy = 0, blocked = 0, engines = 0, limit = 8;
+		"bridge_bytes", "bridge_active", "bridge_stale", "bridge_nomem",
+		"discarded_bytes", "prefill_bytes", "no_ct_bytes",
+		"mib_read_packets", "ct_written_packets", "bridge_packets", "discarded_packets",
+		"unowned_packets", "prefill_packets", "no_ct_packets"};
+	uint64_t rows[3][COUNT(keys)] = {0}, slots = 0;
+	unsigned __int128 totals[COUNT(keys)] = {0};
+	unsigned seen[3] = {0}, ppes = 0, ps = 0, busy = 0, blocked = 0, engines = 0;
+	const char *epoch = NULL;
+	int initial_poll = -1;
+	bool footer = false, freshness = false, bridge = false, enabled = false;
+	char *line;
+
 	if (strncmp(raw, "experimental_enabled=1\n", sizeof("experimental_enabled=1\n")-1) ||
 	    raw[strlen(raw)-1] != '\n') return NULL;
-	/* Ledger completeness depends on the kernel, not the Wi-Fi build option. */
-	bool modern = strstr(raw, "ipv6_account_engines=") != NULL;
-	bool poll = false;
-	char *line;
+	raw += sizeof("experimental_enabled=1\n") - 1;
 	while ((line = strsep(&raw, "\n"))) {
-		if (modern && !strncmp(line, "ipv6_account_engines=", sizeof("ipv6_account_engines=")-1)) {
-			char *v = line + sizeof("ipv6_account_engines=")-1;
-			if (engines || *v < '1' || *v > '3' || v[1]) return NULL;
-			engines = *v - '0';
+		if (!*line) continue;
+		if (freshness || !strncmp(line, "experimental_enabled=", sizeof("experimental_enabled=")-1))
+			return NULL;
+		if (footer) {
+			if (!consume(&line, "poll_freshness=") || !*line) return NULL;
+			freshness = true;
+			continue;
 		}
-		if (modern) {
-			const char *p = strstr(line, "poll_enabled=");
-			if (p && (p == line || isspace((unsigned char)p[-1]))) {
-				p += sizeof("poll_enabled=")-1;
-				if ((*p == '0' || *p == '1') && (!p[1] || isspace((unsigned char)p[1]))) poll = true;
-			}
+		if (consume(&line, "ipv6_account_epoch=")) {
+			uint64_t value;
+			if (epoch || !decimal(line, &value) || !value) return NULL;
+			epoch = line;
+			continue;
+		}
+		if (consume(&line, "ipv6_account_polling=")) {
+			if (initial_poll != -1 || (*line != '0' && *line != '1') || line[1]) return NULL;
+			initial_poll = *line - '0';
+			continue;
+		}
+		if (consume(&line, "ipv6_account_engines=")) {
+			if (engines || *line < '1' || *line > '3' || line[1]) return NULL;
+			engines = *line - '0';
+			continue;
+		}
+		if (consume(&line, "poll_active_owned_slots_total=")) {
+			uint64_t period;
+			if (!decimal(strsep(&line, " "), &slots) || !line ||
+			    !consume(&line, "poll_nominal_round_ms=") ||
+			    !decimal(strsep(&line, " "), &period) || !line ||
+			    !consume(&line, "poll_enabled=") || (*line != '0' && *line != '1') || line[1])
+				return NULL;
+			enabled = *line == '1';
+			footer = true;
+			continue;
 		}
 		char *p = line;
 		if (consume(&p, "ps_runtime=1 busy=") && (*p == '0' || *p == '1')) {
@@ -177,9 +212,9 @@ static Json *parse_ledger(char *raw)
 			EACH(i, keys) {
 				if (*key != *keys[i] || !eq(key, keys[i])) continue;
 				uint64_t value;
-				if ((seen[engine] & (1u << i)) || !kv || !decimal(kv, &value) ||
-				    value >= SAFE_INT || totals[i]+value >= SAFE_INT) return NULL;
-				if (i >= 8) limit = COUNT(keys);
+				if ((seen[engine] & (1u << i)) || !kv || !decimal(kv, &value)) return NULL;
+				if (i == LED_SLOTS && value > UINT32_MAX) return NULL;
+				if (i >= LED_BRIDGE && i < LED_DISCARD) bridge = true;
 				seen[engine] |= 1u << i;
 				rows[engine][i] = value;
 				totals[i] += value;
@@ -187,15 +222,40 @@ static Json *parse_ledger(char *raw)
 			}
 		}
 	}
-	if (!ppes || (modern && (!poll || ppes != (1u << engines)-1))) return NULL;
+	if (!ppes || (ppes & (ppes + 1)) || (!!engines != !!epoch) ||
+	    ((initial_poll >= 0) != (epoch != NULL)) ||
+	    (epoch && (!freshness || initial_poll != enabled || ppes != (1u << engines)-1)) ||
+	    (footer && slots != totals[LED_SLOTS])) return NULL;
+	unsigned limit = epoch ? COUNT(keys) : bridge ? LED_DISCARD : LED_BRIDGE;
+	unsigned required = (1u << limit) - 1;
 	EACH(i, rows) {
+		const uint64_t *v = rows[i];
 		if (!(ppes & (1u << i))) continue;
-		if (seen[i] != (1u << limit)-1 ||
-		    rows[i][1]+rows[i][5]+rows[i][8] > rows[i][0]) return NULL;
+		if ((seen[i] & required) != required || v[LED_PAUSED] > 1 || v[LED_QUARANTINE] > 1 ||
+		    (unsigned __int128)v[LED_CT] + v[LED_BRIDGE] + v[LED_UNOWNED] > v[LED_MIB]) return NULL;
+		if (epoch && (v[LED_DISCARD] != (unsigned __int128)v[LED_UNOWNED] + v[LED_PREFILL] + v[LED_NO_CT] ||
+		              (unsigned __int128)v[LED_CT] + v[LED_BRIDGE] + v[LED_DISCARD] > v[LED_MIB] ||
+		              v[LED_PKT_DISCARD] != (unsigned __int128)v[LED_PKT_UNOWNED] + v[LED_PKT_PREFILL] + v[LED_PKT_NO_CT] ||
+		              (unsigned __int128)v[LED_PKT_CT] + v[LED_PKT_BRIDGE] + v[LED_PKT_DISCARD] > v[LED_PKT_MIB])) return NULL;
 	}
 	Json *out = json_object_new_object();
-	for (unsigned i = 0; i < limit; i++) num(out, keys[i], totals[i]);
-	if (ps == 1) {
+	/* A long-running router can outgrow JSON integer precision. Only
+	 * withhold the affected numeric field, never the independent gate. */
+	Json *large = NULL;
+	for (unsigned i = 0; i < limit; i++) {
+		if (totals[i] < SAFE_INT) num(out, keys[i], (uint64_t)totals[i]);
+		else {
+			if (!large) large = json_object_new_object();
+			digits(large, keys[i], totals[i]);
+		}
+	}
+	if (large) add(out, "counters_exact", large);
+	if (epoch) {
+		text(out, "account_epoch", epoch);
+		num(out, "account_engines", engines);
+		flag(out, "poll_enabled", enabled);
+	}
+	if (ps == 1 && (!footer || enabled)) {
 		num(out, "ps_runtime", 1);
 		num(out, "ps_busy", busy);
 		num(out, "ps_blocked", blocked);
@@ -217,6 +277,7 @@ static const char *gate(Json *row, Json *hw, const char *session)
 	const char *source = string(row, "source");
 	if (!eq(source, "lan") && !eq(source, "wan")) return "off";
 	if (count_of(hw, "ps_runtime") != 1 || !session || !*session) return "unsupported";
+	if (has(hw, "poll_enabled") && !yes(hw, "poll_enabled")) return "blocked";
 	if (count_of(hw, "ps_blocked") || count_of(hw, "paused") || count_of(hw, "quarantine")) return "blocked";
 	if (count_of(hw, "ps_busy")) return "busy";
 	Json *stats = field(row, "stats");

@@ -95,9 +95,16 @@ static Json *eip_status(void)
 	const char *state = gcm_row(data, v);
 	if (!state) return out;
 	const char *const keys[] = {"enc","dec","bytes","bad_tag","faults","rejected","pending"};
-	EACH(i, keys) if (strlen(v[i]) > 19) return out;
+	/* gcm_row validated each u64. Keep the exact decimal even after it
+	 * exceeds the precision of a JSON consumer's numeric representation. */
+	Json *exact_counts = json_object_new_object();
 	text(out, "state", state);
-	EACH(i, keys) num(out, keys[i], strtoull(v[i], NULL, 10));
+	EACH(i, keys) {
+		uint64_t value = strtoull(v[i], NULL, 10);
+		text(exact_counts, keys[i], v[i]);
+		if (value < SAFE_INT) num(out, keys[i], value);
+	}
+	add(out, "counters_exact", exact_counts);
 	return out;
 }
 

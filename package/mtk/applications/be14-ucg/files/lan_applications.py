@@ -150,6 +150,19 @@ def checked_window(window):
         if (not all(count(r.get(direction)) for r in rows)
                 or sum(r[direction] for r in rows) != window[direction]):
             raise ValueError("unbalanced counters")
+    # Older Traffic windows omit this ledger. When present the gateway
+    # rows must fit inside client traffic alone, even if every row adds up.
+    if "attribution" in window:
+        ledger = window["attribution"]
+        keys = ("observed_bytes", "client_bytes", "router_bytes", "unknown_bytes",
+                "unknown_orig", "unknown_reply")
+        if (not isinstance(ledger, dict) or not all(count(ledger.get(k)) for k in keys)
+                or ledger["observed_bytes"] != sum(ledger[k] for k in keys[1:4])
+                or ledger["unknown_bytes"] != ledger["unknown_orig"] + ledger["unknown_reply"]
+                or ledger.get("coverage") != ("partial" if ledger["unknown_bytes"] else "classified")
+                or (ledger["unknown_bytes"] and window["coverage"] != "limited")
+                or up + down > ledger["client_bytes"]):
+            raise ValueError("inconsistent CT attribution")
     return now - tick + duration
 
 

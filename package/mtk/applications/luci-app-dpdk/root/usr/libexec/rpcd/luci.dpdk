@@ -1178,7 +1178,7 @@ def probe_gate(record, hw):
     stats = record['stats']
     if not hw or not hw.get('ps_runtime') or not stats.get('ps_session'):
         return 'unsupported'
-    if hw['ps_blocked'] or hw['paused'] or hw['quarantine']:
+    if hw.get('poll_enabled') is False or hw['ps_blocked'] or hw['paused'] or hw['quarantine']:
         return 'blocked'
     if hw['ps_busy']:
         return 'busy'
@@ -2316,19 +2316,52 @@ def current_sample(pid, sources=None, *, local=False):
 
 
 def ppe_snapshot():
-    # The kernel owns read-clear MIBs. This file exposes cumulative ledger
-    # counters only. Never consume a flow entry or add these to sampled bytes.
+    # Never read-clear a flow or add ledger counters to a monitor sample.
     keys = ('mib_read_bytes', 'ct_written_bytes', 'poll_active_owned_slots',
             'read_error', 'unknown_loss_events', 'unowned_bytes', 'paused', 'quarantine')
     extra = ('bridge_bytes', 'bridge_active', 'bridge_stale', 'bridge_nomem')
-    allowed = frozenset(keys + extra)
+    detail = ('discarded_bytes', 'prefill_bytes', 'no_ct_bytes',
+              'mib_read_packets', 'ct_written_packets', 'bridge_packets', 'discarded_packets',
+              'unowned_packets', 'prefill_packets', 'no_ct_packets')
+    allowed = frozenset(keys + extra + detail)
     try:
-        with open('/sys/kernel/debug/hnat/accounting', encoding='ascii') as f:
+        with open('/sys/kernel/debug/hnat/accounting', encoding='ascii', newline='') as f:
             raw = f.read(32769)
-        if len(raw) > 32768 or not raw.startswith('experimental_enabled=1\n') or not raw.endswith('\n'):
+        if (len(raw) > 32768 or not raw.startswith('experimental_enabled=1\n') or
+                not raw.endswith('\n') or '\x00' in raw):
             return None
         rows = {}
-        for line in raw.splitlines():
+        engines = epoch = footer = initial_poll = None
+        freshness = False
+        for line in raw.split('\n')[1:]:
+            if not line:
+                continue
+            if freshness or line.startswith('experimental_enabled='):
+                return None
+            if footer:
+                if not re.fullmatch(r'poll_freshness=.+', line):
+                    return None
+                freshness = True
+                continue
+            if line.startswith('ipv6_account_epoch='):
+                if epoch or not re.fullmatch(r'ipv6_account_epoch=[0-9]{1,20}', line):
+                    return None
+                epoch = line.partition('=')[2]
+                if not 0 < int(epoch) < 1 << 64:
+                    return None
+            elif line.startswith('ipv6_account_polling='):
+                if initial_poll is not None or not re.fullmatch(r'ipv6_account_polling=[01]', line):
+                    return None
+                initial_poll = line[-1]
+            elif line.startswith('ipv6_account_engines='):
+                if engines or not re.fullmatch(r'ipv6_account_engines=[1-3]', line):
+                    return None
+                engines = int(line[-1])
+            elif line.startswith('poll_active_owned_slots_total='):
+                footer = re.fullmatch(r'poll_active_owned_slots_total=([0-9]{1,20}) '
+                                      r'poll_nominal_round_ms=([0-9]{1,20}) poll_enabled=([01])', line)
+                if not footer or int(footer[2]) >= 1 << 64:
+                    return None
             if not line.startswith('ppe='):
                 continue
             fields = line.split()
@@ -2341,25 +2374,40 @@ def ppe_snapshot():
                     if name in row or not re.fullmatch(r'[0-9]{1,20}', value):
                         return None
                     row[name] = int(value)
-        if any('bridge_bytes' in row for row in rows.values()):
+                    if row[name] >= 1 << 64:
+                        return None
+        if (not rows or set(rows) != {f'ppe={i}' for i in range(len(rows))} or
+                bool(epoch) != bool(engines) or bool(epoch) != (initial_poll is not None) or
+                (epoch and (not freshness or initial_poll != footer[3] or engines != len(rows)))):
+            return None
+        if epoch:
+            keys += extra + detail
+        elif any(set(extra).intersection(row) for row in rows.values()):
             keys += extra
-        if not rows or any(row.keys() != set(keys) for row in rows.values()):
-            return None
-        if 'ipv6_account_engines=' in raw:
-            # A truncated snapshot can end with a valid newline and a full
-            # row for the penultimate engine. Do not publish a partial sum.
-            count = re.findall(r'^ipv6_account_engines=([1-3])$', raw, re.M)
-            if (count != [str(len(rows))] or set(rows) != {f'ppe={i}' for i in range(len(rows))}
-                    or not re.search(r'\bpoll_enabled=[01]\b', raw)):
+        required = set(keys)
+        for row in rows.values():
+            if (not required.issubset(row) or row['poll_active_owned_slots'] >= 1 << 32 or
+                    row['paused'] > 1 or row['quarantine'] > 1 or
+                    row['ct_written_bytes'] + row.get('bridge_bytes', 0) + row['unowned_bytes'] >
+                    row['mib_read_bytes']):
                 return None
-        if any(row['ct_written_bytes'] + row.get('bridge_bytes', 0) + row['unowned_bytes'] >
-               row['mib_read_bytes'] for row in rows.values()):
-            return None
+            if epoch:
+                for unit in ('_bytes', '_packets'):
+                    lost = sum(row[k + unit] for k in ('unowned', 'prefill', 'no_ct'))
+                    if (lost != row['discarded' + unit] or
+                            row['ct_written' + unit] + row['bridge' + unit] + lost > row['mib_read' + unit]):
+                        return None
         totals = {k: sum(row[k] for row in rows.values()) for k in keys}
-        if max(totals.values()) >= 2**53:
+        if footer and int(footer[1]) != totals['poll_active_owned_slots']:
             return None
+        large = {k: str(v) for k, v in totals.items() if v >= 2**53}
+        if large:
+            totals = {k: v for k, v in totals.items() if k not in large}
+            totals['counters_exact'] = large
+        if epoch:
+            totals.update(account_epoch=epoch, account_engines=engines, poll_enabled=footer[3] == '1')
         ps = re.findall(r'^ps_runtime=1 busy=([01]) blocked=([01])$', raw, re.M)
-        if len(ps) == 1:
+        if len(ps) == 1 and (not footer or footer[3] == '1'):
             totals.update(ps_runtime=1, ps_busy=int(ps[0][0]), ps_blocked=int(ps[0][1]))
         return totals
     except (OSError, UnicodeError):
@@ -2610,20 +2658,31 @@ def eip_status():
     if not info['loaded']:
         return info
     try:
+        before = os.stat(base)
+    except OSError:
+        return None
+    try:
         pair = inline_counts()
         if pair is not None:
             info.update(sa=pair[0], stale=pair[1], sa_valid=True)
     except OSError:
         pass
     try:
-        with open(base + '/parameters/gcm_stats') as f:
-            data = f.read(256)
-        if re.fullmatch(r'(off|testing|ready|failed|reset|quarantine)( [0-9]{1,19}){7}\n', data):
+        with open(base + '/parameters/gcm_stats', encoding='ascii', newline='') as f:
+            data = f.read(257)
+        if re.fullmatch(r'(off|testing|ready|failed|reset|quarantine)( [0-9]{1,20}){7}\n', data):
             state, *values = data.split()
-            info.update(state=state, **dict(zip(('enc', 'dec', 'bytes', 'bad_tag', 'faults',
-                                                 'rejected', 'pending'), map(int, values))))
+            keys = ('enc', 'dec', 'bytes', 'bad_tag', 'faults', 'rejected', 'pending')
+            if all(int(value) < 1 << 64 for value in values):
+                info.update(state=state, counters_exact=dict(zip(keys, values)))
+                info.update((k, int(v)) for k, v in zip(keys, values) if int(v) < 2**53)
     except (OSError, UnicodeError):
         pass
+    try:
+        if not os.path.samestat(before, os.stat(base)):
+            return None
+    except OSError:
+        return None
     return info
 
 

@@ -29,12 +29,28 @@ static const char *choice(const char *s, const char *const *allowed)
 	return NULL;
 }
 
+/* Apply the same file checks as the proxy cores. Validate the open file
+ * itself because the control program publishes policies by rename. */
+static ssize_t runtime_file(const char *path, void *buf, size_t cap, bool single_link)
+{
+	struct stat st;
+	ssize_t n = -1;
+	int fd = open(path, O_RDONLY | O_CLOEXEC | O_NONBLOCK | O_NOFOLLOW);
+	if (fd < 0) return -1;
+	if (!fstat(fd, &st) && S_ISREG(st.st_mode) && !st.st_uid && !(st.st_mode & 022) &&
+	    (!single_link || st.st_nlink == 1) && st.st_size > 0 && (uintmax_t)st.st_size < cap) {
+		do { n = read(fd, buf, cap); } while (n < 0 && errno == EINTR);
+		if (n != st.st_size) n = -1;
+	}
+	close(fd);
+	return n;
+}
+
 static const char *policy(const char *path, const char *const *allowed)
 {
 	char buf[17];
-	if (!read_text(path, buf, sizeof(buf))) return NULL;
-	size_t n = strlen(buf);
-	if (!n || buf[n-1] != '\n') return NULL;
+	ssize_t n = runtime_file(path, buf, sizeof(buf), allowed != tx_modes);
+	if (n <= 0 || buf[n-1] != '\n' || memchr(buf, 0, n)) return NULL;
 	buf[n-1] = 0;
 	return choice(buf, allowed);
 }
@@ -176,7 +192,7 @@ static Json *app_stats(const char *path, bool paired)
 	};
 	Json *out = json_object_new_object();
 	unsigned char data[257];
-	if (bounded(path, data, sizeof(data)) != (paired ? 256 : 64)) return out;
+	if (runtime_file(path, data, sizeof(data), true) != (paired ? 256 : 64)) return out;
 	for (unsigned i = 0; i < (paired ? 4u : 1u); i++) {
 		Json *stats = paired ? json_object_new_object() : out;
 		EACH(j, keys) {
@@ -202,6 +218,8 @@ static void policies(Json *out)
 		const char *mode = policy(path, allowed);
 		snprintf(key, sizeof(key), "%s_mode", apps[i]);
 		text(out, key, mode ? mode : allowed[0]);
+		snprintf(key, sizeof(key), "%s_policy_valid", apps[i]);
+		flag(out, key, mode != NULL);
 		snprintf(path, sizeof(path), POLICY "%s-stats", apps[i]);
 		snprintf(key, sizeof(key), "%s_stats", apps[i]);
 		add(out, key, app_stats(path, i != 0));
@@ -212,6 +230,8 @@ static void tls_sessions(Json *out)
 {
 	char data[4097], *p = data, *line;
 	if (!read_text("/proc/net/tls_stat", data, sizeof(data))) return;
+	size_t len = strlen(data);
+	if (!len || data[len-1] != '\n') return;
 	const char *const fields[] = { "TlsTxSw", "TlsRxSw" };
 	unsigned seen[2] = {0};
 	char *valid[2] = {0};
@@ -261,6 +281,13 @@ static void optional(Json *out, const char *path, const char *const *keys, size_
 	for (size_t i = 0; i < n; i++) text(out, keys[i], vals[i]);
 }
 
+static bool exceeds_counter(Json *driver, const char *part, const char *total)
+{
+	const char *a = string(driver, part), *b = string(driver, total);
+	uint64_t x, y;
+	return a && b && decimal(a, &x) && decimal(b, &y) && x > y;
+}
+
 static void diagnostics(Json *driver)
 {
 	const char *const tx[] = {"tls_registered","tls_hw","tls_bytes","tls_cpu","tls_busy"};
@@ -268,12 +295,16 @@ static void diagnostics(Json *driver)
 	                          "tls_rx_busy","tls_rx_inline","tls_rx_bad"};
 	const char *const queue[] = {"dma_timeouts","quarantines","rx_queue_full"};
 	const char *const shared[] = {"shared_rx_records","shared_rx_bytes"};
-	optional(driver, PARAM "tls_tx_stats", tx, COUNT(tx), true);
-	optional(driver, PARAM "tls_rx_stats", rx, COUNT(rx), true);
-	optional(driver, PARAM "gcm_queue_stats", queue, COUNT(queue), false);
+	/* Read subsets first. The driver credits shared RX before completing
+	 * its parent TLS record, so a record can still be in flight. */
 	if (exact(PARAM "tls_rx_shared", "Y\n"))
 		optional(driver, PARAM "tls_rx_shared_stats", shared, COUNT(shared), false);
-	inline_counts(driver, true);
+	optional(driver, PARAM "tls_tx_stats", tx, COUNT(tx), true);
+	optional(driver, PARAM "tls_rx_stats", rx, COUNT(rx), true);
+	if (exceeds_counter(driver, shared[0], rx[1]) || exceeds_counter(driver, shared[1], rx[2])) {
+		EACH(i, shared) json_object_object_del(driver, shared[i]);
+	}
+	optional(driver, PARAM "gcm_queue_stats", queue, COUNT(queue), false);
 }
 
 static bool same_module(ino_t inode)
@@ -285,7 +316,9 @@ static bool same_module(ino_t inode)
 static Json *collect(bool rates, bool history)
 {
 	struct stat st;
-	bool loaded = !stat(EIP, &st) && S_ISDIR(st.st_mode);
+	bool loaded = !stat(EIP, &st);
+	if (loaded ? !S_ISDIR(st.st_mode) : errno != ENOENT)
+		return rates ? json_object_new_object() : parse_object("{\"ok\":false,\"error\":\"io\"}");
 	Json *out = json_object_new_object();
 	if (!rates) {
 		flag(out, "ok", true);
@@ -306,18 +339,24 @@ static Json *collect(bool rates, bool history)
 		goto done;
 	}
 	char pref[9], gcm[513], stats[513], id[33], *v[7], *m[6];
+	/* Only full diagnostics need a separate, discardable snapshot. */
+	Json *driver = rates ? out : json_object_new_object();
 	read_text(PARAM "prefer_hw", pref, sizeof(pref));
-	read_text(PARAM "gcm_stats", gcm, sizeof(gcm));
+	if (!rates) diagnostics(driver);
 	read_text(PARAM "managed_stats", stats, sizeof(stats));
+	read_text(PARAM "gcm_stats", gcm, sizeof(gcm));
 	sampled = now_ms();
 	const char *state = gcm_row(gcm, v);
 	const char *mode = eq(pref, "Y\n") ? "auto" : eq(pref, "N\n") ? "cpu" : NULL;
-	if (!mode || strncmp(stats, "1 ", 2) || !counters(stats+2, m, 6) ||
-	    !exact(PARAM "prefer_hw", pref)) mode = NULL;
+	if (!mode || strncmp(stats, "1 ", 2) || !counters(stats+2, m, 6)) mode = NULL;
 	if (rates && (!eq(state, "ready") || !mode)) return out;
-	/* Only full diagnostics need a separate, discardable snapshot. */
-	Json *driver = rates ? out : json_object_new_object();
-	if (!rates) diagnostics(driver);
+	if (!rates) inline_counts(driver, true);
+	if (mode && !exact(PARAM "prefer_hw", pref)) {
+		if (rates) return out;
+		json_object_put(driver);
+		json_object_put(out);
+		return parse_object("{\"ok\":false,\"error\":\"changed\"}");
+	}
 	if (!same_module(st.st_ino) || !epoch(st.st_ino, id)) {
 		if (rates) return out;
 		json_object_put(driver);
