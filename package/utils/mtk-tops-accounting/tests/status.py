@@ -62,7 +62,17 @@ with tempfile.TemporaryDirectory() as workspace:
     assert obj["accounting"]["hnat_ledger_snapshot"] == "ledger"
     assert not obj["accounting"]["add_tops_events_to_byte_totals"]
     assert obj["flow_diagnostics"]["x"] == 3 and not obj["firmware_communication"]["available"]
-    ledger = "".join(f"ppe={ppe}" + f" mib_read_bytes={cap}" * 64 + "\n" for ppe in range(3))
+    ledger = "experimental_enabled=1\nipv6_account_epoch=42\nipv6_account_engines=3\nipv6_account_polling=1\n"
+    for ppe in range(3):
+        for unit in ("bytes", "packets"):
+            ledger += (f"ppe={ppe} mib_read_{unit}={cap} ct_written_{unit}=1 bridge_{unit}=0 "
+                       f"discarded_{unit}=0 unowned_{unit}=0 prefill_{unit}=0 no_ct_{unit}=0\n")
+        ledger += (f"ppe={ppe} poll_active_owned_slots=1 paused=0 quarantine=0 read_error=0 "
+                   "unknown_loss_events=0 stale_owner_events=0 baseline_rejected=0 "
+                   "bridge_active=0 bridge_stale=0 bridge_nomem=0\n")
+        ledger += "".join(f"ppe={ppe} extra_{i}={cap}\n" for i in range(32))
+    ledger += ("poll_active_owned_slots_total=3 poll_nominal_round_ms=100 poll_enabled=1\n"
+               "poll_freshness=nominal_round_is_not_a_deadline; time_budget_contention_and_keepalive_change_sample_gaps\n")
     assert 4096 < len(ledger) < 32768
     node("sys/kernel/debug/hnat/accounting", ledger)
     account = read()["accounting"]

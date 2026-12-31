@@ -875,7 +875,242 @@ static bool snapshot_rate(uint64_t delta, uint64_t ns, const char *value)
 	return !value || (decimal(value, UINT64_MAX, &rate) && rate == whole * sec + rem);
 }
 
-static const char *snapshot_total(Json *out)
+/* Explicit, local-only queries. Never add addresses or a table walk to status(). */
+static char *next_line(char **cursor)
+{
+	char *line = *cursor, *end = strchr(line, '\n');
+	if (!end || end == line || end - line > 512)
+		return NULL;
+	*end = 0;
+	*cursor = end + 1;
+	return line;
+}
+
+static bool stat_value(char **cursor, const char *name, int ppe, uint64_t *value)
+{
+	char key[40], *line = next_line(cursor);
+	int n = snprintf(key, sizeof(key), "%s_PPE%d=", name, ppe);
+	return line && n > 0 && (size_t)n < sizeof(key) && !strncmp(line, key, n) &&
+	       decimal(line + n, UINT32_MAX, value);
+}
+
+static const char *buckets(Json *rows)
+{
+	const char *error = read_node(HNAT "hnat_stats", 4096, false);
+	if (error)
+		return error;
+	if (trailing != 1)
+		return "truncated";
+	char *cursor = buf;
+	buf[strlen(buf)] = '\n'; /* read_node retained the NUL after the newline */
+	char *line = next_line(&cursor);
+	if (!line || strcmp(line, "STATS_VERSION=2"))
+		return "unsupported";
+	line = next_line(&cursor);
+	uint64_t count;
+	if (!line || strncmp(line, "PPE_NUM=", 8) || !decimal(line + 8, 3, &count) || !count)
+		return "invalid";
+	bool partial = false;
+	for (int i = 0; i < (int)count; i++) {
+		uint64_t available, v[13];
+		static const char *const keys[] = {
+			"ALL", "BIND", "IPV4", "IPV6", "OTHER", "INVALID", "UNBOUND", "FIN",
+			"BUCKET_B0", "BUCKET_B1", "BUCKET_B2", "BUCKET_B3", "BUCKET_B4"
+		};
+		if (!stat_value(&cursor, "AVAILABLE", i, &available) || available > 1)
+			return "invalid";
+		Json *row = object();
+		json_object_array_add(rows, row);
+		number(row, "ppe", i);
+		flag(row, "available", available);
+		if (!available) {
+			partial = true;
+			continue;
+		}
+		for (size_t j = 0; j < LEN(keys); j++)
+			if (!stat_value(&cursor, keys[j], i, &v[j]))
+				return "invalid";
+		if (!v[0] || v[1] + v[5] + v[6] + v[7] != v[0] || v[2] + v[3] + v[4] != v[1] ||
+		    4 * (v[8] + v[9] + v[10] + v[11] + v[12]) != v[0] ||
+		    v[9] + 2*v[10] + 3*v[11] + 4*v[12] != v[1])
+			return "inconsistent";
+		for (size_t j = 0; j < LEN(keys); j++)
+			number(row, keys[j], v[j]);
+		number(row, "buckets", v[0] / 4);
+		number(row, "full4", v[12]);
+		number(row, "ge3", v[11] + v[12]);
+	}
+	return *cursor ? "invalid" : partial ? "partial" : "observed";
+}
+
+struct flow_row {
+	char *key, *bps, *pps, *bytes, *packets;
+	uint64_t delta;
+};
+
+static int compare_flow(const void *x, const void *y)
+{
+	const struct flow_row *a = x, *b = y;
+	return a->delta != b->delta ? (a->delta < b->delta ? 1 : -1) : strcmp(a->key, b->key);
+}
+
+static bool flow_key(unsigned group, const char *key)
+{
+	unsigned char addr[16];
+	if (group == 0)
+		return !strcmp(key, "all");
+	if (group == 1)
+		return decimal(key, 2, NULL);
+	if (!strcmp(key, "other"))
+		return true;
+	if (group == 4)
+		return (!strncmp(key, "tcp/", 4) || !strncmp(key, "udp/", 4)) &&
+		       decimal(key + 4, UINT16_MAX, NULL);
+	return inet_pton(AF_INET, key, addr) == 1 || inet_pton(AF_INET6, key, addr) == 1;
+}
+
+/* Only export the documented numeric diagnostics. Never forward raw
+ * debugfs text or per-source CPS records to the JSON consumer. */
+static bool metrics(char *line, Json *out, const char *const *keys, size_t count,
+		    int index, size_t nullable)
+{
+	char *values[9];
+	if (!line || count > LEN(values) || !snapshot_fields(line, keys, values, count))
+		return false;
+	for (size_t j = 0; j < count; j++) {
+		uint64_t n;
+		if (j >= nullable && !strcmp(values[j], "unknown"))
+			continue;
+		if (!decimal(values[j], UINT64_MAX, &n))
+			return false;
+		if (!j && index >= 0) {
+			if (n != (unsigned)index)
+				return false;
+		} else {
+			text(out, keys[j], values[j]);
+		}
+	}
+	return true;
+}
+
+static bool diagnostics(char *line, char *cursor, Json *out)
+{
+	static const char *const poll[] = {"poll_ppe", "poll_reads", "poll_coalesced", "coalesce_enabled"};
+	static const char *const batch[] = {"batch_ppe", "reads", "carriers", "merged_carriers",
+		"dirty", "lost", "idle", "marked", "revived"};
+	static const char *const peak[] = {"peak_ppe", "slot", "generation", "bytes", "packets"};
+	static const char *const cps[] = {"ip_cps_enabled", "ip_cps_limit", "ip_cps_policy_blocked",
+		"ip_cps_candidates", "ip_cps_deferred", "ip_cps_collisions", "ip_cps_overflow"};
+	if (!line || strcmp(line, "backend=host lease_s=30 rows_per_ppe=1024 quiet_rounds=20 idle_policy=observe_only"))
+		return false;
+	Json *engines = json_object_new_array();
+	put(out, "sampling", engines);
+	text(out, "idle_policy", "observe_only");
+	line = next_line(&cursor);
+	for (int i = 0; i < 3; i++) {
+		Json *row = object();
+		json_object_array_add(engines, row);
+		number(row, "ppe", i);
+		if (!metrics(line, row, poll, LEN(poll), i, LEN(poll)) ||
+		    !metrics(next_line(&cursor), row, batch, LEN(batch), i, 6))
+			return false;
+		line = next_line(&cursor);
+		Json *hot = object();
+		put(row, "peak", hot);
+		if (!line || !metrics(line, hot, peak, strstr(line, " slot=unknown") ? 2 : LEN(peak), i, 1))
+			return false;
+		line = next_line(&cursor);
+		if (!line || strncmp(line, "poll_ppe=", 9))
+			break;
+	}
+	if (line) {
+		Json *policy = object();
+		put(out, "cps", policy);
+		if (!metrics(line, policy, cps, LEN(cps), -1, LEN(cps)))
+			return false;
+	}
+	return true;
+}
+
+/* Subtract each independent projection from the same interval. */
+static const char *rank_groups(char *cursor, Json *out, uint64_t ns,
+			      uint64_t bytes, uint64_t packets, unsigned limit)
+{
+	static const char *const groups[] = { "total", "ppe", "src", "dst", "service" };
+	static const char *const dirs[] = { "original", "reply" };
+	static const char *const fields[] = { "group", "key", "dir", "bytes", "packets",
+		"delta_bytes", "delta_packets", "Bps", "pps" };
+	char *line = next_line(&cursor);
+	for (unsigned dir = 0; dir < LEN(dirs); dir++) {
+		uint64_t db = 0, dp = 0;
+		Json *side = object();
+		put(out, dirs[dir], side);
+		for (unsigned g = 0; g < LEN(groups); g++) {
+			struct flow_row rows[129];
+			size_t n = 0;
+			uint64_t left = db, remaining = dp;
+			while (line && !strncmp(line, "group=", 6) &&
+			       !strncmp(line + 6, groups[g], strlen(groups[g])) &&
+			       line[6 + strlen(groups[g])] == ' ') {
+				char *v[LEN(fields)];
+				uint64_t b, p, total, pkts;
+				if (n == LEN(rows) || !snapshot_fields(line, fields, v, LEN(v)) ||
+				    strcmp(v[2], dirs[dir]) || !flow_key(g, v[1]) ||
+				    !decimal(v[3], UINT64_MAX, &total) || !decimal(v[4], UINT64_MAX, &pkts) ||
+				    !decimal(v[5], total, &b) || !decimal(v[6], pkts, &p))
+					return "invalid";
+				if (b || p) {
+					if (!snapshot_rate(b, ns, v[7]) || !snapshot_rate(p, ns, v[8]))
+						return "inconsistent";
+				} else if (strcmp(v[7], "unknown") || strcmp(v[8], "unknown"))
+					return "inconsistent";
+				for (size_t j = 0; j < n; j++)
+					if (!strcmp(rows[j].key, v[1]))
+						return "invalid";
+				rows[n++] = (struct flow_row){v[1], v[7], v[8], v[5], v[6], b};
+				if (!g) {
+					if (b > bytes || p > packets)
+						return "inconsistent";
+					db = b;
+					bytes -= b;
+					dp = p;
+					packets -= p;
+				} else {
+					if (b > left || p > remaining)
+						return "inconsistent";
+					left -= b;
+					remaining -= p;
+				}
+				line = next_line(&cursor);
+			}
+			if ((!g && n != 1) || (g == 1 && n != 3) || left || remaining)
+				return "inconsistent";
+			qsort(rows, n, sizeof(rows[0]), compare_flow);
+			Json *list = json_object_new_array();
+			put(side, groups[g], list);
+			unsigned shown = 0;
+			for (size_t j = 0; j < n; j++) {
+				struct flow_row *r = &rows[j];
+				bool other = !strcmp(r->key, "other");
+				if (g >= 2 && (!strcmp(r->bps, "unknown") || (!other && shown >= limit)))
+					continue;
+				Json *entry = object();
+				text(entry, "key", r->key);
+				text(entry, "delta_bytes", r->bytes);
+				text(entry, "delta_packets", r->packets);
+				text(entry, "Bps", r->bps);
+				text(entry, "pps", r->pps);
+				json_object_array_add(list, entry);
+				if (!other)
+					shown++;
+			}
+		}
+	}
+	return !bytes && !packets && diagnostics(line, cursor, out) ?
+	       "observed" : "inconsistent";
+}
+
+static const char *snapshot_total(Json *out, char *record, unsigned limit)
 {
 	const char *const meta[] = { "ready", "seq", "epoch_ns", "start_ns", "end_ns",
 		"interval_ns", "age_ns", "max_age_ns", "rates", "reason" };
@@ -886,9 +1121,19 @@ static const char *snapshot_total(Json *out)
 	char *lines[5] = {0}, *m[LEN(meta)], *q[LEN(quality)], *t[LEN(totals)];
 	uint64_t stamp[8], health[LEN(quality)], values[4];
 	struct timespec ts;
-	const char *err = snapshot_prefix(lines, LEN(lines));
-	if (err)
-		return err;
+	if (record) {
+		for (size_t i = 0; i < LEN(lines); i++) {
+			lines[i] = next_line(&record);
+			if (!lines[i])
+				return "truncated";
+			if (i == 1 && !strcmp(lines[i], "ready=0 seq=0 rates=unknown"))
+				break;
+		}
+	} else {
+		const char *err = snapshot_prefix(lines, LEN(lines));
+		if (err)
+			return err;
+	}
 	if (strcmp(lines[0], "version=1 source=host_ppe_deltas scope=init_net_zone0_routed_tcp_udp "
 	                    "key_tuple=original comparison_only=1 clock=boottime"))
 		return "unsupported";
@@ -945,10 +1190,80 @@ static const char *snapshot_total(Json *out)
 		text(out, quality[i], q[i]);
 	for (size_t i = 3; i < (measured ? LEN(totals) : 7); i++)
 		text(out, totals[i], t[i]);
+	if (record && measured) {
+		Json *groups = object();
+		const char *result = rank_groups(record, groups, stamp[5], values[2], values[3], limit);
+		if (!strcmp(result, "observed"))
+			put(out, "groups", groups);
+		else
+			json_object_put(groups);
+		return result;
+	}
 	return measured ? "observed" : "unknown";
 }
 
-static Json *snapshot_status(void)
+/* One open per query so header, directions and keys share a generation. */
+static const char *traffic(Json *out, unsigned limit)
+{
+	const size_t cap = 256 * 1024;
+	char *record = malloc(cap + 1);
+	if (!record)
+		return "unavailable";
+	size_t used = 0;
+	const char *error = NULL;
+	expired = 0;
+	alarm(2);
+	int fd = open(HNAT "tops_snapshot", O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
+	if (fd < 0)
+		error = errno == ENOENT ? "missing" : "unavailable";
+	while (!error && !expired && used <= cap) {
+		ssize_t n = read(fd, record + used, cap + 1 - used);
+		if (!n)
+			break;
+		if (n < 0) {
+			if (errno != EINTR)
+				error = "unavailable";
+			continue;
+		}
+		used += (size_t)n;
+	}
+	if (fd >= 0)
+		close(fd);
+	alarm(0);
+	if (expired)
+		error = "timeout";
+	else if (!error && (used > cap || !used || record[used - 1] != '\n'))
+		error = "truncated";
+	if (!error) {
+		for (size_t i = 0; i < used; i++)
+			if (record[i] != '\n' && (record[i] < ' ' || record[i] > 126)) {
+				error = "invalid";
+				break;
+			}
+	}
+	if (!error) {
+		record[used] = 0;
+		error = snapshot_total(out, record, limit);
+	}
+	free(record);
+	return error;
+}
+
+static Json *bucket_status(void)
+{
+	Json *out = object(), *rows = json_object_new_array();
+	const char *coverage = buckets(rows);
+	number(out, "schema", 1);
+	text(out, "source", "hnat_stats");
+	text(out, "coverage", coverage);
+	if (!strcmp(coverage, "observed") || !strcmp(coverage, "partial"))
+		put(out, "ppe", rows);
+	else
+		json_object_put(rows);
+	return out;
+}
+
+static Json *snapshot_status(unsigned limit)
 {
 	Json *out = object();
 	number(out, "schema", 1);
@@ -957,7 +1272,7 @@ static Json *snapshot_status(void)
 	text(out, "clock", "boottime");
 	text(out, "rate_basis", "read_clear_deltas");
 	flag(out, "comparison_only", true);
-	const char *coverage = snapshot_total(out);
+	const char *coverage = limit ? traffic(out, limit) : snapshot_total(out, NULL, 0);
 	text(out, "coverage", coverage);
 	return out;
 }
@@ -994,7 +1309,16 @@ int main(int argc, char **argv)
 	base = base ? base + 1 : argv[0];
 	if (!strcmp(base, "mtk-npu-usage"))
 		return print_usage();
-	Json *out = argc == 2 && !strcmp(argv[1], "--snapshot") ? snapshot_status() : status();
+	Json *out;
+	if (argc == 2 && !strcmp(argv[1], "--buckets"))
+		out = bucket_status();
+	else if (argc >= 2 && !strcmp(argv[1], "--traffic")) {
+		uint64_t limit = 10;
+		if (argc > 3 || (argc == 3 && (!decimal(argv[2], 50, &limit) || !limit)))
+			return 2;
+		out = snapshot_status((unsigned)limit);
+	} else
+		out = argc == 2 && !strcmp(argv[1], "--snapshot") ? snapshot_status(0) : status();
 	const char *data = json_object_to_json_string_ext(out, JSON_C_TO_STRING_PLAIN);
 	int rc = !data || puts(data) == EOF;
 	json_object_put(out);
