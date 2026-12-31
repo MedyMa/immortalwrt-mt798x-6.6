@@ -6,7 +6,7 @@ Use the declared TLV size so transport padding is never read as a peer.
 
 --- a/mt_wifi/chip/mcu/cmm_fw_uni_event.c
 +++ b/mt_wifi/chip/mcu/cmm_fw_uni_event.c
-@@ -7251,94 +7251,65 @@
+@@ -7266,94 +7266,65 @@
  	UINT32 Length)
  {
 -	struct UNI_EVENT_PER_STA_TX_CNT_T *event;
@@ -152,7 +152,7 @@ Use the declared TLV size so transport padding is never read as a peer.
 +			wcid, total, failed, tx_success);
  	}
  }
-@@ -7357,17 +7328,13 @@
+@@ -7372,17 +7343,13 @@
  	struct _RTMP_ADAPTER *pAd = physical_device_get_first_mac_adapter(physical_dev);
  
 +	if (!pAd || !pData || Length < fixed_len + sizeof(*tlv))

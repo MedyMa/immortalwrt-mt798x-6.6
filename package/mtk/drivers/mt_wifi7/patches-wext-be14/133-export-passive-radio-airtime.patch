@@ -2,7 +2,7 @@ Subject: [PATCH] mt_wifi7: expose completed MT7990 airtime samples over WEXT
 
 --- a/mt_wifi/ap/ap_cfg.c
 +++ b/mt_wifi/ap/ap_cfg.c
-@@ -24885,3 +24885,65 @@
+@@ -24803,3 +24803,65 @@
  }
 -
 +
@@ -69,7 +69,7 @@ Subject: [PATCH] mt_wifi7: expose completed MT7990 airtime samples over WEXT
 +#endif
 +
  static INT be14_assoc_snapshot(PRTMP_ADAPTER ad, RTMP_IOCTL_INPUT_STRUCT *wrq,
-@@ -25182,4 +25244,10 @@
+@@ -25100,4 +25162,10 @@
  #endif /* DBG */
          case CMD_RTPRIV_IOCTL_GET_MAC_TABLE_STRUCT:
  #ifdef DOT11_EHT_BE

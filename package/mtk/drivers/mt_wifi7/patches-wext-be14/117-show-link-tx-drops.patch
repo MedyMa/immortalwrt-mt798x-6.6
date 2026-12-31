@@ -2,7 +2,7 @@ Subject: [PATCH] wifi7: expose per-BSS TX diagnostics without querying firmware
 
 --- a/mt_wifi/ap/ap_cfg.c
 +++ b/mt_wifi/ap/ap_cfg.c
-@@ -377,6 +377,7 @@
+@@ -306,6 +306,7 @@
 -
 -INT Show_StaCount_Proc(RTMP_ADAPTER *pAd, RTMP_STRING *arg);
 -static INT show_rx_drop_info(RTMP_ADAPTER *pAd, RTMP_STRING *arg);
@@ -16,7 +16,7 @@ Subject: [PATCH] wifi7: expose per-BSS TX diagnostics without querying firmware
 +INT Show_Sat_Proc(RTMP_ADAPTER *pAd, RTMP_STRING *arg);
 +static INT show_apcfg_info(RTMP_ADAPTER *pAd, RTMP_STRING *arg);
 +
-@@ -2710,6 +2711,7 @@
+@@ -2616,6 +2617,7 @@
 -	{"channelset",				Show_ChannelSet_Proc},
 -#endif /* DOT11_N_SUPPORT */
 -	{"rx_drop_info",			show_rx_drop_info},
@@ -30,7 +30,7 @@ Subject: [PATCH] wifi7: expose per-BSS TX diagnostics without querying firmware
 +	{"stat",				Show_Sat_Proc},
 +#ifdef RTMP_MAC_PCI
 +#ifdef DBG_DIAGNOSE
-@@ -16732,6 +16734,39 @@
+@@ -16650,6 +16652,39 @@
 -}
 -#endif/*ANDLINK_FEATURE_SUPPORT*/
 -

@@ -7,7 +7,7 @@ No new firmware queries or changes to transmission or retry policy.
 
 --- a/mt_wifi/common/cmm_info.c
 +++ b/mt_wifi/common/cmm_info.c
-@@ -7531,6 +7531,16 @@
+@@ -7542,6 +7542,16 @@
  	union _HTTRANSMIT_SETTING_FIX TxRate;
  	union _HTTRANSMIT_SETTING_FIX LastRxRate;
 -	SHORT StreamSnr[3];				/* BF SNR from RXWI. Units=0.25 dB. 22 dB offset removed */
@@ -26,7 +26,7 @@ No new firmware queries or changes to transmission or retry policy.
 +	};
  	UINT32 InactiveTime;
  	UINT32 EncryMode;
-@@ -7971,4 +7981,25 @@
+@@ -7982,4 +7992,25 @@
  #endif
  
 +#if defined(MT7990) && defined(HWIFI_SUPPORT) && defined(DOT11_EHT_BE)
@@ -52,7 +52,7 @@ No new firmware queries or changes to transmission or retry policy.
 +
  static INT RTMPValidateMacTableStaInfoRequest(RTMP_IOCTL_INPUT_STRUCT *wrq)
  {
-@@ -8003,5 +8034,6 @@
+@@ -8014,5 +8045,6 @@
  
  #if defined(MT7990) && defined(HWIFI_SUPPORT) && defined(DOT11_EHT_BE)
 -	scoped = IS_MT7990(pAd) && (wrq->u.data.flags == 0x4d34 || wrq->u.data.flags == 0x4d37);
@@ -60,7 +60,7 @@ No new firmware queries or changes to transmission or retry policy.
 +				    wrq->u.data.flags == BE14_TX_STATS_FLAG);
  #endif
  	/* allocate memory */
-@@ -8120,4 +8152,6 @@
+@@ -8131,4 +8163,6 @@
  			pDst->InactiveTime = (UINT32)(pEntry->StaIdleTimeout - pEntry->NoDataIdleCount); /* unit: ms */
  #if defined(MT7990) && defined(HWIFI_SUPPORT) && defined(DOT11_EHT_BE)
 +			if (scoped && wrq->u.data.flags == BE14_TX_STATS_FLAG)
@@ -69,7 +69,7 @@ No new firmware queries or changes to transmission or retry policy.
  			 * or turn a failed snapshot into a disconnect. */
 --- a/mt_wifi/chip/mcu/cmm_fw_uni_event.c
 +++ b/mt_wifi/chip/mcu/cmm_fw_uni_event.c
-@@ -7552,10 +7552,10 @@
+@@ -7567,10 +7567,10 @@
  #endif
  			pEntry->mpdu_attempts.QuadPart += total;
 +			pEntry->mpdu_retries.QuadPart += failed;

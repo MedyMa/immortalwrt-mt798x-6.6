@@ -61,7 +61,7 @@ Read only the fields present in an EML notification.
  			return;
  
  		/* update values */
-@@ -1702,5 +1702,6 @@
+@@ -1705,5 +1705,6 @@
  	case EMLMR:
 +		/* No MR bitmap/ack in the private STA_REC ABI. */
  		mld_attr->eml_caps.emlsr_supp = FALSE;

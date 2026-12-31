@@ -8,7 +8,7 @@ Do not act on a BAR for a missing peer or a different agreement.
 
 --- a/mt_wifi/common/ba_action.c
 +++ b/mt_wifi/common/ba_action.c
-@@ -2394,11 +2394,14 @@
+@@ -2398,11 +2398,14 @@
  	USHORT Idx;
  	BOOLEAN Status = TRUE;
  	bool retry_mlo = false;
@@ -23,7 +23,7 @@ Do not act on a BAR for a missing peer or a different agreement.
  	pEntry = entry_get(pAd, wcid);
  	if (!IS_VALID_ENTRY(pEntry)) {
  		MTWF_DBG(pAd, DBG_CAT_PROTO, CATPROTO_BA, DBG_LVL_ERROR,
-@@ -2423,32 +2426,46 @@
+@@ -2427,32 +2430,46 @@
  #endif /* DOT11_EHT_BE */
  
  #if defined(MT7990) && defined(DOT11_EHT_BE) && defined(CONFIG_AP_SUPPORT)
@@ -78,7 +78,7 @@ Do not act on a BAR for a missing peer or a different agreement.
  		if (IS_BA_WAITING(pBAEntry)) {
  			MTWF_DBG(pAd, DBG_CAT_PROTO, CATPROTO_BA, DBG_LVL_INFO,
  				"[WAITING] Receive ADDBA = %d/%d/%d/%d ACTN[%d->%d]\n",
-@@ -3305,10 +3322,12 @@
+@@ -3309,10 +3326,12 @@
  		}
  #endif /* DOT11_EHT_BE */
  
@@ -94,7 +94,7 @@ Do not act on a BAR for a missing peer or a different agreement.
  
 --- a/mt_wifi/chip/mcu/cmm_fw_uni_event.c
 +++ b/mt_wifi/chip/mcu/cmm_fw_uni_event.c
-@@ -2571,7 +2571,7 @@
+@@ -2580,7 +2580,7 @@
  	UINT32 status = prUniEventRROStatus->u4Status;
  	UINT16 idx = 0;
  #if defined(MT7990) && defined(DOT11_EHT_BE) && defined(CONFIG_AP_SUPPORT)
@@ -103,7 +103,7 @@ Do not act on a BAR for a missing peer or a different agreement.
  #endif
  
  	if (status > RRO_STATUS_SKIP_ADD)
-@@ -2608,9 +2608,6 @@
+@@ -2617,9 +2617,6 @@
  			return;
  		}
  		idx = mld_entry->ba_info.RecWcidArray[tid];
@@ -113,7 +113,7 @@ Do not act on a BAR for a missing peer or a different agreement.
  		mt_rcu_read_unlock();
  	}
  #endif /* DOT11_EHT_BE */
-@@ -2638,9 +2635,10 @@
+@@ -2647,9 +2644,10 @@
  		status);
  
  #if defined(MT7990) && defined(DOT11_EHT_BE) && defined(CONFIG_AP_SUPPORT)
@@ -129,7 +129,7 @@ Do not act on a BAR for a missing peer or a different agreement.
  		ba_entry->RetryCnt = 0;
 --- a/mt_wifi/common/cmm_data.c
 +++ b/mt_wifi/common/cmm_data.c
-@@ -4348,32 +4348,41 @@
+@@ -4350,32 +4350,41 @@
  
  #endif /* MT_MAC */
  #if defined(MT7990) && defined(DOT11_EHT_BE) && defined(CONFIG_AP_SUPPORT)

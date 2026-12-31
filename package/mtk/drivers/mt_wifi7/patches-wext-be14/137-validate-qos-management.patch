@@ -32,7 +32,7 @@ Subject: [PATCH] wifi7: validate MSCS descriptors and WAPP EPCS EDCA updates
 -				break;
  			cs_param.cs.header.cs_type = *(ptr + 1);
  			cs_param.cs.header.cs_mask = *(ptr + 2);
-@@ -1603,13 +1603,27 @@
+@@ -1607,13 +1607,27 @@
  		"EPCS STA: %pM, %s\n", sta->mac, sta->state ? "Enabled" : "Torndown");
  
  	pEntry = MacTableLookupForTx(pAd, sta->mac, wdev);
@@ -62,7 +62,7 @@ Subject: [PATCH] wifi7: validate MSCS descriptors and WAPP EPCS EDCA updates
  	if (!epcsEntry) {
  		MTWF_DBG(pAd, DBG_CAT_PROTO, CATPROTO_QOS_MAP, DBG_LVL_ERROR,
  			"alloc epcs entry failed.\n");
-@@ -1645,22 +1659,24 @@
+@@ -1649,22 +1663,24 @@
  				i, sta->wmmpe[j].cwmin, sta->wmmpe[j].cwmax, sta->wmmpe[j].aifsn, sta->wmmpe[j].txop);
  		}
 -

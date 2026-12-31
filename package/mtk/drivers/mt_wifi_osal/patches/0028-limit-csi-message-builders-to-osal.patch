@@ -1,0 +1,24 @@
+Subject: [PATCH] wifi-osal: keep CSI netlink message builders private
+
+Both helpers are used only by the CSI sender in this translation unit.
+
+--- a/mt_osal_csi.c
++++ b/mt_osal_csi.c
+@@ -167,7 +167,7 @@
+ 	return 0;
+ }
+ 
+-int mt_make_common_info(struct sk_buff *nl_skb, struct CSI_DATA_T *tmp_csi_data, void *msginfo)
++static int mt_make_common_info(struct sk_buff *nl_skb, struct CSI_DATA_T *tmp_csi_data, void *msginfo)
+ {
+ 	struct csi_msg_Info *pwdevinfo = (struct csi_msg_Info *)msginfo;
+ 
+@@ -210,7 +210,7 @@
+ 	return 0;
+ }
+ 
+-int mt_append_specific_info(struct sk_buff *nl_skb, struct CSI_DATA_T *tmp_csi_data)
++static int mt_append_specific_info(struct sk_buff *nl_skb, struct CSI_DATA_T *tmp_csi_data)
+ {
+ 	struct nlattr *chain_attr = NULL;
+ 	u16 data_count = tmp_csi_data->u2DataCount;

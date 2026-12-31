@@ -1,0 +1,102 @@
+Subject: [PATCH] wifi7: declare exported DFS registration and show handlers
+
+Keep the DFS callback typedefs with the registration API. Give the
+configuration query callbacks a shared signature under their build guards.
+
+--- a/mt_wifi/common/cmm_info.c
++++ b/mt_wifi/common/cmm_info.c
+@@ -10823,6 +10823,54 @@
+ }
+ #endif /* MEM_ALLOC_INFO_SUPPORT */
+ 
++#define DECLARE_SHOW_HANDLER(name) \
++	INT name(IN PRTMP_ADAPTER pAd, OUT RTMP_STRING *pBuf, IN ULONG BufLen)
++
++DECLARE_SHOW_HANDLER(Show_SSID_Proc);
++DECLARE_SHOW_HANDLER(Show_WirelessMode_Proc);
++DECLARE_SHOW_HANDLER(Show_TxBurst_Proc);
++DECLARE_SHOW_HANDLER(Show_TxPreamble_Proc);
++DECLARE_SHOW_HANDLER(Show_TxPower_Proc);
++DECLARE_SHOW_HANDLER(Show_Channel_Proc);
++DECLARE_SHOW_HANDLER(Show_BGProtection_Proc);
++DECLARE_SHOW_HANDLER(Show_RTSThreshold_Proc);
++DECLARE_SHOW_HANDLER(Show_FragThreshold_Proc);
++DECLARE_SHOW_HANDLER(Show_CountryRegion_Proc);
++DECLARE_SHOW_HANDLER(Show_CountryRegionABand_Proc);
++DECLARE_SHOW_HANDLER(Show_CountryCode_Proc);
++DECLARE_SHOW_HANDLER(Show_WmmCapable_Proc);
++DECLARE_SHOW_HANDLER(Show_IEEE80211H_Proc);
++DECLARE_SHOW_HANDLER(Show_STA_RAInfo_Proc);
++#ifdef DOT11_N_SUPPORT
++DECLARE_SHOW_HANDLER(Show_HtBw_Proc);
++DECLARE_SHOW_HANDLER(Show_HtMcs_Proc);
++DECLARE_SHOW_HANDLER(Show_HtGi_Proc);
++DECLARE_SHOW_HANDLER(Show_HtOpMode_Proc);
++DECLARE_SHOW_HANDLER(Show_HtExtcha_Proc);
++DECLARE_SHOW_HANDLER(Show_HtMpduDensity_Proc);
++DECLARE_SHOW_HANDLER(Show_HtBaWinSize_Proc);
++DECLARE_SHOW_HANDLER(Show_HtRdg_Proc);
++DECLARE_SHOW_HANDLER(Show_HtAmsdu_Proc);
++DECLARE_SHOW_HANDLER(Show_HtAutoBa_Proc);
++#endif /* DOT11_N_SUPPORT */
++#ifdef CONFIG_STA_SUPPORT
++DECLARE_SHOW_HANDLER(Show_NetworkType_Proc);
++DECLARE_SHOW_HANDLER(Show_WPAPSK_Proc);
++DECLARE_SHOW_HANDLER(Show_AutoReconnect_Proc);
++#endif /* CONFIG_STA_SUPPORT */
++#ifdef CONFIG_STA_SUPPORT
++#ifdef WSC_STA_SUPPORT
++DECLARE_SHOW_HANDLER(Show_WpsPbcBand_Proc);
++DECLARE_SHOW_HANDLER(Show_WpsManufacturer_Proc);
++DECLARE_SHOW_HANDLER(Show_WpsModelName_Proc);
++DECLARE_SHOW_HANDLER(Show_WpsDeviceName_Proc);
++DECLARE_SHOW_HANDLER(Show_WpsModelNumber_Proc);
++DECLARE_SHOW_HANDLER(Show_WpsSerialNumber_Proc);
++#endif /* WSC_STA_SUPPORT */
++#endif /* CONFIG_STA_SUPPORT */
++
++#undef DECLARE_SHOW_HANDLER
++
+ INT	Show_SSID_Proc(
+ 	IN	PRTMP_ADAPTER	pAd,
+ 	OUT	RTMP_STRING *pBuf,
+--- a/mt_wifi/common/cmm_rdm_mt.c
++++ b/mt_wifi/common/cmm_rdm_mt.c
+@@ -52,10 +52,6 @@
+ ********************************************************************************
+ */
+ 
+-typedef int (*_k_ARC_ZeroWait_DFS_collision_report_callback_fun_type) (UCHAR SyncNum, UCHAR monitored_Ch, UCHAR Bw);
+-typedef int (*_k_ARC_ZeroWait_DFS_CAC_Time_Meet_report_callback_fun_type)(UCHAR SyncNum, UCHAR Bw, UCHAR monitored_Ch);
+-typedef int (*_k_ARC_ZeroWait_DFS_NOP_Timeout_report_callback_fun_type) (UCHAR Bw80ChNum, PDFS_REPORT_AVALABLE_CH_LIST pBw80AvailableChList, UCHAR Bw40ChNum, PDFS_REPORT_AVALABLE_CH_LIST pBw40AvailableChList, UCHAR Bw20ChNum, PDFS_REPORT_AVALABLE_CH_LIST pBw20AvailableChList);
+-
+ _k_ARC_ZeroWait_DFS_collision_report_callback_fun_type radar_detected_callback_func;
+ _k_ARC_ZeroWait_DFS_CAC_Time_Meet_report_callback_fun_type DfsCacTimeOutCallBack;
+ _k_ARC_ZeroWait_DFS_NOP_Timeout_report_callback_fun_type DfsNopTimeOutCallBack;
+--- a/mt_wifi/include/mt_rdm.h
++++ b/mt_wifi/include/mt_rdm.h
+@@ -474,6 +474,24 @@
+ 	UCHAR RadarHitCnt;
+ } DFS_REPORT_AVALABLE_CH_LIST, *PDFS_REPORT_AVALABLE_CH_LIST;
+ 
++typedef int (*_k_ARC_ZeroWait_DFS_collision_report_callback_fun_type)(
++	UCHAR SyncNum, UCHAR monitored_Ch,
++	UCHAR Bw);
++typedef int (*_k_ARC_ZeroWait_DFS_CAC_Time_Meet_report_callback_fun_type)(
++	UCHAR SyncNum, UCHAR Bw,
++	UCHAR monitored_Ch);
++typedef int (*_k_ARC_ZeroWait_DFS_NOP_Timeout_report_callback_fun_type)(
++	UCHAR Bw80ChNum, PDFS_REPORT_AVALABLE_CH_LIST pBw80AvailableChList,
++	UCHAR Bw40ChNum, PDFS_REPORT_AVALABLE_CH_LIST pBw40AvailableChList,
++	UCHAR Bw20ChNum, PDFS_REPORT_AVALABLE_CH_LIST pBw20AvailableChList);
++
++void k_ZeroWait_DFS_Collision_Report_Callback_Function_Registeration(
++	_k_ARC_ZeroWait_DFS_collision_report_callback_fun_type callback_detect_collision_func);
++void k_ZeroWait_DFS_CAC_Time_Meet_Report_Callback_Function_Registeration(
++	_k_ARC_ZeroWait_DFS_CAC_Time_Meet_report_callback_fun_type callback_CAC_time_meet_func);
++void k_ZeroWait_DFS_NOP_Timeout_Report_Callback_Function_Registeration(
++	_k_ARC_ZeroWait_DFS_NOP_Timeout_report_callback_fun_type callback_NOP_Timeout_func);
++
+ typedef struct _NOP_REPORT_CH_LIST {
+ 	UCHAR Channel;
+ 	UCHAR Bw;

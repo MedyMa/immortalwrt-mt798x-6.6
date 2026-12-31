@@ -31,7 +31,7 @@ to BMLA, leaving both the WCID scratch space and existing queries intact.
  		COPY_MAC_ADDR(add_sta.mld_addr, bmgr_sta->mld_addr);
 +		add_sta.be14_peer_links = bmgr_sta->be14_peer_links;
  		add_sta.eml_caps = bmgr_sta->eml_caps;
-@@ -4921,3 +4922,8 @@
+@@ -4923,3 +4924,8 @@
  					bmgr_sta->eml_caps = ml_info->eml_caps;
  					bmgr_sta->mld_caps = ml_info->mld_caps;
 +					bmgr_sta->be14_peer_links = 0;
@@ -40,26 +40,26 @@ to BMLA, leaving both the WCID scratch space and existing queries intact.
 +						bmgr_sta->be14_peer_links = BIT(7) |
 +							GET_DOT11BE_ML_BASIC_CMM_MLD_CAP_MAX_LINKS(ml_info->mld_caps);
  					bmgr_sta->emlsr_sup = ml_info->emlsr_sup;
-@@ -7179,3 +7185,4 @@
+@@ -7181,3 +7187,4 @@
  			bmgr_sta->eml_caps = 0x1;
 +			bmgr_sta->be14_peer_links = 0;
  			bmgr_sta->emlsr_sup = 0x1;
  			bss_mngr_con_add_mld_sta(bss_entry, bmgr_sta);
 --- a/mt_wifi/common/mgmt/mgmt_entrytb.c
 +++ b/mt_wifi/common/mgmt/mgmt_entrytb.c
-@@ -3824,3 +3824,4 @@
+@@ -3826,3 +3826,4 @@
  		new_mld_entry->emlsr = add_sta->emlsr;
  		new_mld_entry->eml_cap = add_sta->eml_caps;
 +		new_mld_entry->be14_peer_links = add_sta->be14_peer_links;
  		for (i = 0; i < BSS_MNGR_MAX_BAND_NUM; i++) {
 --- a/mt_wifi/ap/ap_cfg.c
 +++ b/mt_wifi/ap/ap_cfg.c
-@@ -24953,3 +24953,4 @@
+@@ -24871,3 +24871,4 @@
  #define BE14_POLICY_V2_FLAG 0x4d3f
  #define BE14_EML_FLAG 0x4d40
 +#define BE14_PEER_CAPS_FLAG 0x4d41
  extern u8 be14_eml_dw29(RTMP_ADAPTER *pAd, u16 idx, const u8 *peer);
-@@ -25159,5 +25160,7 @@
+@@ -25077,5 +25078,7 @@
  #if defined(MT7990) && defined(HWIFI_SUPPORT)
 -	bool extended = wrq && wrq->u.data.flags == BE14_EML_FLAG;
 +	bool peer_caps = wrq && wrq->u.data.flags == BE14_PEER_CAPS_FLAG;
@@ -68,24 +68,24 @@ to BMLA, leaving both the WCID scratch space and existing queries intact.
 +	bool peer_caps = false;
  	bool extended = false;
  #endif
-@@ -25184,3 +25187,3 @@
+@@ -25102,3 +25105,3 @@
  	if (details)
 -		stride += BE14_DETAILS_SIZE + (extended ? 3 : 0);
 +		stride += BE14_DETAILS_SIZE + (peer_caps ? 4 : extended ? 3 : 0);
  	if (mpdu)
-@@ -25203,3 +25206,4 @@
+@@ -25121,3 +25124,4 @@
  		return RTMP_IO_ENOMEM;
 -	memcpy(buf, extended ? "BMLA" : details ? "BML9" : inform6 ? "BML8" : dual ? "BML7" : mpdu ? "BML6" : air ? "BML5" :
 +	memcpy(buf, peer_caps ? "BMLB" : extended ? "BMLA" : details ? "BML9" :
 +	       inform6 ? "BML8" : dual ? "BML7" : mpdu ? "BML6" : air ? "BML5" :
  	       uplink ? "BML4" : stats ? "BML3" : "BML2", 4);
-@@ -25255,3 +25259,5 @@
+@@ -25173,3 +25177,5 @@
  				row[48] = e->wcid;
  				row[49] = e->wcid >> 8;
 +				if (peer_caps)
 +					row[50] = READ_ONCE(m->be14_peer_links);
  			}
-@@ -25525,3 +25531,4 @@
+@@ -25443,3 +25449,4 @@
  #if defined(MT7990) && defined(HWIFI_SUPPORT)
 +                            wrq->u.data.flags == BE14_PEER_CAPS_FLAG ||
                              wrq->u.data.flags == BE14_EML_FLAG ||

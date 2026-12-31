@@ -113,7 +113,7 @@ touching unrelated peers or the data path.
  #ifdef RT_CFG80211_SUPPORT
  int mtk_cfg80211_nt2lm_request(
  	IN PRTMP_ADAPTER ad,
-@@ -298,7 +264,4 @@
+@@ -303,7 +269,4 @@
  
  int mld_sta_tid_map_show(IN struct wifi_dev *wdev);
  int mld_ap_tid_map_show(void);
@@ -123,7 +123,7 @@ touching unrelated peers or the data path.
  #endif /*_T2LM_H_*/
 --- a/mt_wifi/ap/ap.c
 +++ b/mt_wifi/ap/ap.c
-@@ -8865,16 +8865,9 @@
+@@ -8866,16 +8866,9 @@
  	}
  
  	if (get_value_by_key("dir", tmpbuf, 100, attrs)) {
@@ -143,7 +143,7 @@ touching unrelated peers or the data path.
  		}
  	} else {
  		MTWF_DBG(NULL, DBG_CAT_MLO, CATMLO_T2LM, DBG_LVL_ERROR,
-@@ -8888,7 +8881,10 @@
+@@ -8889,7 +8882,10 @@
  
  		/* tid map acceptable format aa:bb:cc (len=8) */
  		len = strlen(tmpbuf);
@@ -155,7 +155,7 @@ touching unrelated peers or the data path.
  			MTWF_DBG(NULL, DBG_CAT_MLO, CATMLO_T2LM, DBG_LVL_ERROR,
  				"invalid tid map (len=%d)\n", len);
  			ret = -EINVAL;
-@@ -9152,60 +9148,23 @@
+@@ -9153,60 +9149,23 @@
  		u8 dir;
  		u8 tid_map[MLD_LINK_MAX] = {0};
  		MAC_TABLE_ENTRY *entry = NULL;
@@ -228,7 +228,7 @@ touching unrelated peers or the data path.
  	} else if (strcmp("teardown", n2tlm_op) == 0) {
  		u8 addr[MAC_ADDR_LEN];
  		MAC_TABLE_ENTRY *entry = NULL;
-@@ -9219,7 +9178,8 @@
+@@ -9220,7 +9179,8 @@
  			MTWF_PRINT("err: entry(%pM) is not valid\n", addr);
  			return FALSE;
  		}
@@ -238,7 +238,7 @@ touching unrelated peers or the data path.
  	} else if (strcmp("show", n2tlm_op) == 0) {
  		mld_sta_tid_map_show(wdev);
  	} else {
-@@ -9236,7 +9196,7 @@
+@@ -9237,7 +9197,7 @@
  	MTWF_PRINT
  		("\t\top: req|teardown\n");
  	MTWF_PRINT
@@ -257,7 +257,7 @@ touching unrelated peers or the data path.
  	}
  
  	return ret;
-@@ -5155,6 +5156,9 @@
+@@ -5157,6 +5158,9 @@
  	u8 link;
  	struct bmgr_mld_link *mld_link = NULL;
  
@@ -267,7 +267,7 @@ touching unrelated peers or the data path.
  	/* send del_sta event to active link */
  	for (link = 0; link < BSS_MNGR_MAX_BAND_NUM; link++) {
  		ret = NDIS_STATUS_SUCCESS;
-@@ -5213,6 +5217,8 @@
+@@ -5215,6 +5219,8 @@
  					break;
  				case MLD_DISC_OP_DEL_STA_LINK:
  					ret = bss_mngr_con_del_mld_sta_link(&bmgr_sta->mld_link[entry->link_id], op);

@@ -1,0 +1,232 @@
+Subject: [PATCH] wifi7: share MU-MIMO and runtime command prototypes
+
+Use the AP MU-MIMO header for the command handlers and rtmp.h for
+common information helpers. Keep handler signatures unchanged and
+declare the BA reorder timer before expanding its definition.
+
+--- a/mt_wifi/ap/ap_cfg.c
++++ b/mt_wifi/ap/ap_cfg.c
+@@ -128,73 +128,6 @@
+ };
+ #endif
+ 
+-#ifdef CFG_SUPPORT_MU_MIMO
+-
+-/* iwprive test code */
+-
+-INT32 hqa_mu_get_qd(PRTMP_ADAPTER pAd, RTMP_STRING *arg);
+-INT32 hqa_mu_get_init_mcs(PRTMP_ADAPTER pAd, RTMP_STRING *arg);
+-INT32 hqa_mu_get_lq(PRTMP_ADAPTER pAd, RTMP_STRING *arg);
+-
+-INT32 hqa_mu_cal_init_mcs(PRTMP_ADAPTER pAd, RTMP_STRING *arg);
+-INT32 hqa_mu_cal_lq(PRTMP_ADAPTER pAd, RTMP_STRING *arg);
+-
+-INT32 hqa_mu_set_snr_offset(PRTMP_ADAPTER pAd, RTMP_STRING *arg);
+-INT32 hqa_mu_set_zero_nss(PRTMP_ADAPTER pAd, RTMP_STRING *arg);
+-INT32 hqa_mu_set_speedup_lq(PRTMP_ADAPTER pAd, RTMP_STRING *arg);
+-INT32 hqa_mu_set_mu_table(PRTMP_ADAPTER pAd, RTMP_STRING *arg);
+-INT32 hqa_mu_set_group(PRTMP_ADAPTER pAd, RTMP_STRING *arg);
+-INT32 hqa_mu_set_enable(PRTMP_ADAPTER pAd, RTMP_STRING *arg);
+-INT32 hqa_mu_set_gid_up(PRTMP_ADAPTER pAd, RTMP_STRING *arg);
+-INT32 hqa_su_cal_lq(PRTMP_ADAPTER pAd, RTMP_STRING *arg);
+-INT32 hqa_su_get_lq(PRTMP_ADAPTER pAd, RTMP_STRING *arg);
+-INT32 hqa_mu_set_trigger_mu_tx(PRTMP_ADAPTER pAd, RTMP_STRING *arg);
+-INT32 hqa_mu_reset_murx_cnt(PRTMP_ADAPTER pAd, RTMP_STRING *arg);
+-INT32 hqa_mu_reset_mutx_cnt(PRTMP_ADAPTER pAd, RTMP_STRING *arg);
+-
+-/* get function */
+-INT ShowMuEnableProc(RTMP_ADAPTER *pAd, RTMP_STRING *arg);
+-INT ShowMuProfileProc(RTMP_ADAPTER *pAd, RTMP_STRING *arg);
+-INT ShowClusterTblEntryProc(RTMP_ADAPTER *pAd, RTMP_STRING *arg);
+-INT ShowGroupUserThresholdProc(RTMP_ADAPTER *pAd, RTMP_STRING *arg);
+-INT ShowGroupNssThresholdProc(RTMP_ADAPTER *pAd, RTMP_STRING *arg);
+-INT ShowTxReqMinTimeProc(RTMP_ADAPTER *pAd, RTMP_STRING *arg);
+-INT ShowSuNssCheckProc(RTMP_ADAPTER *pAd, RTMP_STRING *arg);
+-INT ShowCalcInitMCSProc(RTMP_ADAPTER *pAd, RTMP_STRING *arg);
+-INT ShowTxopDefaultProc(RTMP_ADAPTER *pAd, RTMP_STRING *arg);
+-INT ShowSuLossThresholdProc(RTMP_ADAPTER *pAd, RTMP_STRING *arg);
+-INT ShowMuGainThresholdProc(RTMP_ADAPTER *pAd, RTMP_STRING *arg);
+-INT ShowSecondaryAcPolicyProc(RTMP_ADAPTER *pAd, RTMP_STRING *arg);
+-INT ShowGroupTblDmcsMaskProc(RTMP_ADAPTER *pAd, RTMP_STRING *arg);
+-INT ShowMaxGroupSearchCntProc(RTMP_ADAPTER *pAd, RTMP_STRING *arg);
+-INT ShowMuProfileTxStsCntProc(RTMP_ADAPTER *pAd, RTMP_STRING *arg);
+-INT ShowHqaMURxPktCnt(RTMP_ADAPTER *pAd, RTMP_STRING *arg);
+-INT ShowHqaMUTxPktCnt(RTMP_ADAPTER *pAd, RTMP_STRING *arg);
+-
+-/* set function */
+-INT SetMuProfileProc(RTMP_ADAPTER *pAd, RTMP_STRING *arg);
+-INT SetGroupTblEntryProc(RTMP_ADAPTER *pAd, RTMP_STRING *arg);
+-INT SetClusterTblEntryProc(RTMP_ADAPTER *pAd, RTMP_STRING *arg);
+-INT SetMuEnableProc(RTMP_ADAPTER *pAd, RTMP_STRING *arg);
+-INT SetGroupUserThresholdProc(RTMP_ADAPTER *pAd, RTMP_STRING *arg);
+-INT SetGroupNssThresholdProc(RTMP_ADAPTER *pAd, RTMP_STRING *arg);
+-INT SetTxReqMinTimeProc(RTMP_ADAPTER *pAd, RTMP_STRING *arg);
+-INT SetSuNssCheckProc(RTMP_ADAPTER *pAd, RTMP_STRING *arg);
+-INT SetCalculateInitMCSProc(RTMP_ADAPTER *pAd, RTMP_STRING *arg);
+-INT SetTriggerGIDMgmtFrameProc(RTMP_ADAPTER *pAd, RTMP_STRING *arg);
+-INT SetTriggerMuTxProc(RTMP_ADAPTER *pAd, RTMP_STRING *arg);
+-INT SetTriggerDegroupProc(RTMP_ADAPTER *pAd, RTMP_STRING *arg);
+-INT SetTriggerGroupProc(RTMP_ADAPTER *pAd, RTMP_STRING *arg);
+-INT SetTriggerBbpProc(RTMP_ADAPTER *pAd, RTMP_STRING *arg);
+-INT SetTriggerSndProc(RTMP_ADAPTER *pAd, RTMP_STRING *arg);
+-INT SetMuNdpDeltaTxPwr(RTMP_ADAPTER *pAd, RTMP_STRING *arg);
+-INT SetTxopDefaultProc(RTMP_ADAPTER *pAd, RTMP_STRING *arg);
+-INT SetSuLossThresholdProc(RTMP_ADAPTER *pAd, RTMP_STRING *arg);
+-INT SetMuGainThresholdProc(RTMP_ADAPTER *pAd, RTMP_STRING *arg);
+-INT SetSecondaryAcPolicyProc(RTMP_ADAPTER *pAd, RTMP_STRING *arg);
+-INT SetGroupTblDmcsMaskProc(RTMP_ADAPTER *pAd, RTMP_STRING *arg);
+-INT SetMaxGroupSearchCntProc(RTMP_ADAPTER *pAd, RTMP_STRING *arg);
+-#endif
+ 
+ #ifdef AIR_MONITOR
+ INT Set_Enable_Air_Monitor_Proc(RTMP_ADAPTER *pAd, RTMP_STRING *arg);
+@@ -389,9 +322,6 @@
+ #endif /* DBG_DAIGNOSE */
+ #endif /* RTMP_MAC_PCI */
+ 
+-INT show_timer_list(RTMP_ADAPTER *pAd, RTMP_STRING *arg);
+-INT show_wtbl_state(RTMP_ADAPTER *pAd, RTMP_STRING *arg);
+-
+ INT show_radio_info_proc(RTMP_ADAPTER *pAd, RTMP_STRING *arg);
+ 
+ INT Show_Sat_Reset_Proc(RTMP_ADAPTER *pAd, RTMP_STRING *arg);
+@@ -766,7 +696,6 @@
+ }
+ #endif /*DBG_STARVATION*/
+ 
+-INT32 show_wmm_info(RTMP_ADAPTER *pAd, RTMP_STRING *arg);
+ #ifdef DOT11_HE_AX
+ UINT16 he_mcs_map(UINT8 nss, UINT8 he_mcs);
+ #endif
+--- a/mt_wifi/common/ba_action.c
++++ b/mt_wifi/common/ba_action.c
+@@ -42,8 +42,8 @@
+ }
+ #endif
+ 
+-BUILD_TIMER_FUNCTION(ba_reorder_timeout_Exec);
+-DECLARE_TIMER_FUNCTION(ba_reorder_timeout_Exec);
++DECLARE_TIMER_FUNCTION(ba_reorder_timeout_Exec);
++BUILD_TIMER_FUNCTION(ba_reorder_timeout_Exec);
+ 
+ static inline void update_last_in_sn(struct BA_REC_ENTRY *pBAEntry, u16 sn)
+ {
+--- a/mt_wifi/common/cmm_cfg.c
++++ b/mt_wifi/common/cmm_cfg.c
+@@ -37,7 +37,6 @@
+ #endif /* FT_R1KH_KEEP */
+ #define MSG_LEN 2048
+ static BOOLEAN RT_isLegalCmdBeforeInfUp(RTMP_STRING *SetCmd);
+-RTMP_STRING *wdev_type2str(int type);
+ BOOLEAN g_fgCommand;
+ #ifdef DATA_TXPWR_CTRL
+ UINT8 g_u1MinPwrlimit[MAX_BAND_NUM];
+--- a/mt_wifi/include/ap/ap_mumimo.h
++++ b/mt_wifi/include/ap/ap_mumimo.h
+@@ -804,10 +804,70 @@
+ 	P_MU_STRUCT_MU_STA_PARAM ptr
+ );
+ 
+-INT SetMuEnableProc(
+-	RTMP_ADAPTER * pAd,
+-	RTMP_STRING * arg
+-);
+-
++/* MU-MIMO private commands */
++
++INT32 hqa_mu_get_qd(PRTMP_ADAPTER pAd, RTMP_STRING *arg);
++INT32 hqa_mu_get_init_mcs(PRTMP_ADAPTER pAd, RTMP_STRING *arg);
++INT32 hqa_mu_get_lq(PRTMP_ADAPTER pAd, RTMP_STRING *arg);
++
++INT32 hqa_mu_cal_init_mcs(PRTMP_ADAPTER pAd, RTMP_STRING *arg);
++INT32 hqa_mu_cal_lq(PRTMP_ADAPTER pAd, RTMP_STRING *arg);
++
++INT32 hqa_mu_set_snr_offset(PRTMP_ADAPTER pAd, RTMP_STRING *arg);
++INT32 hqa_mu_set_zero_nss(PRTMP_ADAPTER pAd, RTMP_STRING *arg);
++INT32 hqa_mu_set_speedup_lq(PRTMP_ADAPTER pAd, RTMP_STRING *arg);
++INT32 hqa_mu_set_mu_table(PRTMP_ADAPTER pAd, RTMP_STRING *arg);
++INT32 hqa_mu_set_group(PRTMP_ADAPTER pAd, RTMP_STRING *arg);
++INT32 hqa_mu_set_enable(PRTMP_ADAPTER pAd, RTMP_STRING *arg);
++INT32 hqa_mu_set_gid_up(PRTMP_ADAPTER pAd, RTMP_STRING *arg);
++INT32 hqa_su_cal_lq(PRTMP_ADAPTER pAd, RTMP_STRING *arg);
++INT32 hqa_su_get_lq(PRTMP_ADAPTER pAd, RTMP_STRING *arg);
++INT32 hqa_mu_set_trigger_mu_tx(PRTMP_ADAPTER pAd, RTMP_STRING *arg);
++INT32 hqa_mu_reset_murx_cnt(PRTMP_ADAPTER pAd, RTMP_STRING *arg);
++INT32 hqa_mu_reset_mutx_cnt(PRTMP_ADAPTER pAd, RTMP_STRING *arg);
++
++/* get function */
++INT ShowMuEnableProc(RTMP_ADAPTER *pAd, RTMP_STRING *arg);
++INT ShowMuProfileProc(RTMP_ADAPTER *pAd, RTMP_STRING *arg);
++INT ShowGroupTblEntryProc(RTMP_ADAPTER *pAd, RTMP_STRING *arg);
++INT ShowClusterTblEntryProc(RTMP_ADAPTER *pAd, RTMP_STRING *arg);
++INT ShowGroupUserThresholdProc(RTMP_ADAPTER *pAd, RTMP_STRING *arg);
++INT ShowGroupNssThresholdProc(RTMP_ADAPTER *pAd, RTMP_STRING *arg);
++INT ShowTxReqMinTimeProc(RTMP_ADAPTER *pAd, RTMP_STRING *arg);
++INT ShowSuNssCheckProc(RTMP_ADAPTER *pAd, RTMP_STRING *arg);
++INT ShowCalcInitMCSProc(RTMP_ADAPTER *pAd, RTMP_STRING *arg);
++INT ShowTxopDefaultProc(RTMP_ADAPTER *pAd, RTMP_STRING *arg);
++INT ShowSuLossThresholdProc(RTMP_ADAPTER *pAd, RTMP_STRING *arg);
++INT ShowMuGainThresholdProc(RTMP_ADAPTER *pAd, RTMP_STRING *arg);
++INT ShowSecondaryAcPolicyProc(RTMP_ADAPTER *pAd, RTMP_STRING *arg);
++INT ShowGroupTblDmcsMaskProc(RTMP_ADAPTER *pAd, RTMP_STRING *arg);
++INT ShowMaxGroupSearchCntProc(RTMP_ADAPTER *pAd, RTMP_STRING *arg);
++INT ShowMuProfileTxStsCntProc(RTMP_ADAPTER *pAd, RTMP_STRING *arg);
++INT ShowHqaMURxPktCnt(RTMP_ADAPTER *pAd, RTMP_STRING *arg);
++INT ShowHqaMUTxPktCnt(RTMP_ADAPTER *pAd, RTMP_STRING *arg);
++
++/* set function */
++INT SetMuProfileProc(RTMP_ADAPTER *pAd, RTMP_STRING *arg);
++INT SetGroupTblEntryProc(RTMP_ADAPTER *pAd, RTMP_STRING *arg);
++INT SetClusterTblEntryProc(RTMP_ADAPTER *pAd, RTMP_STRING *arg);
++INT SetMuEnableProc(RTMP_ADAPTER *pAd, RTMP_STRING *arg);
++INT SetGroupUserThresholdProc(RTMP_ADAPTER *pAd, RTMP_STRING *arg);
++INT SetGroupNssThresholdProc(RTMP_ADAPTER *pAd, RTMP_STRING *arg);
++INT SetTxReqMinTimeProc(RTMP_ADAPTER *pAd, RTMP_STRING *arg);
++INT SetSuNssCheckProc(RTMP_ADAPTER *pAd, RTMP_STRING *arg);
++INT SetCalculateInitMCSProc(RTMP_ADAPTER *pAd, RTMP_STRING *arg);
++INT SetTriggerGIDMgmtFrameProc(RTMP_ADAPTER *pAd, RTMP_STRING *arg);
++INT SetTriggerMuTxProc(RTMP_ADAPTER *pAd, RTMP_STRING *arg);
++INT SetTriggerDegroupProc(RTMP_ADAPTER *pAd, RTMP_STRING *arg);
++INT SetTriggerGroupProc(RTMP_ADAPTER *pAd, RTMP_STRING *arg);
++INT SetTriggerBbpProc(RTMP_ADAPTER *pAd, RTMP_STRING *arg);
++INT SetTriggerSndProc(RTMP_ADAPTER *pAd, RTMP_STRING *arg);
++INT SetMuNdpDeltaTxPwr(RTMP_ADAPTER *pAd, RTMP_STRING *arg);
++INT SetTxopDefaultProc(RTMP_ADAPTER *pAd, RTMP_STRING *arg);
++INT SetSuLossThresholdProc(RTMP_ADAPTER *pAd, RTMP_STRING *arg);
++INT SetMuGainThresholdProc(RTMP_ADAPTER *pAd, RTMP_STRING *arg);
++INT SetSecondaryAcPolicyProc(RTMP_ADAPTER *pAd, RTMP_STRING *arg);
++INT SetGroupTblDmcsMaskProc(RTMP_ADAPTER *pAd, RTMP_STRING *arg);
++INT SetMaxGroupSearchCntProc(RTMP_ADAPTER *pAd, RTMP_STRING *arg);
+ 
+ #endif  /* __AP_MUMIMO_H__ */
+--- a/mt_wifi/include/rtmp.h
++++ b/mt_wifi/include/rtmp.h
+@@ -11785,8 +11785,13 @@
+ INT show_current_rssi(RTMP_ADAPTER *pAd, RTMP_STRING *arg);
+ #endif
+ 
++RTMP_STRING *wdev_type2str(int type);
++INT show_timer_list(RTMP_ADAPTER *pAd, RTMP_STRING *arg);
++INT show_wtbl_state(RTMP_ADAPTER *pAd, RTMP_STRING *arg);
++
+ #ifdef MT_MAC
++INT32 show_wmm_info(RTMP_ADAPTER *pAd, RTMP_STRING *arg);
+ INT Show_PSTable_Proc(RTMP_ADAPTER *pAd, RTMP_STRING *arg);
+ INT show_wtbl_proc(RTMP_ADAPTER *pAd, RTMP_STRING *arg);
+ INT show_wtbl_mlo_omac_proc(RTMP_ADAPTER *pAd, RTMP_STRING *arg);
+ INT show_wtbltlv_proc(RTMP_ADAPTER *pAd, RTMP_STRING *arg);
+--- a/mt_wifi/sta/sta_cfg.c
++++ b/mt_wifi/sta/sta_cfg.c
+@@ -35,12 +35,6 @@
+ 
+ INT Set_AdhocN_Proc(RTMP_ADAPTER *pAd, RTMP_STRING *arg);
+ 
+-
+-INT show_timer_list(RTMP_ADAPTER *pAd, RTMP_STRING *arg);
+-
+-INT show_wtbl_state(RTMP_ADAPTER *pAd, RTMP_STRING *arg);
+-
+-
+ #ifdef REDUCE_TCP_ACK_SUPPORT
+ INT Set_ReduceAckEnable_Proc(
+ 	IN  PRTMP_ADAPTER   pAdapter,

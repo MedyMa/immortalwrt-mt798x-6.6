@@ -7,7 +7,7 @@ downlink observations. No changes to the regular MAC table or TX path.
 
 --- a/mt_wifi/common/cmm_data.c
 +++ b/mt_wifi/common/cmm_data.c
-@@ -6340,2 +6340,22 @@
+@@ -6346,2 +6346,22 @@
 -/* Connac3 RX group 3, DW20 and DW22 (wf_rx_descriptor_besra.h). */
 -static u32 be14_rx_word(u32 v0, u32 v2)
 +/* Connac3 RX group 3, DW20 and DW22 (wf_rx_descriptor_besra.h). */
@@ -32,17 +32,17 @@ downlink observations. No changes to the regular MAC table or TX path.
 +}
 +
 +static u32 be14_rx_word(u32 v0, u32 v2)
-@@ -6347,1 +6367,1 @@
+@@ -6353,1 +6373,1 @@
 -	    !ru || mcs > 13 || nsts > 3 || gi > 2 || bw > 5 ||
 +	    mcs > 13 || nsts > 3 || gi > 2 || bw > 5 || !be14_ru_fits(ru, bw) ||
-@@ -6362,1 +6382,1 @@
+@@ -6368,1 +6388,1 @@
 -	u32 groups, off, d1, length;
 +	u32 groups, off, d1, length, v2;
-@@ -6370,2 +6390,1 @@
+@@ -6376,2 +6396,1 @@
 -	if (!(groups & BIT(2)) || ((d1 >> 27) & 3) != band ||
 -	    (groups & BIT(4)))
 +	if (!(groups & BIT(2)) || ((d1 >> 27) & 3) != band)
-@@ -6377,1 +6396,17 @@
+@@ -6383,1 +6402,17 @@
 -	return be14_rx_word(le32_to_cpu(dw[off]), le32_to_cpu(dw[off + 2]));
 +	v2 = le32_to_cpu(dw[off + 2]);
 +	/* For a full Connac3 descriptor Group 5 follows P-RXV. Accept
@@ -63,7 +63,7 @@ downlink observations. No changes to the regular MAC table or TX path.
 +	return be14_rx_word(le32_to_cpu(dw[off]), v2);
 --- a/mt_wifi/common/cmm_info.c
 +++ b/mt_wifi/common/cmm_info.c
-@@ -7806,5 +7806,8 @@
+@@ -7817,5 +7817,8 @@
 -			/* The MCU reports the last contention rate. A triggered
 -			 * uplink is not a contention sample. Prefer that complete
 -			 * fresh RX vector over an unrelated MU query. Never graft
@@ -77,7 +77,7 @@ downlink observations. No changes to the regular MAC table or TX path.
 +			    (pDst->LastRxRate.field.MODE == MODE_EHT_TB ||
 +			     pDst->LastRxRate.field.MODE == MODE_EHT_MU ||
 +			     pDst->LastRxRate.field.MODE == MODE_RATE_UNKNOWN_FIX)) {
-@@ -7818,6 +7821,3 @@
+@@ -7829,6 +7832,3 @@
 -					if (sample.word && ((sample.word & 0xfffff) == pDst->LastRxRate.word ||
 -					    (sample.field.MODE == MODE_EHT_TB &&
 -					     pDst->LastRxRate.field.MODE == MODE_EHT_MU &&
@@ -89,16 +89,16 @@ downlink observations. No changes to the regular MAC table or TX path.
 +					    width == sample.field.BW)
 --- a/mt_wifi/ap/ap_cfg.c
 +++ b/mt_wifi/ap/ap_cfg.c
-@@ -24816,1 +24816,4 @@
+@@ -24734,1 +24734,4 @@
 -#define BE14_UPLINK_SIZE 13
 +#define BE14_UPLINK_SIZE 13
 +/* BML5 = BML3 + LE16 secured MLO AID + primary channel, or three
 + * zero bytes. This is a read-only identity check, not a TX result. */
 +#define BE14_AIR_FLAG 0x4d36
-@@ -24874,1 +24877,1 @@
+@@ -24792,1 +24795,1 @@
 -	bool stats, uplink;
 +	bool stats, uplink, air;
-@@ -24887,3 +24890,4 @@
+@@ -24805,3 +24808,4 @@
 -	if (uplink && !capable(CAP_NET_ADMIN))
 -		return -EPERM;
 -	stats = uplink || wrq->u.data.flags == BE14_STATS_FLAG;
@@ -106,15 +106,15 @@ downlink observations. No changes to the regular MAC table or TX path.
 +	if ((uplink || air) && !capable(CAP_NET_ADMIN))
 +		return -EPERM;
 +	stats = air || uplink || wrq->u.data.flags == BE14_STATS_FLAG;
-@@ -24892,1 +24896,3 @@
+@@ -24810,1 +24814,3 @@
 -		stride += BE14_UPLINK_SIZE;
 +		stride += BE14_UPLINK_SIZE;
 +	if (air)
 +		stride += 3;
-@@ -24902,1 +24908,1 @@
+@@ -24820,1 +24826,1 @@
 -	memcpy(buf, uplink ? "BML4" : stats ? "BML3" : "BML2", 4);
 +	memcpy(buf, air ? "BML5" : uplink ? "BML4" : stats ? "BML3" : "BML2", 4);
-@@ -24975,1 +24981,11 @@
+@@ -24893,1 +24899,11 @@
 -		if (uplink && IS_MT7990(ad) && be14_native_peer(ap, e))
 +		if (air && role == 2 && IS_MT7990(ad) &&
 +		    READ_ONCE(e->tr_entry.PortSecured) == WPA_802_1X_PORT_SECURED) {
@@ -127,7 +127,7 @@ downlink observations. No changes to the regular MAC table or TX path.
 +			}
 +		}
 +		if (uplink && IS_MT7990(ad) && be14_native_peer(ap, e))
-@@ -25141,1 +25157,2 @@
+@@ -25059,1 +25075,2 @@
 -                            wrq->u.data.flags == BE14_UPLINK_FLAG)) {
 +                            wrq->u.data.flags == BE14_UPLINK_FLAG ||
 +                            wrq->u.data.flags == BE14_AIR_FLAG)) {

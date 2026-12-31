@@ -9,9 +9,9 @@ because bit 2 is clear. Rate-limit TID 0 diagnostics; omit addresses.
 
 --- a/mt_wifi/common/ba_action.c
 +++ b/mt_wifi/common/ba_action.c
-@@ -2211,0 +2212 @@
+@@ -2215,0 +2216 @@
 +	bool retry_mlo = false;
-@@ -2239,0 +2241,7 @@
+@@ -2243,0 +2245,7 @@
 +#if defined(MT7990) && defined(DOT11_EHT_BE) && defined(CONFIG_AP_SUPPORT)
 +	retry_mlo = mld_entry && mld_entry->link_num > 1 && IS_MT7990(pAd) &&
 +		IS_ENTRY_CLIENT(pEntry) && pEntry->wdev && pEntry->wdev->wdev_type == WDEV_TYPE_AP;
@@ -19,9 +19,9 @@ because bit 2 is clear. Rate-limit TID 0 diagnostics; omit addresses.
 +		pr_info_ratelimited("mt_wifi: MLO RX BA add wcid=%u tid=0 ssn=%u win=%u\n",
 +				    wcid, ba_start_seq, ba_buffer_size);
 +#endif
-@@ -2244,0 +2253 @@
+@@ -2248,0 +2257 @@
 +		NdisAcquireSpinLock(&pBAEntry->RxReRingLock);
-@@ -2246,8 +2255,13 @@
+@@ -2250,8 +2259,13 @@
 -				pBAEntry->REC_BA_Status == Recipient_Initialization) {
 -			MTWF_DBG(pAd, DBG_CAT_PROTO, CATPROTO_BA, DBG_LVL_ERROR,
 -				"Previous BA is not finished yet, (Wcid/TID/LastIndSeq/SSN = %d/%d/%d/%d)\n",
@@ -43,7 +43,7 @@ because bit 2 is clear. Rate-limit TID 0 diagnostics; omit addresses.
 +			pr_info_ratelimited("mt_wifi: MLO RX BA retry wcid=%u tid=%u ssn=%u\n",
 +					    wcid, tid, ba_start_seq);
 +		}
-@@ -3007,0 +3022,7 @@
+@@ -3011,0 +3026,7 @@
 +#if defined(MT7990) && defined(DOT11_EHT_BE) && defined(CONFIG_AP_SUPPORT)
 +		MAC_TABLE_ENTRY *peer = entry_get(pAd, Elem->Wcid);
 +
@@ -53,20 +53,20 @@ because bit 2 is clear. Rate-limit TID 0 diagnostics; omit addresses.
 +#endif
 --- a/mt_wifi/chip/mcu/cmm_fw_uni_event.c
 +++ b/mt_wifi/chip/mcu/cmm_fw_uni_event.c
-@@ -2439,0 +2440,4 @@
+@@ -2441,0 +2442,4 @@
 +#if defined(MT7990) && defined(DOT11_EHT_BE) && defined(CONFIG_AP_SUPPORT)
 +	if (!prUniEventRxDelBa->ucTid && IS_MT7990(ad) && IS_ENTRY_MLO(entry) && IS_ENTRY_CLIENT(entry))
 +		pr_info_ratelimited("mt_wifi: MLO RX BA firmware DELBA wcid=%u tid=0\n", entry->wcid);
 +#endif
-@@ -2563,0 +2568,3 @@
+@@ -2572,0 +2577,3 @@
 +#if defined(MT7990) && defined(DOT11_EHT_BE) && defined(CONFIG_AP_SUPPORT)
 +	bool multi_link = false;
 +#endif
-@@ -2590,0 +2598,3 @@
+@@ -2599,0 +2607,3 @@
 +#if defined(MT7990) && defined(CONFIG_AP_SUPPORT)
 +		multi_link = mld_entry->link_num > 1 && IS_MT7990(ad) && IS_ENTRY_CLIENT(pEntry);
 +#endif
-@@ -2611,0 +2622,8 @@
+@@ -2620,0 +2631,8 @@
 +#if defined(MT7990) && defined(DOT11_EHT_BE) && defined(CONFIG_AP_SUPPORT)
 +	/* A multi-link peer shares the retry budget across its links.
 +	 * A successful installation starts a fresh budget for the next add. */
@@ -77,7 +77,7 @@ because bit 2 is clear. Rate-limit TID 0 diagnostics; omit addresses.
 +#endif
 --- a/mt_wifi/common/cmm_data.c
 +++ b/mt_wifi/common/cmm_data.c
-@@ -4174,0 +4175,33 @@
+@@ -4176,0 +4177,33 @@
 +#if defined(MT7990) && defined(DOT11_EHT_BE) && defined(CONFIG_AP_SUPPORT)
 +		if (IS_MT7990(pAd) && VALID_UCAST_ENTRY_WCID(pAd, pRxBlk->wcid)) {
 +			MAC_TABLE_ENTRY *peer = entry_get(pAd, pRxBlk->wcid);

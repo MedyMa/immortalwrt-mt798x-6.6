@@ -59,7 +59,7 @@ Subject: [PATCH] mt_wifi7: qualify terminal drops and host management TX by asso
  };
 --- a/mt_wifi/common/cmm_data.c
 +++ b/mt_wifi/common/cmm_data.c
-@@ -999,3 +999,24 @@
+@@ -1004,3 +1004,24 @@
  	if (Callback) {
 +#if defined(DOT11_EHT_BE) && defined(MT7990) && defined(HWIFI_SUPPORT)
 +		Callback->stamp = 0;

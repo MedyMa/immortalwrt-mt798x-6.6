@@ -2,7 +2,7 @@ Subject: [PATCH] mt_wifi7: expose a versioned per-BSS MLD identity snapshot
 
 --- a/mt_wifi/os/linux/ap_ioctl.c
 +++ b/mt_wifi/os/linux/ap_ioctl.c
-@@ -1021,7 +1021,9 @@
+@@ -1025,7 +1025,9 @@
  #endif/*WSC_AP_SUPPORT*/
  	       /* modified by Red@Ralink, 2009/09/30 */
          case RTPRIV_IOCTL_GET_MAC_TABLE_STRUCT:
@@ -15,7 +15,7 @@ Subject: [PATCH] mt_wifi7: expose a versioned per-BSS MLD identity snapshot
  
 --- a/mt_wifi/ap/ap_cfg.c
 +++ b/mt_wifi/ap/ap_cfg.c
-@@ -24732,6 +24732,77 @@
+@@ -24650,6 +24650,77 @@
  
  #endif /* MT_MAC */
  
@@ -93,7 +93,7 @@ Subject: [PATCH] mt_wifi7: expose a versioned per-BSS MLD identity snapshot
  /*
  ========================================================================
  Routine Description:
-@@ -24859,6 +24930,12 @@
+@@ -24777,6 +24848,12 @@
  		break;
  #endif /* DBG */
          case CMD_RTPRIV_IOCTL_GET_MAC_TABLE_STRUCT:

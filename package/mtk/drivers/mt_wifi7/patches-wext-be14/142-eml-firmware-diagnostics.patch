@@ -47,7 +47,7 @@ Subject: [PATCH] add opt-in firmware and read-only EMLMR snapshots
 
 --- a/mt_wifi/ap/ap_cfg.c
 +++ b/mt_wifi/ap/ap_cfg.c
-@@ -24951,2 +24951,45 @@
+@@ -24869,2 +24869,45 @@
  #define BE14_POLICY_FLAG 0x4d3e
 +#include "os/hwifi_main.h"
 +#define BE14_POLICY_V2_FLAG 0x4d3f
@@ -93,7 +93,7 @@ Subject: [PATCH] add opt-in firmware and read-only EMLMR snapshots
 +}
 +
  /* BWP1 is diagnostic only. Never use a cached response as authority to
-@@ -24991,4 +25034,6 @@
+@@ -24909,4 +24952,6 @@
  {
 -	u8 buf[114] = { 'B', 'W', 'P', '1' }, check[114] = { 'B', 'W', 'P', '1' };
 +	u8 buf[140] = { 'B', 'W', 'P', '1' }, check[140] = { 'B', 'W', 'P', '1' };
@@ -101,7 +101,7 @@ Subject: [PATCH] add opt-in firmware and read-only EMLMR snapshots
 +	unsigned int len = extended ? sizeof(buf) : 114;
  
  	if (!capable(CAP_NET_ADMIN))
-@@ -24999,13 +25044,23 @@
+@@ -24917,13 +24962,23 @@
  		return RTMP_IO_EFAULT;
 -	if (wrq->u.data.length < sizeof(buf))
 -		return RTMP_IO_E2BIG;
@@ -135,7 +135,7 @@ Subject: [PATCH] add opt-in firmware and read-only EMLMR snapshots
 +	wrq->u.data.length = len;
  	return NDIS_STATUS_SUCCESS;
  }
-@@ -25102,3 +25157,8 @@
+@@ -25020,3 +25075,8 @@
  {
  	bool stats, uplink, air, mpdu, dual, inform6, details;
 +#if defined(MT7990) && defined(HWIFI_SUPPORT)
@@ -144,22 +144,22 @@ Subject: [PATCH] add opt-in firmware and read-only EMLMR snapshots
 +	bool extended = false;
 +#endif
  	UINT stride, cap;
-@@ -25115,3 +25175,3 @@
+@@ -25033,3 +25093,3 @@
  	inform6 = wrq->u.data.flags == BE14_INFORM6_FLAG;
 -	details = wrq->u.data.flags == BE14_DETAILS_FLAG;
 +	details = extended || wrq->u.data.flags == BE14_DETAILS_FLAG;
  	dual = inform6 || wrq->u.data.flags == BE14_DUAL_FLAG;
-@@ -25124,3 +25184,3 @@
+@@ -25042,3 +25102,3 @@
  	if (details)
 -		stride += BE14_DETAILS_SIZE;
 +		stride += BE14_DETAILS_SIZE + (extended ? 3 : 0);
  	if (mpdu)
-@@ -25143,3 +25203,3 @@
+@@ -25061,3 +25121,3 @@
  		return RTMP_IO_ENOMEM;
 -	memcpy(buf, details ? "BML9" : inform6 ? "BML8" : dual ? "BML7" : mpdu ? "BML6" : air ? "BML5" :
 +	memcpy(buf, extended ? "BMLA" : details ? "BML9" : inform6 ? "BML8" : dual ? "BML7" : mpdu ? "BML6" : air ? "BML5" :
  	       uplink ? "BML4" : stats ? "BML3" : "BML2", 4);
-@@ -25188,3 +25248,10 @@
+@@ -25106,3 +25166,10 @@
  			if (details && !be14_mlo_details(e, m, ticket, row + BE14_ASSOC_ROW))
  				continue;
 +			if (extended) {
@@ -170,7 +170,7 @@ Subject: [PATCH] add opt-in firmware and read-only EMLMR snapshots
 +				row[49] = e->wcid >> 8;
 +			}
  			COPY_MAC_ADDR(row + 12, m->addr);
-@@ -25282,4 +25349,43 @@
+@@ -25200,4 +25267,43 @@
  	mt_rcu_read_unlock();
  	NdisReleaseSpinLock(ad->MacTabLock);
 +#if defined(MT7990) && defined(HWIFI_SUPPORT)
@@ -214,13 +214,13 @@ Subject: [PATCH] add opt-in firmware and read-only EMLMR snapshots
 +#endif
  	if (ret == NDIS_STATUS_SUCCESS) {
  		if (copy_to_user(wrq->u.data.pointer, buf, used))
-@@ -25409,3 +25515,4 @@
+@@ -25327,3 +25433,4 @@
  #if defined(MT7990) && defined(HWIFI_SUPPORT)
 -                if (wrq && wrq->u.data.flags == BE14_POLICY_FLAG) {
 +                if (wrq && (wrq->u.data.flags == BE14_POLICY_FLAG ||
 +                            wrq->u.data.flags == BE14_POLICY_V2_FLAG)) {
                          Status = be14_policy_snapshot(pAd, wrq, pData);
-@@ -25416,3 +25523,6 @@
+@@ -25334,3 +25441,6 @@
                              wrq->u.data.flags == BE14_INFORM6_FLAG ||
                              wrq->u.data.flags == BE14_DETAILS_FLAG ||
 +#if defined(MT7990) && defined(HWIFI_SUPPORT)

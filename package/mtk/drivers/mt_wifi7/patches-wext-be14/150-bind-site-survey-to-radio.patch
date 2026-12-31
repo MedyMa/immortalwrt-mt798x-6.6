@@ -2,7 +2,7 @@ Subject: [PATCH] mt_wifi7: confirm radio-bound WEXT scans through MLME completio
 
 --- a/mt_wifi/ap/ap_cfg.c
 +++ b/mt_wifi/ap/ap_cfg.c
-@@ -340,3 +340,148 @@
+@@ -269,3 +269,148 @@
  INT Set_SiteSurvey_Proc(RTMP_ADAPTER *pAd, RTMP_STRING *arg);
  
 +#ifdef BE14_RADIO_SURVEY
@@ -151,14 +151,14 @@ Subject: [PATCH] mt_wifi7: confirm radio-bound WEXT scans through MLME completio
 +#endif
 +
  INT Set_AutoChannelSel_Proc(RTMP_ADAPTER *pAd, RTMP_STRING *arg);
-@@ -1043,3 +1188,6 @@
+@@ -945,3 +1090,6 @@
  #ifdef AP_SCAN_SUPPORT
  	{"SiteSurvey",					Set_SiteSurvey_Proc},
 +#ifdef BE14_RADIO_SURVEY
 +	{"SiteSurveyRadio",				be14_survey_radio},
 +#endif
  	{"AutoChannelSel",				Set_AutoChannelSel_Proc},
-@@ -25567,4 +25715,10 @@
+@@ -25485,4 +25633,10 @@
  #ifdef DOT11_EHT_BE
  #if defined(MT7990) && defined(HWIFI_SUPPORT)
 +#ifdef BE14_RADIO_SURVEY
@@ -171,7 +171,7 @@ Subject: [PATCH] mt_wifi7: confirm radio-bound WEXT scans through MLME completio
                              wrq->u.data.flags == BE14_POLICY_V3_FLAG ||
 --- a/mt_wifi/include/rtmp.h
 +++ b/mt_wifi/include/rtmp.h
-@@ -12446,3 +12446,17 @@
+@@ -12451,3 +12451,17 @@
  #endif /* CONFIG_STA_SUPPORT */
  
 +INT site_survey_checked(RTMP_ADAPTER *ad, RTMP_STRING *arg,
@@ -191,7 +191,7 @@ Subject: [PATCH] mt_wifi7: confirm radio-bound WEXT scans through MLME completio
  VOID ApSiteSurvey(
 --- a/mt_wifi/common/cmm_cfg.c
 +++ b/mt_wifi/common/cmm_cfg.c
-@@ -2250,8 +2250,15 @@
+@@ -2249,8 +2249,15 @@
  */
  INT Set_SiteSurvey_Proc(RTMP_ADAPTER *pAd, RTMP_STRING *arg)
  {
@@ -208,14 +208,14 @@ Subject: [PATCH] mt_wifi7: confirm radio-bound WEXT scans through MLME completio
 +	UINT ifIndex = pObj ? pObj->ioctl_if : 0;
  	struct wifi_dev *wdev = NULL;
  	BOOLEAN ap_scan = TRUE; /* snowpin for ap/sta */
-@@ -2259,5 +2266,5 @@
+@@ -2258,5 +2265,5 @@
  	/* check if the interface is down */
 -	if (!RTMP_TEST_FLAG(pAd, fRTMP_ADAPTER_INTERRUPT_REGISTER_TO_OS)) {
 +	if (!pObj || !arg || !RTMP_TEST_FLAG(pAd, fRTMP_ADAPTER_INTERRUPT_REGISTER_TO_OS)) {
  		MTWF_PRINT("INFO::Network is down!\n");
  		return -ENETDOWN;
  	}
-@@ -2267,5 +2274,7 @@
+@@ -2266,5 +2273,7 @@
  #ifdef APCLI_SUPPORT
  
 +		if (pObj->ioctl_if_type == INT_APCLI && ifIndex >= MAX_APCLI_NUM)
@@ -223,21 +223,21 @@ Subject: [PATCH] mt_wifi7: confirm radio-bound WEXT scans through MLME completio
  		if (pObj->ioctl_if_type == INT_APCLI)
  			wdev = &pAd->StaCfg[ifIndex].wdev;
  		else
-@@ -2301,4 +2310,6 @@
+@@ -2300,4 +2309,6 @@
  #endif /* CONFIG_AP_SUPPORT */
 +	if (target && target != wdev)
 +		return FALSE;
  
  	/*do dfs cac check for 5G band before active scan*/
  #ifdef MT_DFS_SUPPORT
-@@ -2326,4 +2337,6 @@
+@@ -2325,4 +2336,6 @@
  #endif /* CONFIG_STA_SUPPORT */
 +	if (target && !ap_scan)
 +		return FALSE;
  	NdisZeroMemory(&Ssid, sizeof(NDIS_802_11_SSID));
  #ifdef CONFIG_AP_SUPPORT
  #ifdef AP_SCAN_SUPPORT
-@@ -2333,12 +2346,10 @@
+@@ -2332,12 +2345,10 @@
  			NdisMoveMemory(Ssid.Ssid, arg, strlen(arg));
  			Ssid.SsidLength = strlen(arg);
 -			ApSiteSurvey_by_wdev(pAd, &Ssid, SCAN_ACTIVE, FALSE, wdev);

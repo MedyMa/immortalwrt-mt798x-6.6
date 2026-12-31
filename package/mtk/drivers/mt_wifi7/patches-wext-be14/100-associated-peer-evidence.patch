@@ -1,6 +1,6 @@
 --- a/mt_wifi/common/a4_conn.c
 +++ b/mt_wifi/common/a4_conn.c
-@@ -928,7 +928,18 @@
+@@ -929,7 +929,18 @@
  		return NULL;
  	}
  	MacTableResetEntry(pAd, pA4Entry, TRUE);
@@ -174,7 +174,7 @@
  static BOOLEAN rate_is_11b_only(struct legacy_rate *rate)
  {
  	BOOLEAN only_11b = TRUE;
-@@ -1702,6 +1813,7 @@
+@@ -1704,6 +1815,7 @@
  	}
  }
  #endif
@@ -182,7 +182,7 @@
  static VOID ap_cmm_peer_assoc_req_action(
  	IN PRTMP_ADAPTER pAd,
  	IN MLME_QUEUE_ELEM *Elem,
-@@ -1776,6 +1888,8 @@
+@@ -1778,6 +1890,8 @@
  #endif /* WARP_512_SUPPORT */
  	BOOLEAN is_mlo_setup_link = (Elem && Elem->Others) ? FALSE : TRUE;
  #ifdef DOT11_EHT_BE
@@ -191,7 +191,7 @@
  	SST setup_link_Sst;
  	ULONG offset_ml_ie = 0;
  	UINT8 *ml_ie_buf = NULL;
-@@ -1851,13 +1965,20 @@
+@@ -1853,13 +1967,20 @@
  	}
  
  	NdisZeroMemory(ie_list, sizeof(IE_LISTS));
@@ -212,7 +212,7 @@
  #endif /* DOT11_EHT_BE */
  
  	if (isReassoc) {
-@@ -1922,7 +2043,9 @@
+@@ -1924,7 +2045,9 @@
  
  			mld_sta_idx = eht_build_multi_link_conn_req(wdev, SUBTYPE_ASSOC_REQ,
  				ie_list->cmm_ies.ml_ie, &ie_list->cmm_ies.ml_frag_info,
@@ -223,7 +223,7 @@
  
  			if (mld_sta_idx == MLD_STA_NONE) {
  				MTWF_DBG(pAd, DBG_CAT_MLME, CATMLME_ASSOC, DBG_LVL_ERROR,
-@@ -3338,6 +3461,7 @@
+@@ -3340,6 +3463,7 @@
  	/* EHT MLO non-setup link association */
  	if (Elem->Others) {
  		assoc_info = (struct eht_assoc_req_priv *)Elem->Others;
@@ -231,7 +231,7 @@
  		assoc_info->buf = pOutBuffer;
  		assoc_info->buf_len = FrameLen;
  		assoc_info->non_setup_link_status = StatusCode;
-@@ -3395,8 +3519,9 @@
+@@ -3397,8 +3521,9 @@
  					setup_link_rsp.buf = pOutBuffer;
  					setup_link_rsp.buf_len = FrameLen;
  
@@ -243,7 +243,7 @@
  
  					os_alloc_mem(pAd, (UCHAR **)&ml_ie_buf, MAX_LEN_OF_MLIE);
  					if (!ml_ie_buf) {
-@@ -3502,6 +3627,9 @@
+@@ -3504,6 +3629,9 @@
  				"connect action fail!!\n");
  			goto assoc_check;
  		}
@@ -253,7 +253,7 @@
  
  #ifdef DOT11R_FT_SUPPORT
  		if ((pFtCfg != NULL) && (pFtCfg->FtCapFlag.Dot11rFtEnable)) {
-@@ -4025,6 +4153,15 @@
+@@ -4027,6 +4155,15 @@
  #endif
  
  
@@ -269,7 +269,7 @@
  LabelOK:
  #ifdef RT_CFG80211_SUPPORT
  
-@@ -4931,14 +5068,21 @@
+@@ -4933,14 +5070,21 @@
  		3. (postprocess) convert non-setup link assoc rsp to STA Profile
  		4. delivery STA Profile to BSS manager and will be added into ML IE
  */
@@ -293,7 +293,7 @@
  {
  	NDIS_STATUS status;
  	UINT8 i, non_setup_link_id, setup_link_id;
-@@ -5055,6 +5199,8 @@
+@@ -5057,6 +5201,8 @@
  			assoc_info.buf_len = 0;
  			assoc_info.non_setup_link_status = MLME_UNSPECIFY_FAIL;
  			assoc_info.setup_link_success = (setup_link_status_code == MLME_SUCCESS) ? TRUE : FALSE;
@@ -304,7 +304,7 @@
  			/* non-setup link build association */
 --- a/mt_wifi/common/fsm/ap_mgmt_auth.c
 +++ b/mt_wifi/common/fsm/ap_mgmt_auth.c
-@@ -1483,7 +1483,16 @@
+@@ -1488,7 +1488,16 @@
  #endif/* MBO_SUPPORT*/
  
  				pEntry->AuthState = AS_AUTHENTICATING;
@@ -395,7 +395,7 @@
  	MTWF_DBG(pAd, DBG_CAT_MLME, CATMLME_WTBL, DBG_LVL_DEBUG,
  		"(caller:%pS)======\n", OS_TRACE);
  #ifndef RT_CFG80211_SUPPORT
-@@ -1595,6 +1655,10 @@
+@@ -1597,6 +1657,10 @@
  		return FALSE;
  	}
  
@@ -406,7 +406,7 @@
  #ifdef CONFIG_AP_SUPPORT
  #ifdef DOT11_EHT_BE
  	if (!IS_ENTRY_NONE(pEntry)) {
-@@ -1693,6 +1757,10 @@
+@@ -1695,6 +1759,10 @@
  		return FALSE;
  #endif /* PRE_CFG_SUPPORT */
  
@@ -417,7 +417,7 @@
  	/*disconnect first*/
  	mac_entry_disconn_act(pAd, pEntry);
  
-@@ -3858,8 +3926,19 @@
+@@ -3860,8 +3928,19 @@
  
  	for (i = 0; i < MLD_LINK_MAX; i++) {
  		pEntry = (struct _MAC_TABLE_ENTRY *)mld_entry->link_entry[i];
@@ -438,7 +438,7 @@
  	}
  }
  
-@@ -3867,6 +3946,8 @@
+@@ -3869,6 +3948,8 @@
  {
  	if (!pEntry)
  		return;
@@ -494,7 +494,7 @@
  #include "mac_mt/fmac/mt_fmac.h"
  
  #ifdef RLM_CAL_CACHE_SUPPORT
-@@ -24801,6 +24804,146 @@
+@@ -24719,6 +24722,146 @@
  	os_free_mem(buf);
  	return ret;
  }
@@ -641,7 +641,7 @@
  #endif
  
  /*
-@@ -24931,6 +25074,10 @@
+@@ -24849,6 +24992,10 @@
  #endif /* DBG */
          case CMD_RTPRIV_IOCTL_GET_MAC_TABLE_STRUCT:
  #ifdef DOT11_EHT_BE

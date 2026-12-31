@@ -2,7 +2,7 @@ Subject: [PATCH] quarantine expired and untrusted SP state on the radio worker
 
 --- a/mt_wifi/ap/ap_cfg.c
 +++ b/mt_wifi/ap/ap_cfg.c
-@@ -2454,19 +2454,5 @@
+@@ -2356,19 +2356,5 @@
  	{"ixia_round_reset", Set_ixia_round_reset_Proc},
  #endif
 -#ifdef CONFIG_6G_AFC_SUPPORT
@@ -26,7 +26,7 @@ Subject: [PATCH] quarantine expired and untrusted SP state on the radio worker
 
 --- a/mt_wifi/ap/ap.c
 +++ b/mt_wifi/ap/ap.c
-@@ -9449,4 +9449,16 @@
+@@ -9450,4 +9450,16 @@
  #ifdef CONFIG_6G_AFC_SUPPORT
  	if (WMODE_CAP_6G(wdev->PhyMode)) {
 +		/* Never start SP-only service, even on a country change or SER
@@ -246,7 +246,7 @@ Subject: [PATCH] quarantine expired and untrusted SP state on the radio worker
 
 --- a/mt_wifi/common/mlme.c
 +++ b/mt_wifi/common/mlme.c
-@@ -2628,13 +2628,8 @@
+@@ -2630,13 +2630,8 @@
  
  #ifdef CONFIG_6G_AFC_SUPPORT
 -{

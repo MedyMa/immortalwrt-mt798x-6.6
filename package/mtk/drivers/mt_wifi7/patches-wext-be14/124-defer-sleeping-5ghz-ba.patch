@@ -10,7 +10,7 @@ Subject: [PATCH] wifi7: bound power-save ADDBA deferrals separately from retries
  	USHORT Sequence;
 --- a/mt_wifi/common/ba_action.c
 +++ b/mt_wifi/common/ba_action.c
-@@ -527,10 +527,16 @@
+@@ -531,10 +531,16 @@
  		if (!ba_tx_pending(ctl, pEntry, pBAEntry->TID, pBAEntry))
  			goto end;
 -		/* Doze between setup and the timer is not a rejection.
@@ -32,7 +32,7 @@ Subject: [PATCH] wifi7: bound power-save ADDBA deferrals separately from retries
 +				     rssi > -127 && rssi <= -78 ? 500 : 250);
  			goto end;
  		}
-@@ -1976,4 +1982,5 @@
+@@ -1980,4 +1986,5 @@
  
  	WRITE_ONCE(pBAEntry->TxDialog, 0);
 +	pBAEntry->TxDoze = 0;

@@ -16,7 +16,7 @@ Subject: [PATCH] mt_wifi7: retire stale wireless destinations on link changes
  
 --- a/mt_wifi/common/mgmt/mgmt_entrytb.c
 +++ b/mt_wifi/common/mgmt/mgmt_entrytb.c
-@@ -3917,8 +3917,63 @@
+@@ -3919,8 +3919,63 @@
  		}
  	}
  }
@@ -80,7 +80,7 @@ Subject: [PATCH] mt_wifi7: retire stale wireless destinations on link changes
  {
  	u8 i = 0;
  	struct _MAC_TABLE_ENTRY *pEntry = NULL;
-@@ -3941,14 +3996,27 @@
+@@ -3943,14 +3998,27 @@
 +			be14_retire_previous(pEntry, mld_entry->addr);
  			COPY_MAC_ADDR(pEntry->be14_published_owner, mld_entry->addr);
  			rcu_assign_pointer(pEntry->mld_entry, mld_entry);

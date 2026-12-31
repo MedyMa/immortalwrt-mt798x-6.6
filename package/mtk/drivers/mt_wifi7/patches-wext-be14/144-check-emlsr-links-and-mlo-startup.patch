@@ -112,7 +112,7 @@ allocation failures and TID repairs visible, downgrade routine traces.
  			entry, entry->bss_idx_tx, BSS_MNGR_ENTRY_CNT);
  
  	return NDIS_STATUS_SUCCESS;
-@@ -7156,9 +7158,18 @@
+@@ -7158,9 +7160,18 @@
  			mld->mld_grp);
  		return;
  	}
@@ -132,7 +132,7 @@ allocation failures and TID repairs visible, downgrade routine traces.
  			valid_update = FALSE;
  		for (link = 0; link < BSS_MNGR_MAX_BAND_NUM; link++) {
  			if (eml_op->eml_link_bmap & BIT(link)) {
-@@ -7172,7 +7183,9 @@
+@@ -7174,7 +7185,9 @@
  				/* associated link && support EMLSR */
  				mld_entry = GET_BSS_ENTRY_BY_IDX(mld_bss_idx);
  				if (!BMGR_VALID_MLO_BSS_ENTRY(mld_entry) ||
@@ -144,7 +144,7 @@ allocation failures and TID repairs visible, downgrade routine traces.
  				}
 --- a/mt_wifi/common/bss_mngr/bss_mngr_main.c
 +++ b/mt_wifi/common/bss_mngr/bss_mngr_main.c
-@@ -1482,7 +1482,7 @@
+@@ -1485,7 +1485,7 @@
  	if (wdev) {
  		if (wdev->wdev_type == WDEV_TYPE_AP) {
 -			MTWF_DBG(NULL, DBG_CAT_MLO, CATMLO_BMGR, DBG_LVL_ERROR,

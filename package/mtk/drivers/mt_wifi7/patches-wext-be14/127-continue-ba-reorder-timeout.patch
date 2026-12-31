@@ -16,7 +16,7 @@ expected async RRO teardown windows.
 
 --- a/mt_wifi/common/ba_action.c
 +++ b/mt_wifi/common/ba_action.c
-@@ -1660,18 +1660,29 @@
+@@ -1664,18 +1664,29 @@
  	RTMP_ADAPTER *pAd;
  	INT i;
  

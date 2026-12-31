@@ -1,6 +1,6 @@
 --- a/mt_wifi/common/cmm_info.c
 +++ b/mt_wifi/common/cmm_info.c
-@@ -7813 +7813,7 @@
+@@ -7824 +7824,7 @@
 -	    !e->mlo.mlo_en || !m || !READ_ONCE(m->valid) ||
 +	    READ_ONCE(e->tr_entry.PortSecured) != WPA_802_1X_PORT_SECURED)
 +		goto out;
@@ -9,11 +9,11 @@
 +		goto out;
 +	}
 +	if ((stamp & 3) != 2 || !e->mlo.mlo_en || !m || !READ_ONCE(m->valid) ||
-@@ -7815,2 +7821 @@
+@@ -7826,2 +7832 @@
 -	    !MAC_ADDR_EQUAL(m->addr, e->be14_assoc_owner) ||
 -	    READ_ONCE(e->tr_entry.PortSecured) != WPA_802_1X_PORT_SECURED)
 +	    !MAC_ADDR_EQUAL(m->addr, e->be14_assoc_owner))
-@@ -7826,0 +7832,62 @@
+@@ -7837,0 +7843,62 @@
 +}
 +
 +/* A sleeping single-link peer can return invalid CCK between data frames.
@@ -76,7 +76,7 @@
 +	}
 +	atomic_set_release(&sample->busy, 0);
 +	return true;
-@@ -7971,0 +8039,8 @@
+@@ -7982,0 +8050,8 @@
 +#if defined(RACTRL_FW_OFFLOAD_SUPPORT) && defined(WIFI_UNIFIED_COMMAND)
 +			if (scoped && (stamp & 3) == 1 &&
 +			    !be14_single_tx(pAd, pEntry, wdev, pDst, i, channel,
@@ -87,7 +87,7 @@
 +#endif
 --- a/mt_wifi/common/cmm_data.c
 +++ b/mt_wifi/common/cmm_data.c
-@@ -6505,1 +6505,81 @@
+@@ -6511,1 +6511,81 @@
 -static void be14_note_ipv4(MAC_TABLE_ENTRY *peer, struct _RX_BLK *rx,
 +/* One recent IPv6 source per secured link. Keep IPv4 independent so
 + * alternating families cannot reset each other's confirmation.
@@ -170,7 +170,7 @@
 +}
 +
 +static void be14_note_ipv4(MAC_TABLE_ENTRY *peer, struct _RX_BLK *rx,
-@@ -6519,1 +6599,6 @@
+@@ -6525,1 +6605,6 @@
 -	addr = be14_sender(skb->data, skb->len, skb_headlen(skb));
 +	if (skb_headlen(skb) >= 54 &&
 +	    skb->data[12] == 0x86 && skb->data[13] == 0xdd) {
@@ -187,7 +187,7 @@
 +	const u8 *owner, u8 *out);
 --- a/mt_wifi/ap/ap_cfg.c
 +++ b/mt_wifi/ap/ap_cfg.c
-@@ -24832,2 +24832,7 @@
+@@ -24750,2 +24750,7 @@
 -#define BE14_UPLINK_SIZE 13
 +#define BE14_UPLINK_SIZE 13
 +/* BML7 extends BML4 with IPv6, age and LE32 ingress/bridge indices.
@@ -196,30 +196,30 @@
 +#define BE14_INFORM6_FLAG 0x4d3b
 +#define BE14_V6_SIZE 25
  /* BML5 = BML3 + LE16 secured MLO AID + primary channel, or three
-@@ -24885 +24890 @@
+@@ -24803 +24808 @@
 -	bool stats, uplink, air, mpdu;
 +	bool stats, uplink, air, mpdu, dual, inform6;
-@@ -24897 +24902,3 @@
+@@ -24815 +24820,3 @@
 -	uplink = wrq->u.data.flags == BE14_UPLINK_FLAG;
 +	inform6 = wrq->u.data.flags == BE14_INFORM6_FLAG;
 +	dual = inform6 || wrq->u.data.flags == BE14_DUAL_FLAG;
 +	uplink = dual || wrq->u.data.flags == BE14_UPLINK_FLAG;
-@@ -24907 +24914,3 @@
+@@ -24825 +24832,3 @@
 -		stride += BE14_UPLINK_SIZE;
 +		stride += BE14_UPLINK_SIZE;
 +	if (dual)
 +		stride += BE14_V6_SIZE;
-@@ -24919 +24928,2 @@
+@@ -24837 +24846,2 @@
 -	memcpy(buf, mpdu ? "BML6" : air ? "BML5" : uplink ? "BML4" : stats ? "BML3" : "BML2", 4);
 +	memcpy(buf, inform6 ? "BML8" : dual ? "BML7" : mpdu ? "BML6" : air ? "BML5" :
 +	       uplink ? "BML4" : stats ? "BML3" : "BML2", 4);
-@@ -25008 +25018,4 @@
+@@ -24926 +24936,4 @@
 -			be14_read_ipv4(e, stamp, i, row + 12, row + BE14_STATS_ROW);
 +			be14_read_ipv4(e, stamp, i, row + 12, row + BE14_STATS_ROW);
 +		if (dual && (role == 2 || (inform6 && role == 1)) &&
 +		    IS_MT7990(ad) && be14_native_peer(ap, e))
 +			be14_read_ipv6(e, stamp, i, row + 12, row + BE14_STATS_ROW + BE14_UPLINK_SIZE);
-@@ -25174 +25187,3 @@
+@@ -25092 +25105,3 @@
 -                            wrq->u.data.flags == BE14_UPLINK_FLAG ||
 +                            wrq->u.data.flags == BE14_INFORM6_FLAG ||
 +                            wrq->u.data.flags == BE14_DUAL_FLAG ||

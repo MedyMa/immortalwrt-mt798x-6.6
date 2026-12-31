@@ -207,7 +207,7 @@ Subject: [PATCH] keep private WEXT AFC read-only and preserve LPI operation
 
 --- a/mt_wifi/profiles/cmm_profile.c
 +++ b/mt_wifi/profiles/cmm_profile.c
-@@ -5503,32 +5503,9 @@
+@@ -5524,32 +5524,9 @@
  		if (RTMPGetKeyParameter("PSC_ACS", tmpbuf, 10, pBuffer, TRUE))
  			auto_ch_select_PSC_cfg(pAd, tmpbuf);
  #ifdef CONFIG_6G_AFC_SUPPORT

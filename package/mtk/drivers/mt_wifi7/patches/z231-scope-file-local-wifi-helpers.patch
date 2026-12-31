@@ -1,0 +1,3788 @@
+Subject: [PATCH] wifi7: restrict unexported helpers to their callers in the same file
+
+Only direct calls within the defining translation unit use these helpers.
+Keep externally visible handlers, callbacks and exports separate.
+
+--- a/mt_wifi/ap/ap.c
++++ b/mt_wifi/ap/ap.c
+@@ -861,7 +861,7 @@
+ 	return TRUE;
+ }
+ 
+-ULONG ap_6g_build_unsol_bc_probe_rsp(
++static ULONG ap_6g_build_unsol_bc_probe_rsp(
+ 	struct _RTMP_ADAPTER *pAd,
+ 	struct wifi_dev *wdev,
+ 	UINT8 *f_buf)
+@@ -917,7 +917,7 @@
+ 	return frame_len;
+ }
+ 
+-ULONG ap_6g_build_fils_discovery(
++static ULONG ap_6g_build_fils_discovery(
+ 	struct _RTMP_ADAPTER *pAd,
+ 	struct wifi_dev *wdev,
+ 	UINT8 *f_buf)
+@@ -1628,7 +1628,7 @@
+ }
+ 
+ /*Only first time will run it*/
+-VOID APInitForMain(RTMP_ADAPTER *pAd)
++static VOID APInitForMain(RTMP_ADAPTER *pAd)
+ {
+ 	BSS_STRUCT *pMbss = NULL;
+ 	UINT32 apidx = 0;
+@@ -8522,7 +8522,7 @@
+ 	return TRUE;
+ }
+ 
+-INT eht_ap_mld_register_link_recomm(
++static INT eht_ap_mld_register_link_recomm(
+ 	IN struct _RTMP_ADAPTER *pAd,
+ 	IN struct wifi_dev *wdev, /* link that tx LR */
+ 	IN u8 *recomm_link_addr, /* recommended link */
+@@ -8921,7 +8921,7 @@
+  *
+  * @param *addr peer link to be sent out nt2lm teardown frame
+  */
+-int nt2lm_teardown_args_parse(
++static int nt2lm_teardown_args_parse(
+ 	RTMP_STRING *arg,
+ 	u8 *addr
+ )
+--- a/mt_wifi/ap/ap_autoChSel.c
++++ b/mt_wifi/ap/ap_autoChSel.c
+@@ -3128,7 +3128,7 @@
+ 	}
+ }
+ 
+-VOID build_acs_scan_ch_list_by_bw(
++static VOID build_acs_scan_ch_list_by_bw(
+ 	IN RTMP_ADAPTER *pAd,
+ 	IN struct wifi_dev *pwdev,
+ 	IN UCHAR ucChBand,
+--- a/mt_wifi/ap/ap_cfg.c
++++ b/mt_wifi/ap/ap_cfg.c
+@@ -3166,7 +3166,7 @@
+ 	MTWF_PRINT("%s\n", src);
+ 	return totalLen;
+ }
+-void showPhyStatHelpMsg(RTMP_IOCTL_INPUT_STRUCT *pIoctlCmdStr, UINT16 (*handler)(char *, UINT16))
++static void showPhyStatHelpMsg(RTMP_IOCTL_INPUT_STRUCT *pIoctlCmdStr, UINT16 (*handler)(char *, UINT16))
+ {
+ 	char *msg = pIoctlCmdStr->u.data.pointer;
+ 	UINT16 len = 0;
+@@ -12627,7 +12627,7 @@
+ 	MTWF_PRINT("configure(%s)VLAN_Policy_TX=%d\n",
+ 		RtmpOsGetNetDevName(wdev->if_dev), wdev->VLAN_Policy[TX_VLAN]);
+ }
+-VOID VlanRxPolicyToFw(IN PRTMP_ADAPTER pAd, USHORT param)
++static VOID VlanRxPolicyToFw(IN PRTMP_ADAPTER pAd, USHORT param)
+ {
+ 	RTMP_CHIP_CAP *cap = hc_get_chip_cap(pAd->hdev_ctrl);
+ 
+@@ -12693,7 +12693,7 @@
+ @param:vlan parameters to set.
+ Return Value: VOID.
+ */
+-VOID ProcessVlanParam(IN PRTMP_ADAPTER pAd, struct wifi_dev *wdev, enum VLAN_PARAM type, USHORT param)
++static VOID ProcessVlanParam(IN PRTMP_ADAPTER pAd, struct wifi_dev *wdev, enum VLAN_PARAM type, USHORT param)
+ {
+ 	if (!wdev) {
+ 		MTWF_DBG(pAd, DBG_CAT_CFG, CATCFG_PROFILE, DBG_LVL_ERROR, "Wdev Null!\n");
+@@ -13142,7 +13142,7 @@
+ 	TRUE if all parameters are OK, FALSE otherwise
+     ==========================================================================
+ */
+-VOID get_vlan_conf_by_wdev(struct wifi_dev *wdev)
++static VOID get_vlan_conf_by_wdev(struct wifi_dev *wdev)
+ {
+ 	MTWF_PRINT("bVLAN_Tag=%d\n", wdev->bVLAN_Tag);
+ 	MTWF_PRINT("VLANID=%d\n", wdev->VLAN_VID);
+@@ -27294,7 +27294,7 @@
+ #endif /* RT_CFG80211_SUPPORT */
+ 
+ 
+-INT	Set_Enable_MonitorTarget_Proc(
++static INT	Set_Enable_MonitorTarget_Proc(
+ 	IN RTMP_ADAPTER	*pAd,
+ 	IN RTMP_STRING	*arg,
+ 	IN USHORT	index)
+--- a/mt_wifi/ap/ap_data.c
++++ b/mt_wifi/ap/ap_data.c
+@@ -657,7 +657,7 @@
+ 	return NDIS_STATUS_SUCCESS;
+ }
+ 
+-UINT16 ap_mlme_search_wcid(RTMP_ADAPTER *pAd, UCHAR *addr1, UCHAR *addr2, PNDIS_PACKET pkt, struct wifi_dev *wdev)
++static UINT16 ap_mlme_search_wcid(RTMP_ADAPTER *pAd, UCHAR *addr1, UCHAR *addr2, PNDIS_PACKET pkt, struct wifi_dev *wdev)
+ {
+ 	MAC_TABLE_ENTRY *mac_entry;
+ 
+@@ -3550,7 +3550,7 @@
+ 	separate it from AUTH state machine, and make it as a standalone service
+     ==========================================================================
+  */
+-VOID ap_cls2_err_action(RTMP_ADAPTER *pAd, struct _RX_BLK *pRxBlk)
++static VOID ap_cls2_err_action(RTMP_ADAPTER *pAd, struct _RX_BLK *pRxBlk)
+ {
+ 	HEADER_802_11 Hdr;
+ 	UCHAR *pOutBuffer = NULL;
+--- a/mt_wifi/ap/ap_mbss.c
++++ b/mt_wifi/ap/ap_mbss.c
+@@ -49,7 +49,7 @@
+ /*
+  * create and initialize virtual network interfaces
+  */
+-VOID mbss_create_vif(RTMP_ADAPTER *pAd, RTMP_OS_NETDEV_OP_HOOK *pNetDevOps, INT32 IdBss)
++static VOID mbss_create_vif(RTMP_ADAPTER *pAd, RTMP_OS_NETDEV_OP_HOOK *pNetDevOps, INT32 IdBss)
+ {
+ 	PNET_DEV pDevNew;
+ 	RTMP_OS_NETDEV_OP_HOOK netDevHook;
+--- a/mt_wifi/ap/ap_muru.c
++++ b/mt_wifi/ap/ap_muru.c
+@@ -2504,7 +2504,7 @@
+ 	return TRUE;
+ }
+ 
+-VOID ShowRateStatToString(
++static VOID ShowRateStatToString(
+ 	UCHAR phy_mode,
+ 	UCHAR guard_interval,
+ 	UCHAR rate,
+@@ -2858,7 +2858,7 @@
+ static struct UNI_CMD_TBRX_CFG_INTERFACER grUniCmdTBRXCfgInf;
+ #endif
+ 
+-INT32 hqa_muru_parse_cmd_param_dltx(
++static INT32 hqa_muru_parse_cmd_param_dltx(
+ 	PRTMP_ADAPTER pAd,
+ 	RTMP_STRING *type,
+ 	RTMP_STRING *val,
+@@ -3215,7 +3215,7 @@
+ 	return status;
+ }
+ 
+-INT32 hqa_muru_parse_cmd_param_ultx(
++static INT32 hqa_muru_parse_cmd_param_ultx(
+ 	PRTMP_ADAPTER pAd,
+ 	RTMP_STRING *type,
+ 	RTMP_STRING *val,
+@@ -3443,7 +3443,7 @@
+ 	return status;
+ }
+ 
+-INT32 muru_parse_cmd_param_muru_manual_config(
++static INT32 muru_parse_cmd_param_muru_manual_config(
+ 	PRTMP_ADAPTER pAd,
+ 	RTMP_STRING *type,
+ 	RTMP_STRING *val,
+@@ -6155,7 +6155,7 @@
+ 	return Ret;
+ }
+ 
+-INT32 wifi_test_agg_policy(
++static INT32 wifi_test_agg_policy(
+ 	PRTMP_ADAPTER pAd,
+ 	UINT8 agg_policy,
+ 	UINT8 dur_comp
+@@ -6279,7 +6279,7 @@
+ 	return Ret;
+ }
+ 
+-INT32 wifi_muru_get_fw_black_list_ctrl(
++static INT32 wifi_muru_get_fw_black_list_ctrl(
+ 	RTMP_ADAPTER *pAd,
+ 	UINT16 u2Wcid
+ )
+--- a/mt_wifi/ap/ap_wds.c
++++ b/mt_wifi/ap/ap_wds.c
+@@ -33,7 +33,7 @@
+ 
+ static RTMP_STRING *WDS_MODE_STR[] = {"Disabled", "Restrict", "Bridge", "Repeater", "Lazy", "Unknown"};
+ 
+-UCHAR *wds_mode_2_str(UCHAR mode)
++static UCHAR *wds_mode_2_str(UCHAR mode)
+ {
+ 	if (mode > WDS_LAZY_MODE)
+ 		mode = (WDS_LAZY_MODE+1);
+@@ -274,7 +274,7 @@
+ 	NdisReleaseSpinLock(&pAd->WdsTab.WdsTabLock);
+ }
+ 
+-BOOLEAN wds_bss_linkdown(
++static BOOLEAN wds_bss_linkdown(
+ 	IN PRTMP_ADAPTER pAd,
+ 	IN USHORT wcid)
+ {
+@@ -629,7 +629,7 @@
+ 	return pEntry;
+ }
+ 
+-struct wifi_dev *wdev_search_by_address_for_WDS(RTMP_ADAPTER *pAd, UCHAR *address)
++static struct wifi_dev *wdev_search_by_address_for_WDS(RTMP_ADAPTER *pAd, UCHAR *address)
+ {
+ 	UINT16 Index;
+ 	struct wifi_dev *wdev;
+@@ -849,7 +849,7 @@
+ 	return PeerPhyModeLegacy;
+ }
+ 
+-USHORT WdsGetPeerSuppPhyMode(
++static USHORT WdsGetPeerSuppPhyMode(
+ 	struct wifi_dev *wdev,
+ 	IN BCN_IE_LIST * ie_list)
+ {
+--- a/mt_wifi/ate/ate_agent.c
++++ b/mt_wifi/ate/ate_agent.c
+@@ -1828,7 +1828,7 @@
+ }
+ 
+ 
+-INT ATEManualParsingParam(RTMP_ADAPTER *pAd, RTMP_STRING *type, RTMP_STRING *val)
++static INT ATEManualParsingParam(RTMP_ADAPTER *pAd, RTMP_STRING *type, RTMP_STRING *val)
+ {
+ 	POS_COOKIE pObj = (POS_COOKIE) pAd->OS_Cookie;
+ 	struct wifi_dev *wdev = get_wdev_by_ioctl_idx_and_iftype(pAd, pObj->ioctl_if, pObj->ioctl_if_type);
+--- a/mt_wifi/ate/wlan_service/agent/agent.c
++++ b/mt_wifi/ate/wlan_service/agent/agent.c
+@@ -19,7 +19,7 @@
+ int8_t g_hqa_frame_ctrl;
+ 
+ u_char *agnt_rstrtok;
+-u_char *agent_trtok(u_char *s, const u_char *ct)
++static u_char *agent_trtok(u_char *s, const u_char *ct)
+ {
+ 	u_char *sbegin, *send;
+ 
+@@ -8652,7 +8652,7 @@
+ 	,
+ };
+ 
+-s_int32 mt_agent_hqa_cmd_string_parser(
++static s_int32 mt_agent_hqa_cmd_string_parser(
+ 	struct hqa_frame_ctrl *hqa_frame_ctrl)
+ {
+ 	s_int8 i = 0, j = 0, k = 0, pattern_found = 0;
+--- a/mt_wifi/ate/wlan_service/glue/osal/logan/net_adaption_logan.c
++++ b/mt_wifi/ate/wlan_service/glue/osal/logan/net_adaption_logan.c
+@@ -62,7 +62,7 @@
+ /*****************************************************************************
+  *	Internal functions
+  *****************************************************************************/
+-s_int32 net_ad_concurrent_status(struct test_wlan_info *winfos, u_int32 in_op_mode, u_int32 *is_concurrent)
++static s_int32 net_ad_concurrent_status(struct test_wlan_info *winfos, u_int32 in_op_mode, u_int32 *is_concurrent)
+ {
+ 	s_int32 ret = SERV_STATUS_SUCCESS;
+ 	struct _RTMP_ADAPTER *ad = NULL;
+@@ -304,7 +304,7 @@
+ 	*stat |= mask;
+ }
+ 
+-VOID net_ad_thread_proceed_tx(
++static VOID net_ad_thread_proceed_tx(
+ 	struct test_wlan_info *winfos, u_char band_idx)
+ {
+ 	u_char thread_idx = winfos->thread_idx;
+@@ -1586,7 +1586,7 @@
+ 	return ret;
+ }
+ 
+-s_int32 net_ad_startup_ap(
++static s_int32 net_ad_startup_ap(
+ 	struct test_wlan_info *winfos)
+ {
+ 	s_int32 ret = SERV_STATUS_SUCCESS;
+@@ -1621,7 +1621,7 @@
+ 	return ret;
+ }
+ 
+-s_int32 net_ad_stop_ap(
++static s_int32 net_ad_stop_ap(
+ 	struct test_wlan_info *winfos)
+ {
+ 	s_int32 ret = SERV_STATUS_SUCCESS;
+--- a/mt_wifi/ate/wlan_service/glue/osal/logan/sys_adaption_logan.c
++++ b/mt_wifi/ate/wlan_service/glue/osal/logan/sys_adaption_logan.c
+@@ -159,7 +159,7 @@
+ 	return SERV_STATUS_SUCCESS;
+ }
+ 
+-boolean _sys_ad_wait_os_task(
++static boolean _sys_ad_wait_os_task(
+ 	IN void *reserved, IN struct serv_os_task *task, IN s_int32 *status)
+ {
+ 	RTMP_WAIT_EVENT_INTERRUPTIBLE((*status), task);
+--- a/mt_wifi/ate/wlan_service/service/service_test.c
++++ b/mt_wifi/ate/wlan_service/service/service_test.c
+@@ -3262,7 +3262,7 @@
+ }
+ 
+ 
+-s_int32 mt_serv_get_wrap_ibf_cal_ibf_mem_alloc(
++static s_int32 mt_serv_get_wrap_ibf_cal_ibf_mem_alloc(
+ 	struct service_test *serv_test,
+ 	u_char *pfmu_mem_row,
+ 	u_char *pfmu_mem_col)
+@@ -3279,7 +3279,7 @@
+ }
+ 
+ 
+-s_int32 mt_serv_get_wrap_ibf_cal_ebf_mem_alloc(
++static s_int32 mt_serv_get_wrap_ibf_cal_ebf_mem_alloc(
+ 	struct service_test *serv_test,
+ 	u_char *pfmu_mem_row,
+ 	u_char *pfmu_mem_col)
+--- a/mt_wifi/chip/mcu/andes_core.c
++++ b/mt_wifi/chip/mcu/andes_core.c
+@@ -517,7 +517,7 @@
+ }
+ 
+ 
+-VOID AndesCleanupCmdMsg(RTMP_ADAPTER *ad, DL_LIST *list)
++static VOID AndesCleanupCmdMsg(RTMP_ADAPTER *ad, DL_LIST *list)
+ {
+ 	unsigned long flags = 0;
+ 	struct cmd_msg *msg, *msg_tmp;
+--- a/mt_wifi/chip/mcu/andes_mt.c
++++ b/mt_wifi/chip/mcu/andes_mt.c
+@@ -1527,7 +1527,7 @@
+ }
+ #endif /* MT_MAC && TXBF_SUPPORT */
+ 
+-VOID MecInfoAmsduEnPrint(
++static VOID MecInfoAmsduEnPrint(
+ 	IN PRTMP_ADAPTER pAd,
+ 	IN PUINT32 pu4Buf)
+ {
+@@ -1566,7 +1566,7 @@
+ 	}
+ }
+ 
+-VOID MecInfoAmsduThrPrint(
++static VOID MecInfoAmsduThrPrint(
+ 	IN PRTMP_ADAPTER pAd,
+ 	IN PUINT32 pu4Buf)
+ {
+@@ -1588,7 +1588,7 @@
+ 	}
+ }
+ 
+-VOID ExtEventMecInfoRead(RTMP_ADAPTER *pAd, UINT8 *Data, UINT32 Length)
++static VOID ExtEventMecInfoRead(RTMP_ADAPTER *pAd, UINT8 *Data, UINT32 Length)
+ {
+ 	P_EXT_EVENT_MEC_INFO_T pExtEventMecInfo = (P_EXT_EVENT_MEC_INFO_T)Data;
+ 	UINT16 wlanid;
+--- a/mt_wifi/chip/mcu/cmm_fw_uni_cmd.c
++++ b/mt_wifi/chip/mcu/cmm_fw_uni_cmd.c
+@@ -4755,7 +4755,7 @@
+ #endif /* MLR_SUPPORT */
+ };
+ 
+-UINT32 UniCmdStaRecExtraAllocDynSizeCheck(
++static UINT32 UniCmdStaRecExtraAllocDynSizeCheck(
+ 	struct _RTMP_ADAPTER *pAd,
+ 	STA_REC_CFG_T *pStaRecCfg)
+ {
+@@ -4815,7 +4815,7 @@
+ #define STAREC_RETRY 3
+ #endif
+ 
+-INT32 UniCmdStaRecUpdate_ReSyncDelete(
++static INT32 UniCmdStaRecUpdate_ReSyncDelete(
+ 	struct _RTMP_ADAPTER *pAd,
+ 	STA_REC_CFG_T *pStaRecCfg)
+ {
+@@ -13633,7 +13633,7 @@
+ 
+ }
+ 
+-UINT8 getHWSupportByChip(struct _RTMP_ADAPTER *pAd)
++static UINT8 getHWSupportByChip(struct _RTMP_ADAPTER *pAd)
+ {
+ #ifdef DOT11_EHT_BE
+ 	struct hdev_ctrl *ctrl = pAd->hdev_ctrl;
+@@ -16265,7 +16265,7 @@
+ static struct UNI_PQS_MANUAL_SCS_CONFIG_T grUniPqsScsManCfgInf;
+ 
+ 
+-INT32 uni_hqa_muru_parse_cmd_param_dltx(
++static INT32 uni_hqa_muru_parse_cmd_param_dltx(
+ 	struct _RTMP_ADAPTER *pAd,
+ 	RTMP_STRING *type,
+ 	RTMP_STRING *val,
+@@ -16633,7 +16633,7 @@
+ 	return status;
+ }
+ 
+-INT32 uni_hqa_muru_parse_cmd_param_ultx(
++static INT32 uni_hqa_muru_parse_cmd_param_ultx(
+ 	struct _RTMP_ADAPTER *pAd,
+ 	RTMP_STRING *type,
+ 	RTMP_STRING *val,
+@@ -16881,7 +16881,7 @@
+ 	return status;
+ }
+ 
+-INT32 uni_muru_parse_cmd_param_muru_manual_config(
++static INT32 uni_muru_parse_cmd_param_muru_manual_config(
+ 	struct _RTMP_ADAPTER *pAd,
+ 	RTMP_STRING *type,
+ 	RTMP_STRING *val,
+@@ -20009,7 +20009,7 @@
+ 
+ };
+ 
+-UINT16 UniCmdMuruGetRspSize(UINT64 u8EnableFeature)
++static UINT16 UniCmdMuruGetRspSize(UINT64 u8EnableFeature)
+ {
+ 	UINT16 ret_size = 0;
+ 
+@@ -24547,7 +24547,7 @@
+ 
+ 
+ 
+-INT32 UniCmdSetATETest(struct _RTMP_ADAPTER *pAd, struct _UNI_CMD_TEST_TR_PARAM_CTRL_T *tr_param, uint64_t u8TestTrParamFeature, uint8_t ucParamNum)
++static INT32 UniCmdSetATETest(struct _RTMP_ADAPTER *pAd, struct _UNI_CMD_TEST_TR_PARAM_CTRL_T *tr_param, uint64_t u8TestTrParamFeature, uint8_t ucParamNum)
+ {
+ 	struct cmd_msg *msg = NULL;
+ 	INT32 Ret = NDIS_STATUS_SUCCESS;
+@@ -24979,7 +24979,7 @@
+ 	return Ret;
+ }
+ 
+-INT32 UniCmdGetATETest(struct _RTMP_ADAPTER *pAd, struct _UNI_CMD_TEST_TR_PARAM_CTRL_T *tr_param, uint64_t u8TestTrParamFeature, uint8_t ucParamNum, uint32_t *pu4Status)
++static INT32 UniCmdGetATETest(struct _RTMP_ADAPTER *pAd, struct _UNI_CMD_TEST_TR_PARAM_CTRL_T *tr_param, uint64_t u8TestTrParamFeature, uint8_t ucParamNum, uint32_t *pu4Status)
+ {
+ 	struct cmd_msg *msg = NULL;
+ 	INT32 Ret = NDIS_STATUS_SUCCESS;
+--- a/mt_wifi/chip/mcu/cmm_fw_uni_event.c
++++ b/mt_wifi/chip/mcu/cmm_fw_uni_event.c
+@@ -1826,7 +1826,7 @@
+ }
+ #endif /* SMART_CARRIER_SENSE_SUPPORT */
+ 
+-VOID UniEventEepromAccessRead(struct cmd_msg *msg, char *Data, UINT16 Len)
++static VOID UniEventEepromAccessRead(struct cmd_msg *msg, char *Data, UINT16 Len)
+ {
+ 	struct UNI_EVENT_EEPROM_ACCESS_T *pCmdAccessEeprom = (struct UNI_EVENT_EEPROM_ACCESS_T *)Data;
+ 	struct EEPROM_ACCESS_DATA_T *pEepromValue = NULL;
+@@ -1900,7 +1900,7 @@
+ }
+ 
+ 
+-VOID UniEventEfuseAccessRead(struct cmd_msg *msg, char *Data, UINT16 Len)
++static VOID UniEventEfuseAccessRead(struct cmd_msg *msg, char *Data, UINT16 Len)
+ {
+ 	struct UNI_EVENT_EFUSE_ACCESS_T *pCmdAccessEfuse = (struct UNI_EVENT_EFUSE_ACCESS_T *)Data;
+ 	EFUSE_ACCESS_DATA_T *pEfuseValue = NULL;
+@@ -1917,7 +1917,7 @@
+ 				&pCmdAccessEfuse->aucData[0], EFUSE_BLOCK_SIZE);
+ }
+ 
+-VOID UniEventFreeBlockCount(struct cmd_msg *msg, char *Data, UINT16 Len)
++static VOID UniEventFreeBlockCount(struct cmd_msg *msg, char *Data, UINT16 Len)
+ {
+ 	struct UNI_EVENT_EFUSE_FREE_BLOCK_T *pCmdEfuseFreeBlockCount = (struct UNI_EVENT_EFUSE_FREE_BLOCK_T *)Data;
+ 	EXT_EVENT_EFUSE_FREE_BLOCK_V1_T *pEfuseFreeCount = NULL;
+@@ -1934,7 +1934,7 @@
+ 	pEfuseFreeCount->ucTotalBlockNum = pCmdEfuseFreeBlockCount->ucTotalBlockNum;
+ }
+ 
+-VOID UniEventFreeBlockCountV2(struct cmd_msg *msg, char *Data, UINT16 Len)
++static VOID UniEventFreeBlockCountV2(struct cmd_msg *msg, char *Data, UINT16 Len)
+ {
+ 	struct _RTMP_ADAPTER *pAd = (struct _RTMP_ADAPTER *)msg->priv;
+ 	struct _RTMP_CHIP_CAP *cap = hc_get_chip_cap(pAd->hdev_ctrl);
+@@ -1964,7 +1964,7 @@
+ 	}
+ }
+ 
+-VOID UniEventEfuseBufferRDRsp(struct cmd_msg *msg, char *Data, UINT16 Len)
++static VOID UniEventEfuseBufferRDRsp(struct cmd_msg *msg, char *Data, UINT16 Len)
+ {
+ 	int i = 0;
+ 	struct UNI_EVENT_EFUSE_BUFFER_MODE_READ_T *UniEventResult = (struct UNI_EVENT_EFUSE_BUFFER_MODE_READ_T *)Data;
+@@ -2166,7 +2166,7 @@
+ 	}
+ }
+ 
+-VOID UniEventGetTxPowerRsp(struct cmd_msg *msg, char *Data, UINT16 Len)
++static VOID UniEventGetTxPowerRsp(struct cmd_msg *msg, char *Data, UINT16 Len)
+ {
+ 	P_EXT_EVENT_ID_GET_TX_POWER_T prEventExtCmdResult = (P_EXT_EVENT_ID_GET_TX_POWER_T)Data;
+ 	P_EXT_EVENT_ID_GET_TX_POWER_T prTxPower = (P_EXT_EVENT_ID_GET_TX_POWER_T)msg->attr.rsp.wb_buf_in_calbk;
+@@ -2366,7 +2366,7 @@
+ 	}
+ }
+ 
+-void uni_event_rx_addba(
++static void uni_event_rx_addba(
+ 	struct _RTMP_ADAPTER *ad,
+ 	UINT8 *data,
+ 	UINT32 len)
+@@ -2410,7 +2410,7 @@
+ 	}
+ }
+ 
+-void uni_event_rx_delba(
++static void uni_event_rx_delba(
+ 	struct _RTMP_ADAPTER *ad,
+ 	UINT8 *data,
+ 	UINT32 len)
+@@ -2443,7 +2443,7 @@
+ 	}
+ }
+ 
+-void uni_event_tx_addba(
++static void uni_event_tx_addba(
+ 	struct _RTMP_ADAPTER *ad,
+ 	UINT8 *data,
+ 	UINT32 len)
+@@ -2816,7 +2816,7 @@
+ }
+ 
+ #ifdef MLR_SUPPORT
+-VOID uni_event_mlr_fsm_update(
++static VOID uni_event_mlr_fsm_update(
+ 	struct _RTMP_ADAPTER *pAd,
+ 	UINT8 *data,
+ 	UINT32 len)
+@@ -2999,7 +2999,7 @@
+ 	}
+ }
+ 
+-VOID UniEventSpectrumStatus(struct cmd_msg *msg, char *pData, UINT16 Len)
++static VOID UniEventSpectrumStatus(struct cmd_msg *msg, char *pData, UINT16 Len)
+ {
+ 	struct UNI_EVENT_ID_SPECTRUM_STATUS_T *pEventdata = (struct UNI_EVENT_ID_SPECTRUM_STATUS_T *)pData;
+ 	UINT32 *pCapDone = (UINT32 *)msg->attr.rsp.wb_buf_in_calbk;
+@@ -5951,7 +5951,7 @@
+  * @param *fixed event common part
+  * @param *tlv event tlv
+  */
+-VOID UniEventMldAt2lmTo(
++static VOID UniEventMldAt2lmTo(
+ 	struct physical_device *physical_dev,
+ 	struct UNI_EVENT_MLD_T *fixed,
+ 	struct UNI_EVENT_MLD_AT2LM_TO_T *tlv)
+@@ -5988,7 +5988,7 @@
+  * @param *fixed event common part
+  * @param *tlv event tlv
+  */
+-VOID UniEventMldReconfigTo(
++static VOID UniEventMldReconfigTo(
+ 	struct physical_device *physical_dev,
+ 	struct UNI_EVENT_MLD_T *fixed,
+ 	struct UNI_EVENT_MLD_RECONFIG_TO_T *tlv)
+@@ -6069,7 +6069,7 @@
+ }
+ #endif
+ 
+-VOID UniEventMloMldRec(RTMP_ADAPTER *pAd, UINT8 *Data, UINT32 Length)
++static VOID UniEventMloMldRec(RTMP_ADAPTER *pAd, UINT8 *Data, UINT32 Length)
+ {
+ 	struct MLD_RECORD_LINK_T *mldRecLink = NULL;
+ 	struct UNI_EVENT_MLO_MLD_REC_T *prEventMloMldRec = (struct UNI_EVENT_MLO_MLD_REC_T *)Data;
+@@ -8219,7 +8219,7 @@
+ 		MTWF_PRINT("%s: Unknown Unsolicit Event(0x%x)\n", __func__, eid);
+ }
+ 
+-VOID UniEventGetTssiHandle(
++static VOID UniEventGetTssiHandle(
+ 	struct cmd_msg *msg,
+ 	struct _UNI_EVENT_ATE_TEST_MODE_T *payload,
+ 	UINT16 Len)
+@@ -8234,7 +8234,7 @@
+ 			 TSSI_Status->ucBand);
+ }
+ 
+-VOID UniEventGetDpdHandle(
++static VOID UniEventGetDpdHandle(
+ 	struct cmd_msg *msg,
+ 	struct _UNI_EVENT_ATE_TEST_MODE_T *payload,
+ 	UINT16 Len)
+@@ -8250,7 +8250,7 @@
+ 			 DPD_Status->ucBand);
+ }
+ 
+-VOID UniEventGetThermoCompHandle(
++static VOID UniEventGetThermoCompHandle(
+ 	struct cmd_msg *msg,
+ 	struct _UNI_EVENT_ATE_TEST_MODE_T *payload,
+ 	UINT16 Len)
+@@ -8263,7 +8263,7 @@
+ 			"THER Enable:%d\n", THER_Status->ucEnable);
+ }
+ 
+-VOID UniEventGetFreqOffsetHandle(
++static VOID UniEventGetFreqOffsetHandle(
+ 	struct cmd_msg *msg,
+ 	struct _UNI_EVENT_ATE_TEST_MODE_T *payload,
+ 	UINT16 Len)
+@@ -9026,7 +9026,7 @@
+ 		*(msg->attr.rsp.wb_buf_in_calbk) = result->u4PayloadLength;
+ }
+ 
+-UINT32 UniEventNicCapHwVersion(
++static UINT32 UniEventNicCapHwVersion(
+ 	struct _RTMP_ADAPTER *ad, UINT8 *buff)
+ {
+ 	struct NIC_CAPABILITY_V2_HW_VERSION *hw_info =
+@@ -9044,7 +9044,7 @@
+ 	return NDIS_STATUS_SUCCESS;
+ }
+ 
+-UINT32 UniEventNicCapEfuseVersion(
++static UINT32 UniEventNicCapEfuseVersion(
+ 	struct _RTMP_ADAPTER *ad, UINT8 *buff)
+ {
+ 	struct NIC_CAPABILITY_V2_EFUSE_VERSION *efuse_ver =
+@@ -9101,7 +9101,7 @@
+ 	}
+ }
+ 
+-void uni_event_epcs_result(
++static void uni_event_epcs_result(
+ 	struct _RTMP_ADAPTER *ad,
+ 	UINT8 *data,
+ 	UINT32 len)
+--- a/mt_wifi/chip/mcu/mt_cmd.c
++++ b/mt_wifi/chip/mcu/mt_cmd.c
+@@ -74,7 +74,7 @@
+ #endif
+ }
+ 
+-struct cmd_msg *MtAndesAllocCmdMsg(RTMP_ADAPTER *ad, unsigned int length)
++static struct cmd_msg *MtAndesAllocCmdMsg(RTMP_ADAPTER *ad, unsigned int length)
+ {
+ 	return AndesAllocCmdMsg(ad, length);
+ }
+@@ -86,6 +86,6 @@
+ }
+ #endif /* WIFI_UNIFIED_COMMAND */
+ 
+-VOID MtAndesInitCmdMsg(struct cmd_msg *msg, CMD_ATTRIBUTE attr)
++static VOID MtAndesInitCmdMsg(struct cmd_msg *msg, CMD_ATTRIBUTE attr)
+ {
+ 	AndesInitCmdMsg(msg, attr);
+@@ -92,6 +92,6 @@
+ }
+ 
+-VOID MtAndesAppendCmdMsg(struct cmd_msg *msg, char *data, UINT32 len)
++static VOID MtAndesAppendCmdMsg(struct cmd_msg *msg, char *data, UINT32 len)
+ {
+ 	AndesAppendCmdMsg(msg, data, len);
+ }
+--- a/mt_wifi/chip/mt7990/mt7990.c
++++ b/mt_wifi/chip/mt7990/mt7990.c
+@@ -3114,7 +3114,7 @@
+ 
+ #ifdef CONFIG_WLAN_SERVICE
+ #ifdef PRE_CAL_MT7990_SUPPORT
+-VOID MtATE_Dump_Group_PreCal_7990(RTMP_ADAPTER *pAd, UINT8 op)
++static VOID MtATE_Dump_Group_PreCal_7990(RTMP_ADAPTER *pAd, UINT8 op)
+ {
+ 	UINT32 i = 0;
+ 	UINT32 *ptr = NULL;
+@@ -3148,7 +3148,7 @@
+ 
+ }
+ 
+-VOID MtATE_Dump_DPD_PreCal_7990(RTMP_ADAPTER *pAd, UINT8 op)
++static VOID MtATE_Dump_DPD_PreCal_7990(RTMP_ADAPTER *pAd, UINT8 op)
+ {
+ 	struct _RTMP_CHIP_CAP *cap = hc_get_chip_cap(pAd->hdev_ctrl);
+ 	UINT32 i = 0;
+@@ -3674,7 +3674,7 @@
+ 
+ extern RTMP_STRING *get_dev_eeprom_binary(VOID *pvAd);
+ 
+-const UCHAR *mt7990_get_default_bin_image(
++static const UCHAR *mt7990_get_default_bin_image(
+ 	struct physical_device *ph_dev)
+ {
+ #ifdef CONFIG_CPE_SUPPORT
+--- a/mt_wifi/common/a4_conn.c
++++ b/mt_wifi/common/a4_conn.c
+@@ -177,7 +177,7 @@
+ }
+ 
+ 
+-INT a4_get_entry_count(
++static INT a4_get_entry_count(
+ 	IN PRTMP_ADAPTER adapter,
+ 	IN UCHAR if_index
+ )
+@@ -200,7 +200,7 @@
+ }
+ 
+ 
+-BOOLEAN a4_lookup_entry_by_wcid(
++static BOOLEAN a4_lookup_entry_by_wcid(
+ 	IN PRTMP_ADAPTER adapter,
+ 	IN UCHAR if_index,
+ 	IN UINT16 wcid
+@@ -257,7 +257,7 @@
+ }
+ 
+ 
+-VOID a4_add_entry(
++static VOID a4_add_entry(
+ 	IN PRTMP_ADAPTER adapter,
+ 	IN UCHAR if_index,
+ 	IN UINT16 wcid
+@@ -285,7 +285,7 @@
+ }
+ 
+ 
+-VOID a4_delete_entry(
++static VOID a4_delete_entry(
+ 	IN PRTMP_ADAPTER adapter,
+ 	IN UCHAR if_index,
+ 	IN UINT16 wcid
+@@ -407,7 +407,7 @@
+ }
+ 
+ 
+-INT a4_hard_transmit(
++static INT a4_hard_transmit(
+ 	IN PRTMP_ADAPTER adapter,
+ 	IN struct wifi_dev *wdev,
+ 	IN PNDIS_PACKET pkt
+@@ -459,7 +459,7 @@
+ }
+ 
+ 
+-PNDIS_PACKET a4_clone_packet(
++static PNDIS_PACKET a4_clone_packet(
+ 	IN PRTMP_ADAPTER adapter,
+ 	IN PNET_DEV if_dev,
+ 	IN PNDIS_PACKET pkt
+--- a/mt_wifi/common/bcn.c
++++ b/mt_wifi/common/bcn.c
+@@ -408,7 +408,7 @@
+ 	return FrameLen;
+ }
+ 
+-VOID ComposeWPSIE(RTMP_ADAPTER *pAd, struct wifi_dev *wdev, ULONG *pFrameLen, UCHAR *pBeaconFrame)
++static VOID ComposeWPSIE(RTMP_ADAPTER *pAd, struct wifi_dev *wdev, ULONG *pFrameLen, UCHAR *pBeaconFrame)
+ {
+ 	ULONG FrameLen = *pFrameLen;
+ #ifdef CONFIG_AP_SUPPORT
+@@ -460,7 +460,7 @@
+ 	*pFrameLen = FrameLen;
+ }
+ 
+-VOID MakeErpIE(
++static VOID MakeErpIE(
+ 	RTMP_ADAPTER *pAd,
+ 	struct wifi_dev *wdev,
+ 	ULONG *pFrameLen,
+@@ -876,7 +876,7 @@
+ }
+ #endif /* CONFIG_HOTSPOT */
+ 
+-VOID MakeCountryIe(RTMP_ADAPTER *pAd, struct wifi_dev *wdev, ULONG *pFrameLen, UCHAR *pBeaconFrame)
++static VOID MakeCountryIe(RTMP_ADAPTER *pAd, struct wifi_dev *wdev, ULONG *pFrameLen, UCHAR *pBeaconFrame)
+ {
+ 	ULONG FrameLen = *pFrameLen;
+ 	ULONG TmpLen, TmpLen2 = 0;
+@@ -1017,7 +1017,7 @@
+ 	*pFrameLen = FrameLen;
+ }
+ 
+-VOID MakeChReportIe(RTMP_ADAPTER *pAd, struct wifi_dev *wdev, ULONG *pFrameLen, UCHAR *pBeaconFrame)
++static VOID MakeChReportIe(RTMP_ADAPTER *pAd, struct wifi_dev *wdev, ULONG *pFrameLen, UCHAR *pBeaconFrame)
+ {
+ 	ULONG FrameLen = *pFrameLen;
+ 	USHORT PhyMode = wdev->PhyMode;
+@@ -1059,7 +1059,7 @@
+ 	*pFrameLen = FrameLen;
+ }
+ 
+-VOID MakeExtSuppRateIe(RTMP_ADAPTER *pAd, struct wifi_dev *wdev, ULONG *pFrameLen, UCHAR *pBeaconFrame)
++static VOID MakeExtSuppRateIe(RTMP_ADAPTER *pAd, struct wifi_dev *wdev, ULONG *pFrameLen, UCHAR *pBeaconFrame)
+ {
+ 	struct legacy_rate *rate = &wdev->rate.legacy_rate;
+ 
+--- a/mt_wifi/common/bgnd_scan.c
++++ b/mt_wifi/common/bgnd_scan.c
+@@ -26,7 +26,7 @@
+ 
+ /* extern MT_SWITCH_CHANNEL_CFG CurrentSwChCfg[2]; */
+ 
+-BOOLEAN BackgroundScanSkipChannelCheck(
++static BOOLEAN BackgroundScanSkipChannelCheck(
+ 	IN PRTMP_ADAPTER	pAd,
+ 	IN UCHAR			Ch)
+ {
+@@ -59,7 +59,7 @@
+ 	return 0;
+ }
+ 
+-UCHAR BgndSelectBestChannel(RTMP_ADAPTER *pAd, UINT8 band_idx)
++static UCHAR BgndSelectBestChannel(RTMP_ADAPTER *pAd, UINT8 band_idx)
+ {
+ 	int i;
+ 	UCHAR BestChannel = 0;
+@@ -95,7 +95,7 @@
+ 
+ 	return BestChannel;
+ }
+-VOID NextBgndScanChannel(RTMP_ADAPTER *pAd, UCHAR channel)
++static VOID NextBgndScanChannel(RTMP_ADAPTER *pAd, UCHAR channel)
+ {
+ 	int i;
+ 	/* UCHAR next_channel = 0; */
+@@ -118,7 +118,7 @@
+ 	}
+ }
+ 
+-VOID FirstBgndScanChannel(RTMP_ADAPTER *pAd)
++static VOID FirstBgndScanChannel(RTMP_ADAPTER *pAd)
+ {
+ 	int i;
+ 
+@@ -136,7 +136,7 @@
+ 
+ }
+ 
+-VOID BuildBgndScanChList(RTMP_ADAPTER *pAd, struct wifi_dev *wdev)
++static VOID BuildBgndScanChList(RTMP_ADAPTER *pAd, struct wifi_dev *wdev)
+ {
+ 	INT channel_idx = 0, ChListNum = 0;
+ 	BOOLEAN is_aband = FALSE;
+@@ -297,7 +297,7 @@
+ 
+ }
+ 
+-UINT8 GroupChListSearch(PRTMP_ADAPTER pAd, UCHAR CenChannel)
++static UINT8 GroupChListSearch(PRTMP_ADAPTER pAd, UCHAR CenChannel)
+ {
+ 	UCHAR i;
+ 	PBGND_SCAN_CH_GROUP_LIST	GroupChList = pAd->BgndScanCtrl.GroupChList;
+@@ -312,7 +312,7 @@
+ 	return 0xff;
+ }
+ 
+-VOID GroupChListInsert(PRTMP_ADAPTER pAd, PBGND_SCAN_SUPP_CH_LIST pSource)
++static VOID GroupChListInsert(PRTMP_ADAPTER pAd, PBGND_SCAN_SUPP_CH_LIST pSource)
+ {
+ 	UCHAR i = pAd->BgndScanCtrl.GroupChListNum;
+ 	PBGND_SCAN_CH_GROUP_LIST GroupChList = &pAd->BgndScanCtrl.GroupChList[i];
+@@ -349,7 +349,7 @@
+ 
+ }
+ 
+-VOID GroupChListUpdate(PRTMP_ADAPTER pAd, UCHAR index, PBGND_SCAN_SUPP_CH_LIST pSource)
++static VOID GroupChListUpdate(PRTMP_ADAPTER pAd, UCHAR index, PBGND_SCAN_SUPP_CH_LIST pSource)
+ {
+ 	/* UCHAR i; */
+ 	PBGND_SCAN_CH_GROUP_LIST GroupChList = &pAd->BgndScanCtrl.GroupChList[index];
+@@ -396,7 +396,7 @@
+ 
+ }
+ 
+-VOID GenerateGroupChannelList(PRTMP_ADAPTER pAd)
++static VOID GenerateGroupChannelList(PRTMP_ADAPTER pAd)
+ {
+ 	UCHAR i, ListIndex;
+ 	PBGND_SCAN_SUPP_CH_LIST	SuppChList = pAd->BgndScanCtrl.BgndScanChList;
+@@ -419,7 +419,7 @@
+ }
+ 
+ 
+-VOID BackgroundScanStateMachineInit(
++static VOID BackgroundScanStateMachineInit(
+ 	IN RTMP_ADAPTER *pAd,
+ 	IN STATE_MACHINE * Sm,
+ 	OUT STATE_MACHINE_FUNC Trans[])
+--- a/mt_wifi/common/bss_mngr/bss_mngr.c
++++ b/mt_wifi/common/bss_mngr/bss_mngr.c
+@@ -1632,7 +1632,7 @@
+ 	return NDIS_STATUS_SUCCESS;
+ }
+ 
+-int bss_mngr_con_ie_buf_clean(struct bmgr_entry *entry)
++static int bss_mngr_con_ie_buf_clean(struct bmgr_entry *entry)
+ {
+ 	u8 *mbss_bcn = entry->mbss.tx_bcn.buf;
+ 	u8 *mbss_probe = entry->mbss.tx_probe.buf;
+@@ -2873,7 +2873,7 @@
+ 	return up_type;
+ }
+ 
+-int bss_mngr_con_bcn_update(IN struct bmgr_entry *entry)
++static int bss_mngr_con_bcn_update(IN struct bmgr_entry *entry)
+ {
+ 	u8 bss_idx = entry->bss_idx;
+ 	int ret = NDIS_STATUS_FAILURE;
+@@ -2939,7 +2939,7 @@
+ 	return bss_mngr_con_bcn_update(entry);
+ }
+ 
+-int bss_mngr_con_sync_entry(IN struct bmgr_entry *entry)
++static int bss_mngr_con_sync_entry(IN struct bmgr_entry *entry)
+ {
+ 	int ret = NDIS_STATUS_FAILURE;
+ 
+--- a/mt_wifi/common/bss_mngr/bss_mngr_element.c
++++ b/mt_wifi/common/bss_mngr/bss_mngr_element.c
+@@ -1599,7 +1599,7 @@
+ 
+ }
+ 
+-int parse_multi_link_per_sta_profile(u8 *per_sta_pf, u16 pf_len, struct ml_ie_info *ml_info)
++static int parse_multi_link_per_sta_profile(u8 *per_sta_pf, u16 pf_len, struct ml_ie_info *ml_info)
+ {
+ 	struct _EID_STRUCT *eid = (struct _EID_STRUCT *)per_sta_pf;
+ 	u8 link_id;
+--- a/mt_wifi/common/bss_mngr/bss_mngr_main.c
++++ b/mt_wifi/common/bss_mngr/bss_mngr_main.c
+@@ -239,7 +239,7 @@
+ 	return ret;
+ }
+ 
+-int bss_mngr_check_last_peer(
++static int bss_mngr_check_last_peer(
+ 	IN struct mld_sta_add *add_sta,
+ 	IN struct _MAC_TABLE_ENTRY *link_entry
+ )
+@@ -269,7 +269,7 @@
+ 	return NDIS_STATUS_SUCCESS;
+ }
+ 
+-int bss_mngr_fill_peer_mlo_info(
++static int bss_mngr_fill_peer_mlo_info(
+ 	IN struct mld_sta_add *add_sta,
+ 	OUT struct eht_mlo_t *mlo
+ )
+@@ -1091,7 +1091,7 @@
+  * @param *mld_addr mld addr of non-ap mld
+  * @param available_link_id_bmap available link id bitmap
+  */
+-int bss_mngr_reconfig_sta_setup_link_set(
++static int bss_mngr_reconfig_sta_setup_link_set(
+ 	IN u8 *mld_addr,
+ 	IN u16 available_link_id_bmap
+ )
+@@ -1174,7 +1174,7 @@
+  * @param is_rm_link_on_setup_link check if rm link=setup link
+  * @param **lastt_setup_link_entry last setup link
+  */
+-int bss_mngr_reconfig_available_link_find(
++static int bss_mngr_reconfig_available_link_find(
+ 	IN u8 *mld_addr,
+ 	IN u16 rm_link_id_bitmap,
+ 	OUT u16 *available_link_id_bitmap,
+@@ -1669,7 +1669,7 @@
+ }
+ 
+ #ifdef DOT11_EHT_BE
+-NDIS_STATUS bss_mngr_fill_mld_attr(
++static NDIS_STATUS bss_mngr_fill_mld_attr(
+ 	IN struct eht_mld_param *mld_param,
+ 	OUT struct bmgr_mld_attr *mld_attr
+ )
+@@ -1918,7 +1918,7 @@
+ 	return f_len;
+ }
+ 
+-NDIS_STATUS bss_mngr_mld_reconfig_ie_op(struct mld_reconfig_ie_op *ie_op)
++static NDIS_STATUS bss_mngr_mld_reconfig_ie_op(struct mld_reconfig_ie_op *ie_op)
+ {
+ 	if (ie_op)
+ 		return bmgr_ops.bmgr_mld_reconfig_ie_op(ie_op);
+--- a/mt_wifi/common/capi.c
++++ b/mt_wifi/common/capi.c
+@@ -209,7 +209,7 @@
+ 	return ret;
+ }
+ 
+-INT32 set_ap_wireless(struct _RTMP_ADAPTER *ad, RTMP_STRING *capi, VOID *param)
++static INT32 set_ap_wireless(struct _RTMP_ADAPTER *ad, RTMP_STRING *capi, VOID *param)
+ {
+ 	UINT32 i;
+ 	INT32 ret = STATUS_SUCCESS;
+@@ -276,7 +276,7 @@
+ 	return MacTableLookup(ad, mac_addr);
+ }
+ 
+-UINT32 construct_htc_ie(struct _RTMP_ADAPTER *ad,
++static UINT32 construct_htc_ie(struct _RTMP_ADAPTER *ad,
+ 				  struct wifi_dev *wdev,
+ 				  struct SEND_QOS_INFO *prQosInfo)
+ {
+@@ -329,7 +329,7 @@
+ 	return u4HtcField;
+ }
+ 
+-VOID dev_send_frame_qos_null(
++static VOID dev_send_frame_qos_null(
+ 	struct _RTMP_ADAPTER *pAd,
+ 	struct wifi_dev *wdev,
+ 	struct SEND_QOS_INFO *prQosInfo)
+--- a/mt_wifi/common/cmm_cfg.c
++++ b/mt_wifi/common/cmm_cfg.c
+@@ -603,7 +603,7 @@
+ }
+ 
+ /*N9 CMD BW value*/
+-void bw_2_str(UCHAR bw, CHAR *bw_str, UINT max_str_size)
++static void bw_2_str(UCHAR bw, CHAR *bw_str, UINT max_str_size)
+ {
+ 	int ret;
+ 	switch (bw) {
+@@ -681,7 +681,7 @@
+ 	}
+ }
+ 
+-void extcha_2_str(UCHAR extcha, CHAR *ec_str, UINT max_str_size)
++static void extcha_2_str(UCHAR extcha, CHAR *ec_str, UINT max_str_size)
+ {
+ 	int ret;
+ 	switch (extcha) {
+@@ -1007,7 +1007,7 @@
+ Note:
+ ========================================================================
+ */
+-INT RtmpIoctl_rt_ioctl_giwname(
++static INT RtmpIoctl_rt_ioctl_giwname(
+ 	IN	RTMP_ADAPTER			*pAd,
+ 	IN	VOID *pData,
+ 	IN	ULONG					Data)
+@@ -1034,7 +1034,7 @@
+ 	return NDIS_STATUS_SUCCESS;
+ }
+ 
+-VOID rtmp_chip_prepare(RTMP_ADAPTER *pAd)
++static VOID rtmp_chip_prepare(RTMP_ADAPTER *pAd)
+ {
+ }
+ 
+@@ -8745,7 +8745,7 @@
+ 
+ #ifdef DATA_TXPWR_CTRL
+ 
+-UINT8 GetMaxBasePwr(RTMP_ADAPTER *pAd, UINT8 BandIdx)
++static UINT8 GetMaxBasePwr(RTMP_ADAPTER *pAd, UINT8 BandIdx)
+ {
+ 	UINT8 ret = 0, MaxBasepwr = 0;
+ 
+@@ -12891,7 +12891,7 @@
+ 	return ret;
+ }
+ 
+-INT32 set_cck_ofdm_ofdma_tout (RTMP_ADAPTER *pAd, UINT32 timeout, ACK_TIMEOUT_MODE_T ack_mode)
++static INT32 set_cck_ofdm_ofdma_tout (RTMP_ADAPTER *pAd, UINT32 timeout, ACK_TIMEOUT_MODE_T ack_mode)
+ {
+ 	struct wifi_dev *wdev = NULL;
+ 	UCHAR band_idx = 0;
+--- a/mt_wifi/common/cmm_cmd.c
++++ b/mt_wifi/common/cmm_cmd.c
+@@ -232,7 +232,7 @@
+ 
+ #ifdef CONFIG_AP_SUPPORT
+ #ifdef MBO_SUPPORT
+-VOID MBO_Send_Disassoc(PRTMP_ADAPTER pAd, UCHAR apidx, USHORT Reason)
++static VOID MBO_Send_Disassoc(PRTMP_ADAPTER pAd, UCHAR apidx, USHORT Reason)
+ {
+ 	HEADER_802_11 DisassocHdr;
+ 	PUCHAR pOutBuffer = NULL;
+--- a/mt_wifi/common/cmm_data.c
++++ b/mt_wifi/common/cmm_data.c
+@@ -154,7 +154,7 @@
+ #endif /* HWIFI_SUPPORT */
+ 
+ #if defined(VLAN_SUPPORT) || defined(MAP_TS_TRAFFIC_SUPPORT)
+-VOID update_rxblk_addr(struct _RX_BLK *pRxBlk)
++static VOID update_rxblk_addr(struct _RX_BLK *pRxBlk)
+ {
+ 	FRAME_CONTROL *FC = (FRAME_CONTROL *) pRxBlk->FC;
+ 
+@@ -278,7 +278,7 @@
+ 	RtmpOsSkbResetMacLen(RTPKT_TO_OSPKT(pkt));
+ }
+ 
+-BOOLEAN check_copy_pkt_needed(RTMP_ADAPTER *pAd, struct wifi_dev *wdev, PNDIS_PACKET pkt)
++static BOOLEAN check_copy_pkt_needed(RTMP_ADAPTER *pAd, struct wifi_dev *wdev, PNDIS_PACKET pkt)
+ {
+ 	UCHAR *pSrcBuf;
+ 	UINT16 TypeLen;
+@@ -322,7 +322,7 @@
+ 	return ret;
+ }
+ 
+-PNDIS_PACKET RtmpVlanPktCopy(PRTMP_ADAPTER pAd, struct wifi_dev *wdev, PNDIS_PACKET pkt)
++static PNDIS_PACKET RtmpVlanPktCopy(PRTMP_ADAPTER pAd, struct wifi_dev *wdev, PNDIS_PACKET pkt)
+ {
+ 	struct sk_buff *skb = NULL;
+ 	PNDIS_PACKET pkt_copy = NULL;
+@@ -1461,7 +1461,7 @@
+ 	*p1 = *(ptr + 1);
+ }
+ 
+-VOID CheckQosMapUP(RTMP_ADAPTER *pAd, PMAC_TABLE_ENTRY pEntry, UCHAR DSCP, PUCHAR pUserPriority)
++static VOID CheckQosMapUP(RTMP_ADAPTER *pAd, PMAC_TABLE_ENTRY pEntry, UCHAR DSCP, PUCHAR pUserPriority)
+ {
+ #if defined(CONFIG_AP_SUPPORT) && defined(CONFIG_HOTSPOT_R2)
+ 	UCHAR i = 0, find_up = 0, dscpL = 0, dscpH = 0;
+@@ -1546,7 +1546,7 @@
+ 	1 /* AC_BK */, 0 /* AC_BE */, 5 /* AC_VI */, 7 /* AC_VO */
+ };
+ 
+-BOOLEAN is_bridge_spanning_tree_proto(IN PNDIS_PACKET	 pPacket)
++static BOOLEAN is_bridge_spanning_tree_proto(IN PNDIS_PACKET	 pPacket)
+ {
+ 	UINT8 bridge_group_addr[MAC_ADDR_LEN] = {0x01, 0x80, 0xc2, 0x00, 0x00, 0x00};
+ 	UINT8 dest_addr[MAC_ADDR_LEN];
+@@ -4312,7 +4312,7 @@
+ 	RELEASE_NDIS_PACKET(pAd, pRxPacket, NDIS_STATUS_SUCCESS);
+ }
+ 
+-VOID rtmp_handle_mic_error_event(
++static VOID rtmp_handle_mic_error_event(
+ 	RTMP_ADAPTER *ad,
+ 	struct _RX_BLK *rx_blk)
+ {
+@@ -6035,7 +6035,7 @@
+ }
+ 
+ 
+-VOID dev_rx_802_3_data_frm(RTMP_ADAPTER *pAd, struct _RX_BLK *pRxBlk)
++static VOID dev_rx_802_3_data_frm(RTMP_ADAPTER *pAd, struct _RX_BLK *pRxBlk)
+ {
+ 	MAC_TABLE_ENTRY *pEntry = NULL;
+ 	struct wifi_dev *wdev;
+--- a/mt_wifi/common/cmm_info.c
++++ b/mt_wifi/common/cmm_info.c
+@@ -500,7 +500,7 @@
+ 	return TRUE;
+ }
+ 
+-INT	Set_Cmm_WirelessMode_Proc(
++static INT	Set_Cmm_WirelessMode_Proc(
+ 	IN RTMP_ADAPTER *pAd,
+ 	IN RTMP_STRING *arg)
+ {
+@@ -1432,7 +1432,7 @@
+ 	return fgStatus;
+ }
+ 
+-UINT8 get_peer_max_bw_cap(struct wifi_dev *wdev, MAC_TABLE_ENTRY *pEntry)
++static UINT8 get_peer_max_bw_cap(struct wifi_dev *wdev, MAC_TABLE_ENTRY *pEntry)
+ {
+ 	UINT8 peer_max_bw = BW_20;
+ #ifdef DOT11_N_SUPPORT
+@@ -2563,7 +2563,7 @@
+ 	return TRUE;
+ }
+ 
+-void ap_send_csa_action_frame(
++static void ap_send_csa_action_frame(
+ 	IN PRTMP_ADAPTER pAd,
+ 	IN struct wifi_dev *wdev)
+ {
+@@ -4338,7 +4338,7 @@
+       NA
+     ==========================================================================
+ */
+-void set_dbg_lvl_cat(UINT32 dbg_lvl, UINT32 dbg_cat)
++static void set_dbg_lvl_cat(UINT32 dbg_lvl, UINT32 dbg_cat)
+ {
+ 	UINT32 i;
+ 
+@@ -4359,7 +4359,7 @@
+       NA
+     ==========================================================================
+ */
+-void set_dbg_lvl_cat_subcat(UINT32 dbg_lvl, UINT32 dbg_cat, UINT32 dbg_sub_cat_mask)
++static void set_dbg_lvl_cat_subcat(UINT32 dbg_lvl, UINT32 dbg_cat, UINT32 dbg_sub_cat_mask)
+ {
+ 	UINT32 i;
+ 
+@@ -24324,7 +24324,7 @@
+ 	PSD_LIMIT = 1,
+ };
+ 
+-UINT8 GetPSDLimitFromCountryCode(
++static UINT8 GetPSDLimitFromCountryCode(
+ 	IN UCHAR *country_code)
+ {
+ 	UINT loop = 0;
+--- a/mt_wifi/common/cmm_rdm_mt.c
++++ b/mt_wifi/common/cmm_rdm_mt.c
+@@ -611,7 +611,7 @@
+ }
+ 
+ 
+-VOID ZeroWaitDfsQueryAvalChListNonDbdc(PRTMP_ADAPTER pAd, UCHAR *Bw80ChNum, UCHAR *Bw40ChNum, UCHAR *Bw20ChNum,
++static VOID ZeroWaitDfsQueryAvalChListNonDbdc(PRTMP_ADAPTER pAd, UCHAR *Bw80ChNum, UCHAR *Bw40ChNum, UCHAR *Bw20ChNum,
+ 			UCHAR *Bw160ChNum,
+ 			DFS_REPORT_AVALABLE_CH_LIST Bw80AvailableChList[DFS_AVAILABLE_LIST_CH_NUM],
+ 			DFS_REPORT_AVALABLE_CH_LIST Bw40AvailableChList[DFS_AVAILABLE_LIST_CH_NUM],
+@@ -878,7 +878,7 @@
+ 	return status;
+ }
+ 
+-PCHANNEL_CTRL DfsGetChCtrl(
++static PCHANNEL_CTRL DfsGetChCtrl(
+ 	IN PRTMP_ADAPTER pAd)
+ {
+ 	PCHANNEL_CTRL pChCtrl = NULL;
+--- a/mt_wifi/common/cmm_sanity.c
++++ b/mt_wifi/common/cmm_sanity.c
+@@ -669,7 +669,7 @@
+ #define WSC_TAG_LEN_SIZE 4
+ #endif
+ 
+-void PeerBeaconWscSelReg(PEID_STRUCT pEid, BCN_IE_LIST *ie_list)
++static void PeerBeaconWscSelReg(PEID_STRUCT pEid, BCN_IE_LIST *ie_list)
+ {
+ 	PUCHAR		pData;
+ 	INT		Len = 0;
+--- a/mt_wifi/common/dabs_qos.c
++++ b/mt_wifi/common/dabs_qos.c
+@@ -44,7 +44,7 @@
+ NDIS_SPIN_LOCK qos_param_table_lock;
+ #define RTMP_SET_PACKET_QOS_IDX(_p, _idx) (*(UINT8 *)&PACKET_CB(_p, 32) = _idx)
+ #define RTMP_GET_PACKET_QOS_IDX(_p)                (*(UINT8 *)&PACKET_CB(_p, 32))
+-UINT32	get_min_delaybound_by_ac(unsigned short wlan_idx, unsigned short priority)
++static UINT32	get_min_delaybound_by_ac(unsigned short wlan_idx, unsigned short priority)
+ {
+ 	unsigned short idx;
+ 	unsigned short the_idx = MAX_QOS_PARAM_TBL;
+@@ -253,7 +253,7 @@
+ 	return ret;
+ }
+ 
+-bool set_qos_param_tbl_ipaddr_by_idx(
++static bool set_qos_param_tbl_ipaddr_by_idx(
+ 	unsigned short idx,
+ 	struct qos_param_rec *pqos_param
+ )
+@@ -276,7 +276,7 @@
+ 	return ret;
+ }
+ 
+-bool set_qos_param_tbl_qos_by_idx(unsigned short idx, struct qos_param_rec *pqos_param)
++static bool set_qos_param_tbl_qos_by_idx(unsigned short idx, struct qos_param_rec *pqos_param)
+ {
+ 	bool ret = true;
+ 	struct qos_param_rec *ptarget_qos_param;
+--- a/mt_wifi/common/fp_qm.c
++++ b/mt_wifi/common/fp_qm.c
+@@ -1167,7 +1167,7 @@
+ 	return NDIS_STATUS_SUCCESS;
+ }
+ 
+-VOID fp_qm_leave_queue_pkt(struct wifi_dev *wdev, struct _QUEUE_HEADER *queue,
++static VOID fp_qm_leave_queue_pkt(struct wifi_dev *wdev, struct _QUEUE_HEADER *queue,
+ 						struct _QUEUE_HEADER *post_queue,
+ 						NDIS_SPIN_LOCK *lock, NDIS_SPIN_LOCK *post_lock)
+ {
+@@ -1267,7 +1267,7 @@
+ 	return NDIS_STATUS_SUCCESS;
+ }
+ 
+-VOID fp_qm_sta_leave_queue_pkt(struct _STA_TR_ENTRY *tr_entry, struct _QUEUE_HEADER *queue,
++static VOID fp_qm_sta_leave_queue_pkt(struct _STA_TR_ENTRY *tr_entry, struct _QUEUE_HEADER *queue,
+ 						struct _QUEUE_HEADER *post_queue,
+ 						NDIS_SPIN_LOCK *lock, NDIS_SPIN_LOCK *post_lock)
+ {
+--- a/mt_wifi/common/fsm/ap_mgmt_assoc.c
++++ b/mt_wifi/common/fsm/ap_mgmt_assoc.c
+@@ -4228,7 +4228,7 @@
+ 	}
+ }
+ 
+-VOID ap_mlme_broadcast_disassoc_req_action(
++static VOID ap_mlme_broadcast_disassoc_req_action(
+ 		IN PRTMP_ADAPTER pAd,
+ 		IN MLME_QUEUE_ELEM * Elem,
+ 		struct wifi_dev *wdev)
+--- a/mt_wifi/common/fsm/ap_mgmt_auth.c
++++ b/mt_wifi/common/fsm/ap_mgmt_auth.c
+@@ -215,7 +215,7 @@
+ 	return TRUE;
+ }
+ 
+-VOID ap_mlme_broadcast_deauth_req_action(
++static VOID ap_mlme_broadcast_deauth_req_action(
+ 		IN PRTMP_ADAPTER pAd,
+ 		IN MLME_QUEUE_ELEM *Elem,
+ 		struct wifi_dev *wdev)
+--- a/mt_wifi/common/fsm/sta_mgmt_assoc.c
++++ b/mt_wifi/common/fsm/sta_mgmt_assoc.c
+@@ -306,7 +306,7 @@
+ 
+ 	==========================================================================
+  */
+-VOID sta_assoc_post_proc(
++static VOID sta_assoc_post_proc(
+ 	IN PRTMP_ADAPTER pAd,
+ 	IN PUCHAR pAddr2,
+ 	IN USHORT CapabilityInfo,
+--- a/mt_wifi/common/fsm/sta_mgmt_auth.c
++++ b/mt_wifi/common/fsm/sta_mgmt_auth.c
+@@ -43,7 +43,7 @@
+ 
+ #endif /* MAC_REPEATER_SUPPORT */
+ 
+-BOOLEAN sta_send_auth_req(
++static BOOLEAN sta_send_auth_req(
+ 	IN PRTMP_ADAPTER pAd,
+ 	IN PMLME_QUEUE_ELEM Elem,
+ 	IN PRALINK_TIMER_STRUCT pAuthTimer,
+--- a/mt_wifi/common/he_cfg.c
++++ b/mt_wifi/common/he_cfg.c
+@@ -51,7 +51,7 @@
+ 
+ #ifdef CFG_SUPPORT_FALCON_TXCMD_DBG
+ 
+-VOID display_sxn_all(struct EXT_CMD_TXCMD_DBG_CTRL *rsp_cmd)
++static VOID display_sxn_all(struct EXT_CMD_TXCMD_DBG_CTRL *rsp_cmd)
+ {
+ 	UINT16 i;
+ 	UINT32 *data;
+@@ -63,7 +63,7 @@
+ 	}
+ }
+ 
+-VOID display_dbg_status(struct EXT_CMD_TXCMD_DBG_CTRL *rsp_cmd)
++static VOID display_dbg_status(struct EXT_CMD_TXCMD_DBG_CTRL *rsp_cmd)
+ {
+ 	struct TXCMD_DBG_CMD_STATUS *status;
+ 
+@@ -213,7 +213,7 @@
+ 
+ #endif /* WIFI_UNIFIED_COMMAND */
+ 
+-INT send_cmd_msg(RTMP_ADAPTER *pAd, UINT8 *cmd_data, UINT8 *rsp_payload)
++static INT send_cmd_msg(RTMP_ADAPTER *pAd, UINT8 *cmd_data, UINT8 *rsp_payload)
+ {
+ 	INT ret = STATUS_SUCCESS;
+ 	struct cmd_msg *msg = NULL;
+@@ -349,7 +349,7 @@
+ }
+ #endif /* WIFI_UNIFIED_COMMAND */
+ 
+-VOID set_txcmd_entry_idx(struct EXT_CMD_TXCMD_DBG_CTRL *cmd_ctrl, RTMP_STRING *arg)
++static VOID set_txcmd_entry_idx(struct EXT_CMD_TXCMD_DBG_CTRL *cmd_ctrl, RTMP_STRING *arg)
+ {
+ 	PCHAR pch = NULL;
+ 	pch = strsep(&arg, "-");
+@@ -1214,7 +1214,7 @@
+ 	return ret;
+ }
+ 
+-void set_dw_usage(int mode)
++static void set_dw_usage(int mode)
+ {
+ 	MTWF_PRINT("usage:\n\n");
+ 
+--- a/mt_wifi/common/mgmt/mgmt_entrytb.c
++++ b/mt_wifi/common/mgmt/mgmt_entrytb.c
+@@ -3701,7 +3701,7 @@
+ 		return &ad->MacTab->mld_entry_ext[mld_sta_idx];
+ }
+ 
+-void mld_entry_ext_init(struct _RTMP_ADAPTER *ad, u16 mld_sta_idx)
++static void mld_entry_ext_init(struct _RTMP_ADAPTER *ad, u16 mld_sta_idx)
+ {
+ 	struct mld_entry_ext_t *mld_entry_ext = NULL;
+ 	struct seq_ctrl_t *seq_ctrl = NULL;
+--- a/mt_wifi/common/mld_link_mgr.c
++++ b/mt_wifi/common/mld_link_mgr.c
+@@ -15,7 +15,7 @@
+ #ifdef DOT11_EHT_BE
+ struct mld_dev mld_device;
+ 
+-struct mld_link_entry *ger_unused_link(struct mld_dev *mld)
++static struct mld_link_entry *ger_unused_link(struct mld_dev *mld)
+ {
+ 	uint8_t i = 0;
+ 
+@@ -231,7 +231,7 @@
+ 	return 0;
+ }
+ 
+-INT sta_sync_no_inheritance_cap(struct common_ies *cmm_ies)
++static INT sta_sync_no_inheritance_cap(struct common_ies *cmm_ies)
+ {
+ 	UINT8 ie_len = ((struct _EID_STRUCT *)cmm_ies->no_inherit_ie)->Len - 1;
+ 	UINT8 *ie_ctx = cmm_ies->no_inherit_ie + sizeof(struct _EID_STRUCT);
+@@ -338,7 +338,7 @@
+ }
+ 
+ /* Parse per sta profile and store into ie_list */
+-VOID sta_parse_sta_profile_cap(UINT8 *sta_profile, UINT16 sta_profile_len, IE_LISTS *ie_list, int flag)
++static VOID sta_parse_sta_profile_cap(UINT8 *sta_profile, UINT16 sta_profile_len, IE_LISTS *ie_list, int flag)
+ {
+ 	USHORT status_code, peer_cap_info;
+ 	struct _EID_STRUCT *sta_pf_eid = NULL;
+@@ -664,7 +664,7 @@
+ 	return 0;
+ }
+ 
+-int sta_parse_multi_link_per_sta_profile(u8 *per_sta_pf, u16 pf_len, struct ml_ie_info *ml_info, int *link_num)
++static int sta_parse_multi_link_per_sta_profile(u8 *per_sta_pf, u16 pf_len, struct ml_ie_info *ml_info, int *link_num)
+ {
+ 	struct _EID_STRUCT *eid = (struct _EID_STRUCT *)per_sta_pf;
+ 	u8 link_id;
+@@ -834,7 +834,7 @@
+ 	return 0;
+ }
+ 
+-int sta_parse_multi_link_ie(u8 *ml_ie, struct frag_ie_info *frag_info, struct ml_ie_info *ml_info)
++static int sta_parse_multi_link_ie(u8 *ml_ie, struct frag_ie_info *frag_info, struct ml_ie_info *ml_info)
+ {
+ 	struct _EID_STRUCT *eid = (struct _EID_STRUCT *)ml_ie;
+ 	u8 *pos = ml_ie;
+@@ -3351,7 +3351,7 @@
+  * @param *wdev wifi_dev
+  * @bcn_ie_list
+  */
+-struct rnr_ml_param *sta_mld_get_add_link_rnr(struct wifi_dev *wdev,
++static struct rnr_ml_param *sta_mld_get_add_link_rnr(struct wifi_dev *wdev,
+ 	BCN_IE_LIST *bcn_ie_list)
+ {
+ 	struct mld_dev *mld;
+--- a/mt_wifi/common/op_class.c
++++ b/mt_wifi/common/op_class.c
+@@ -656,7 +656,7 @@
+ #endif /* DOT11_VHT_AC */
+ 
+ 
+-BOOLEAN is_channel_in_channelset(UCHAR *ChannelSet, UCHAR Channel)
++static BOOLEAN is_channel_in_channelset(UCHAR *ChannelSet, UCHAR Channel)
+ {
+ 	int index = 0;
+ 
+@@ -684,7 +684,7 @@
+ 	return index;
+ }
+ 
+-PVOID get_reg_table_by_country(UCHAR *CountryCode, USHORT PhyMode)
++static PVOID get_reg_table_by_country(UCHAR *CountryCode, USHORT PhyMode)
+ {
+ 	UCHAR reg_region;
+ 	PVOID reg_class_table = NULL;
+@@ -797,7 +797,7 @@
+ 	return reg_class_table;
+ }
+ 
+-VOID *get_reg_class_tab_by_reg_class(
++static VOID *get_reg_class_tab_by_reg_class(
+ 	IN RTMP_ADAPTER * pAd,
+ 	IN UINT8 RegulatoryClass,
+ 	IN USHORT PhyMode)
+--- a/mt_wifi/common/performance/cmm_peak_adjust.c
++++ b/mt_wifi/common/performance/cmm_peak_adjust.c
+@@ -277,7 +277,7 @@
+ #endif
+ }
+ 
+-void update_txop_stats(struct txop_ctl *ctl, struct _MAC_TABLE_ENTRY *entry)
++static void update_txop_stats(struct txop_ctl *ctl, struct _MAC_TABLE_ENTRY *entry)
+ {
+ #ifdef ADJUST_TXOP_NEW_ARCH
+ 	int i;
+--- a/mt_wifi/common/qm.c
++++ b/mt_wifi/common/qm.c
+@@ -747,7 +747,7 @@
+ }
+ 
+ 
+-INT ge_deq_req(RTMP_ADAPTER *pAd, INT cnt, struct dequeue_info *info)
++static INT ge_deq_req(RTMP_ADAPTER *pAd, INT cnt, struct dequeue_info *info)
+ {
+ 	CHAR deq_qid = 0, start_q, end_q;
+ 	UINT16 deq_wcid;
+--- a/mt_wifi/common/routing_tab.c
++++ b/mt_wifi/common/routing_tab.c
+@@ -451,7 +451,7 @@
+ 	pRoutingEntry->IPAddr = ARPSenderIP;
+ }
+ 
+-INT RoutingHardTransmit(
++static INT RoutingHardTransmit(
+ 	IN PRTMP_ADAPTER pAd,
+ 	IN struct wifi_dev *wdev,
+ 	IN PNDIS_PACKET pkt)
+--- a/mt_wifi/common/rtmp_init.c
++++ b/mt_wifi/common/rtmp_init.c
+@@ -38,7 +38,7 @@
+ #endif
+ 
+ 
+-NDIS_STATUS RTMPAllocGlobalUtility(VOID)
++static NDIS_STATUS RTMPAllocGlobalUtility(VOID)
+ {
+ 	/* init UTIL module */
+ 	RtmpUtilInit();
+--- a/mt_wifi/common/rtmp_init_inf.c
++++ b/mt_wifi/common/rtmp_init_inf.c
+@@ -47,7 +47,7 @@
+ }
+ 
+ 
+-INT rtmp_cfg_init(RTMP_ADAPTER *pAd, RTMP_STRING *pHostName)
++static INT rtmp_cfg_init(RTMP_ADAPTER *pAd, RTMP_STRING *pHostName)
+ {
+ #ifndef CONFIG_PROFILE_OFF
+ 	NDIS_STATUS status;
+--- a/mt_wifi/common/security/cmm_tkip.c
++++ b/mt_wifi/common/security/cmm_tkip.c
+@@ -152,7 +152,7 @@
+ 
+ 	========================================================================
+ */
+-UINT32	RTMPTkipGetUInt32(
++static UINT32	RTMPTkipGetUInt32(
+ 	IN	PUCHAR	pMICKey)
+ {
+ 	UINT32	res = 0;
+@@ -183,7 +183,7 @@
+ 
+ 	========================================================================
+ */
+-VOID	RTMPTkipPutUInt32(
++static VOID	RTMPTkipPutUInt32(
+ 	IN OUT	PUCHAR		pDst,
+ 	IN		UINT32		val)
+ {
+@@ -214,7 +214,7 @@
+ 
+ 	========================================================================
+ */
+-VOID RTMPTkipSetMICKey(
++static VOID RTMPTkipSetMICKey(
+ 	IN	PTKIP_KEY_INFO	pTkip,
+ 	IN	PUCHAR			pMICKey)
+ {
+@@ -572,7 +572,7 @@
+ /* is synthesized from two 256 entry byte wide tables.		*/
+ /************************************************************/
+ 
+-UINT tkip_sbox(UINT index)
++static UINT tkip_sbox(UINT index)
+ {
+ 	UINT index_low;
+ 	UINT index_high;
+@@ -585,7 +585,7 @@
+ 	return left ^ right;
+ }
+ 
+-UINT rotr1(UINT a)
++static UINT rotr1(UINT a)
+ {
+ 	unsigned int b;
+ 
+@@ -598,7 +598,7 @@
+ 	return b;
+ }
+ 
+-VOID RTMPTkipMixKey(
++static VOID RTMPTkipMixKey(
+ 	UCHAR *key,
+ 	UCHAR *ta,
+ 	UINT32 pnl, /* Least significant 16 bits of PN */
+--- a/mt_wifi/common/security/cmm_wep.c
++++ b/mt_wifi/common/security/cmm_wep.c
+@@ -147,7 +147,7 @@
+ 
+ 	========================================================================
+ */
+-VOID	RTMPInitWepEngine(
++static VOID	RTMPInitWepEngine(
+ 	IN	PUCHAR			pIv,
+ 	IN	PUCHAR			pKey,
+ 	IN	UCHAR			KeyLen,
+--- a/mt_wifi/common/security/cmm_wpa.c
++++ b/mt_wifi/common/security/cmm_wpa.c
+@@ -969,7 +969,7 @@
+ 	os_free_mem(input);
+ }
+ 
+-UCHAR get_mic_len_by_alg(IN UINT32 key_deri_alg, UINT *mic_len)
++static UCHAR get_mic_len_by_alg(IN UINT32 key_deri_alg, UINT *mic_len)
+ {
+ 	if (key_deri_alg == SEC_KEY_DERI_SHA256)
+ 		*mic_len = SHA256_DIGEST_SIZE;
+@@ -2368,7 +2368,7 @@
+ 	}
+ }
+ 
+-BOOLEAN WPACheckGroupCipher(
++static BOOLEAN WPACheckGroupCipher(
+ 	IN struct _SECURITY_CONFIG *pSecConfigSelf,
+ 	IN struct _SECURITY_CONFIG *pSecConfigEntry,
+ 	IN PEID_STRUCT eid_ptr)
+@@ -2422,7 +2422,7 @@
+ }
+ 
+ 
+-BOOLEAN WPACheckUcast(
++static BOOLEAN WPACheckUcast(
+ 	IN struct wifi_dev *wdev,
+ 	IN struct _SECURITY_CONFIG *pSecConfigEntry,
+ 	IN PEID_STRUCT eid_ptr)
+@@ -2494,7 +2494,7 @@
+ }
+ 
+ 
+-BOOLEAN WPACheckAKM(
++static BOOLEAN WPACheckAKM(
+ 	IN struct wifi_dev *wdev,
+ 	IN struct _SECURITY_CONFIG *pSecConfigEntry,
+ 	IN PEID_STRUCT eid_ptr)
+@@ -3090,7 +3090,7 @@
+ 	PRF(PMK, LEN_PMK, Prefix, 22, concatenation, 76, output, len);
+ }
+ 
+-VOID WpaDerivePTK_KDF_256_w_pmk_len(
++static VOID WpaDerivePTK_KDF_256_w_pmk_len(
+ 	IN UCHAR *PMK,
+ 	IN UCHAR *ANonce,
+ 	IN UCHAR *AA,
+@@ -3616,7 +3616,7 @@
+ }
+ #endif
+ 
+-u32 is_eapol_key_data_element_present(
++static u32 is_eapol_key_data_element_present(
+ 	IN u8 msg_type,
+ 	IN u8 is_wpa2,
+ 	IN u8 is_mlo_en,
+@@ -4552,7 +4552,7 @@
+ 
+ }
+ 
+-BOOLEAN WPAParseEapolKeyData(
++static BOOLEAN WPAParseEapolKeyData(
+ 	IN PRTMP_ADAPTER pAd,
+ 	IN PUCHAR pKeyData,
+ 	IN UINT16 KeyDataLen,
+--- a/mt_wifi/common/security/crypt_aes.c
++++ b/mt_wifi/common/security/crypt_aes.c
+@@ -1957,7 +1957,7 @@
+ }
+ 
+ 
+-VOID aes_ctr_encrypt(
++static VOID aes_ctr_encrypt(
+ 	UINT8 *key,
+ 	UINT32 key_len,
+ 	UINT8 *nonce,
+--- a/mt_wifi/common/security/wpa3/bn_lib.c
++++ b/mt_wifi/common/security/wpa3/bn_lib.c
+@@ -223,7 +223,7 @@
+ 	}
+ }
+ 
+-void bn_init(BIGNUM *a)
++static void bn_init(BIGNUM *a)
+ {
+ 	static BIGNUM nilbn;
+ 	*a = nilbn;
+@@ -342,7 +342,7 @@
+  * 'b' is returned.
+  */
+ 
+-BIGNUM *bn_expand2(BIGNUM *b, int words)
++static BIGNUM *bn_expand2(BIGNUM *b, int words)
+ {
+ 	bn_check_top(b);
+ 
+@@ -777,7 +777,7 @@
+ 	return 0;
+ }
+ 
+-int BN_set_bit(BIGNUM *a, int n)
++static int BN_set_bit(BIGNUM *a, int n)
+ {
+ 	int i, j, k;
+ 
+@@ -821,7 +821,7 @@
+ 	return 1;
+ }
+ 
+-int BN_is_bit_set(const BIGNUM *a, int n)
++static int BN_is_bit_set(const BIGNUM *a, int n)
+ {
+ 	int i, j;
+ 	bn_check_top(a);
+@@ -871,7 +871,7 @@
+ 		a->neg = 0;
+ }
+ 
+-int bn_cmp_words(const BN_ULONG *a, const BN_ULONG *b, int n)
++static int bn_cmp_words(const BN_ULONG *a, const BN_ULONG *b, int n)
+ {
+ 	int i;
+ 	BN_ULONG aa, bb;
+@@ -2512,7 +2512,7 @@
+ 	return ret;
+ }
+ 
+-void BN_RECP_CTX_init(BN_RECP_CTX *recp)
++static void BN_RECP_CTX_init(BN_RECP_CTX *recp)
+ {
+ 	memset(recp, 0, sizeof(*recp));
+ 	bn_init(&(recp->N));
+@@ -2533,7 +2533,7 @@
+ 	return ret;
+ }
+ 
+-void BN_RECP_CTX_free(BN_RECP_CTX *recp)
++static void BN_RECP_CTX_free(BN_RECP_CTX *recp)
+ {
+ 	if (recp == NULL)
+ 		return;
+@@ -2545,7 +2545,7 @@
+ 		os_free_mem(recp);
+ }
+ 
+-int BN_RECP_CTX_set(BN_RECP_CTX *recp, const BIGNUM *d, BN_CTX *ctx)
++static int BN_RECP_CTX_set(BN_RECP_CTX *recp, const BIGNUM *d, BN_CTX *ctx)
+ {
+ 	if (!BN_copy(&(recp->N), d))
+ 		return 0;
+@@ -6051,7 +6051,7 @@
+ 	return ret;
+ }
+ 
+-void bn_mul_normal(BN_ULONG *r, BN_ULONG *a, int na, BN_ULONG *b, int nb)
++static void bn_mul_normal(BN_ULONG *r, BN_ULONG *a, int na, BN_ULONG *b, int nb)
+ {
+ 	BN_ULONG *rr;
+ 
+--- a/mt_wifi/common/security/wpa3/sae.c
++++ b/mt_wifi/common/security/wpa3/sae.c
+@@ -457,7 +457,7 @@
+ 	return pSaeIns;
+ }
+ 
+-SAE_INSTANCE *search_sae_instance_by_mlo_addr(
++static SAE_INSTANCE *search_sae_instance_by_mlo_addr(
+ 	IN SAE_CFG * pSaeCfg,
+ 	IN UCHAR *mld_own_mac,
+ 	IN UCHAR *mld_peer_mac)
+@@ -1533,7 +1533,7 @@
+ 	return res;
+ }
+ 
+-UINT32 sae_ecc_prime_len_2_hash_len(UINT32 prime_len)
++static UINT32 sae_ecc_prime_len_2_hash_len(UINT32 prime_len)
+ {
+ 	if (prime_len <= SHA256_DIGEST_SIZE)
+ 		return SHA256_DIGEST_SIZE;
+@@ -1965,7 +1965,7 @@
+ 		return FALSE;
+ }
+ 
+-UCHAR is_sae_token_container_element(
++static UCHAR is_sae_token_container_element(
+ 	IN UCHAR *pos,
+ 	IN UCHAR *end,
+ 	OUT UINT32 *len)
+@@ -3340,7 +3340,7 @@
+ }
+ 
+ /* todo: ffc */
+-UCHAR sae_pk_check_pub_key_info(
++static UCHAR sae_pk_check_pub_key_info(
+ 	IN SAE_INSTANCE *pSaeIns)
+ {
+ 	UCHAR finger_print[SAE_PK_MAX_FINGER_PRINT_BYTES_LEN];
+@@ -3450,7 +3450,7 @@
+ 	return TRUE;
+ }
+ 
+-UCHAR is_sae_fils_public_key_element(
++static UCHAR is_sae_fils_public_key_element(
+ 	IN UCHAR *pos,
+ 	IN UCHAR *end,
+ 	OUT UINT32 *len)
+@@ -3467,7 +3467,7 @@
+ 		return FALSE;
+ }
+ 
+-UCHAR is_sae_fils_key_confirmation_element(
++static UCHAR is_sae_fils_key_confirmation_element(
+ 	IN UCHAR *pos,
+ 	IN UCHAR *end,
+ 	OUT UINT32 *len)
+@@ -4025,7 +4025,7 @@
+ }
+ 
+ 
+-UCHAR sae_pk_verhoeff_checksum_verify(
++static UCHAR sae_pk_verhoeff_checksum_verify(
+ 	IN UCHAR *psk)
+ {
+ 	UCHAR i = 0;
+@@ -4051,7 +4051,7 @@
+ 
+ 
+ /*See Section 6.5.2 of spec */
+-UCHAR sae_pk_pwd_sec_encode_check(
++static UCHAR sae_pk_pwd_sec_encode_check(
+ 	IN UCHAR *pwd)
+ {
+ 	UCHAR i = 0;
+--- a/mt_wifi/common/spectrum.c
++++ b/mt_wifi/common/spectrum.c
+@@ -1549,7 +1549,7 @@
+ 	Return	: None.
+ 	==========================================================================
+  */
+-BOOLEAN PeerMeasureReqSanity(
++static BOOLEAN PeerMeasureReqSanity(
+ 	IN RTMP_ADAPTER *pAd,
+ 	IN VOID *pMsg,
+ 	IN ULONG MsgLen,
+@@ -1643,7 +1643,7 @@
+   +-----+---------------+---------------------+-------+------------+----------+
+      0          1                  2              3         4          5-7
+ */
+-BOOLEAN PeerMeasureReportSanity(
++static BOOLEAN PeerMeasureReportSanity(
+ 	IN RTMP_ADAPTER *pAd,
+ 	IN VOID *pMsg,
+ 	IN ULONG MsgLen,
+@@ -1882,7 +1882,7 @@
+ 	Return	: None.
+ 	==========================================================================
+  */
+-VOID PeerMeasureReportAction(RTMP_ADAPTER *pAd, MLME_QUEUE_ELEM *Elem)
++static VOID PeerMeasureReportAction(RTMP_ADAPTER *pAd, MLME_QUEUE_ELEM *Elem)
+ {
+ 	MEASURE_REPORT_INFO MeasureReportInfo;
+ 	PFRAME_802_11 pFr = (PFRAME_802_11)Elem->Msg;
+--- a/mt_wifi/common/tmr.c
++++ b/mt_wifi/common/tmr.c
+@@ -33,7 +33,7 @@
+  *   the format is for QA tool, TMR as prefix,
+  *   QA will latch the prefix string then output to file.
+  */
+-void tmr_raw_dump(char *str, UCHAR *pSrcBufVA, UINT SrcBufLen)
++static void tmr_raw_dump(char *str, UCHAR *pSrcBufVA, UINT SrcBufLen)
+ {
+ 	unsigned char *pt;
+ 	int x;
+@@ -218,7 +218,7 @@
+ 	return Ret;
+ }
+ 
+-VOID TmrCtrlExit(RTMP_ADAPTER *pAd)
++static VOID TmrCtrlExit(RTMP_ADAPTER *pAd)
+ {
+ 	if (pAd->pTmrCtrlStruct != NULL) {
+ 		MTWF_DBG(pAd, DBG_CAT_PROTO, CATPROTO_FTM, DBG_LVL_INFO,
+--- a/mt_wifi/common/txs.c
++++ b/mt_wifi/common/txs.c
+@@ -121,7 +121,7 @@
+ 	}
+ }
+ 
+-NDIS_STATUS AcquirePid(struct TXS_CB_LIST *pTxsCbList, UINT8 *pid)
++static NDIS_STATUS AcquirePid(struct TXS_CB_LIST *pTxsCbList, UINT8 *pid)
+ {
+ 	UINT8 i = 0;
+ 
+@@ -149,7 +149,7 @@
+ 	return NDIS_STATUS_FAILURE;
+ }
+ 
+-NDIS_STATUS ReleasePid(struct TXS_CB_LIST *pTxsCbList, UINT8 pid)
++static NDIS_STATUS ReleasePid(struct TXS_CB_LIST *pTxsCbList, UINT8 pid)
+ {
+ 	UINT8 idx = PID_TO_TXS_CB_IDX(pid);
+ 
+--- a/mt_wifi/common/vendor.c
++++ b/mt_wifi/common/vendor.c
+@@ -288,7 +288,7 @@
+ 	return ret;
+ }
+ 
+-BOOLEAN find_oui_oitype(struct wifi_dev *wdev, UINT frm_type_bit, UINT32 oui_oitype, struct vie_struct **vie)
++static BOOLEAN find_oui_oitype(struct wifi_dev *wdev, UINT frm_type_bit, UINT32 oui_oitype, struct vie_struct **vie)
+ {
+ 	BOOLEAN found = FALSE;
+ 
+@@ -486,7 +486,7 @@
+ 	}
+ }
+ 
+-VOID build_mtk_cap_vendor_ie(struct _RTMP_ADAPTER *pAd,
++static VOID build_mtk_cap_vendor_ie(struct _RTMP_ADAPTER *pAd,
+ 		      struct wifi_dev *wdev,
+ 		      struct _mediatek_ie *mtk_ie)
+ {
+@@ -803,7 +803,7 @@
+ }
+ #endif
+ 
+-UINT parse_caps_in_vendor_ie(struct _mtk_tlv1_type2 *mtk_tlv1_type2_ptr, struct _vendor_ie_cap *vendor_ie)
++static UINT parse_caps_in_vendor_ie(struct _mtk_tlv1_type2 *mtk_tlv1_type2_ptr, struct _vendor_ie_cap *vendor_ie)
+ {
+ 	struct _mtk_tlv1_type2 *mtk_tlv1_type2 = (struct _mtk_tlv1_type2 *)mtk_tlv1_type2_ptr;
+ 	UCHAR		eid = 0, eid_len = 0, eid_tag;
+--- a/mt_wifi/common/wifi_sys_info.c
++++ b/mt_wifi/common/wifi_sys_info.c
+@@ -699,7 +699,7 @@
+ }
+ #endif /* MLR_SUPPORT */
+ 
+-VOID starec_feature_a4_info_decision(
++static VOID starec_feature_a4_info_decision(
+ 	struct wifi_dev *wdev,
+ 	struct _MAC_TABLE_ENTRY *entry,
+ 	UINT64 *feature)
+--- a/mt_wifi/dvt/mdvt.c
++++ b/mt_wifi/dvt/mdvt.c
+@@ -275,7 +275,7 @@
+ 
+ 	return TRUE;
+ }
+-void mdvt_enable(struct _RTMP_ADAPTER *ad)
++static void mdvt_enable(struct _RTMP_ADAPTER *ad)
+ {
+ 	MDVT_CTRL_T *pmdvt = mdvt_get_ctrl(ad);
+ 
+@@ -287,7 +287,7 @@
+ 	}
+ }
+ 
+-void mdvt_disable(struct _RTMP_ADAPTER *ad)
++static void mdvt_disable(struct _RTMP_ADAPTER *ad)
+ {
+ 	MDVT_CTRL_T *pmdvt = mdvt_get_ctrl(ad);
+ 
+--- a/mt_wifi/dvt/pre_cfg.c
++++ b/mt_wifi/dvt/pre_cfg.c
+@@ -166,7 +166,7 @@
+ 	RTMP_SET_PRECFG_CMD(pPreCfgTimerCmdCtrl);
+ }
+ 
+-INT32 UniCmdPreCfgBandConfig(
++static INT32 UniCmdPreCfgBandConfig(
+ 	struct _RTMP_ADAPTER *pAd,
+ 	BOOLEAN fgRadioOn,
+ 	UINT8 ucDbdcIdx
+@@ -1578,7 +1578,7 @@
+ 	}
+ };
+ 
+-NTSTATUS pre_cfg_peer_cap_default_by_wdev(
++static NTSTATUS pre_cfg_peer_cap_default_by_wdev(
+ 	IN struct _RTMP_ADAPTER *pAd,
+ 	IN struct wifi_dev *pWdev,
+ 	IN struct _MAC_TABLE_ENTRY *pMacEntry,
+@@ -1797,7 +1797,7 @@
+ 	return NDIS_STATUS_SUCCESS;
+ }
+ 
+-struct PRECFG_CFG_SET *PreCfg_Lookup_ConfigSet(
++static struct PRECFG_CFG_SET *PreCfg_Lookup_ConfigSet(
+ 	IN struct _RTMP_ADAPTER *pAd,
+ 	IN UINT16 u2CfgSetID)
+ {
+@@ -2936,7 +2936,7 @@
+ 	return TRUE;
+ }
+ 
+-struct PRECFG_ENTRY *pre_cfg_lookup_peer_sta(
++static struct PRECFG_ENTRY *pre_cfg_lookup_peer_sta(
+ 	IN struct _RTMP_ADAPTER *pAd,
+ 	IN struct _BSS_STRUCT *pMbss,
+ 	IN UINT16 u2Wcid)
+@@ -2972,7 +2972,7 @@
+ 	return NULL;
+ }
+ 
+-VOID pre_cfg_free_peer_sta(
++static VOID pre_cfg_free_peer_sta(
+ 	IN struct _RTMP_ADAPTER *pAd,
+ 	IN struct _BSS_STRUCT *pMbss,
+ 	IN UINT16 u2Wcid)
+@@ -3907,7 +3907,7 @@
+ #endif /* APCLI_SUPPORT */
+ };
+ 
+-INT	_Set_PreCfg_Peer_Proc(
++static INT	_Set_PreCfg_Peer_Proc(
+ 	IN struct _RTMP_ADAPTER *pAd,
+ 	IN RTMP_STRING * arg,
+ 	IN INT8 InfIdx,
+@@ -4018,7 +4018,7 @@
+ 	return TRUE;
+ }
+ 
+-VOID _Show_PreCfg_Help_Proc(VOID)
++static VOID _Show_PreCfg_Help_Proc(VOID)
+ {
+ 	MTWF_PRINT
+ 		("\tPlease follow correct input as below:\n");
+@@ -4153,7 +4153,7 @@
+  *     This function is used to set up parameters for fake negotiation
+  ******************************************************************************/
+ 
+-VOID Show_Precfg_Negotiation_Param_Proc(
++static VOID Show_Precfg_Negotiation_Param_Proc(
+ 	VOID)
+ {
+ 	UINT8 u1Idx = 0;
+--- a/mt_wifi/feature/band_steering/ap_band_steering.c
++++ b/mt_wifi/feature/band_steering/ap_band_steering.c
+@@ -629,7 +629,7 @@
+ 	return ret_val;
+ }
+ 
+-INT BndStrg_InsertEntry(
++static INT BndStrg_InsertEntry(
+ 	PBND_STRG_CLI_TABLE table,
+ 	struct bnd_msg_cli_add *cli_add,
+ 	PBND_STRG_CLI_ENTRY *entry_out)
+@@ -688,7 +688,7 @@
+ 	return ret_val;
+ }
+ 
+-INT BndStrg_DeleteEntry(PBND_STRG_CLI_TABLE table, PUCHAR pAddr, UINT32 Index)
++static INT BndStrg_DeleteEntry(PBND_STRG_CLI_TABLE table, PUCHAR pAddr, UINT32 Index)
+ {
+ 	USHORT HashIdx;
+ 	PBND_STRG_CLI_ENTRY entry, pre_entry, this_entry;
+@@ -963,7 +963,7 @@
+ 	return TRUE;
+ }
+ 
+-INT BndStrg_Tbl_Enable(PBND_STRG_CLI_TABLE table, BOOLEAN enable, CHAR *IfName)
++static INT BndStrg_Tbl_Enable(PBND_STRG_CLI_TABLE table, BOOLEAN enable, CHAR *IfName)
+ {
+ 	BNDSTRG_MSG msg = { 0 };
+ 	PRTMP_ADAPTER pAd = NULL;
+@@ -1213,7 +1213,7 @@
+ 	return nss;
+ }
+ 
+-VOID BndStrg_CLIStatusRsp(PRTMP_ADAPTER pAd, PBND_STRG_CLI_TABLE table, BNDSTRG_MSG *msg)
++static VOID BndStrg_CLIStatusRsp(PRTMP_ADAPTER pAd, PBND_STRG_CLI_TABLE table, BNDSTRG_MSG *msg)
+ {
+ 	if (table->bInitialized == TRUE) {
+ 		BNDSTRG_MSG new_msg = { 0 };
+@@ -1531,7 +1531,7 @@
+ 	return;
+ }
+ 
+-VOID BndStrg_ChannelLoadStatusRsp(PRTMP_ADAPTER pAd, PBND_STRG_CLI_TABLE table, BNDSTRG_MSG *msg)
++static VOID BndStrg_ChannelLoadStatusRsp(PRTMP_ADAPTER pAd, PBND_STRG_CLI_TABLE table, BNDSTRG_MSG *msg)
+ {
+ 	if (table->bInitialized == TRUE) {
+ 		BNDSTRG_MSG new_msg = { 0 };
+@@ -1593,7 +1593,7 @@
+ 	}
+ }
+ 
+-VOID BndStrg_InfStatusRsp(PRTMP_ADAPTER pAd, PBND_STRG_CLI_TABLE table, BNDSTRG_MSG *msg)
++static VOID BndStrg_InfStatusRsp(PRTMP_ADAPTER pAd, PBND_STRG_CLI_TABLE table, BNDSTRG_MSG *msg)
+ {
+ 	struct bnd_msg_inf_status_req *inf_status_req = &msg->data.inf_status_req;
+ 
+@@ -1619,7 +1619,7 @@
+ 	}
+ }
+ 
+-VOID BndStrg_KickOutAllSta(RTMP_ADAPTER *pAd, UCHAR apidx, USHORT Reason)
++static VOID BndStrg_KickOutAllSta(RTMP_ADAPTER *pAd, UCHAR apidx, USHORT Reason)
+ {
+ 	HEADER_802_11 DisassocHdr;
+ 	PUCHAR pOutBuffer = NULL;
+@@ -1655,7 +1655,7 @@
+ 	}
+ }
+ 
+-VOID BndStrg_handle_onoff_event(PRTMP_ADAPTER pAd, PBND_STRG_CLI_TABLE table, BNDSTRG_MSG *msg)
++static VOID BndStrg_handle_onoff_event(PRTMP_ADAPTER pAd, PBND_STRG_CLI_TABLE table, BNDSTRG_MSG *msg)
+ {
+ 	struct bnd_msg_onoff *onoff = &msg->data.onoff;
+ 	UINT32	ap_idx;
+@@ -1705,7 +1705,7 @@
+ 				return;
+ }
+ 
+-VOID BndStrg_UpdateWhiteBlackList(PRTMP_ADAPTER pAd, PBND_STRG_CLI_TABLE table, BNDSTRG_MSG *msg)
++static VOID BndStrg_UpdateWhiteBlackList(PRTMP_ADAPTER pAd, PBND_STRG_CLI_TABLE table, BNDSTRG_MSG *msg)
+ {
+ 	struct bnd_msg_update_white_black_list *update_list = &msg->data.update_white_black_list;
+ 	PLIST_HEADER pUpdateList = NULL;
+--- a/mt_wifi/feature/ft/ft.c
++++ b/mt_wifi/feature/ft/ft.c
+@@ -1718,7 +1718,7 @@
+ }
+ #endif
+ 
+-VOID FT_ConstructOCISubIe(
++static VOID FT_ConstructOCISubIe(
+ 	IN	PMAC_TABLE_ENTRY	pEntry,
+ 	OUT	PFT_FTIE_INFO		pFtInfo)
+ {
+--- a/mt_wifi/feature/hs_r2/gas.c
++++ b/mt_wifi/feature/hs_r2/gas.c
+@@ -145,7 +145,7 @@
+ }
+ 
+ #ifdef CONFIG_AP_SUPPORT
+-void wext_send_locationIE_to_daemon_event(PNET_DEV net_dev, const char *location_buf,
++static void wext_send_locationIE_to_daemon_event(PNET_DEV net_dev, const char *location_buf,
+ 		UINT16 location_buf_len, UINT16 info_id)
+ {
+ 	struct location_IE *query_data;
+@@ -181,7 +181,7 @@
+ 										 info_id);
+ }
+ 
+-void wext_send_anqp_req_event(PNET_DEV net_dev, const char *peer_mac_addr,
++static void wext_send_anqp_req_event(PNET_DEV net_dev, const char *peer_mac_addr,
+ 							  const char *anqp_req, UINT16 anqp_req_len)
+ {
+ 	struct anqp_req_data *req_data;
+--- a/mt_wifi/feature/hs_r2/hotspot.c
++++ b/mt_wifi/feature/hs_r2/hotspot.c
+@@ -30,7 +30,7 @@
+ #include "hotspot.h"
+ 
+ #ifdef CONFIG_HOTSPOT
+-void wext_hotspot_onoff_event(PNET_DEV net_dev, int onoff)
++static void wext_hotspot_onoff_event(PNET_DEV net_dev, int onoff)
+ {
+ 	struct hs_onoff *hotspot_onoff;
+ 	UINT16 buflen = 0;
+@@ -610,7 +610,7 @@
+ }
+ 
+ 
+-VOID HSCtrlSetCurrentState(
++static VOID HSCtrlSetCurrentState(
+ 	IN PRTMP_ADAPTER pAd,
+ 	IN MLME_QUEUE_ELEM * Elem,
+ 	IN enum HSCTRL_STATE State)
+--- a/mt_wifi/feature/hs_r2/wnm.c
++++ b/mt_wifi/feature/hs_r2/wnm.c
+@@ -82,7 +82,7 @@
+ 
+ #ifdef CONFIG_AP_SUPPORT
+ #ifdef CONFIG_DOT11V_WNM
+-void wext_send_btm_query_event(PNET_DEV net_dev, const char *peer_mac_addr,
++static void wext_send_btm_query_event(PNET_DEV net_dev, const char *peer_mac_addr,
+ 							   const char *btm_query, UINT16 btm_query_len)
+ {
+ 	struct btm_query_data *query_data;
+@@ -195,7 +195,7 @@
+ }
+ 
+ #endif
+-void wext_send_btm_cfm_event(PNET_DEV net_dev, const char *peer_mac_addr,
++static void wext_send_btm_cfm_event(PNET_DEV net_dev, const char *peer_mac_addr,
+ 							 const char *btm_rsp, UINT16 btm_rsp_len)
+ {
+ 	struct btm_rsp_data *rsp_data;
+@@ -298,7 +298,7 @@
+ }
+ 
+ 
+-void SendProxyARPEvent(PNET_DEV net_dev,
++static void SendProxyARPEvent(PNET_DEV net_dev,
+ 					   const char *source_mac_addr,
+ 					   const char *source_ip_addr,
+ 					   const char *target_mac_addr,
+@@ -2877,7 +2877,7 @@
+ 	return FALSE;
+ }
+ 
+-BOOLEAN nr_peer_btm_req_action(IN PRTMP_ADAPTER pAd, struct wifi_dev *wdev, const char *btm_req,
++static BOOLEAN nr_peer_btm_req_action(IN PRTMP_ADAPTER pAd, struct wifi_dev *wdev, const char *btm_req,
+ 		UINT16 btm_req_len, enum bss_trans_mgmt_status_code *status)
+ {
+ 	UINT8 *pos = (UINT8 *)btm_req;
+--- a/mt_wifi/feature/mbo/mbo.c
++++ b/mt_wifi/feature/mbo/mbo.c
+@@ -76,7 +76,7 @@
+ 	return ret;
+ }
+ 
+-int nr_entry_add(PRTMP_ADAPTER pAd, struct wifi_dev *wdev, wapp_nr_info *nr_info)
++static int nr_entry_add(PRTMP_ADAPTER pAd, struct wifi_dev *wdev, wapp_nr_info *nr_info)
+ {
+ #ifdef WAPP_SUPPORT
+ 	int nr_index = 0;
+--- a/mt_wifi/feature/mbss_11v/mbss_11v.c
++++ b/mt_wifi/feature/mbss_11v/mbss_11v.c
+@@ -131,7 +131,7 @@
+ 	NdisFreeSpinLock(&mbss_11v->mbss_11v_ctrl_lock);
+ }
+ 
+-u8 mbss_11v_add_member_bss(struct _BSS_STRUCT *t_bss, struct _BSS_STRUCT *role_bss, enum mbss_11v_mode role)
++static u8 mbss_11v_add_member_bss(struct _BSS_STRUCT *t_bss, struct _BSS_STRUCT *role_bss, enum mbss_11v_mode role)
+ {
+ 	LIST_HEADER *bss_list;
+ 	struct mbss_11v_member_node *bss_node;
+@@ -159,7 +159,7 @@
+ 	return TRUE;
+ }
+ 
+-void mbss_11v_remove_member_bss(struct _BSS_STRUCT *t_bss, struct _BSS_STRUCT *role_bss)
++static void mbss_11v_remove_member_bss(struct _BSS_STRUCT *t_bss, struct _BSS_STRUCT *role_bss)
+ {
+ 	LIST_HEADER *bss_list;
+ 	struct mbss_11v_member_node *bss_node;
+--- a/mt_wifi/feature/mwds/mwds.c
++++ b/mt_wifi/feature/mwds/mwds.c
+@@ -422,7 +422,7 @@
+ }
+ 
+ 
+-INT Set_Enable_MWDS_Proc(
++static INT Set_Enable_MWDS_Proc(
+ 	IN  PRTMP_ADAPTER pAd,
+ 	IN  BOOLEAN Enable,
+ 	IN  BOOLEAN isAP
+--- a/mt_wifi/feature/oce/oce_fils.c
++++ b/mt_wifi/feature/oce/oce_fils.c
+@@ -297,7 +297,7 @@
+ }
+ 
+ 
+-VOID ap_eapol_pairwise_3_send_at_pending_action(
++static VOID ap_eapol_pairwise_3_send_at_pending_action(
+ 	RTMP_ADAPTER *pAd,
+ 	MAC_TABLE_ENTRY *pEntry,
+ 	PRT_802_11_STA_MLME_EVENT mlmeEvent)
+@@ -333,7 +333,7 @@
+ 	RTMPSetTimer(&pHandshake4Way->MsgRetryTimer, PEER_MSG3_RETRY_EXEC_INTV * 2);
+ }
+ 
+-VOID ap_eapol_pairwise_2_process_at_pending_action(
++static VOID ap_eapol_pairwise_2_process_at_pending_action(
+ 	RTMP_ADAPTER *pAd,
+ 	MAC_TABLE_ENTRY *pEntry,
+ 	PRT_802_11_STA_MLME_EVENT mlmeEvent)
+@@ -406,7 +406,7 @@
+ 		  MAC2STR(pEntry->Addr), filsInfo->status);
+ }
+ 
+-VOID ap_assoc_extra_ie_at_pending_action(
++static VOID ap_assoc_extra_ie_at_pending_action(
+ 	RTMP_ADAPTER *pAd,
+ 	RTMP_IOCTL_INPUT_STRUCT *wrq,
+ 	MAC_TABLE_ENTRY *pEntry,
+@@ -438,7 +438,7 @@
+ 
+ }
+ 
+-VOID ap_assoc_reply_at_pending_action(
++static VOID ap_assoc_reply_at_pending_action(
+ 	RTMP_ADAPTER *pAd,
+ 	MAC_TABLE_ENTRY *pEntry,
+ 	PRT_802_11_STA_MLME_EVENT mlmeEvent)
+@@ -553,7 +553,7 @@
+ 
+ }
+ 
+-VOID ap_auth_reply_at_pending_action(
++static VOID ap_auth_reply_at_pending_action(
+ 	RTMP_ADAPTER *pAd,
+ 	MAC_TABLE_ENTRY *pEntry,
+ 	PRT_802_11_STA_MLME_EVENT mlmeEvent)
+--- a/mt_wifi/feature/rrm/rrm_tlv.c
++++ b/mt_wifi/feature/rrm/rrm_tlv.c
+@@ -42,7 +42,7 @@
+ 	RTMP_INSERT_IE(pFrameBuf, pFrameLen, sizeof(RRM_BEACON_REQ_INFO), pBcnReq);
+ }
+ 
+-VOID RRM_InsertBcnRepIE(
++static VOID RRM_InsertBcnRepIE(
+ 		IN PRTMP_ADAPTER pAd,
+ 		OUT PUCHAR pFrameBuf,
+ 		OUT PULONG pFrameLen,
+@@ -70,7 +70,7 @@
+ 	return;
+ }
+ 
+-VOID MakeBeaconRepFrame(
++static VOID MakeBeaconRepFrame(
+ 		IN RTMP_ADAPTER *pAd,
+ 		OUT PUCHAR pOutBuffer,
+ 		OUT PULONG pFrameLen,
+@@ -1353,7 +1353,7 @@
+  * not reflect the correct value for high rates, but it's good enough for Action
+  * frames which are transmitted with up to 24 Mbps rates.
+  */
+-UINT8 rssi_to_rcpi(CHAR rssi)
++static UINT8 rssi_to_rcpi(CHAR rssi)
+ {
+ 	if (!rssi)
+ 		return 255; /* not available */
+@@ -1364,7 +1364,7 @@
+ 	return (rssi + 110) * 2;
+ }
+ 
+-int EnqueueBeaconRepFrame(RTMP_ADAPTER *pAd,
++static int EnqueueBeaconRepFrame(RTMP_ADAPTER *pAd,
+ 		UCHAR *pOutBuffer,
+ 		UINT FrameLen, UINT8 DialogToken,
+ 		UCHAR *bssid)
+--- a/mt_wifi/feature/t2lm/t2lm.c
++++ b/mt_wifi/feature/t2lm/t2lm.c
+@@ -165,7 +165,7 @@
+  * @param id contract id
+  * @param **at2lm_contract return at2lm contract
+  */
+-int a2tlm_contract_get(
++static int a2tlm_contract_get(
+ 	IN struct bmgr_mlo_dev *mld,
+ 	IN u8 id,
+ 	OUT struct at2lm_contract_t **at2lm_contract
+@@ -192,7 +192,7 @@
+  * @param *mld ap mld
+  * @param id contract id
+  */
+-int a2tlm_contract_release(
++static int a2tlm_contract_release(
+ 	IN struct bmgr_mlo_dev *mld,
+ 	IN u8 id
+ )
+@@ -352,7 +352,7 @@
+  * @param *entry bmgr_entry
+  * @param *tid_map return all links tid_map
+  */
+-int at2lm_contract_end_dis_link_tid_map_update(
++static int at2lm_contract_end_dis_link_tid_map_update(
+ 	IN struct bmgr_mlo_dev *mld,
+ 	OUT u8 *tid_map
+ )
+@@ -471,7 +471,7 @@
+  *
+  * @param *mld_sta bmgr_mld_sta
+  */
+-int mld_sta_tid_map_dump(
++static int mld_sta_tid_map_dump(
+ 	IN struct bmgr_mld_sta *mld_sta
+ )
+ {
+@@ -607,7 +607,7 @@
+  *
+  * @param wifi_dev *wdev
+  */
+-int sta_mld_t2lm_show(IN struct wifi_dev *wdev)
++static int sta_mld_t2lm_show(IN struct wifi_dev *wdev)
+ {
+ 	int ret = 0;
+ 	u16 link_id = 0;
+@@ -758,7 +758,7 @@
+  * @param dis_link_id_bitmap bitmap of disable link id
+  * @param *pass pass or fail
+  */
+-int at2lm_mld_sanity_check(
++static int at2lm_mld_sanity_check(
+ 	IN struct bmgr_mlo_dev *mld,
+ 	IN u16 dis_link_id_bitmap,
+ 	IN u8 *pass
+@@ -814,7 +814,7 @@
+  * @param dis_link_id_bitmap bitmap of disable link id
+  * @param pass return pass or fail
+  */
+-int at2lm_peer_mld_sanity_check(
++static int at2lm_peer_mld_sanity_check(
+ 	IN struct bmgr_mlo_dev *mld,
+ 	IN u16 dis_link_id_bitmap,
+ 	IN u8 *pass
+@@ -888,7 +888,7 @@
+  * @param repted_entry reported entry
+  * @param *is_dis_link is disable link or not
+  */
+-int at2lm_is_disable_entry(
++static int at2lm_is_disable_entry(
+ 	IN struct bmgr_mlo_dev *mld,
+ 	IN u16 dis_link_id_bitmap,
+ 	IN struct bmgr_entry *repted_entry,
+@@ -949,7 +949,7 @@
+  * @param *wdev which BSS
+  * @param tsf mst tsf or e tsf
+  */
+-u32 at2lm_ed_get(
++static u32 at2lm_ed_get(
+ 	IN struct wifi_dev *wdev,
+ 	IN UINT64 tsf
+ )
+@@ -1360,7 +1360,7 @@
+  * @param *tid_map_dl tid_map_dl
+  * @param *tid_map_ul tid_map_ul
+  */
+-int at2lm_peer_tid_map_update(
++static int at2lm_peer_tid_map_update(
+ 	IN struct bmgr_mld_sta *mld_sta,
+ 	IN u8 *tid_map_dl,
+ 	IN u8 *tid_map_ul
+@@ -1457,7 +1457,7 @@
+  * @param id AT2LM contract id in this AP mld
+  * @param tid_map tid to be set
+  */
+-int at2lm_update_peer_mld_t2lm_at_expiry(
++static int at2lm_update_peer_mld_t2lm_at_expiry(
+ 	IN u8 *mld_addr,
+ 	IN u8 mld_grp,
+ 	IN u8 id
+@@ -1536,7 +1536,7 @@
+  * @param mld_grp mld group
+  * @param id AT2LM contract id in this AP mld
+  */
+-int at2lm_update_mld_t2lm(
++static int at2lm_update_mld_t2lm(
+ 	IN u8 *mld_addr,
+ 	IN u8 mld_grp,
+ 	IN u8 id
+@@ -1643,7 +1643,7 @@
+  * @param dis_link_id_bitmap disable link_id in bitmap
+  * @param *dis_link_id_bss_info_idx bss_info_idx of dis_link_id
+  */
+-int at2lm_dis_link_id_to_bss_info_idx(
++static int at2lm_dis_link_id_to_bss_info_idx(
+ 	IN struct bmgr_mlo_dev *mld,
+ 	IN u16 dis_link_id_bitmap,
+ 	OUT u8 *dis_link_id_bss_info_idx
+@@ -1687,7 +1687,7 @@
+  * @param mst_dur mapping switch time duration (uint: us)
+  * @param e_dur expected duration for contract state=ED (uint: us)
+  */
+-int _at2lm_req(
++static int _at2lm_req(
+ 	IN struct bmgr_mlo_dev *mld,
+ 	IN u8 dis_link_id,
+ 	IN u16 dis_link_id_bitmap,
+@@ -1883,7 +1883,7 @@
+  * @param id mld at2lm contract id
+  * @param to_type timeout type
+  */
+-int at2lm_msttsf_expiry(
++static int at2lm_msttsf_expiry(
+ 	IN PNET_DEV pNetDev,
+ 	IN u8 *mld_addr,
+ 	IN u8 mld_grp,
+@@ -1983,7 +1983,7 @@
+  * @param id mld at2lm contract id
+  * @param to_type timeout type
+  */
+-int at2lm_etsf_expiry(
++static int at2lm_etsf_expiry(
+ 	IN PNET_DEV pNetDev,
+ 	IN u8 *mld_addr,
+ 	IN u8 mld_grp,
+--- a/mt_wifi/feature/twt/twt_core.c
++++ b/mt_wifi/feature/twt/twt_core.c
+@@ -124,7 +124,7 @@
+  *  1. allocated but not used: driver needs to free it
+  *  2. allocated and used: fw will free it when driver teardowns agrt
+  */
+-INT twt_ctrl_release_twt_agrt_by_node(
++static INT twt_ctrl_release_twt_agrt_by_node(
+ 	struct wifi_dev *wdev,
+ 	struct twt_link_node *twt_node)
+ {
+@@ -145,7 +145,7 @@
+ 	return ret;
+ }
+ 
+-INT twt_ctrl_release_twt_agrt_by_para(
++static INT twt_ctrl_release_twt_agrt_by_para(
+ 	struct wifi_dev *wdev,
+ 	struct TWT_AGRT_PARA_T *agrt_para,
+ 	UINT8 agrt_ctrl_flag)
+@@ -1579,7 +1579,7 @@
+ 	}
+ }
+ 
+-void twt_dump_btwt_setup_frame(
++static void twt_dump_btwt_setup_frame(
+ 	struct frame_btwt_setup *btwt_frame_in,
+ 	struct frame_btwt_setup *btwt_frame_out)
+ {
+@@ -1706,7 +1706,7 @@
+ #endif /* DOT11_EHT_BE */
+ }
+ 
+-void twt_dump_btwt_mlme_teardown_frame(
++static void twt_dump_btwt_mlme_teardown_frame(
+ 	struct frame_btwt_teardown *mlme_teardown_frame)
+ {
+ 	if (!mlme_teardown_frame)
+@@ -4602,7 +4602,7 @@
+ 		cpu2le16(prTWTParams->u2WakeIntvalMantiss);
+ }
+ 
+-UINT32 twtSendSetupFrame(
++static UINT32 twtSendSetupFrame(
+ 	IN struct _RTMP_ADAPTER *pAd,
+ 	IN struct wifi_dev *wdev,
+ 	IN UINT8 ucTWTFlowId,
+@@ -4661,7 +4661,7 @@
+ 	return NDIS_STATUS_SUCCESS;
+ }
+ 
+-UINT32 twtSendTeardownFrame(
++static UINT32 twtSendTeardownFrame(
+ 	IN struct _RTMP_ADAPTER *pAd,
+ 	IN struct wifi_dev *wdev,
+ 	IN UINT8 ucTWTFlowId
+@@ -4836,7 +4836,7 @@
+ 	return status;
+ }
+ 
+-UINT32 twtPlannerTeardownDone(
++static UINT32 twtPlannerTeardownDone(
+ 	IN struct _RTMP_ADAPTER *pAd,
+ 	IN struct wifi_dev *wdev,
+ 	IN UINT8 ucTWTFlowId
+@@ -4877,7 +4877,7 @@
+ 	return NDIS_STATUS_SUCCESS;
+ }
+ 
+-VOID twtPlannerSetParams(
++static VOID twtPlannerSetParams(
+ 	IN struct _RTMP_ADAPTER *pAd,
+ 	IN struct wifi_dev *wdev,
+ 	IN struct twt_ctrl_t rtwtCtrl)
+@@ -4939,7 +4939,7 @@
+ 	}
+ }
+ 
+-VOID twtPlannerRxNegoResult(
++static VOID twtPlannerRxNegoResult(
+ 	IN struct _RTMP_ADAPTER *pAd,
+ 	IN struct wifi_dev *wdev,
+ 	IN UINT8 ucTWTFlowId)
+--- a/mt_wifi/feature/txbf/bf.c
++++ b/mt_wifi/feature/txbf/bf.c
+@@ -31,7 +31,7 @@
+  *                         L O C A L  F U N C T I O N S
+  *******************************************************************************
+  */
+-u8 bf_get_hw_num(u8 flag_hw_bf_cap)
++static u8 bf_get_hw_num(u8 flag_hw_bf_cap)
+ {
+ 	u8 ret;
+ 	if (flag_hw_bf_cap & TXBF_HW_3BF)
+--- a/mt_wifi/feature/vow/ap_vow.c
++++ b/mt_wifi/feature/vow/ap_vow.c
+@@ -260,7 +260,7 @@
+ }
+ 
+ /* for DWRR max wait time configuration */
+-INT vow_set_sta_DWRR_max_time(PRTMP_ADAPTER pad)
++static INT vow_set_sta_DWRR_max_time(PRTMP_ADAPTER pad)
+ {
+ 	EXT_CMD_VOW_DRR_CTRL_T sta_ctrl;
+ 	INT32 ret;
+@@ -281,7 +281,7 @@
+ /***********************************************************/
+ /*      EXT_CMD_ID_BSSGROUP_CTRL = 0x37                    */
+ /***********************************************************/
+-VOID vow_fill_group_all(PRTMP_ADAPTER pad, UINT8 group_id, EXT_CMD_BSS_CTRL_T *group_ctrl)
++static VOID vow_fill_group_all(PRTMP_ADAPTER pad, UINT8 group_id, EXT_CMD_BSS_CTRL_T *group_ctrl)
+ {
+ 	/* DW0 */
+ 	group_ctrl->arAllBssGroupMultiField[group_id].u2MinRateToken = pad->vow_bss_cfg[group_id].min_rate_token;
+@@ -326,7 +326,7 @@
+ 		pad->vow_bss_cfg[group_id].max_wait_time);
+ }
+ /* for group configuration */
+-INT vow_set_group(PRTMP_ADAPTER pad, UINT8 group_id, UINT32 subcmd)
++static INT vow_set_group(PRTMP_ADAPTER pad, UINT8 group_id, UINT32 subcmd)
+ {
+ 	EXT_CMD_BSS_CTRL_T group_ctrl;
+ 	INT32 ret;
+@@ -456,7 +456,7 @@
+ }
+ 
+ /* for DWRR max wait time configuration */
+-INT vow_set_group_DWRR_max_time(PRTMP_ADAPTER pad)
++static INT vow_set_group_DWRR_max_time(PRTMP_ADAPTER pad)
+ {
+ 	EXT_CMD_VOW_DRR_CTRL_T sta_ctrl;
+ 	INT32 ret;
+@@ -630,7 +630,7 @@
+ /*      EXT_CMD_ID_RX_AIRTIME_CTRL = 0x4a                  */
+ /***********************************************************/
+ /* for RX airtime configuration */
+-INT vow_set_rx_airtime(PRTMP_ADAPTER pad, UINT8 cmd, UINT32 subcmd)
++static INT vow_set_rx_airtime(PRTMP_ADAPTER pad, UINT8 cmd, UINT32 subcmd)
+ {
+ 	EXT_CMD_RX_AT_CTRL_T                rx_at_ctrl;
+ 	INT32 ret;
+@@ -731,7 +731,7 @@
+ }
+ 
+ /* select RX WMM backoff time for 4 OM */
+-INT vow_set_wmm_selection(PRTMP_ADAPTER pad, UINT8 om)
++static INT vow_set_wmm_selection(PRTMP_ADAPTER pad, UINT8 om)
+ {
+ 	EXT_CMD_RX_AT_CTRL_T                rx_at_ctrl;
+ 	INT32 ret;
+@@ -754,7 +754,7 @@
+ }
+ 
+ /* set 16 MBSS  mapping to 4 RX backoff time configurations */
+-INT vow_set_mbss2wmm_map(PRTMP_ADAPTER pad, UINT8 bss_idx)
++static INT vow_set_mbss2wmm_map(PRTMP_ADAPTER pad, UINT8 bss_idx)
+ {
+ 	EXT_CMD_RX_AT_CTRL_T                rx_at_ctrl;
+ 	INT32 ret;
+@@ -776,7 +776,7 @@
+ }
+ 
+ /* set backoff time for RX*/
+-INT vow_set_backoff_time(PRTMP_ADAPTER pad, UINT8 target)
++static INT vow_set_backoff_time(PRTMP_ADAPTER pad, UINT8 target)
+ {
+ 	EXT_CMD_RX_AT_CTRL_T                rx_at_ctrl;
+ 	INT32 ret;
+@@ -941,7 +941,7 @@
+ /***********************************************************/
+ 
+ /* for airtime estimator module */
+-INT vow_set_at_estimator(PRTMP_ADAPTER pad, UINT32 subcmd)
++static INT vow_set_at_estimator(PRTMP_ADAPTER pad, UINT32 subcmd)
+ {
+ 	EXT_CMD_AT_PROC_MODULE_CTRL_T   at_proc;
+ 	INT32   ret;
+@@ -982,7 +982,7 @@
+ 	return ret;
+ }
+ 
+-INT vow_set_at_estimator_group(PRTMP_ADAPTER pad, UINT32 subcmd, UINT8 group_id)
++static INT vow_set_at_estimator_group(PRTMP_ADAPTER pad, UINT32 subcmd, UINT8 group_id)
+ {
+ 	EXT_CMD_AT_PROC_MODULE_CTRL_T   at_proc;
+ 	INT32   ret;
+@@ -1100,7 +1100,7 @@
+ 	}
+ }
+ /* ---------------------- end -------------------------------*/
+-BOOLEAN vow_is_supported(PRTMP_ADAPTER pad)
++static BOOLEAN vow_is_supported(PRTMP_ADAPTER pad)
+ {
+ #ifdef VOW_SUPPORT
+ 	return TRUE;
+@@ -4132,7 +4132,7 @@
+ 	return TRUE;
+ }
+ 
+-BOOLEAN halUmacVoWChargeBwToken(
++static BOOLEAN halUmacVoWChargeBwToken(
+ 	IN UINT_8 ucBssGroup,
+ 	IN BOOLEAN fgChargeMode,
+ 	IN UINT_16 u2ChargeLenValue,
+@@ -4175,7 +4175,7 @@
+ 	return halUmacVoWChargeBwToken(ucBssGroup, fgChargeMode, 0, u2ChargeTimeValue);
+ }
+ 
+-BOOLEAN halUmacVoWChargeBwDrr(
++static BOOLEAN halUmacVoWChargeBwDrr(
+ 	IN UINT8 ucBssGroup,
+ 	IN BOOLEAN fgChargeMode,
+ 	IN UINT16 u2ChargeLenValue,
+--- a/mt_wifi/feature/wapp/wapp.c
++++ b/mt_wifi/feature/wapp/wapp.c
+@@ -170,7 +170,7 @@
+ 			OID_WAPP_EVENT, NULL, (PUCHAR)event, sizeof(struct wapp_event));
+ }
+ 
+-INT wapp_send_wdev_query_rsp(
++static INT wapp_send_wdev_query_rsp(
+ 	PRTMP_ADAPTER pAd,
+ 	struct wapp_req *req)
+ {
+@@ -232,7 +232,7 @@
+ 	return 0;
+ }
+ 
+-INT wapp_send_wdev_ht_cap_rsp(
++static INT wapp_send_wdev_ht_cap_rsp(
+ 	PRTMP_ADAPTER pAd,
+ 	struct wapp_req *req)
+ {
+@@ -265,7 +265,7 @@
+ 	return 0;
+ }
+ 
+-INT wapp_send_wdev_vht_cap_rsp(
++static INT wapp_send_wdev_vht_cap_rsp(
+ 	PRTMP_ADAPTER pAd,
+ 	struct wapp_req *req)
+ {
+@@ -385,7 +385,7 @@
+ 	return 0;
+ }
+ 
+-INT wapp_send_wdev_misc_cap_rsp(
++static INT wapp_send_wdev_misc_cap_rsp(
+ 	PRTMP_ADAPTER pAd,
+ 	struct wapp_req *req)
+ {
+@@ -553,7 +553,7 @@
+ #endif
+ #endif
+ 
+-INT wapp_fill_ap_info(
++static INT wapp_fill_ap_info(
+ 	PRTMP_ADAPTER pAd,
+ 	struct wifi_dev *wdev,
+ 	wapp_client_info *cli_info,
+@@ -1122,7 +1122,7 @@
+ 	return 0;
+ }
+ 
+-INT wapp_send_cli_query_rsp(
++static INT wapp_send_cli_query_rsp(
+ 	PRTMP_ADAPTER pAd,
+ 	struct wapp_req *req)
+ {
+@@ -1168,7 +1168,7 @@
+ 	return 0;
+ }
+ 
+-INT wapp_send_cli_list_query_rsp(
++static INT wapp_send_cli_list_query_rsp(
+ 	PRTMP_ADAPTER pAd,
+ 	struct wapp_req *req)
+ {
+@@ -1181,7 +1181,7 @@
+ }
+ 
+ 
+-INT wapp_handle_cli_list_query(
++static INT wapp_handle_cli_list_query(
+ 	PRTMP_ADAPTER pAd,
+ 	struct wapp_req *req)
+ {
+@@ -1413,7 +1413,7 @@
+ #endif
+ 
+ 
+-INT wapp_send_apcli_query_rsp(
++static INT wapp_send_apcli_query_rsp(
+ 	PRTMP_ADAPTER pAd,
+ 	struct wapp_req *req)
+ {
+@@ -1832,7 +1832,7 @@
+ 
+ }
+ 
+-INT wapp_send_op_class_query_rsp(
++static INT wapp_send_op_class_query_rsp(
+ 	PRTMP_ADAPTER pAd,
+ 	struct wapp_req *req)
+ {
+@@ -2064,7 +2064,7 @@
+ }
+ #endif /* MAP_R3 */
+ 
+-INT wapp_send_bss_info_query_rsp(
++static INT wapp_send_bss_info_query_rsp(
+ 	PRTMP_ADAPTER pAd,
+ 	struct wapp_req *req)
+ {
+@@ -2115,7 +2115,7 @@
+ }
+ 
+ 
+-INT wapp_send_ap_metric_query_rsp(
++static INT wapp_send_ap_metric_query_rsp(
+ 	PRTMP_ADAPTER pAd,
+ 	struct wapp_req *req)
+ {
+@@ -2255,7 +2255,7 @@
+ 
+ #endif
+ 
+-INT wapp_send_ch_util_query_rsp(
++static INT wapp_send_ch_util_query_rsp(
+ 	PRTMP_ADAPTER pAd,
+ 	struct wapp_req *req)
+ {
+@@ -2519,7 +2519,7 @@
+ 	return TRUE;
+ }
+ 
+-INT wapp_bss_start(
++static INT wapp_bss_start(
+ 	PRTMP_ADAPTER pAd,
+ 	struct wapp_req *req)
+ {
+@@ -2556,7 +2556,7 @@
+ 	return 0;
+ }
+ 
+-INT wapp_bss_stop(
++static INT wapp_bss_stop(
+ 	PRTMP_ADAPTER pAd,
+ 	struct wapp_req *req)
+ {
+@@ -2598,7 +2598,7 @@
+ 	return 0;
+ }
+ 
+-INT wapp_bss_load_thrd_set(
++static INT wapp_bss_load_thrd_set(
+ 	struct _RTMP_ADAPTER *ad,
+ 	struct wapp_req *req)
+ {
+@@ -2703,7 +2703,7 @@
+ }
+ 
+ /* set Tx Power Perventage */
+-INT wapp_set_tx_power_prctg(
++static INT wapp_set_tx_power_prctg(
+ 	PRTMP_ADAPTER pAd,
+ 	struct wapp_req *req)
+ {
+@@ -2732,7 +2732,7 @@
+ 	return 0;
+ }
+ 
+-INT wapp_set_steer_policy(
++static INT wapp_set_steer_policy(
+ 	PRTMP_ADAPTER pAd,
+ 	struct wapp_req *req)
+ {
+@@ -2754,7 +2754,7 @@
+ 	return 0;
+ }
+ 
+-INT wapp_send_bssload_query_rsp(
++static INT wapp_send_bssload_query_rsp(
+ 	PRTMP_ADAPTER pAd,
+ 	struct wapp_req *req)
+ {
+@@ -2780,7 +2780,7 @@
+ 	return 0;
+ }
+ 
+-INT wapp_send_he_cap_query_rsp(
++static INT wapp_send_he_cap_query_rsp(
+ 	PRTMP_ADAPTER pAd,
+ 	struct wapp_req *req)
+ {
+@@ -2788,7 +2788,7 @@
+ 	return 0;
+ }
+ 
+-INT wapp_send_apcli_rssi_query_rsp(
++static INT wapp_send_apcli_rssi_query_rsp(
+ 	PRTMP_ADAPTER pAd,
+ 	struct wapp_req *req)
+ {
+@@ -2811,7 +2811,7 @@
+ 	return 0;
+ }
+ 
+-INT wapp_send_sta_rssi_query_rsp(
++static INT wapp_send_sta_rssi_query_rsp(
+ 	PRTMP_ADAPTER pAd,
+ 	struct wapp_req *req)
+ {
+@@ -2835,7 +2835,7 @@
+ 	return 0;
+ }
+ 
+-INT wapp_send_cosr_sta_rssi_query_rsp(
++static INT wapp_send_cosr_sta_rssi_query_rsp(
+ 	PRTMP_ADAPTER pAd,
+ 	struct wapp_req *req)
+ {
+@@ -2860,7 +2860,7 @@
+ }
+ 
+ /* set SRG Bitmap  */
+-INT wapp_set_srg_bitmap(
++static INT wapp_set_srg_bitmap(
+ 	PRTMP_ADAPTER pAd,
+ 	struct wapp_req *req)
+ {
+@@ -2885,7 +2885,7 @@
+ }
+ 
+ /* Update Topology  */
+-INT wapp_srg_topology_update(
++static INT wapp_srg_topology_update(
+ 	PRTMP_ADAPTER pAd,
+ 	struct wapp_req *req)
+ {
+@@ -2908,7 +2908,7 @@
+ }
+ 
+ /* set SRG Uplink Traffic Status  */
+-INT wapp_set_srg_uplink_traffic_status(
++static INT wapp_set_srg_uplink_traffic_status(
+ 	PRTMP_ADAPTER pAd,
+ 	struct wapp_req *req)
+ {
+@@ -2934,7 +2934,7 @@
+ }
+ 
+ /* set SRG STA Mode Report  */
+-INT wapp_send_sta_mode_rpt_cmd(
++static INT wapp_send_sta_mode_rpt_cmd(
+ 	PRTMP_ADAPTER pAd,
+ 	struct wapp_req *req)
+ {
+@@ -2979,7 +2979,7 @@
+ 	return 0;
+ }
+ 
+-INT wapp_handle_sr_support_mode_query_req(
++static INT wapp_handle_sr_support_mode_query_req(
+ 	PRTMP_ADAPTER pAd,
+ 	struct wapp_req *req)
+ {
+@@ -3273,7 +3273,7 @@
+ }
+ #endif /* defined(CONFIG_MAP_SUPPORT) && defined(MAP_R3) */
+ 
+-VOID RTMPIoctlGetScanResults(
++static VOID RTMPIoctlGetScanResults(
+ 	IN	PRTMP_ADAPTER	pAdapter, struct wapp_req *req)
+ {
+ 	struct wapp_event *event;
+@@ -3822,7 +3822,7 @@
+ }
+ #endif
+ 
+-VOID RTMPIoctlSendNullDataFrame(
++static VOID RTMPIoctlSendNullDataFrame(
+ 	IN	PRTMP_ADAPTER	pAdapter, struct wapp_req *req)
+ {
+ 	INT count, pkt_count;
+--- a/mt_wifi/feature/wps/wsc.c
++++ b/mt_wifi/feature/wps/wsc.c
+@@ -7447,7 +7447,7 @@
+ }
+ 
+ 
+-VOID	WscWriteSsidToDatFile(
++static VOID	WscWriteSsidToDatFile(
+ 	IN  PRTMP_ADAPTER pAd,
+ 	IN  RTMP_STRING *pTempStr,
+ 	IN  UINT TempStrLen,
+@@ -7546,7 +7546,7 @@
+ }
+ 
+ 
+-VOID WscWriteWpaPskToDatFile(
++static VOID WscWriteWpaPskToDatFile(
+ 	IN  PRTMP_ADAPTER pAd,
+ 	IN  RTMP_STRING *pTempStr,
+ 	IN  UINT TempStrLen,
+@@ -8563,7 +8563,7 @@
+ 	}
+ }
+ 
+-BOOLEAN WscBssWpsIESearchForPBC(
++static BOOLEAN WscBssWpsIESearchForPBC(
+ 	RTMP_ADAPTER *pAd,
+ 	WSC_CTRL *pWscControl,
+ 	BSS_ENTRY *pInBss,
+--- a/mt_wifi/feature/wps/wsc_tlv.c
++++ b/mt_wifi/feature/wps/wsc_tlv.c
+@@ -557,7 +557,7 @@
+ }
+ 
+ /* return 0  to success ,1 to failed */
+-int WscDeriveKey(
++static int WscDeriveKey(
+ 	unsigned char *kdk, unsigned int kdk_len,
+ 	unsigned char *prsnlString, unsigned int str_len,
+ 	unsigned char *key, unsigned int keyBits)
+@@ -598,7 +598,7 @@
+ 	return 0; /*success */
+ }
+ 
+-VOID WscGenPSK1(
++static VOID WscGenPSK1(
+ 	PRTMP_ADAPTER pAd,
+ 	PWSC_CTRL pWscCtrl,
+ 	UCHAR *pPSK1,
+@@ -632,7 +632,7 @@
+ 	os_free_mem(pTempPsk);
+ }
+ 
+-VOID WscGenPSK2(
++static VOID WscGenPSK2(
+ 	PRTMP_ADAPTER pAd,
+ 	PWSC_CTRL pWscCtrl,
+ 	UCHAR *pPSK2)
+--- a/mt_wifi/hw_ctrl/cmm_asic_mt_fmac.c
++++ b/mt_wifi/hw_ctrl/cmm_asic_mt_fmac.c
+@@ -697,7 +697,7 @@
+ #endif
+ 
+ #ifdef AIR_MONITOR
+-void apply_mntr_ruleset_smesh(PRTMP_ADAPTER pAd, EXT_CMD_SMESH_T *pconfig_smesh)
++static void apply_mntr_ruleset_smesh(PRTMP_ADAPTER pAd, EXT_CMD_SMESH_T *pconfig_smesh)
+ {
+ 	if (pAd->MntRuleBitMap & RULE_CTL)
+ 		pconfig_smesh->fgSmeshRxCtrl = 1;
+--- a/mt_wifi/hw_ctrl/cmm_chip_mt.c
++++ b/mt_wifi/hw_ctrl/cmm_chip_mt.c
+@@ -207,7 +207,7 @@
+ 
+ #endif /* RTMP_MAC_PCI */
+ 
+-int flip_mac_addr_bit(UCHAR *mac_addr, UCHAR a, CHAR b)
++static int flip_mac_addr_bit(UCHAR *mac_addr, UCHAR a, CHAR b)
+ {
+ 	int i = 0;
+ 
+--- a/mt_wifi/hw_ctrl/ee_i2cprom.c
++++ b/mt_wifi/hw_ctrl/ee_i2cprom.c
+@@ -73,7 +73,7 @@
+ 	return FALSE;
+ }
+ 
+-VOID rtmp_ee_load_from_i2c_eeprom(RTMP_ADAPTER *pAd)
++static VOID rtmp_ee_load_from_i2c_eeprom(RTMP_ADAPTER *pAd)
+ {
+ 	UINT remain_block;
+ 	USHORT offset = 0;
+--- a/mt_wifi/hw_ctrl/eeprom.c
++++ b/mt_wifi/hw_ctrl/eeprom.c
+@@ -146,7 +146,7 @@
+ }
+ 
+ 
+-INT rtmp_read_txpwr_from_eeprom(RTMP_ADAPTER *pAd)
++static INT rtmp_read_txpwr_from_eeprom(RTMP_ADAPTER *pAd)
+ {
+ 	struct _RTMP_CHIP_OP *ops = hc_get_chip_ops(pAd->hdev_ctrl);
+ 
+@@ -191,7 +191,7 @@
+ 	Read BAND_SELECT_BAND from EEPROM
+ */
+ 
+-INT rtmp_read_bandinfo_from_eeprom(RTMP_ADAPTER *pAd)
++static INT rtmp_read_bandinfo_from_eeprom(RTMP_ADAPTER *pAd)
+ {
+ 	UCHAR band_idx = hc_get_hw_band_idx(pAd);
+ 	USHORT value = 0, bandinfo = 0;
+--- a/mt_wifi/hw_ctrl/hdev_ctrl.c
++++ b/mt_wifi/hw_ctrl/hdev_ctrl.c
+@@ -223,7 +223,7 @@
+ /*
+ *
+ */
+-BOOLEAN rc_radio_equal(struct mtk_mac_phy *mac_phy, struct radio_res *res)
++static BOOLEAN rc_radio_equal(struct mtk_mac_phy *mac_phy, struct radio_res *res)
+ {
+ 	struct freq_oper *oper = res->oper;
+ 
+@@ -736,7 +736,7 @@
+ /*
+ *
+ */
+-u8 HcGetRadioCurStat(struct wifi_dev *wdev)
++static u8 HcGetRadioCurStat(struct wifi_dev *wdev)
+ {
+ 	struct _RTMP_ADAPTER *ad = wdev->sys_handle;
+ 	struct hdev_ctrl *ctrl = ad->hdev_ctrl;
+--- a/mt_wifi/hw_ctrl/physical_device_thread.c
++++ b/mt_wifi/hw_ctrl/physical_device_thread.c
+@@ -291,7 +291,7 @@
+  *
+  * @param ph_dev A pointer to the physical device structure.
+  */
+-void physical_device_thread_queue_init(
++static void physical_device_thread_queue_init(
+ 	struct physical_device *ph_dev)
+ {
+ 	MTWF_PRINT("---> %s()\n", __func__);
+--- a/mt_wifi/hw_ctrl/sr_cmd.c
++++ b/mt_wifi/hw_ctrl/sr_cmd.c
+@@ -10341,7 +10341,7 @@
+ 	return ret;
+ }
+ 
+-NDIS_STATUS UniCmdCsrRst(
++static NDIS_STATUS UniCmdCsrRst(
+ 	RTMP_ADAPTER * pAd,
+ 	UINT32 csrCoordApInfoRst,
+ 	UINT32 u4TargetIndex
+@@ -10419,7 +10419,7 @@
+ 	return ret;
+ }
+ 
+-NDIS_STATUS UniCsrCmdSetCoordAPInfo(
++static NDIS_STATUS UniCsrCmdSetCoordAPInfo(
+ 	RTMP_ADAPTER * pAd,
+ 	struct UNI_CMD_CSR_APINFO csrCoordApinfo
+ )
+@@ -10491,7 +10491,7 @@
+ 	return ret;
+ }
+ 
+-NDIS_STATUS UniCmdSetCsrStaInfo(
++static NDIS_STATUS UniCmdSetCsrStaInfo(
+ 	RTMP_ADAPTER * pAd,
+ 	struct UNI_CMD_CSR_STAINFO rcsrStaInfo
+ )
+@@ -10563,7 +10563,7 @@
+ 	return ret;
+ }
+ 
+-NDIS_STATUS UniCmdCsrInfo(
++static NDIS_STATUS UniCmdCsrInfo(
+ 	RTMP_ADAPTER * pAd,
+ 	struct UNI_CMD_CSR_INFO_T rcsrInfo
+ )
+@@ -10632,7 +10632,7 @@
+ 	return ret;
+ }
+ 
+-NDIS_STATUS UniCmdCsrFixedPwr(
++static NDIS_STATUS UniCmdCsrFixedPwr(
+ 	RTMP_ADAPTER * pAd,
+ 	struct UNI_CMD_CSR_FIXED_TXPOWER_T rCsrFixedPwr
+ )
+@@ -10704,7 +10704,7 @@
+ 	return ret;
+ }
+ 
+-NDIS_STATUS UniCmdCsrFixedRate(
++static NDIS_STATUS UniCmdCsrFixedRate(
+ 	RTMP_ADAPTER * pAd,
+ 	struct UNI_CMD_CSR_FIXED_RATE_T rCsrFixedRate
+ )
+@@ -12704,7 +12704,7 @@
+ }
+ 
+ #ifdef WIFI_UNIFIED_COMMAND
+-VOID UniEventMeshUplinkTraffic(RTMP_ADAPTER *pAd, UINT8 *Data, UINT32 Length, UINT8 u1DbdcIdx)
++static VOID UniEventMeshUplinkTraffic(RTMP_ADAPTER *pAd, UINT8 *Data, UINT32 Length, UINT8 u1DbdcIdx)
+ {
+ 	struct UNI_EVENT_SR_UL_TRAFFIC_STATUS_T *prSrEventSrUlStatus = (struct UNI_EVENT_SR_UL_TRAFFIC_STATUS_T *)Data;
+ 	struct wifi_dev *wdev;
+@@ -12727,7 +12727,7 @@
+ #endif /* defined(CONFIG_MAP_SUPPORT) && defined(MAP_R3) && defined(WAPP_SUPPORT) */
+ }
+ 
+-VOID UniSrEventSrUlStatus(RTMP_ADAPTER *pAd, UINT8 *Data, UINT32 Length, UINT8 u1DbdcIdx)
++static VOID UniSrEventSrUlStatus(RTMP_ADAPTER *pAd, UINT8 *Data, UINT32 Length, UINT8 u1DbdcIdx)
+ {
+ 	struct UNI_EVENT_SR_UL_TRAFFIC_STATUS_T *prSrEventSrUlStatus = (struct UNI_EVENT_SR_UL_TRAFFIC_STATUS_T *)Data;
+ 
+@@ -12738,7 +12738,7 @@
+ 		prSrEventSrUlStatus->rSrUlStatus.u1UlStatus);
+ }
+ 
+-VOID UniSrMeshTopo(RTMP_ADAPTER *pAd, UINT8 *Data, UINT32 Length, UINT8 u1DbdcIdx)
++static VOID UniSrMeshTopo(RTMP_ADAPTER *pAd, UINT8 *Data, UINT32 Length, UINT8 u1DbdcIdx)
+ {
+ 
+ 	struct UNI_EVENT_MESH_TOPOLOGY_T *prSrMeshTopo = (struct UNI_EVENT_MESH_TOPOLOGY_T *)Data;
+@@ -12764,7 +12764,7 @@
+ }
+ 
+ 
+-VOID UniSrEventMeshStaThreshold(RTMP_ADAPTER *pAd, UINT8 *Data, UINT32 Length, UINT8 u1DbdcIdx)
++static VOID UniSrEventMeshStaThreshold(RTMP_ADAPTER *pAd, UINT8 *Data, UINT32 Length, UINT8 u1DbdcIdx)
+ {
+ 	struct UNI_EVENT_SR_MESH_DL_STA_THRESHOLD_T *prSrEventMeshDlStaTh = (struct UNI_EVENT_SR_MESH_DL_STA_THRESHOLD_T  *)Data;
+ 
+@@ -12774,7 +12774,7 @@
+ 	PrintMeshDlStaTh(pAd, u1DbdcIdx, &(prSrEventMeshDlStaTh->rSrMeshSrDLStaThreshold), TRUE);
+ }
+ 
+-VOID UniSrEventSrSiga(RTMP_ADAPTER *pAd, UINT8 *Data, UINT32 Length, UINT8 u1DbdcIdx)
++static VOID UniSrEventSrSiga(RTMP_ADAPTER *pAd, UINT8 *Data, UINT32 Length, UINT8 u1DbdcIdx)
+ {
+ 	struct UNI_EVENT_SR_SIGA_T *prSrEventSrSigaFlag = (struct UNI_EVENT_SR_SIGA_T  *)Data;
+ 
+@@ -12784,7 +12784,7 @@
+ 	PrintSrSiga(pAd, u1DbdcIdx, &(prSrEventSrSigaFlag->rSrSigaFlag), TRUE);
+ }
+ 
+-VOID UniPrintSrTxCount(RTMP_ADAPTER *pAd, UINT8 *Data, UINT32 Length, UINT8 u1DbdcIdx)
++static VOID UniPrintSrTxCount(RTMP_ADAPTER *pAd, UINT8 *Data, UINT32 Length, UINT8 u1DbdcIdx)
+ {
+ 
+ 	struct UNI_EVENT_SR_SW_SR_TX_COUNTER_T *prSrTxCount = (struct UNI_EVENT_SR_SW_SR_TX_COUNTER_T *)Data;
+@@ -12794,7 +12794,7 @@
+ 
+ }
+ 
+-VOID UniSrEventSrInterPsDbg(RTMP_ADAPTER *pAd, UINT8 *Data, UINT32 Length, UINT8 u1DbdcIdx)
++static VOID UniSrEventSrInterPsDbg(RTMP_ADAPTER *pAd, UINT8 *Data, UINT32 Length, UINT8 u1DbdcIdx)
+ {
+ 	struct UNI_EVENT_SR_INTERPS_DBG_T *prSrEventSrInterPsDbg = (struct UNI_EVENT_SR_INTERPS_DBG_T  *)Data;
+ 
+@@ -12804,7 +12804,7 @@
+ 	PrintSrInterPsDbg(&(prSrEventSrInterPsDbg->rSrInterPsDbg));
+ }
+ 
+-VOID UniSrEventSrInterPsCtrl(RTMP_ADAPTER *pAd, UINT8 *Data, UINT32 Length, UINT8 u1DbdcIdx)
++static VOID UniSrEventSrInterPsCtrl(RTMP_ADAPTER *pAd, UINT8 *Data, UINT32 Length, UINT8 u1DbdcIdx)
+ {
+ 	struct UNI_EVENT_SR_INTERPS_CTRL_T *prSrEventSrInterPsCtrl = (struct UNI_EVENT_SR_INTERPS_CTRL_T *)Data;
+ 
+@@ -12814,7 +12814,7 @@
+ 	PrintSrInterPsCtrl(&(prSrEventSrInterPsCtrl->rSrInterPsCtrl));
+ }
+ 
+-VOID UniSrEventSrFrmFilt(RTMP_ADAPTER *pAd, UINT8 *Data, UINT32 Length, UINT8 u1DbdcIdx)
++static VOID UniSrEventSrFrmFilt(RTMP_ADAPTER *pAd, UINT8 *Data, UINT32 Length, UINT8 u1DbdcIdx)
+ {
+ 	struct UNI_EVENT_SR_FRM_FILT_T *prSrEventSrFrmFilt = (struct UNI_EVENT_SR_FRM_FILT_T *)Data;
+ 
+@@ -12823,7 +12823,7 @@
+ 	PrintSrFrmFilt(&(prSrEventSrFrmFilt->u4SrFrmFilt));
+ }
+ 
+-VOID UniSrEventSrFNQCtrl(RTMP_ADAPTER *pAd, UINT8 *Data, UINT32 Length, UINT8 u1DbdcIdx)
++static VOID UniSrEventSrFNQCtrl(RTMP_ADAPTER *pAd, UINT8 *Data, UINT32 Length, UINT8 u1DbdcIdx)
+ {
+ 	struct UNI_EVENT_SR_FNQ_CTRL_T *prSrEventSrFNQCtrl = (struct UNI_EVENT_SR_FNQ_CTRL_T *)Data;
+ 
+@@ -12833,7 +12833,7 @@
+ 	PrintSrFNQCtrl(&(prSrEventSrFNQCtrl->rSrFNQCtrl));
+ }
+ 
+-VOID UniSrEventSrInd(RTMP_ADAPTER *pAd, UINT8 *Data, UINT32 Length, UINT8 u1DbdcIdx)
++static VOID UniSrEventSrInd(RTMP_ADAPTER *pAd, UINT8 *Data, UINT32 Length, UINT8 u1DbdcIdx)
+ {
+ 	struct UNI_EVENT_SR_IND_T *prSrEventSrInd = (struct UNI_EVENT_SR_IND_T *)Data;
+ 
+@@ -12843,7 +12843,7 @@
+ 	PrintSrInd(&(prSrEventSrInd->rSrInd));
+ }
+ 
+-VOID UniSrEventSrNRTCtrl(RTMP_ADAPTER *pAd, UINT8 *Data, UINT32 Length, UINT8 u1DbdcIdx)
++static VOID UniSrEventSrNRTCtrl(RTMP_ADAPTER *pAd, UINT8 *Data, UINT32 Length, UINT8 u1DbdcIdx)
+ {
+ 
+ 	struct UNI_EVENT_SR_NRT_CTRL_T_SR_V2 *prSrEventSrNRTCtrl = (struct UNI_EVENT_SR_NRT_CTRL_T_SR_V2 *)Data;
+@@ -12854,7 +12854,7 @@
+ 	PrintSrNRTCtrl(pAd, &(prSrEventSrNRTCtrl->rSrNRTCtrl));
+ }
+ 
+-VOID UniSrEventSrNRT(RTMP_ADAPTER *pAd, UINT8 *Data, UINT32 Length, UINT8 u1DbdcIdx)
++static VOID UniSrEventSrNRT(RTMP_ADAPTER *pAd, UINT8 *Data, UINT32 Length, UINT8 u1DbdcIdx)
+ {
+ 	UINT_8 u1Index;
+ 
+@@ -12867,7 +12867,7 @@
+ 		PrintSrNRT(pAd, &(prSrEventSrNRT->rSrNRT[u1Index]));
+ }
+ 
+-VOID UniSrCmdSrIBPD(RTMP_ADAPTER *pAd, UINT8 *Data, UINT32 Length, UINT8 u1DbdcIdx)
++static VOID UniSrCmdSrIBPD(RTMP_ADAPTER *pAd, UINT8 *Data, UINT32 Length, UINT8 u1DbdcIdx)
+ {
+ 	struct UNI_EVENT_SR_IBPD_T *prSrCmdSrIBPD = (struct UNI_EVENT_SR_IBPD_T *)Data;
+ 
+@@ -12877,7 +12877,7 @@
+ 	PrintSrIBPD(&(prSrCmdSrIBPD->rSrIBPD));
+ }
+ 
+-VOID UniSrCmdSrQCtrl(RTMP_ADAPTER *pAd, UINT8 *Data, UINT32 Length, UINT8 u1DbdcIdx)
++static VOID UniSrCmdSrQCtrl(RTMP_ADAPTER *pAd, UINT8 *Data, UINT32 Length, UINT8 u1DbdcIdx)
+ {
+ 
+ 	struct UNI_EVENT_SR_Q_CTRL_T_SR_V2 *prSrCmdSrQCtrl = (struct UNI_EVENT_SR_Q_CTRL_T_SR_V2 *)Data;
+@@ -12888,7 +12888,7 @@
+ 	PrintSrQCtrl(pAd, &(prSrCmdSrQCtrl->rSrQCtrl));
+ }
+ 
+-VOID UniSrEventSrRcpiTblOfst(RTMP_ADAPTER *pAd, UINT8 *Data, UINT32 Length, UINT8 u1DbdcIdx)
++static VOID UniSrEventSrRcpiTblOfst(RTMP_ADAPTER *pAd, UINT8 *Data, UINT32 Length, UINT8 u1DbdcIdx)
+ {
+ 	struct UNI_EVENT_SR_RCPITBL_OFST_T_SR_V2 *prSrEventSrRcpiTblOfst = (struct UNI_EVENT_SR_RCPITBL_OFST_T_SR_V2 *)Data;
+ 
+@@ -12898,7 +12898,7 @@
+ 	PrintSrRcpiTblOfst(pAd, &(prSrEventSrRcpiTblOfst->rSrRcpiTblOfst));
+ }
+ 
+-VOID UniSrEventSrRcpiTbl(RTMP_ADAPTER *pAd, UINT8 *Data, UINT32 Length, UINT8 u1DbdcIdx)
++static VOID UniSrEventSrRcpiTbl(RTMP_ADAPTER *pAd, UINT8 *Data, UINT32 Length, UINT8 u1DbdcIdx)
+ {
+ 	struct UNI_EVENT_SR_RCPITBL_T *prSrEventSrRcpiTbl = (struct UNI_EVENT_SR_RCPITBL_T *)Data;
+ 
+@@ -12908,7 +12908,7 @@
+ 	PrintSrRcpiTbl(&(prSrEventSrRcpiTbl->rSrRcpiTbl));
+ }
+ 
+-VOID UniSrEventSrCond(RTMP_ADAPTER *pAd, UINT8 *Data, UINT32 Length, UINT8 u1DbdcIdx)
++static VOID UniSrEventSrCond(RTMP_ADAPTER *pAd, UINT8 *Data, UINT32 Length, UINT8 u1DbdcIdx)
+ {
+ 	struct UNI_EVENT_SR_COND_T_SR_V2 *prSrEventSrCond = (struct UNI_EVENT_SR_COND_T_SR_V2 *)Data;
+ 
+@@ -12918,7 +12918,7 @@
+ 	PrintSrCond(pAd, &(prSrEventSrCond->rSrCond));
+ }
+ 
+-VOID UniSrEventSrPara(RTMP_ADAPTER *pAd, UINT8 *Data, UINT32 Length, UINT8 u1DbdcIdx)
++static VOID UniSrEventSrPara(RTMP_ADAPTER *pAd, UINT8 *Data, UINT32 Length, UINT8 u1DbdcIdx)
+ {
+ 	struct UNI_EVENT_SR_PARA_T *prSrEventSrPara = (struct UNI_EVENT_SR_PARA_T *)Data;
+ 
+@@ -12928,7 +12928,7 @@
+ 	PrintSrPara(&(prSrEventSrPara->rSrPara));
+ }
+ 
+-void UniSrEventSrCap(RTMP_ADAPTER *pAd, UINT8 *Data, UINT32 Length, UINT8 u1DbdcIdx)
++static void UniSrEventSrCap(RTMP_ADAPTER *pAd, UINT8 *Data, UINT32 Length, UINT8 u1DbdcIdx)
+ {
+ 	struct UNI_EVENT_SR_HW_CAP_T *prSrEventSrCap = (struct UNI_EVENT_SR_HW_CAP_T *)Data;
+ 
+@@ -12937,7 +12937,7 @@
+ 
+ 	PrintSrCap(pAd, &(prSrEventSrCap->rSrCap));
+ }
+-void UniSrEventGloverDrop(RTMP_ADAPTER *pAd, UINT8 *Data, UINT32 Length, UINT8 u1DbdcIdx)
++static void UniSrEventGloverDrop(RTMP_ADAPTER *pAd, UINT8 *Data, UINT32 Length, UINT8 u1DbdcIdx)
+ {
+ 	struct UNI_EVENT_SR_GLOBAL_VAR_SINGLE_DROP_TA_T *prSrEventGloverDrop = (struct UNI_EVENT_SR_GLOBAL_VAR_SINGLE_DROP_TA_T *)Data;
+ 
+@@ -12949,7 +12949,7 @@
+ 	PrintSrDropTaInfo(&(prSrEventGloverDrop->rSrDropTaInfo), prSrEventGloverDrop->u1DropTaIdx, prSrEventGloverDrop->u1StaIdx);
+ 
+ }
+-void UniCsrEventFixPwr(RTMP_ADAPTER *pAd, UINT8 *Data, UINT32 Length, UINT8 u1DbdcIdx)
++static void UniCsrEventFixPwr(RTMP_ADAPTER *pAd, UINT8 *Data, UINT32 Length, UINT8 u1DbdcIdx)
+ {
+ 	struct UNI_EVENT_CSR_FIXED_TXPOWER *prCsrFixedPwr = (struct UNI_EVENT_CSR_FIXED_TXPOWER *)Data;
+ 	CHAR *mode[2] = {"AUTO", "FIXED"};
+@@ -12962,7 +12962,7 @@
+ 
+ }
+ 
+-void UniCsrEventFixRate(RTMP_ADAPTER *pAd, UINT8 *Data, UINT32 Length, UINT8 u1DbdcIdx)
++static void UniCsrEventFixRate(RTMP_ADAPTER *pAd, UINT8 *Data, UINT32 Length, UINT8 u1DbdcIdx)
+ {
+ 	struct UNI_EVENT_CSR_FIXED_RATE *prCsrFixedRate = (struct UNI_EVENT_CSR_FIXED_RATE *)Data;
+ 	CHAR *mode[2] = {"AUTO", "FIXED"};
+@@ -12975,7 +12975,7 @@
+ 
+ }
+ 
+-void UniCsrEventStaInfo(RTMP_ADAPTER *pAd, UINT8 *Data, UINT32 Length, UINT8 u1DbdcIdx)
++static void UniCsrEventStaInfo(RTMP_ADAPTER *pAd, UINT8 *Data, UINT32 Length, UINT8 u1DbdcIdx)
+ {
+ 	struct UNI_EVENT_CSR_STA_INFO_T *prCsrStaInfo = (struct UNI_EVENT_CSR_STA_INFO_T *)Data;
+ 	UINT_8 i = 0;
+@@ -12997,7 +12997,7 @@
+ 	}
+ }
+ 
+-void UniCsrEventCnt(RTMP_ADAPTER *pAd, UINT8 *Data, UINT32 Length, UINT8 u1DbdcIdx)
++static void UniCsrEventCnt(RTMP_ADAPTER *pAd, UINT8 *Data, UINT32 Length, UINT8 u1DbdcIdx)
+ {
+ 	struct UNI_EVENT_COSR_EVENT_REC_CNT_T *prCsrEventCnt = (struct UNI_EVENT_COSR_EVENT_REC_CNT_T *)Data;
+ 	INT i = 0;
+@@ -13091,7 +13091,7 @@
+ 	MTWF_DBG(NULL, DBG_CAT_FW, CATCFG_SR, DBG_LVL_NOTICE, "\n");
+ }
+ 
+-void UniCsrEventCoSrInfo(RTMP_ADAPTER *pAd, UINT8 *Data, UINT32 Length, UINT8 u1DbdcIdx)
++static void UniCsrEventCoSrInfo(RTMP_ADAPTER *pAd, UINT8 *Data, UINT32 Length, UINT8 u1DbdcIdx)
+ {
+ 	struct UNI_EVENT_CSR_INFO_T *prCsrInfo = (struct UNI_EVENT_CSR_INFO_T *)Data;
+ 
+@@ -13101,7 +13101,7 @@
+ 
+ 
+ 
+-void UniCsrEventCoordApInfo(RTMP_ADAPTER *pAd, UINT8 *Data, UINT32 Length, UINT8 u1DbdcIdx)
++static void UniCsrEventCoordApInfo(RTMP_ADAPTER *pAd, UINT8 *Data, UINT32 Length, UINT8 u1DbdcIdx)
+ {
+ 	struct UNI_EVENT_CSR_COORDAP_INFO_T *prCsrCoordApInfo = (struct UNI_EVENT_CSR_COORDAP_INFO_T *)Data;
+ 	UINT_8 i = 0;
+@@ -13123,7 +13123,7 @@
+ 	}
+ }
+ 
+-VOID UniSrEventSrSd(RTMP_ADAPTER *pAd, UINT8 *Data, UINT32 Length, UINT8 u1DbdcIdx)
++static VOID UniSrEventSrSd(RTMP_ADAPTER *pAd, UINT8 *Data, UINT32 Length, UINT8 u1DbdcIdx)
+ {
+ 	struct UNI_EVENT_SR_SD_T *prSrEventSrSd = (struct UNI_EVENT_SR_SD_T *)Data;
+ 
+@@ -13130,7 +13130,7 @@
+ 	PrintSrSd(u1DbdcIdx, prSrEventSrSd->rSrSd);
+ }
+ 
+-void UniPrintSrCnt(RTMP_ADAPTER *pAd, UINT8 *Data, UINT32 Length, UINT8 u1DbdcIdx)
++static void UniPrintSrCnt(RTMP_ADAPTER *pAd, UINT8 *Data, UINT32 Length, UINT8 u1DbdcIdx)
+ {
+ 	struct UNI_EVENT_SR_CNT_T *prSrEventSrCnt = (struct UNI_EVENT_SR_CNT_T *)Data;
+ 
+@@ -13137,7 +13137,7 @@
+ 	PrintSrCnt(u1DbdcIdx, prSrEventSrCnt->rSrCnt, prSrEventSrCnt->u4Value);
+ }
+ 
+-void UniSrSrgBitmap(RTMP_ADAPTER *pAd, UINT8 *Data, UINT32 Length, UINT8 u1DbdcIdx)
++static void UniSrSrgBitmap(RTMP_ADAPTER *pAd, UINT8 *Data, UINT32 Length, UINT8 u1DbdcIdx)
+ {
+ 	struct UNI_EVENT_SR_SW_SRG_BITMAP_T *prSrEventSrgBitmap = (struct UNI_EVENT_SR_SW_SRG_BITMAP_T *)Data;
+ 	UINT_8 u1BitmapIdx = 0, u1ColorEn = 0, u1pBssidEn = 0;
+@@ -13165,7 +13165,7 @@
+ 		u1BitmapIdx, enable[u1ColorEn], enable[u1pBssidEn]);
+ 	}
+ }
+-void UniPrintSrEvent(RTMP_ADAPTER *pAd,
++static void UniPrintSrEvent(RTMP_ADAPTER *pAd,
+ 		UINT8 *Data, UINT32 Length)
+ {
+ 	struct UNI_EVENT_SR_EVENT_T *prSrEvent = (struct UNI_EVENT_SR_EVENT_T *)Data;
+@@ -13174,7 +13174,7 @@
+ 			" u4Value = %d\n", prSrEvent->u4Value);
+ }
+ 
+-void UniPrintSrSupportmodeEvent(RTMP_ADAPTER *pAd,
++static void UniPrintSrSupportmodeEvent(RTMP_ADAPTER *pAd,
+ 		UINT8 *Data, UINT32 Length)
+ {
+ 	struct UNI_EVENT_SR_EVENT_T *prSrEvent = (struct UNI_EVENT_SR_EVENT_T *)Data;
+--- a/mt_wifi/os/linux/rt_linux.c
++++ b/mt_wifi/os/linux/rt_linux.c
+@@ -1156,7 +1156,7 @@
+ }
+ 
+ 
+-BOOLEAN __RtmpOSTaskWait(
++static BOOLEAN __RtmpOSTaskWait(
+ 	IN VOID *pReserved,
+ 	IN OS_TASK *pTask,
+ 	IN INT32 * pStatus)
+@@ -1179,7 +1179,7 @@
+ 	return TRUE;
+ }
+ 
+-BOOLEAN __RtmpOSTaskWaitCond(
++static BOOLEAN __RtmpOSTaskWaitCond(
+ 	IN VOID *pReserved,
+ 	IN OS_TASK *pTask,
+ 	IN UINT32 u4Cond,
+--- a/mt_wifi/os/linux/rt_profile.c
++++ b/mt_wifi/os/linux/rt_profile.c
+@@ -649,7 +649,7 @@
+ 		return NULL;
+ }
+ 
+-INT ResetL1profile(INT idx)
++static INT ResetL1profile(INT idx)
+ {
+ 	if ((idx < 0) || (idx >= MAX_MULTI_CARD_NUM))
+ 		return -1;
+--- a/mt_wifi/os/linux/sta_ioctl.c
++++ b/mt_wifi/os/linux/sta_ioctl.c
+@@ -367,7 +367,7 @@
+ extern INT32 ralinkrate[];
+ extern UINT32 RT_RateSize;
+ 
+-INT DetermineCallerInterface(struct net_device *net_dev, VOID *pAd)
++static INT DetermineCallerInterface(struct net_device *net_dev, VOID *pAd)
+ {
+ 	RT_CMD_IOCTL_INTERFACE_CONFIG   IoctlConfig, *pIoctlConfig = &IoctlConfig;
+ 	/* Determine the interface idx */
+--- a/mt_wifi/profiles/cmm_profile.c
++++ b/mt_wifi/profiles/cmm_profile.c
+@@ -4733,7 +4733,7 @@
+ }
+ #endif
+ 
+-void rtmp_read_quick_channel_switch_parms_from_file(
++static void rtmp_read_quick_channel_switch_parms_from_file(
+ 		IN RTMP_ADAPTER *pAd,
+ 		IN RTMP_STRING *tmpbuf,
+ 		IN RTMP_STRING *pBuffer)
+--- a/mt_wifi/protocol/ac/mgmt_vht.c
++++ b/mt_wifi/protocol/ac/mgmt_vht.c
+@@ -59,7 +59,7 @@
+ 
+ 	========================================================================
+ */
+-VOID RTMPSetVHT(
++static VOID RTMPSetVHT(
+ 	IN RTMP_ADAPTER *pAd,
+ 	IN struct wifi_dev *wdev)
+ {
+@@ -1037,7 +1037,7 @@
+ 
+ 	Appeared in Beacon, (Re)AssocResp, ProbResp frames
+ */
+-INT build_vht_oper_ie(RTMP_ADAPTER *pAd, UCHAR bw, UCHAR Channel, struct wifi_dev *wdev, UCHAR *buf)
++static INT build_vht_oper_ie(RTMP_ADAPTER *pAd, UCHAR bw, UCHAR Channel, struct wifi_dev *wdev, UCHAR *buf)
+ {
+ 	VHT_OP_IE vht_op;
+ 	UCHAR cent_ch;
+@@ -1613,7 +1613,7 @@
+ 	return;
+ }
+ 
+-VOID get_vht_ch_array_from_chCtrl(RTMP_ADAPTER *pAd, UCHAR bw, UCHAR ch_band, struct vht_ch_layout *vht_ch)
++static VOID get_vht_ch_array_from_chCtrl(RTMP_ADAPTER *pAd, UCHAR bw, UCHAR ch_band, struct vht_ch_layout *vht_ch)
+ {
+ 	UINT idx = 0, idx2 = 0, chidx = 0, ch_num = 0;
+ 	UINT ch_layout_size = 0;
+@@ -1794,7 +1794,7 @@
+ 	return FALSE;
+ }
+ 
+-BOOLEAN CheckWeatherChannel(RTMP_ADAPTER *pAd, struct wifi_dev *wdev, UCHAR channel)
++static BOOLEAN CheckWeatherChannel(RTMP_ADAPTER *pAd, struct wifi_dev *wdev, UCHAR channel)
+ {
+ 	BOOLEAN result = FALSE;
+ 	UCHAR i, j;
+@@ -2099,7 +2099,7 @@
+ 	return pos;
+ }
+ 
+-UINT8 *build_vht_op_info(struct wifi_dev *wdev, UINT8 *f_buf)
++static UINT8 *build_vht_op_info(struct wifi_dev *wdev, UINT8 *f_buf)
+ {
+ 	struct vht_opinfo vht_op_info;
+ 	UINT8 prim_ch = wdev->channel;
+--- a/mt_wifi/protocol/ax/bss_ops.c
++++ b/mt_wifi/protocol/ax/bss_ops.c
+@@ -82,7 +82,7 @@
+ }
+ 
+ 
+-VOID BssCipherParse(BSS_ENTRY *pBss)
++static VOID BssCipherParse(BSS_ENTRY *pBss)
+ {
+ 	PEID_STRUCT		 pEid;
+ 	PUCHAR				pTmp;
+--- a/mt_wifi/protocol/ax/mgmt_he.c
++++ b/mt_wifi/protocol/ax/mgmt_he.c
+@@ -1834,7 +1834,7 @@
+ 	return ie_len;
+ }
+ 
+-BOOL CompareMUEdcaParameters(
++static BOOL CompareMUEdcaParameters(
+ 	struct mu_edca_params *prIeMUEdcaParam,
+ 	struct _MAC_TABLE_ENTRY *peer)
+ {
+@@ -2635,7 +2635,7 @@
+ 	{0, 0, 0},
+ };
+ 
+-struct he_ch_layout *get_he_ch_array(UINT8 bw, UCHAR ch_band, UINT *ch_layout_size)
++static struct he_ch_layout *get_he_ch_array(UINT8 bw, UCHAR ch_band, UINT *ch_layout_size)
+ {
+ 	switch (ch_band) {
+ 	case CMD_CH_BAND_5G:
+--- a/mt_wifi/protocol/be/mgmt_eht.c
++++ b/mt_wifi/protocol/be/mgmt_eht.c
+@@ -648,7 +648,7 @@
+ 	return pos;
+ }
+ 
+-int eht_get_multi_link_ie(
++static int eht_get_multi_link_ie(
+ 	uint8_t *ie_head, u8 *ml_ie, struct frag_ie_info *ml_frag_info, enum ie_exist *ie_exists, struct frag_ie_info *frag_info)
+ {
+ 	uint8_t eie_len = ((struct _EID_STRUCT *)ie_head)->Len;
+@@ -709,7 +709,7 @@
+ 	return 0;
+ }
+ 
+-int eht_get_caps_ie(
++static int eht_get_caps_ie(
+ 	UINT8 *ie_ctx, UINT8 ie_len, struct common_ies *cmm_ies)
+ {
+ 		UINT32 partial_ie_len = 0;
+@@ -795,7 +795,7 @@
+ 	return 0;
+ }
+ 
+-int eht_get_op_ie(
++static int eht_get_op_ie(
+ 	UINT8 *ie_ctx, UINT8 ie_len, struct common_ies *cmm_ies)
+ {
+ 	UINT32 partial_ie_len = 0;
+--- a/mt_wifi/protocol/leagcy/be_ht.c
++++ b/mt_wifi/protocol/leagcy/be_ht.c
+@@ -155,7 +155,7 @@
+ 	op->ht_status.addht.AddHtInfo.ExtChanOffset = op->ht_oper.ext_cha;
+ }
+ 
+-VOID operate_loader_ht_stbc(struct wlan_operate *op, UCHAR tx_nsts, UCHAR rx_nsts, UCHAR ht_stbc)
++static VOID operate_loader_ht_stbc(struct wlan_operate *op, UCHAR tx_nsts, UCHAR rx_nsts, UCHAR ht_stbc)
+ {
+ 	UCHAR tx_stbc = STBC_NONE, rx_stbc = STBC_NONE;
+ 
+@@ -173,6 +173,6 @@
+ 	op->ht_status.ht_cap_ie.HtCapInfo.RxSTBC = rx_stbc;
+ }
+ 
+-VOID operate_loader_ht_ldpc(struct wlan_operate *op, UCHAR ht_ldpc)
++static VOID operate_loader_ht_ldpc(struct wlan_operate *op, UCHAR ht_ldpc)
+ {
+ 	op->ht_oper.ht_ldpc = ht_ldpc;
+@@ -179,7 +179,7 @@
+ 	op->ht_status.ht_cap_ie.HtCapInfo.ht_rx_ldpc = ht_ldpc;
+ }
+ 
+-VOID operate_loader_ht_gi(struct wlan_operate *op, UCHAR ht_bw, UCHAR ht_gi)
++static VOID operate_loader_ht_gi(struct wlan_operate *op, UCHAR ht_bw, UCHAR ht_gi)
+ {
+ 	UCHAR ht20_gi = GI_800, ht40_gi = GI_800;
+ 
+@@ -193,6 +193,6 @@
+ 	op->ht_status.ht_cap_ie.HtCapInfo.ShortGIfor40 = ht40_gi;
+ }
+ 
+-VOID operate_loader_greenfield(struct wlan_operate *op, UCHAR ht_gf)
++static VOID operate_loader_greenfield(struct wlan_operate *op, UCHAR ht_gf)
+ {
+ 	/*TODO: should check if STA is nonHT */
+@@ -199,7 +199,7 @@
+ 	op->ht_status.ht_cap_ie.HtCapInfo.GF = ht_gf;
+ }
+ 
+-VOID operate_loader_max_amsdu_len(struct wlan_operate *op, UCHAR len)
++static VOID operate_loader_max_amsdu_len(struct wlan_operate *op, UCHAR len)
+ {
+ 	if (len > MPDU_7991_OCTETS)
+ 		len = MPDU_7991_OCTETS;
+@@ -206,6 +206,6 @@
+ 	op->ht_status.ht_cap_ie.HtCapInfo.AMsduSize = len;
+ }
+ 
+-VOID operate_loader_min_mpdu_start_space(struct wlan_operate *op, UCHAR min_start_space)
++static VOID operate_loader_min_mpdu_start_space(struct wlan_operate *op, UCHAR min_start_space)
+ {
+ 	op->ht_status.ht_cap_ie.HtCapParm.MpduDensity = min_start_space;
+@@ -212,5 +212,5 @@
+ }
+ 
+-VOID operate_loader_ht_max_ampdu_len_exp(struct wlan_operate *op, UCHAR exp_factor)
++static VOID operate_loader_ht_max_ampdu_len_exp(struct wlan_operate *op, UCHAR exp_factor)
+ {
+ 	/* recv. cap. max_ampdu_len = 2^(13+exp) - 1, from 0 to 3 */
+@@ -217,6 +217,6 @@
+ 	op->ht_status.ht_cap_ie.HtCapParm.MaxRAmpduFactor = exp_factor;
+ }
+ 
+-VOID operate_loader_support_ch_width_set(struct wlan_operate *op, UCHAR ch_width_set)
++static VOID operate_loader_support_ch_width_set(struct wlan_operate *op, UCHAR ch_width_set)
+ {
+ 	MTWF_DBG(NULL, DBG_CAT_PROTO, CATPROTO_HT, DBG_LVL_INFO, "ch_width_set=%d\n", ch_width_set);
+@@ -223,6 +223,6 @@
+ 	op->ht_status.ht_cap_ie.HtCapInfo.ChannelWidth = ch_width_set;
+ }
+ 
+-VOID operate_loader_smps(struct wlan_operate *op, UCHAR smps)
++static VOID operate_loader_smps(struct wlan_operate *op, UCHAR smps)
+ {
+ 	/* TODO: need to confirm MMPS equal to SMPS? */
+@@ -229,7 +229,7 @@
+ 	op->ht_status.ht_cap_ie.HtCapInfo.MimoPs = smps;
+ }
+ 
+-VOID operate_loader_cckin40(struct wlan_operate *op, BOOL is_2g, UCHAR ht_bw)
++static VOID operate_loader_cckin40(struct wlan_operate *op, BOOL is_2g, UCHAR ht_bw)
+ {
+ 	UCHAR cckin40 = 0;
+ 
+--- a/mt_wifi/protocol/leagcy/mgmt_ht.c
++++ b/mt_wifi/protocol/leagcy/mgmt_ht.c
+@@ -1521,7 +1521,7 @@
+ }
+ 
+ 
+-UINT8 *build_ht_caps_ie(struct wifi_dev *wdev, UINT8 *f_buf)
++static UINT8 *build_ht_caps_ie(struct wifi_dev *wdev, UINT8 *f_buf)
+ {
+ 	UINT8 *pos = f_buf;
+ 
+@@ -1528,7 +1528,7 @@
+ 	return pos;
+ }
+ 
+-UINT8 *build_ht_op_info(struct wifi_dev *wdev, UINT8 *f_buf)
++static UINT8 *build_ht_op_info(struct wifi_dev *wdev, UINT8 *f_buf)
+ {
+ 	UINT8 *pos = f_buf;
+ 	struct ht_op_info ht_opinfo;
+@@ -1543,7 +1543,7 @@
+ 	return pos;
+ }
+ 
+-UINT8 *build_basic_ht_mcs_set(struct wifi_dev *wdev, UINT8 *f_buf)
++static UINT8 *build_basic_ht_mcs_set(struct wifi_dev *wdev, UINT8 *f_buf)
+ {
+ 	UINT8 *pos = f_buf;
+ 	struct ht_support_mcs support_mcs;
+@@ -1553,7 +1553,7 @@
+ 	return pos;
+ }
+ 
+-UINT8 *build_ht_op_ie(struct wifi_dev *wdev, UINT8 *f_buf)
++static UINT8 *build_ht_op_ie(struct wifi_dev *wdev, UINT8 *f_buf)
+ {
+ 	UINT8 *pos = f_buf;
+ 	UINT8 prim_ch = wdev->channel;
+--- a/mt_wifi/sta/sta_cfg.c
++++ b/mt_wifi/sta/sta_cfg.c
+@@ -610,7 +610,7 @@
+ 	return ret;
+ }
+ 
+-INT RTMPSTAPrivIoctlShow(
++static INT RTMPSTAPrivIoctlShow(
+ 	IN RTMP_ADAPTER *pAd,
+ 	IN RTMP_STRING *SetProcName,
+ 	IN RTMP_STRING *ProcArg)
+@@ -7121,7 +7121,7 @@
+  *Note:
+  *========================================================================
+  */
+-void fnSetCipherKey(
++static void fnSetCipherKey(
+ 	IN  PRTMP_ADAPTER   pAd,
+ 	IN  INT             keyIdx,
+ 	IN  UCHAR           CipherAlg,
+--- a/mt_wifi/sta/sta_data.c
++++ b/mt_wifi/sta/sta_data.c
+@@ -110,7 +110,7 @@
+ 	return NDIS_STATUS_SUCCESS;
+ }
+ 
+-UCHAR sta_mlme_search_wcid(RTMP_ADAPTER *pAd, UCHAR *addr1, UCHAR *addr2, PNDIS_PACKET pkt)
++static UCHAR sta_mlme_search_wcid(RTMP_ADAPTER *pAd, UCHAR *addr1, UCHAR *addr2, PNDIS_PACKET pkt)
+ {
+ 	MAC_TABLE_ENTRY *mac_entry = MacTableLookup(pAd, addr1);
+ 
+@@ -274,7 +274,7 @@
+ #endif /* DOT11_N_SUPPORT */
+ 
+ 
+-VOID sta_build_802_11_header(RTMP_ADAPTER *pAd, struct _TX_BLK *pTxBlk)
++static VOID sta_build_802_11_header(RTMP_ADAPTER *pAd, struct _TX_BLK *pTxBlk)
+ {
+ 	HEADER_802_11 *wifi_hdr;
+ 	struct _RTMP_CHIP_CAP *cap = hc_get_chip_cap(pAd->hdev_ctrl);
+--- a/mt_wifi/sta/wpa.c
++++ b/mt_wifi/sta/wpa.c
+@@ -35,7 +35,7 @@
+  * rolling over to more significant bytes if the byte was incremented from
+  * 0xff to 0x00.
+  */
+-void inc_byte_array(UCHAR *counter, int len)
++static void inc_byte_array(UCHAR *counter, int len)
+ {
+ 	int pos = len - 1;
+ 

@@ -2,7 +2,7 @@ Subject: [PATCH] mt_wifi7: expose read-only AP EML and 6 GHz policy snapshot
 
 --- a/mt_wifi/ap/ap_cfg.c
 +++ b/mt_wifi/ap/ap_cfg.c
-@@ -24887,4 +24887,67 @@
+@@ -24805,4 +24805,67 @@
  #if defined(MT7990) && defined(HWIFI_SUPPORT)
 +#define BE14_POLICY_FLAG 0x4d3e
 +/* BWP1 is diagnostic only. Never use a cached response as authority to
@@ -70,7 +70,7 @@ Subject: [PATCH] mt_wifi7: expose read-only AP EML and 6 GHz policy snapshot
  #define BE14_SURVEY_FLAG 0x4d3c
  /* BRF1: BSSID, primary channel, reserved, then five LE64 values.
   * mt7990_update_mib_bucket advances CurIdx BEFORE issuing the firmware
-@@ -25344,5 +25407,9 @@
+@@ -25262,5 +25325,9 @@
  #ifdef DOT11_EHT_BE
  #if defined(MT7990) && defined(HWIFI_SUPPORT)
 +                if (wrq && wrq->u.data.flags == BE14_POLICY_FLAG) {

@@ -1,6 +1,6 @@
 --- a/mt_wifi/common/cmm_cfg.c
 +++ b/mt_wifi/common/cmm_cfg.c
-@@ -2123,0 +2124,18 @@
+@@ -2122,0 +2123,18 @@
 +#if defined(MT7990) && defined(HWIFI_SUPPORT) && defined(CONFIG_6G_SUPPORT) && \
 +	defined(WIFI_UNIFIED_COMMAND) && defined(CFG_SUPPORT_FALCON_PP)
 +			/* SIOCGIWRATE is the AP maximum when no station rate is

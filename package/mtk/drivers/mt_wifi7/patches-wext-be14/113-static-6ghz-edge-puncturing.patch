@@ -17,7 +17,7 @@ Do not let the subsequent automatic PP initialization undo this request.
 +MODULE_PARM_DESC(be14_pp240_abi, "MT7990 WEXT static 6 GHz edge puncturing");
 --- a/mt_wifi/profiles/cmm_profile.c
 +++ b/mt_wifi/profiles/cmm_profile.c
-@@ -7913,1 +7913,15 @@
+@@ -7934,1 +7934,15 @@
 -#endif /* CFG_SUPPORT_FALCON_PP */
 +#if defined(MT7990) && defined(HWIFI_SUPPORT) && defined(CONFIG_6G_SUPPORT) && \
 +    defined(WIFI_UNIFIED_COMMAND) && defined(DOT11_EHT_BE) && defined(CFG_SUPPORT_FALCON_PP)
@@ -95,7 +95,7 @@ Do not let the subsequent automatic PP initialization undo this request.
 +#endif
 --- a/mt_wifi/ap/ap.c
 +++ b/mt_wifi/ap/ap.c
-@@ -1360,1 +1360,6 @@
+@@ -1358,1 +1358,6 @@
 -	pp_mbss_init(pAd, wdev);
 +#if defined(MT7990) && defined(HWIFI_SUPPORT) && defined(CONFIG_6G_SUPPORT) && \
 +    defined(WIFI_UNIFIED_COMMAND) && defined(DOT11_EHT_BE) && defined(CFG_SUPPORT_FALCON_PP)
@@ -103,7 +103,7 @@ Do not let the subsequent automatic PP initialization undo this request.
 +	if (!pAd->CommonCfg.punctured_bitmap)
 +#endif
 +		pp_mbss_init(pAd, wdev);
-@@ -9513,1 +9518,12 @@
+@@ -9514,1 +9519,12 @@
 -	pp_black_list_init(pAd);
 +#if defined(MT7990) && defined(HWIFI_SUPPORT) && defined(CONFIG_6G_SUPPORT) && \
 +    defined(WIFI_UNIFIED_COMMAND) && defined(DOT11_EHT_BE) && defined(CFG_SUPPORT_FALCON_PP)

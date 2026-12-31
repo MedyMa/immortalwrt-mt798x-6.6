@@ -221,6 +221,11 @@ void rtmp_timer_##_func(struct timer_list *_timer)										\
 DECLARE_TIMER_FUNCTION(MlmePeriodicExecTimer);
 DECLARE_TIMER_FUNCTION(MlmeRssiReportExec);
 DECLARE_TIMER_FUNCTION(AsicRxAntEvalTimeout);
+DECLARE_TIMER_FUNCTION(ba_ori_session_setup_timeout);
+
+#if defined(MBSS_SUPPORT) && defined(DOT11_EHT_BE)
+DECLARE_TIMER_FUNCTION(MBSS_Reconfig_TO);
+#endif
 
 #ifdef DOT11W_PMF_SUPPORT
 DECLARE_TIMER_FUNCTION(PMF_SAQueryTimeOut);
@@ -230,6 +235,8 @@ DECLARE_TIMER_FUNCTION(PMF_SAQueryConfirmTimeOut);
 
 #ifdef CONFIG_AP_SUPPORT
 DECLARE_TIMER_FUNCTION(APDetectOverlappingExec);
+DECLARE_TIMER_FUNCTION(_bcn_bpcc_trigger);
+DECLARE_TIMER_FUNCTION(_bcn_bpcc_op_lock_to);
 
 #ifdef DOT11N_DRAFT3
 DECLARE_TIMER_FUNCTION(Bss2040CoexistTimeOut);

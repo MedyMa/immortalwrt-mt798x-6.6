@@ -1,0 +1,390 @@
+Subject: [PATCH] wifi7: type STA ioctl callbacks and scope dispatch helpers
+
+Keep the wireless extensions callbacks global with their exact argument
+types. Share station declarations via sta_cfg.h and limit helpers used
+only by the private dispatch macro to sta_cfg.c.
+
+--- a/mt_wifi/include/sta/sta_cfg.h
++++ b/mt_wifi/include/sta/sta_cfg.h
+@@ -29,6 +29,10 @@
+ #ifndef __STA_CFG_H__
+ #define __STA_CFG_H__
+ 
++/* Station authentication and private parameters */
++INT RtmpIoctl_rt_ioctl_siwauth(IN RTMP_ADAPTER *pAd, IN VOID *pData, IN ULONG Data);
++INT RtmpIoctl_rt_ioctl_setparam(IN RTMP_ADAPTER *pAd, IN VOID *pData, IN ULONG Data);
++
+ INT RTMPSTAPrivIoctlSet(
+ 	IN RTMP_ADAPTER * pAd,
+ 	IN RTMP_STRING * SetProcName,
+--- a/mt_wifi/os/linux/cfg80211/cfg80211drv.c
++++ b/mt_wifi/os/linux/cfg80211/cfg80211drv.c
+@@ -31,17 +31,6 @@
+ 
+ extern struct notifier_block cfg80211_netdev_notifier;
+ 
+-extern INT RtmpIoctl_rt_ioctl_siwauth(
+-	IN      RTMP_ADAPTER * pAd,
+-	IN      VOID * pData,
+-	IN      ULONG                            Data);
+-
+-extern INT RtmpIoctl_rt_ioctl_siwauth(
+-	IN      RTMP_ADAPTER * pAd,
+-	IN      VOID * pData,
+-	IN      ULONG                            Data);
+-
+-
+ INT CFG80211DRV_IoctlHandle(
+ 	IN	VOID * pAdSrc,
+ 	IN	RTMP_IOCTL_INPUT_STRUCT * wrq,
+--- a/mt_wifi/os/linux/sta_ioctl.c
++++ b/mt_wifi/os/linux/sta_ioctl.c
+@@ -31,6 +31,58 @@
+ #include "rt_os_net.h"
+ /*#include	"rt_config.h" */
+ 
++/* Match each handler to its actual wireless extensions request type. */
++#define DECLARE_STA_IW_HANDLER(name, type) \
++	int name(struct net_device *dev, struct iw_request_info *info, \
++		 type *data, char *extra)
++
++DECLARE_STA_IW_HANDLER(rt_ioctl_giwname, char);
++DECLARE_STA_IW_HANDLER(rt_ioctl_siwfreq, struct iw_freq);
++DECLARE_STA_IW_HANDLER(rt_ioctl_giwfreq, struct iw_freq);
++DECLARE_STA_IW_HANDLER(rt_ioctl_siwmode, __u32);
++DECLARE_STA_IW_HANDLER(rt_ioctl_giwmode, __u32);
++DECLARE_STA_IW_HANDLER(rt_ioctl_siwsens, char);
++DECLARE_STA_IW_HANDLER(rt_ioctl_giwsens, char);
++DECLARE_STA_IW_HANDLER(rt_ioctl_giwrange, struct iw_point);
++DECLARE_STA_IW_HANDLER(rt_ioctl_giwpriv, struct iw_point);
++DECLARE_STA_IW_HANDLER(rt_ioctl_siwap, struct sockaddr);
++DECLARE_STA_IW_HANDLER(rt_ioctl_giwap, struct sockaddr);
++DECLARE_STA_IW_HANDLER(rt_ioctl_iwaplist, struct iw_point);
++#if defined(SIOCGIWSCAN) || defined(RT_CFG80211_SUPPORT)
++DECLARE_STA_IW_HANDLER(rt_ioctl_siwscan, union iwreq_data);
++DECLARE_STA_IW_HANDLER(rt_ioctl_giwscan, struct iw_point);
++#endif
++DECLARE_STA_IW_HANDLER(rt_ioctl_siwessid, struct iw_point);
++DECLARE_STA_IW_HANDLER(rt_ioctl_giwessid, struct iw_point);
++DECLARE_STA_IW_HANDLER(rt_ioctl_siwnickn, struct iw_point);
++DECLARE_STA_IW_HANDLER(rt_ioctl_giwnickn, struct iw_point);
++DECLARE_STA_IW_HANDLER(rt_ioctl_siwrts, struct iw_param);
++DECLARE_STA_IW_HANDLER(rt_ioctl_giwrts, struct iw_param);
++DECLARE_STA_IW_HANDLER(rt_ioctl_siwfrag, struct iw_param);
++DECLARE_STA_IW_HANDLER(rt_ioctl_giwfrag, struct iw_param);
++DECLARE_STA_IW_HANDLER(rt_ioctl_siwencode, struct iw_point);
++DECLARE_STA_IW_HANDLER(rt_ioctl_giwencode, struct iw_point);
++DECLARE_STA_IW_HANDLER(rt_ioctl_setparam, void);
++DECLARE_STA_IW_HANDLER(rt_ioctl_showparam, void);
++#ifdef SIOCSIWMLME
++DECLARE_STA_IW_HANDLER(rt_ioctl_siwmlme, union iwreq_data);
++#endif
++#if WIRELESS_EXT > 17
++DECLARE_STA_IW_HANDLER(rt_ioctl_siwauth, union iwreq_data);
++DECLARE_STA_IW_HANDLER(rt_ioctl_giwauth, union iwreq_data);
++DECLARE_STA_IW_HANDLER(rt_ioctl_siwencodeext, union iwreq_data);
++DECLARE_STA_IW_HANDLER(rt_ioctl_giwencodeext, union iwreq_data);
++#ifdef SIOCSIWGENIE
++DECLARE_STA_IW_HANDLER(rt_ioctl_siwgenie, union iwreq_data);
++#endif
++DECLARE_STA_IW_HANDLER(rt_ioctl_giwgenie, union iwreq_data);
++DECLARE_STA_IW_HANDLER(rt_ioctl_siwpmksa, union iwreq_data);
++#endif
++DECLARE_STA_IW_HANDLER(rt_ioctl_siwrate, union iwreq_data);
++DECLARE_STA_IW_HANDLER(rt_ioctl_giwrate, union iwreq_data);
++
++#undef DECLARE_STA_IW_HANDLER
++
+ #ifdef DBG
+ extern int   DebugLevel;
+ extern UINT32 DebugCategory;
+--- a/mt_wifi/sta/sta_cfg.c
++++ b/mt_wifi/sta/sta_cfg.c
+@@ -5846,7 +5846,7 @@
+  *Note:
+  *========================================================================
+  */
+-INT
++static INT
+ RtmpIoctl_rt_ioctl_siwfreq(
+ 	IN	RTMP_ADAPTER			*pAd,
+ 	IN	VOID					*pData,
+@@ -5902,7 +5902,7 @@
+  *Note:
+  *========================================================================
+  */
+-INT
++static INT
+ RtmpIoctl_rt_ioctl_giwfreq(
+ 	IN	RTMP_ADAPTER			*pAd,
+ 	IN	VOID					*pData,
+@@ -5938,7 +5938,7 @@
+  *Note:
+  *========================================================================
+  */
+-INT
++static INT
+ RtmpIoctl_rt_ioctl_siwmode(
+ 	IN	RTMP_ADAPTER			*pAd,
+ 	IN	VOID					*pData,
+@@ -5983,7 +5983,7 @@
+  *Note:
+  *========================================================================
+  */
+-INT
++static INT
+ RtmpIoctl_rt_ioctl_giwmode(
+ 	IN	RTMP_ADAPTER			*pAd,
+ 	IN	VOID					*pData,
+@@ -6027,7 +6027,7 @@
+  *Note:
+  *========================================================================
+  */
+-INT
++static INT
+ RtmpIoctl_rt_ioctl_siwap(
+ 	IN	RTMP_ADAPTER			*pAd,
+ 	IN	VOID					*pData,
+@@ -6094,7 +6094,7 @@
+  *Note:
+  *========================================================================
+  */
+-INT
++static INT
+ RtmpIoctl_rt_ioctl_giwap(
+ 	IN	RTMP_ADAPTER			*pAd,
+ 	IN	VOID					*pData,
+@@ -6133,7 +6133,7 @@
+  *Note:
+  *========================================================================
+  */
+-INT RtmpIoctl_rt_ioctl_siwscan(RTMP_ADAPTER *pAd, VOID *pData, ULONG Data)
++static INT RtmpIoctl_rt_ioctl_siwscan(RTMP_ADAPTER *pAd, VOID *pData, ULONG Data)
+ {
+ 	POS_COOKIE pObj = (POS_COOKIE)pAd->OS_Cookie;
+ 	PSTA_ADMIN_CONFIG pStaCfg = &pAd->StaCfg[pObj->ioctl_if];
+@@ -6251,7 +6251,7 @@
+  *Note:
+  *========================================================================
+  */
+-INT
++static INT
+ RtmpIoctl_rt_ioctl_giwscan(
+ 	IN	RTMP_ADAPTER			*pAd,
+ 	IN	VOID					*pData,
+@@ -6337,7 +6337,7 @@
+  *Note:
+  *========================================================================
+  */
+-INT
++static INT
+ RtmpIoctl_rt_ioctl_siwessid(
+ 	IN	RTMP_ADAPTER			*pAd,
+ 	IN	VOID					*pData,
+@@ -6398,7 +6398,7 @@
+  *Note:
+  *========================================================================
+  */
+-INT
++static INT
+ RtmpIoctl_rt_ioctl_giwessid(
+ 	IN	RTMP_ADAPTER			*pAd,
+ 	IN	VOID					*pData,
+@@ -6451,7 +6451,7 @@
+  *Note:
+  *========================================================================
+  */
+-INT
++static INT
+ RtmpIoctl_rt_ioctl_siwnickn(
+ 	IN	RTMP_ADAPTER			*pAd,
+ 	IN	VOID					*pData,
+@@ -6479,7 +6479,7 @@
+  *Note:
+  *========================================================================
+  */
+-INT
++static INT
+ RtmpIoctl_rt_ioctl_giwnickn(
+ 	IN	RTMP_ADAPTER			*pAd,
+ 	IN	VOID					*pData,
+@@ -6515,7 +6515,7 @@
+  *Note:
+  *========================================================================
+  */
+-INT
++static INT
+ RtmpIoctl_rt_ioctl_siwrts(
+ 	IN	RTMP_ADAPTER			*pAd,
+ 	IN	VOID					*pData,
+@@ -6548,7 +6548,7 @@
+  *Note:
+  *========================================================================
+  */
+-INT
++static INT
+ RtmpIoctl_rt_ioctl_giwrts(
+ 	IN	RTMP_ADAPTER			*pAd,
+ 	IN	VOID					*pData,
+@@ -6583,7 +6583,7 @@
+  *Note:
+  *========================================================================
+  */
+-INT
++static INT
+ RtmpIoctl_rt_ioctl_siwfrag(
+ 	IN	RTMP_ADAPTER			*pAd,
+ 	IN	VOID					*pData,
+@@ -6616,7 +6616,7 @@
+  *Note:
+  *========================================================================
+  */
+-INT
++static INT
+ RtmpIoctl_rt_ioctl_giwfrag(
+ 	IN	RTMP_ADAPTER			*pAd,
+ 	IN	VOID					*pData,
+@@ -6654,7 +6654,7 @@
+ #define NR_WEP_KEYS				4
+ #define MAX_WEP_KEY_SIZE			13
+ #define MIN_WEP_KEY_SIZE			5
+-INT RtmpIoctl_rt_ioctl_siwencode(RTMP_ADAPTER *pAd, VOID *pData, ULONG Data)
++static INT RtmpIoctl_rt_ioctl_siwencode(RTMP_ADAPTER *pAd, VOID *pData, ULONG Data)
+ {
+ 	RT_CMD_STA_IOCTL_SECURITY *pIoctlSec = (RT_CMD_STA_IOCTL_SECURITY *)pData;
+ 	POS_COOKIE pObj = (POS_COOKIE)pAd->OS_Cookie;
+@@ -6765,7 +6765,7 @@
+  *Note:
+  *========================================================================
+  */
+-INT RtmpIoctl_rt_ioctl_giwencode(RTMP_ADAPTER *pAd, VOID *pData, ULONG Data)
++static INT RtmpIoctl_rt_ioctl_giwencode(RTMP_ADAPTER *pAd, VOID *pData, ULONG Data)
+ {
+ 	RT_CMD_STA_IOCTL_SECURITY *pIoctlSec = (RT_CMD_STA_IOCTL_SECURITY *)pData;
+ 	int kid;
+@@ -6831,7 +6831,7 @@
+  *Note:
+  *========================================================================
+  */
+-INT
++static INT
+ RtmpIoctl_rt_ioctl_siwmlme(
+ 	IN	RTMP_ADAPTER			*pAd,
+ 	IN	VOID					*pData,
+@@ -7059,7 +7059,7 @@
+  *Note:
+  *========================================================================
+  */
+-INT
++static INT
+ RtmpIoctl_rt_ioctl_giwauth(RTMP_ADAPTER *pAd, VOID *pData, ULONG Data)
+ {
+ 	RT_CMD_STA_IOCTL_SECURITY_ADV *pIoctlWpa = (RT_CMD_STA_IOCTL_SECURITY_ADV *)pData;
+@@ -7194,7 +7194,7 @@
+  *Note:
+  *========================================================================
+  */
+-INT RtmpIoctl_rt_ioctl_siwencodeext(RTMP_ADAPTER *pAd, VOID *pData, ULONG Data, struct wifi_dev *wdev)
++static INT RtmpIoctl_rt_ioctl_siwencodeext(RTMP_ADAPTER *pAd, VOID *pData, ULONG Data, struct wifi_dev *wdev)
+ {
+ 	RT_CMD_STA_IOCTL_SECURITY *pIoctlSec = (RT_CMD_STA_IOCTL_SECURITY *)pData;
+ 	int keyIdx;
+@@ -7358,7 +7358,7 @@
+  *Note:
+  *========================================================================
+  */
+-INT RtmpIoctl_rt_ioctl_giwencodeext(RTMP_ADAPTER *pAd, VOID *pData, ULONG Data)
++static INT RtmpIoctl_rt_ioctl_giwencodeext(RTMP_ADAPTER *pAd, VOID *pData, ULONG Data)
+ {
+ 	RT_CMD_STA_IOCTL_SECURITY *pIoctlSec = (RT_CMD_STA_IOCTL_SECURITY *)pData;
+ 	UINT32 idx;
+@@ -7448,7 +7448,7 @@
+  *Note:
+  *========================================================================
+  */
+-INT
++static INT
+ RtmpIoctl_rt_ioctl_siwgenie(
+ 	IN	RTMP_ADAPTER			*pAd,
+ 	IN	VOID					*pData,
+@@ -7474,7 +7474,7 @@
+  *Note:
+  *========================================================================
+  */
+-INT
++static INT
+ RtmpIoctl_rt_ioctl_giwgenie(RTMP_ADAPTER *pAd, VOID *pData, ULONG Data)
+ {
+ 	RT_CMD_STA_IOCTL_RSN_IE *IoctlRsnIe = (RT_CMD_STA_IOCTL_RSN_IE *)pData;
+@@ -7527,7 +7527,7 @@
+  *Note:
+  *========================================================================
+  */
+-INT
++static INT
+ RtmpIoctl_rt_ioctl_siwpmksa(
+ 	IN	RTMP_ADAPTER			*pAd,
+ 	IN	VOID					*pData,
+@@ -7646,7 +7646,7 @@
+  *Note:
+  *========================================================================
+  */
+-INT RtmpIoctl_rt_ioctl_siwrate(RTMP_ADAPTER *pAd, VOID *pData, ULONG Data, struct wifi_dev *wdev)
++static INT RtmpIoctl_rt_ioctl_siwrate(RTMP_ADAPTER *pAd, VOID *pData, ULONG Data, struct wifi_dev *wdev)
+ {
+ 	RT_CMD_RATE_SET *pCmdRate = (RT_CMD_RATE_SET *)pData;
+ 	UINT32 rate = pCmdRate->Rate;
+@@ -7737,7 +7737,7 @@
+  *Note:
+  *========================================================================
+  */
+-INT
++static INT
+ RtmpIoctl_rt_ioctl_giwrate(RTMP_ADAPTER *pAd, VOID *pData, ULONG Data, struct wifi_dev *wdev)
+ {
+ 	int rate_index = 0, rate_count = 0;
+@@ -7797,7 +7797,7 @@
+  *Note:
+  *========================================================================
+  */
+-INT
++static INT
+ RtmpIoctl_rt_ioctl_gifhwaddr(
+ 	IN	RTMP_ADAPTER			*pAd,
+ 	IN	VOID					*pData,
+@@ -7832,7 +7832,7 @@
+  *Note:
+  *========================================================================
+  */
+-INT
++static INT
+ RtmpIoctl_rt_ioctl_rssi(
+ 	IN	RTMP_ADAPTER			*pAd,
+ 	IN	VOID					*pData,
+@@ -7893,7 +7893,7 @@
+  *Note:
+  *========================================================================
+  */
+-INT
++static INT
+ RtmpIoctl_rt_private_set_wsc_u32_item(
+ 	IN	RTMP_ADAPTER			*pAd,
+ 	IN	VOID					*pData,
+@@ -8083,7 +8083,7 @@
+  *Note:
+  *========================================================================
+  */
+-INT
++static INT
+ RtmpIoctl_rt_private_set_wsc_string_item(
+ 	IN	RTMP_ADAPTER			*pAd,
+ 	IN	VOID					*pData,
+@@ -8332,7 +8332,7 @@
+ }
+ 
+ 
+-INT
++static INT
+ RtmpIoctl_rt_private_get_statistics(
+ 	IN	RTMP_ADAPTER			*pAd,
+ 	IN	VOID					*pData,

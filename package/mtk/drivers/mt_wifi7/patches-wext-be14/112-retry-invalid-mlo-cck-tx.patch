@@ -6,7 +6,7 @@ is unusable. Only the old ioctl may resample incomplete EHT vectors.
 
 --- a/mt_wifi/common/cmm_info.c
 +++ b/mt_wifi/common/cmm_info.c
-@@ -7599 +7599,26 @@
+@@ -7610 +7610,26 @@
 -UINT32 RTMPGetLastTxRate_FIX(PRTMP_ADAPTER pAd, MAC_TABLE_ENTRY *pEntry)
 +#ifdef RACTRL_FW_OFFLOAD_SUPPORT
 +/* Check the full firmware bytes before WEXT masks MCS or narrows GI.
@@ -34,18 +34,18 @@ is unusable. Only the old ioctl may resample incomplete EHT vectors.
 +#endif
 +
 +static UINT32 be14_get_tx_rate(PRTMP_ADAPTER pAd, MAC_TABLE_ENTRY *pEntry, UINT32 invalid_cck)
-@@ -7628,0 +7654,4 @@
+@@ -7639,0 +7665,4 @@
 +	/* A contradictory reply is local to this WCID. Keep the original
 +	 * diagnostic without cancelling the retry budget of other clients. */
 +	if (invalid_cck && !be14_tx_replacement(&rTxStatResult.rEntryTxRate))
 +		return invalid_cck;
-@@ -7656,0 +7686,5 @@
+@@ -7667,0 +7697,5 @@
 +}
 +
 +UINT32 RTMPGetLastTxRate_FIX(PRTMP_ADAPTER pAd, MAC_TABLE_ENTRY *pEntry)
 +{
 +	return be14_get_tx_rate(pAd, pEntry, 0);
-@@ -7748,0 +7783,9 @@
+@@ -7759,0 +7794,9 @@
 +/* Mirror iwinfo's invalid CCK check. Never clear conflicting bits to
 + * manufacture a rate (in particular, LDPC alone is not 1 Mbps). */
 +static bool be14_bad_cck_tx(union _HTTRANSMIT_SETTING_FIX rate)
@@ -55,31 +55,31 @@ is unusable. Only the old ioctl may resample incomplete EHT vectors.
 +		 rate.field.MCS == 4 || rate.field.MCS > 7);
 +}
 +
-@@ -7783 +7826,2 @@
+@@ -7794 +7837,2 @@
 -			    u64 stamp, u64 token, unsigned long deadline, unsigned int *budget)
 +			    u64 stamp, u64 token, unsigned long deadline, unsigned int *budget,
 +			    bool retry_eht)
-@@ -7792,2 +7836,3 @@
+@@ -7803,2 +7847,3 @@
 -
 -		if (!be14_incomplete(*dst))
 +		bool bad_cck = !dir && be14_bad_cck_tx(*dst);
 +
 +		if (!bad_cck && !(retry_eht && be14_incomplete(*dst)))
-@@ -7799 +7844,2 @@
+@@ -7810 +7855,2 @@
 -		fresh.word = dir ? RTMPGetLastRxRate(ad, e) : RTMPGetLastTxRate_FIX(ad, e);
 +		fresh.word = dir ? RTMPGetLastRxRate(ad, e) :
 +			be14_get_tx_rate(ad, e, bad_cck ? dst->word : 0);
-@@ -7804,2 +7850,3 @@
+@@ -7815,2 +7861,3 @@
 -		else if ((fresh.field.MODE == MODE_EHT || fresh.field.MODE == MODE_EHT_ER_SU) &&
 -			 !fresh.field.STBC && (fresh.field.MCS & 15) != 14)
 +		else if (bad_cck ||
 +			 ((fresh.field.MODE == MODE_EHT || fresh.field.MODE == MODE_EHT_ER_SU) &&
 +			  !fresh.field.STBC && (fresh.field.MCS & 15) != 14))
-@@ -7807 +7854,2 @@
+@@ -7818 +7865,2 @@
 -		be14_try_rx_vector(ad, e, wdev, row, id, stamp);
 +		if (!bad_cck)
 +			be14_try_rx_vector(ad, e, wdev, row, id, stamp);
-@@ -7929,7 +7977,5 @@
+@@ -7940,7 +7988,5 @@
 -				if (wrq->u.data.flags == 0x4d34 && budget &&
 -				    (be14_incomplete(pDst->TxRate) || be14_incomplete(pDst->LastRxRate))) {
 -					if (!be14_retry_link(pAd, pEntry, wdev, pDst, i, channel,

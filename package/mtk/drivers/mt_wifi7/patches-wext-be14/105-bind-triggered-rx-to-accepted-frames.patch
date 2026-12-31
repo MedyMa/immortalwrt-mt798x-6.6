@@ -1,17 +1,17 @@
 --- a/mt_wifi/common/cmm_info.c
 +++ b/mt_wifi/common/cmm_info.c
-@@ -7806,2 +7806,4 @@
+@@ -7817,2 +7817,4 @@
 -			/* Only opt-in readers understand the P-RXV marker. Require
 -			 * agreement with the firmware, but use the whole vector. */
 +			/* The MCU reports the last contention rate. A triggered
 +			 * uplink is not a contention sample. Prefer that complete
 +			 * fresh RX vector over an unrelated MU query. Never graft
 +			 * its allocation onto the MCU rate or the TX direction. */
-@@ -7809,1 +7811,2 @@
+@@ -7820,1 +7822,2 @@
 -				u32 vector = 0;
 +				union _HTTRANSMIT_SETTING_FIX sample = { .word = 0 };
 +				UINT8 width;
-@@ -7812,2 +7815,11 @@
+@@ -7823,2 +7826,11 @@
 -				if (pEntry->pAd == pAd && MAC_ADDR_EQUAL(pDst->Addr, pEntry->Addr))
 -					vector = be14_recent_rx(pEntry, rx_stamp, i);
 +				if (sample_wdev && pEntry->wdev == sample_wdev && pEntry->pAd == pAd &&
@@ -25,7 +25,7 @@
 +					     width == sample.field.BW)))
 +						pDst->LastRxRate.word = sample.word;
 +				}
-@@ -7814,4 +7826,1 @@
+@@ -7825,4 +7837,1 @@
 -				NdisReleaseSpinLock(pAd->MacTabLock);
 -
 -				if (vector && (vector & 0xfffff) == pDst->LastRxRate.word)
@@ -33,33 +33,33 @@
 +				NdisReleaseSpinLock(pAd->MacTabLock);
 --- a/mt_wifi/common/cmm_data.c
 +++ b/mt_wifi/common/cmm_data.c
-@@ -2971,1 +2971,4 @@
+@@ -2973,1 +2973,4 @@
 -VOID indicate_802_3_pkt(RTMP_ADAPTER *pAd, struct _RX_BLK *pRxBlk, UCHAR wdev_idx)
 +#if defined(MT7990) && defined(HWIFI_SUPPORT) && defined(DOT11_EHT_BE)
 +static void be14_record_rx(RTMP_ADAPTER *ad, struct _RX_BLK *rx);
 +#endif
 +VOID indicate_802_3_pkt(RTMP_ADAPTER *pAd, struct _RX_BLK *pRxBlk, UCHAR wdev_idx)
-@@ -2987,1 +2990,4 @@
+@@ -2989,1 +2992,4 @@
 -	/* pass this 802.3 packet to upper layer or forward this packet to WM directly*/
 +#if defined(MT7990) && defined(HWIFI_SUPPORT) && defined(DOT11_EHT_BE)
 +	be14_record_rx(pAd, pRxBlk);
 +#endif
 +	/* pass this 802.3 packet to upper layer or forward this packet to WM directly*/
-@@ -3083,1 +3089,4 @@
+@@ -3085,1 +3091,4 @@
 -	wdev = pAd->wdev_list[wdev_idx];
 +#if defined(MT7990) && defined(HWIFI_SUPPORT) && defined(DOT11_EHT_BE)
 +	be14_record_rx(pAd, pRxBlk);
 +#endif
 +	wdev = pAd->wdev_list[wdev_idx];
-@@ -6389,1 +6398,2 @@
+@@ -6395,1 +6404,2 @@
 -	if ((stamp & 3) != 2 || !(stamp >> 2))
 +	if ((stamp & 3) != 2 || !(stamp >> 2) ||
 +	    READ_ONCE(peer->tr_entry.PortSecured) != WPA_802_1X_PORT_SECURED)
-@@ -6433,1 +6443,2 @@
+@@ -6439,1 +6449,2 @@
 -	    peer->wcid != id || !peer->mlo.mlo_en || !peer->wdev->sys_handle)
 +	    peer->wcid != id || !peer->mlo.mlo_en || !peer->wdev->sys_handle ||
 +	    READ_ONCE(peer->tr_entry.PortSecured) != WPA_802_1X_PORT_SECURED)
-@@ -6588,4 +6599,1 @@
+@@ -6594,4 +6605,1 @@
 -#if defined(MT7990) && defined(HWIFI_SUPPORT) && defined(DOT11_EHT_BE)
 -		be14_record_rx(pAd, pRxBlk);
 -#endif

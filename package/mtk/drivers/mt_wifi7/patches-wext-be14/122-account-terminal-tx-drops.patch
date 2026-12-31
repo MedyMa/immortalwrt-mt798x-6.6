@@ -65,7 +65,7 @@ Subject: [PATCH] wifi7: use TX-free terminal drops for MT7990 AP errors and isol
  
 --- a/mt_wifi/common/cmm_cfg.c
 +++ b/mt_wifi/common/cmm_cfg.c
-@@ -1684,5 +1684,10 @@
+@@ -1683,5 +1683,10 @@
  				pStats->tx_bytes = pAd->ApCfg.MBSSID[index].TransmittedByteCount;
  				pStats->rx_errors = pAd->ApCfg.MBSSID[index].RxErrorCount;
 -				pStats->tx_errors = pAd->ApCfg.MBSSID[index].TxErrorCount;
@@ -79,13 +79,13 @@ Subject: [PATCH] wifi7: use TX-free terminal drops for MT7990 AP errors and isol
  				pStats->tx_drop_count = pAd->ApCfg.MBSSID[index].TxDropCount;
 --- a/mt_wifi/common/cmm_info.c
 +++ b/mt_wifi/common/cmm_info.c
-@@ -5299,4 +5299,5 @@
+@@ -5302,4 +5302,5 @@
  	atomic_long_set(&pAd->ApCfg.MBSSID[apidx].rx_null_bad_cm, 0);
  	atomic_long_set(&pAd->ApCfg.MBSSID[apidx].rx_null_bad_cipher, 0);
 +	atomic_long_set(&pAd->ApCfg.MBSSID[apidx].tx_final_drops, 0);
  	pAd->ApCfg.MBSSID[apidx].TxErrorCount = 0;
  	pAd->ApCfg.MBSSID[apidx].TxDropCount = 0;
-@@ -7990,7 +7991,18 @@
+@@ -8001,7 +8002,18 @@
  
  	/* iwinfo uses native 32-bit counters, as for TxPackets. */
 +	/* NoDataIdleCount advances once per second. StaIdleTimeout is a
@@ -106,7 +106,7 @@ Subject: [PATCH] wifi7: use TX-free terminal drops for MT7990 AP errors and isol
  	}
 --- a/mt_wifi/ap/ap_cfg.c
 +++ b/mt_wifi/ap/ap_cfg.c
-@@ -16753,4 +16753,9 @@
+@@ -16671,4 +16671,9 @@
  		   RtmpOsGetNetDevName(wdev->if_dev),
  		   READ_ONCE(mbss->TxErrorCount), READ_ONCE(mbss->TxDropCount));
 +#if defined(MT7990) && defined(HWIFI_SUPPORT) && defined(DOT11_EHT_BE) && defined(HWIFI_TXSTATS_SUPPORT) && defined(EAP_STATS_SUPPORT)
@@ -118,13 +118,13 @@ Subject: [PATCH] wifi7: use TX-free terminal drops for MT7990 AP errors and isol
  	for (i = 0; i < limit && i < WTBL_MAX_NUM(pAd); ++i) {
 --- a/mt_wifi/ap/ap.c
 +++ b/mt_wifi/ap/ap.c
-@@ -2680,5 +2680,4 @@
+@@ -2678,5 +2678,4 @@
  	struct _RTMP_CHIP_CAP *cap;
  	struct peak_tp_ctl *peak_tp_ctl = NULL;
 -	BOOLEAN is_no_rx_cnt = FALSE;
  	BOOLEAN is_tx_traffic = FALSE, is_rx_traffic = FALSE;
  	UINT32 tx_ratio = 0, rx_ratio = 0;
-@@ -2822,4 +2821,5 @@
+@@ -2820,4 +2819,5 @@
  		struct BA_INFO *ba_info = &pEntry->ba_info;
  		BOOLEAN bDisconnectSta = FALSE;
 +		BOOLEAN is_no_rx_cnt = FALSE; /* IAPP activity belongs to this WCID */
@@ -132,7 +132,7 @@ Subject: [PATCH] wifi7: use TX-free terminal drops for MT7990 AP errors and isol
  #ifdef DOT11_HE_AX
 --- a/mt_wifi/chip/mcu/cmm_fw_uni_event.c
 +++ b/mt_wifi/chip/mcu/cmm_fw_uni_event.c
-@@ -7805,5 +7805,6 @@
+@@ -7820,5 +7820,6 @@
  						"mld_entry = NULL\n");
  					mt_rcu_read_unlock();
 -					goto done;
@@ -140,7 +140,7 @@ Subject: [PATCH] wifi7: use TX-free terminal drops for MT7990 AP errors and isol
 +					continue;
  				}
  				mt_rcu_read_unlock();
-@@ -7947,5 +7948,4 @@
+@@ -7962,5 +7963,4 @@
  	}
  
 -done:

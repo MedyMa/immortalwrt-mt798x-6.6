@@ -12,7 +12,7 @@
  void be14_group_publish(unsigned int idx, u64 token);
 --- a/mt_wifi/common/cmm_data.c
 +++ b/mt_wifi/common/cmm_data.c
-@@ -6312,1 +6312,152 @@
+@@ -6318,1 +6318,152 @@
 -NDIS_STATUS rx_packet_process(
 +#if defined(MT7990) && defined(HWIFI_SUPPORT) && defined(DOT11_EHT_BE)
 +/*
@@ -166,7 +166,7 @@
 +#endif
 +
 +NDIS_STATUS rx_packet_process(
-@@ -6437,1 +6588,4 @@
+@@ -6443,1 +6594,4 @@
 -		if (RX_BLK_TEST_FLAG(pRxBlk, fRX_HDR_TRANS)) {
 +#if defined(MT7990) && defined(HWIFI_SUPPORT) && defined(DOT11_EHT_BE)
 +		be14_record_rx(pAd, pRxBlk);
@@ -174,13 +174,13 @@
 +		if (RX_BLK_TEST_FLAG(pRxBlk, fRX_HDR_TRANS)) {
 --- a/mt_wifi/common/cmm_info.c
 +++ b/mt_wifi/common/cmm_info.c
-@@ -7771,1 +7771,4 @@
+@@ -7782,1 +7782,4 @@
 -			if (pMacTab->Num >= ARRAY_SIZE(pMacTab->Entry))
 +#if defined(MT7990) && defined(HWIFI_SUPPORT) && defined(DOT11_EHT_BE)
 +			u64 rx_stamp = atomic64_read_acquire(&pEntry->be14_assoc_stamp);
 +#endif
 +			if (pMacTab->Num >= ARRAY_SIZE(pMacTab->Entry))
-@@ -7794,1 +7797,16 @@
+@@ -7805,1 +7808,16 @@
 -			pDst->LastRxRate.word = RTMPGetLastRxRate(pAd, pEntry);
 +			pDst->LastRxRate.word = RTMPGetLastRxRate(pAd, pEntry);
 +#if defined(MT7990) && defined(HWIFI_SUPPORT) && defined(DOT11_EHT_BE)

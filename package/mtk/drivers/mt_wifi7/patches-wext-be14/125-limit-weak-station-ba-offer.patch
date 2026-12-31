@@ -2,7 +2,7 @@ Subject: [PATCH] wifi7: limit new TX BA offers on weak lossy peers and preserve 
 
 --- a/mt_wifi/common/ba_action.c
 +++ b/mt_wifi/common/ba_action.c
-@@ -414,4 +414,33 @@
+@@ -418,4 +418,33 @@
  }
  
 +/* Narrow the next TX BA offer only for a currently failing 5 GHz
@@ -36,19 +36,19 @@ Subject: [PATCH] wifi7: limit new TX BA offers on weak lossy peers and preserve 
 +
  static BOOLEAN ba_tx_pending(struct ba_control *ctl, MAC_TABLE_ENTRY *peer,
  			    UCHAR tid, struct BA_ORI_ENTRY *ori)
-@@ -548,4 +577,5 @@
+@@ -552,4 +581,5 @@
  		MLME_ADDBA_REQ_STRUCT AddbaReq;
  		BOOLEAN queued;
 +		UCHAR previous_dialog = 0;
  #ifdef CONFIG_STA_SUPPORT
  		IF_DEV_CONFIG_OPMODE_ON_STA(pAd)
-@@ -576,4 +606,5 @@
+@@ -580,4 +610,5 @@
  			/* Do not restart at one after every teardown. */
  			AddbaReq.Token = 1 + (u32)atomic_inc_return(&dialog) % 255;
 +			previous_dialog = READ_ONCE(pBAEntry->TxDialog);
  			WRITE_ONCE(pBAEntry->TxDialog, AddbaReq.Token);
  		}
-@@ -585,5 +616,7 @@
+@@ -589,5 +620,7 @@
  			if (ba_tx_pending(ctl, pEntry, AddbaReq.TID, pBAEntry) &&
  			    READ_ONCE(pBAEntry->TxDialog) == AddbaReq.Token) {
 -				WRITE_ONCE(pBAEntry->TxDialog, 0);
@@ -57,7 +57,7 @@ Subject: [PATCH] wifi7: limit new TX BA offers on weak lossy peers and preserve 
 +				WRITE_ONCE(pBAEntry->TxDialog, previous_dialog);
  				pBAEntry->Token++;
  				RTMPSetTimer(&pBAEntry->ORIBATimer, ORI_BA_SESSION_TIMEOUT);
-@@ -1983,4 +2016,8 @@
+@@ -1987,4 +2020,8 @@
  	WRITE_ONCE(pBAEntry->TxDialog, 0);
  	pBAEntry->TxDoze = 0;
 +	if (ba_weak_tx_burst(pAd, pEntry)) {

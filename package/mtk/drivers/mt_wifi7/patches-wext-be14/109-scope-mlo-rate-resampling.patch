@@ -6,7 +6,7 @@ Only complete samples may replace an ambiguous one. Never infer TX RU.
 
 --- a/mt_wifi/common/cmm_info.c
 +++ b/mt_wifi/common/cmm_info.c
-@@ -7718,2 +7718,97 @@
+@@ -7729,2 +7729,97 @@
 -
 -static INT RTMPValidateMacTableStaInfoRequest(RTMP_IOCTL_INPUT_STRUCT *wrq)
 +
@@ -106,13 +106,13 @@ Only complete samples may replace an ambiguous one. Never infer TX RU.
 +#endif
 +
 +static INT RTMPValidateMacTableStaInfoRequest(RTMP_IOCTL_INPUT_STRUCT *wrq)
-@@ -7734,3 +7829,2 @@
+@@ -7745,3 +7840,2 @@
 -	INT status;
 -	BOOLEAN need_send = FALSE;
 -	RT_802_11_MAC_TABLE_FIX *pMacTab = NULL;
 +	INT status;
 +	RT_802_11_MAC_TABLE_FIX *pMacTab = NULL;
-@@ -7738,3 +7832,9 @@
+@@ -7749,3 +7843,9 @@
 -	PMAC_TABLE_ENTRY pEntry;
 -	CHAR rssi[4] = {-127, -127, -127, -127};
 -
@@ -125,7 +125,7 @@ Only complete samples may replace an ambiguous one. Never infer TX RU.
 +#endif
 +#endif
 +
-@@ -7744,2 +7844,5 @@
+@@ -7755,2 +7855,5 @@
 -
 -	/* allocate memory */
 +
@@ -133,7 +133,7 @@ Only complete samples may replace an ambiguous one. Never infer TX RU.
 +	scoped = IS_MT7990(pAd) && (wrq->u.data.flags == 0x4d34 || wrq->u.data.flags == 0x4d37);
 +#endif
 +	/* allocate memory */
-@@ -7755,4 +7858,6 @@
+@@ -7766,4 +7869,6 @@
 -	rssi_len = MCS_NSS_CAP(pAd)->max_path[MAX_PATH_RX];
 -	if (rssi_len > (int)(sizeof(rssi) / sizeof(rssi[0])))
 -		rssi_len = sizeof(rssi) / sizeof(rssi[0]);
@@ -144,7 +144,7 @@ Only complete samples may replace an ambiguous one. Never infer TX RU.
 +	else if (rssi_len > 4)
 +		rssi_len = 4;
 +
-@@ -7760,22 +7865,26 @@
+@@ -7771,22 +7876,26 @@
 -#if defined(MT7990) && defined(HWIFI_SUPPORT) && defined(DOT11_EHT_BE)
 -		u64 rx_stamp;
 -		struct wifi_dev *sample_wdev;
@@ -193,7 +193,7 @@ Only complete samples may replace an ambiguous one. Never infer TX RU.
 +		if (((IS_ENTRY_CLIENT(pEntry) || IS_ENTRY_PEER_AP(pEntry) || IS_ENTRY_REPEATER(pEntry))
 +		    && pEntry->Sst == SST_ASSOC) || IS_ENTRY_WDS(pEntry)) {
 +			if (pMacTab->Num >= ARRAY_SIZE(pMacTab->Entry))
-@@ -7790,4 +7899,8 @@
+@@ -7801,4 +7910,8 @@
 -#endif /* DOT11_N_SUPPORT */
 -			/* Fill in RSSI per entry*/
 -			rtmp_get_rssi(pAd, pEntry->wcid, rssi, rssi_len);
@@ -206,7 +206,7 @@ Only complete samples may replace an ambiguous one. Never infer TX RU.
 +			else
 +				rtmp_get_rssi(pAd, pEntry->wcid, rssi, rssi_len);
 +			pDst->AvgRssi0 = rssi[0];
-@@ -7805,23 +7918,21 @@
+@@ -7816,23 +7929,21 @@
 -#if defined(MT7990) && defined(HWIFI_SUPPORT) && defined(DOT11_EHT_BE)
 -			/* The asynchronous contention query is not the captured
 -			 * MPDU. When it cannot give a rate, use an entire recent
@@ -251,7 +251,7 @@ Only complete samples may replace an ambiguous one. Never infer TX RU.
 +				}
 +#endif
 +			}
-@@ -7838,7 +7949,9 @@
+@@ -7849,7 +7960,9 @@
 -			 * or turn a failed snapshot into a disconnect. */
 -			if (wrq->u.data.flags == 0x4d34 && IS_MT7990(pAd) &&
 -			    (!sample_wdev || sample_wdev != READ_ONCE(pEntry->wdev) ||
@@ -270,7 +270,7 @@ Only complete samples may replace an ambiguous one. Never infer TX RU.
 +				os_free_mem(pMacTab);
 --- a/mt_wifi/chip/mcu/cmm_fw_uni_event.c
 +++ b/mt_wifi/chip/mcu/cmm_fw_uni_event.c
-@@ -7126,23 +7126,12 @@
+@@ -7141,23 +7141,12 @@
 -	PUINT8 pu1SNR;
 -	struct UNI_EVENT_PER_STA_INFO_T *event;
 -	struct UNI_EVENT_PER_STA_INFO_COMMON_T *tlv;
@@ -308,7 +308,7 @@ Only complete samples may replace an ambiguous one. Never infer TX RU.
 +	pu1SNR[0] = ptr->au1Snr[0];
 --- a/mt_wifi/chip/mcu/cmm_fw_uni_cmd.c
 +++ b/mt_wifi/chip/mcu/cmm_fw_uni_cmd.c
-@@ -34072,2 +34072,3 @@
+@@ -34125,2 +34125,3 @@
 -	AndesInitCmdMsg(msg, attr);
 -	msg->seq = AndesGetCmdMsgSeq(pAd);
 +	AndesInitCmdMsg(msg, attr);

@@ -2,7 +2,7 @@ Subject: [PATCH] wifi7: deliver local LAN IPv6 router advertisements and neighbo
 
 --- a/mt_wifi/common/cmm_data.c
 +++ b/mt_wifi/common/cmm_data.c
-@@ -1303,6 +1303,220 @@
+@@ -1308,6 +1308,220 @@
  	return ret;
  }
  
@@ -223,7 +223,7 @@ Subject: [PATCH] wifi7: deliver local LAN IPv6 router advertisements and neighbo
  INT send_data_pkt(RTMP_ADAPTER *pAd, struct wifi_dev *wdev, PNDIS_PACKET pkt)
  {
  	INT ret = NDIS_STATUS_SUCCESS;
-@@ -1360,4 +1574,12 @@
+@@ -1365,4 +1579,12 @@
  		struct wifi_dev *wdev_list[BSS_MNGR_MAX_BAND_NUM] = {NULL};
  		PNDIS_PACKET pkt_list[BSS_MNGR_MAX_BAND_NUM] = {NULL};
 +#if defined(MT7990) && defined(HWIFI_SUPPORT) && defined(DOT11_EHT_BE) && \

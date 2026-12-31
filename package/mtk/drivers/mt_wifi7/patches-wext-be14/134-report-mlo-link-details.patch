@@ -8,7 +8,7 @@ the normal station views or the data path.
 
 --- a/mt_wifi/ap/ap_cfg.c
 +++ b/mt_wifi/ap/ap_cfg.c
-@@ -24945,8 +24945,96 @@
+@@ -24863,8 +24863,96 @@
  }
  #endif
 -
@@ -107,7 +107,7 @@ the normal station views or the data path.
 -	bool stats, uplink, air, mpdu, dual, inform6;
 +	bool stats, uplink, air, mpdu, dual, inform6, details;
  	UINT stride, cap;
-@@ -24964,11 +25052,14 @@
+@@ -24882,11 +24970,14 @@
  	inform6 = wrq->u.data.flags == BE14_INFORM6_FLAG;
 +	details = wrq->u.data.flags == BE14_DETAILS_FLAG;
  	dual = inform6 || wrq->u.data.flags == BE14_DUAL_FLAG;
@@ -123,14 +123,14 @@ the normal station views or the data path.
 +		stride += BE14_DETAILS_SIZE;
  	if (mpdu)
  		stride += sizeof(u64);
-@@ -24988,5 +25079,5 @@
+@@ -24906,5 +24997,5 @@
  	if (!buf)
  		return RTMP_IO_ENOMEM;
 -	memcpy(buf, inform6 ? "BML8" : dual ? "BML7" : mpdu ? "BML6" : air ? "BML5" :
 +	memcpy(buf, details ? "BML9" : inform6 ? "BML8" : dual ? "BML7" : mpdu ? "BML6" : air ? "BML5" :
  	       uplink ? "BML4" : stats ? "BML3" : "BML2", 4);
  	be14_store_le64(buf + 4, cookie);
-@@ -25031,6 +25122,8 @@
+@@ -24949,6 +25040,8 @@
  			if (j == MLD_LINK_MAX ||
  			    memcmp(e->be14_assoc_owner, m->addr, MAC_ADDR_LEN))
  				continue;
@@ -139,7 +139,7 @@ the normal station views or the data path.
  			COPY_MAC_ADDR(row + 12, m->addr);
  		}
  		if (stats) {
-@@ -25255,3 +25348,4 @@
+@@ -25173,3 +25266,4 @@
                              wrq->u.data.flags == BE14_INFORM6_FLAG ||
 +                            wrq->u.data.flags == BE14_DETAILS_FLAG ||
                              wrq->u.data.flags == BE14_DUAL_FLAG ||

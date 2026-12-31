@@ -1,6 +1,6 @@
 --- a/mt_wifi/common/cmm_info.c
 +++ b/mt_wifi/common/cmm_info.c
-@@ -7623,7 +7623,7 @@
+@@ -7634,7 +7634,7 @@
 -	/* Unlike EHT, iwinfo cannot supply a nominal HE MU/TB rate. */
 -	return r->MODE != MODE_HE_TRIG && r->MODE != MODE_HE_MU &&
 -		r->ShortGI <= 2 && r->MCS < 12;
@@ -15,7 +15,7 @@
 +
 +static UINT32 be14_get_tx_rate(PRTMP_ADAPTER pAd, MAC_TABLE_ENTRY *pEntry,
 +			       UINT32 invalid_cck, UINT8 *cck_candidate)
-@@ -7658,0 +7659,18 @@
+@@ -7669,0 +7670,18 @@
 +#if defined(DOT11_N_SUPPORT) && defined(DOT11_VHT_AC)
 +	/* Rate control can carry HT/VHT capability bits into a legacy
 +	 * tuple. Keep the raw evidence separate until the secured peer,
@@ -34,24 +34,24 @@
 +			*cck_candidate = (caps << 4) | (raw_nss << 3) | raw_mcs;
 +	}
 +#endif
-@@ -7695 +7713 @@
+@@ -7706 +7724 @@
 -	return be14_get_tx_rate(pAd, pEntry, 0);
 +	return be14_get_tx_rate(pAd, pEntry, 0, NULL);
-@@ -7840 +7858 @@
+@@ -7851 +7869 @@
 -	u64 stamp, seen;
 +	u64 stamp, seen, packets;
-@@ -7847 +7865,2 @@
+@@ -7858 +7876,2 @@
 -			   u64 stamp, u64 token, unsigned long deadline, unsigned int *budget)
 +			   u64 stamp, u64 token, unsigned long deadline, unsigned int *budget,
 +			   UINT8 first_cck)
-@@ -7852 +7871,2 @@
+@@ -7863 +7882,2 @@
 -	u64 now;
 +	u64 now, packets;
 +	UINT8 retry_cck = 0xff;
-@@ -7861 +7881 @@
+@@ -7872 +7892 @@
 -		tx.word = be14_get_tx_rate(ad, e, row->TxRate.word);
 +		tx.word = be14_get_tx_rate(ad, e, row->TxRate.word, &retry_cck);
-@@ -7870,0 +7891,9 @@
+@@ -7881,0 +7902,9 @@
 +	packets = smp_load_acquire(&e->be14_packets_sample) == stamp ?
 +		READ_ONCE(e->TxPackets.QuadPart) : 0;
 +	if (missing && packets && first_cck != 0xff && first_cck == retry_cck) {
@@ -61,30 +61,30 @@
 +		row->TxRate = tx;
 +		missing = false;
 +	}
-@@ -7875,0 +7905,2 @@
+@@ -7886,0 +7916,2 @@
 +		/* Sleeping stations may send no new data between polls.
 +		 * A cache hit never extends the original sample lifetime. */
-@@ -7877 +7908,2 @@
+@@ -7888 +7919,2 @@
 -		    now - sample->seen < 30 * HZ)
 +		    (now - sample->seen < 30 * HZ ||
 +		     (packets && packets == sample->packets && now - sample->seen < 300 * HZ)))
-@@ -7887,0 +7920 @@
+@@ -7898,0 +7931 @@
 +		sample->packets = packets;
-@@ -7917 +7950 @@
+@@ -7928 +7961 @@
 -			be14_get_tx_rate(ad, e, bad_cck ? dst->word : 0);
 +			be14_get_tx_rate(ad, e, bad_cck ? dst->word : 0, NULL);
-@@ -7987,0 +8021,3 @@
+@@ -7998,0 +8032,3 @@
 +#if defined(RACTRL_FW_OFFLOAD_SUPPORT) && defined(WIFI_UNIFIED_COMMAND)
 +		UINT8 first_cck = 0xff;
 +#endif
-@@ -8035,0 +8072,5 @@
+@@ -8046,0 +8083,5 @@
 +#if defined(MT7990) && defined(HWIFI_SUPPORT) && defined(DOT11_EHT_BE) && \
 +	defined(RACTRL_FW_OFFLOAD_SUPPORT) && defined(WIFI_UNIFIED_COMMAND)
 +			pDst->TxRate.word = be14_get_tx_rate(pAd, pEntry, 0,
 +				scoped && (stamp & 3) == 1 ? &first_cck : NULL);
 +#else
-@@ -8036,0 +8078 @@
+@@ -8047,0 +8089 @@
 +#endif
-@@ -8042 +8084 @@
+@@ -8053 +8095 @@
 -					    stamp, token, deadline, &budget)) {
 +					    stamp, token, deadline, &budget, first_cck)) {

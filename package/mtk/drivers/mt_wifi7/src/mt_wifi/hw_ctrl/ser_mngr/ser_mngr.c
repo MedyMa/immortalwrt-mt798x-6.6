@@ -633,7 +633,7 @@ static UINT8 ser_invalid_event(
 	return invalid_event;
 }
 
-UINT32 ser_timediff(
+static UINT32 ser_timediff(
 	UINT32 time1,
 	UINT32 time2)
 {
@@ -722,7 +722,7 @@ error:
 	return 1;
 }
 
-UINT8 ser_get_chip_by_pAd(
+static UINT8 ser_get_chip_by_pAd(
 	struct _RTMP_ADAPTER *ad,
 	UINT32 *chip_id)
 {

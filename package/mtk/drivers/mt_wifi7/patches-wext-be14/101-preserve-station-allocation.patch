@@ -128,7 +128,7 @@
  	}
  #endif /* DOT11R_FT_SUPPORT */
  
-@@ -1978,7 +2025,7 @@
+@@ -1980,7 +2027,7 @@
  	if (!PeerAssocReqMloCapSanity(pAd, isReassoc, Elem->Msg,
  			Elem->MsgLen, ie_list, is_mlo_setup_link))
  		goto LabelOK;

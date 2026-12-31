@@ -288,7 +288,7 @@ static INT ser_ctrl_task(ULONG context)
 }
 
 
-INT ser_init(RTMP_ADAPTER *pAd)
+static INT ser_init(RTMP_ADAPTER *pAd)
 {
 	INT Status = 0, ret = 0;
 	HW_CTRL_T *hw_ctrl = &pAd->HwCtrl;
@@ -324,7 +324,7 @@ INT ser_init(RTMP_ADAPTER *pAd)
 }
 
 
-INT ser_exit(RTMP_ADAPTER *pAd)
+static INT ser_exit(RTMP_ADAPTER *pAd)
 {
 	INT32 ret;
 	HW_CTRL_T *hw_ctrl = &pAd->HwCtrl;

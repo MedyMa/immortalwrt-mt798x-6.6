@@ -2,13 +2,13 @@ Subject: [PATCH] mt_wifi7: version completion and operating DSCB diagnostics
 
 --- a/mt_wifi/ap/ap_cfg.c
 +++ b/mt_wifi/ap/ap_cfg.c
-@@ -24955,3 +24955,5 @@
+@@ -24873,3 +24873,5 @@
  #define BE14_EML_FLAG 0x4d40
  #define BE14_PEER_CAPS_FLAG 0x4d41
 +#define BE14_OUTCOME_FLAG 0x4d42
 +#define BE14_POLICY_V3_FLAG 0x4d43
  extern u8 be14_eml_dw29(RTMP_ADAPTER *pAd, u16 idx, const u8 *peer);
-@@ -25034,6 +25036,34 @@
+@@ -24952,6 +24954,34 @@
 +/* Report the EHT advertisement only on the active 320 MHz channel.
 + * During a CSA there may be two different advertised bitmaps. */
 +static void be14_dscb(PRTMP_ADAPTER ad, struct wifi_dev *ap, u8 *out)
@@ -46,7 +46,7 @@ Subject: [PATCH] mt_wifi7: version completion and operating DSCB diagnostics
 +	bool live = wrq->u.data.flags == BE14_POLICY_V3_FLAG;
 +	bool extended = live || wrq->u.data.flags == BE14_POLICY_V2_FLAG;
 +	unsigned int len = live ? sizeof(buf) : extended ? 140 : 114;
-@@ -25050,4 +25080,8 @@
+@@ -24968,4 +24998,8 @@
  	if (extended) {
  		buf[3] = check[3] = '2';
  		be14_fw_snapshot(ad, buf);
@@ -55,13 +55,13 @@ Subject: [PATCH] mt_wifi7: version completion and operating DSCB diagnostics
 +			be14_dscb(ad, ap, buf);
 +		}
  	}
-@@ -25058,3 +25092,5 @@
+@@ -24976,3 +25010,5 @@
  	if (extended)
  		be14_fw_snapshot(ad, check);
 +	if (live)
 +		be14_dscb(ad, ap, check);
  	if (memcmp(buf, check, len))
-@@ -25159,5 +25195,7 @@
+@@ -25077,5 +25113,7 @@
  #if defined(MT7990) && defined(HWIFI_SUPPORT)
 -	bool peer_caps = wrq && wrq->u.data.flags == BE14_PEER_CAPS_FLAG;
 +	bool outcomes = wrq && wrq->u.data.flags == BE14_OUTCOME_FLAG;
@@ -70,17 +70,17 @@ Subject: [PATCH] mt_wifi7: version completion and operating DSCB diagnostics
  #else
 +	bool outcomes = false;
  	bool peer_caps = false;
-@@ -25187,3 +25225,3 @@
+@@ -25105,3 +25143,3 @@
  	if (details)
 -		stride += BE14_DETAILS_SIZE + (peer_caps ? 4 : extended ? 3 : 0);
 +		stride += BE14_DETAILS_SIZE + (outcomes ? 29 : peer_caps ? 4 : extended ? 3 : 0);
  	if (mpdu)
-@@ -25206,3 +25244,3 @@
+@@ -25124,3 +25162,3 @@
 -	memcpy(buf, peer_caps ? "BMLB" : extended ? "BMLA" : details ? "BML9" :
 +	memcpy(buf, outcomes ? "BMLC" : peer_caps ? "BMLB" : extended ? "BMLA" : details ? "BML9" :
  	       inform6 ? "BML8" : dual ? "BML7" : mpdu ? "BML6" : air ? "BML5" :
  	       uplink ? "BML4" : stats ? "BML3" : "BML2", 4);
-@@ -25260,3 +25298,19 @@
+@@ -25178,3 +25216,19 @@
  				if (peer_caps)
  					row[50] = READ_ONCE(m->be14_peer_links);
 +				if (outcomes && gen && gen <= U32_MAX) {
@@ -100,12 +100,12 @@ Subject: [PATCH] mt_wifi7: version completion and operating DSCB diagnostics
 +					}
 +				}
  			}
-@@ -25515,3 +25569,4 @@
+@@ -25433,3 +25487,4 @@
                  if (wrq && (wrq->u.data.flags == BE14_POLICY_FLAG ||
 +                            wrq->u.data.flags == BE14_POLICY_V3_FLAG ||
                              wrq->u.data.flags == BE14_POLICY_V2_FLAG)) {
                          Status = be14_policy_snapshot(pAd, wrq, pData);
-@@ -25530,3 +25585,4 @@
+@@ -25448,3 +25503,4 @@
  #if defined(MT7990) && defined(HWIFI_SUPPORT)
 +                            wrq->u.data.flags == BE14_OUTCOME_FLAG ||
                              wrq->u.data.flags == BE14_PEER_CAPS_FLAG ||

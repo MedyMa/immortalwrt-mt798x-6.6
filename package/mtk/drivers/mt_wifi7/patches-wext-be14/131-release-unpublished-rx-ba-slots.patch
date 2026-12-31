@@ -7,7 +7,7 @@ map and bitmap updates with retirement under the existing lock order.
 
 --- a/mt_wifi/common/ba_action.c
 +++ b/mt_wifi/common/ba_action.c
-@@ -2395,6 +2395,8 @@
+@@ -2399,6 +2399,8 @@
  	BOOLEAN Status = TRUE;
  	bool retry_mlo = false;
  	bool retry_rx_ba = false;
@@ -16,7 +16,7 @@ map and bitmap updates with retirement under the existing lock order.
  #ifdef DOT11_EHT_BE
  	struct mld_entry_t *mld_entry = NULL;
  	uint16_t mld_sta_idx = 0;
-@@ -2403,7 +2405,8 @@
+@@ -2407,7 +2409,8 @@
  	if (tid >= NUM_OF_TID || !VALID_UCAST_ENTRY_WCID(pAd, wcid))
  		return FALSE;
  	pEntry = entry_get(pAd, wcid);
@@ -26,7 +26,7 @@ map and bitmap updates with retirement under the existing lock order.
  		MTWF_DBG(pAd, DBG_CAT_PROTO, CATPROTO_BA, DBG_LVL_ERROR,
  			"pEntry is INVALID\n");
  		return FALSE;
-@@ -2438,7 +2441,8 @@
+@@ -2442,7 +2445,8 @@
  		Status = FALSE;
  		goto end;
  	}
@@ -36,7 +36,7 @@ map and bitmap updates with retirement under the existing lock order.
  		pBAEntry = ba_alloc_rec_entry(pAd, &Idx);
  	else {
  		pBAEntry = &ba_ctl->BARecEntry[Idx];
-@@ -2535,8 +2539,30 @@
+@@ -2539,8 +2543,30 @@
  	NdisReleaseSpinLock(&ba_ctl->BATabLock);
  
  	/* Start fill in parameters.*/
@@ -68,7 +68,7 @@ map and bitmap updates with retirement under the existing lock order.
  
  		/* WO RRO case, !fASIC_CAP_HW_RRO && fASIC_CAP_BA_OFFLOAD */
  		if (!(cap->asic_caps & fASIC_CAP_HW_RRO) && (cap->asic_caps & fASIC_CAP_BA_OFFLOAD))
-@@ -2558,8 +2584,8 @@
+@@ -2562,8 +2588,8 @@
  		update_last_in_sn(pBAEntry, (ba_start_seq - 1) & MAXSEQ);
  		pBAEntry->PreviousAmsduState = 0;
  		pBAEntry->pEntry = pEntry;
@@ -79,7 +79,7 @@ map and bitmap updates with retirement under the existing lock order.
  
  		chip_do_extra_action(pAd, NULL, NULL,
  			CHIP_EXTRA_ACTION_ICV_ERR_INIT, (UINT8 *)pBAEntry, NULL);
-@@ -2581,10 +2607,6 @@
+@@ -2585,10 +2611,6 @@
  		}
  		NdisReleaseSpinLock(&ba_ctl->BATabLock);
  
@@ -90,7 +90,7 @@ map and bitmap updates with retirement under the existing lock order.
  		if (IS_BA_WAITING(pBAEntry)) {
  			NdisReleaseSpinLock(&pBAEntry->RxReRingLock);
  			goto end;
-@@ -2651,14 +2673,6 @@
+@@ -2655,14 +2677,6 @@
  		info = mld ? &mld->ba_info : NULL;
  	}
  #endif
@@ -105,7 +105,7 @@ map and bitmap updates with retirement under the existing lock order.
  	ba->WaitWM = FALSE;
  	ba->Postpone_Action = 0;
  	ba->Session_id = 0;
-@@ -2668,8 +2682,12 @@
+@@ -2672,8 +2686,12 @@
  		os_free_mem(ba->ba_rec_dbg);
  		ba->ba_rec_dbg = NULL;
  	}
@@ -119,7 +119,7 @@ map and bitmap updates with retirement under the existing lock order.
  #ifdef CONFIG_BA_REORDER_ARRAY_SUPPORT
  	release_ba_buf(ba_ctl, &ba_ctl->free_ba_buf[ba->reorder_buf_id]);
  #endif
-@@ -2677,6 +2695,9 @@
+@@ -2681,6 +2699,9 @@
  		ba_ctl->numAsRecipient--;
  	ba->REC_BA_Status = Recipient_NONE;
  	NdisReleaseSpinLock(&ba_ctl->BATabLock);

@@ -2,7 +2,7 @@ Subject: [PATCH] mt_wifi7: let an isolated test AP request guarded bridge hairpi
 
 --- a/mt_wifi/ap/ap_cfg.c
 +++ b/mt_wifi/ap/ap_cfg.c
-@@ -310,3 +310,28 @@
+@@ -239,3 +239,28 @@
  INT Set_NoForwarding_Proc(RTMP_ADAPTER *pAd, RTMP_STRING *arg);
 +#if defined(CONFIG_NF_HNAT_CT_SOURCES) && defined(MT7990) && defined(HWIFI_SUPPORT)
 +extern bool nf_hnat_bss_policy(struct net_device *port, bool enable);
@@ -31,13 +31,13 @@ Subject: [PATCH] mt_wifi7: let an isolated test AP request guarded bridge hairpi
 +#endif
  
  INT Set_NoForwardingBTNSSID_Proc(RTMP_ADAPTER *pAd, RTMP_STRING *arg);
-@@ -999,2 +1024,5 @@
+@@ -901,2 +926,5 @@
  	{"NoForwarding",				Set_NoForwarding_Proc},
 +#if defined(CONFIG_NF_HNAT_CT_SOURCES) && defined(MT7990) && defined(HWIFI_SUPPORT)
 +	{"BssHairpin",				be14_bss_hairpin},
 +#endif
  	{"NoForwardingBTNBSSID",		Set_NoForwardingBTNSSID_Proc},
-@@ -12401,4 +12429,8 @@
+@@ -12307,4 +12335,8 @@
  	NoForwarding = os_str_tol(arg, 0, 10);
  
 +#if defined(CONFIG_NF_HNAT_CT_SOURCES) && defined(MT7990) && defined(HWIFI_SUPPORT)

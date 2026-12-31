@@ -239,7 +239,7 @@ Subject: [PATCH] mt_wifi7: gate AP MLD changes and republish DFS links after CAC
  		entry->valid = FALSE;
  		entry->mlo_en = FALSE;
  
-@@ -4681,6 +4856,8 @@
+@@ -4683,6 +4858,8 @@
  					MTWF_DBG(NULL, DBG_CAT_MLO, CATMLO_BMGR, DBG_LVL_INFO,
  							"Link(%d)'s BSS [%d]\n", i, mld_bss_idx);
  					mld_entry = GET_BSS_ENTRY_BY_IDX(mld_bss_idx);
@@ -248,7 +248,7 @@ Subject: [PATCH] mt_wifi7: gate AP MLD changes and republish DFS links after CAC
  					bmgr_sta->mld_link[i].active = TRUE;
  					bmgr_sta->mld_link[i].requested = TRUE;
  					COPY_MAC_ADDR(bmgr_sta->mld_link[i].link_addr, ml_info->link[i].link_addr);
-@@ -4849,6 +5026,8 @@
+@@ -4851,6 +5028,8 @@
  	u16 i, mld_sta_idx;
  
  	if (entry) {
@@ -358,7 +358,7 @@ Subject: [PATCH] mt_wifi7: gate AP MLD changes and republish DFS links after CAC
  				if (BandInCac == TRUE)
 --- a/mt_wifi/common/cmm_rdm_mt.c
 +++ b/mt_wifi/common/cmm_rdm_mt.c
-@@ -4015,13 +4015,17 @@
+@@ -4017,13 +4017,17 @@
  	PDFS_PARAM pDfsParam = &pAd->CommonCfg.DfsParameter;
  	UINT_8 BssIdx = 0;
  	struct wifi_dev *wdev = NULL;
@@ -377,7 +377,7 @@ Subject: [PATCH] mt_wifi7: gate AP MLD changes and republish DFS links after CAC
  
  	if (DfsCacTimeOutCallBack) {
  		DfsCacTimeOutCallBack(BandIdx, pDfsParam->band_bw, pDfsParam->band_ch);
-@@ -4039,6 +4043,10 @@
+@@ -4041,6 +4045,10 @@
  				"[RDM] Enabling Beaconing.\n");
  			UpdateBeaconHandler(pAd, wdev, BCN_REASON(BCN_UPDATE_ENABLE_TX));
  		}
@@ -390,7 +390,7 @@ Subject: [PATCH] mt_wifi7: gate AP MLD changes and republish DFS links after CAC
  #ifdef DFS_SLAVE_SUPPORT
 --- a/mt_wifi/ap/ap.c
 +++ b/mt_wifi/ap/ap.c
-@@ -7404,7 +7404,7 @@
+@@ -7405,7 +7405,7 @@
  				"\tAP (%s) Add Link fail (grp=%d), join SL\n",
  				RtmpOsGetNetDevName(wdev->if_dev), mld_group_idx);
  			eht_ap_add_to_single_link_mld(wdev);
@@ -399,7 +399,7 @@ Subject: [PATCH] mt_wifi7: gate AP MLD changes and republish DFS links after CAC
  		}
  
  		/* collect result */
-@@ -8266,7 +8266,21 @@
+@@ -8267,7 +8267,21 @@
  	return ret;
  }
  
@@ -422,7 +422,7 @@ Subject: [PATCH] mt_wifi7: gate AP MLD changes and republish DFS links after CAC
  {
  	POS_COOKIE pObj = (POS_COOKIE) pAd->OS_Cookie;
  	struct wifi_dev *wdev = get_wdev_by_ioctl_idx_and_iftype(pAd,
-@@ -8283,6 +8297,9 @@
+@@ -8284,6 +8298,9 @@
  		return FALSE;
  	}
  
@@ -432,7 +432,7 @@ Subject: [PATCH] mt_wifi7: gate AP MLD changes and republish DFS links after CAC
  	mld_op = arg;
  	MTWF_PRINT("(%s) command: %s\n", RtmpOsGetNetDevName(wdev->if_dev), mld_op);
  
-@@ -8298,16 +8315,18 @@
+@@ -8299,16 +8316,18 @@
  		if (!parse_mld_create_args(op_attr, &op_ctrl, &pres_bmap))
  			goto err;
  
@@ -455,7 +455,7 @@ Subject: [PATCH] mt_wifi7: gate AP MLD changes and republish DFS links after CAC
  		} else {
  			MTWF_PRINT("Err: one of group and addr is required.\n");
  			goto err;
-@@ -8315,11 +8334,13 @@
+@@ -8316,11 +8335,13 @@
  	} else if (strcmp("addlink", mld_op) == 0) {
  		if (!parse_mld_add_link_args(op_attr, &op_ctrl, &pres_bmap))
  			goto err;
@@ -471,7 +471,7 @@ Subject: [PATCH] mt_wifi7: gate AP MLD changes and republish DFS links after CAC
  		} else {
  			MTWF_PRINT("Err: one of group and addr is required.\n");
  			goto err;
-@@ -8331,7 +8352,7 @@
+@@ -8332,7 +8353,7 @@
  		if ((pres_bmap & MLD_OP_PARAM_PRES_RECONFIG_TO) && op_ctrl.reconfig_to) {
  			/* trigger 802.11be MLO Reconfiguration*/
  			MTWF_PRINT("trigger MLO reconfiguration (to=%d)\n", op_ctrl.reconfig_to);
@@ -480,7 +480,7 @@ Subject: [PATCH] mt_wifi7: gate AP MLD changes and republish DFS links after CAC
  		} else {
  			struct query_mld_ap_basic bss_mld_info_basic = {0};
  			struct reconfig_tmr_to_t reconfig_to_info = {0};
-@@ -8349,20 +8370,22 @@
+@@ -8350,20 +8371,22 @@
  			COPY_MAC_ADDR(reconfig_to_info.mld_addr, bss_mld_info_basic.addr);
  			reconfig_to_info.to_link_id_bmap |= BIT(bss_mld_info_basic.link_id);
  			reconfig_to_info.args.reconfig_mode = MLD_RECONFIG_MODE_INSTANT;
@@ -507,7 +507,7 @@ Subject: [PATCH] mt_wifi7: gate AP MLD changes and republish DFS links after CAC
  			} else {
  				MTWF_PRINT("Err: one of group and addr is required.\n");
  				goto err;
-@@ -8371,13 +8394,15 @@
+@@ -8372,13 +8395,15 @@
  	} else if (strcmp("attr", mld_op) == 0) {
  		if (!parse_mld_attr_set_args(op_attr, &op_ctrl, &pres_bmap))
  			goto err;
@@ -525,7 +525,7 @@ Subject: [PATCH] mt_wifi7: gate AP MLD changes and republish DFS links after CAC
  		} else {
  			MTWF_PRINT("Err: one of group and addr is required.\n");
  			goto err;
-@@ -8413,6 +8438,21 @@
+@@ -8414,6 +8439,21 @@
  	return FALSE;
  }
  

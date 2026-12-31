@@ -13,19 +13,19 @@
 +#if defined(MT7990) && defined(HWIFI_SUPPORT) && defined(DOT11_EHT_BE)
 +#include <linux/if_vlan.h>
 +#endif
-@@ -2990,4 +2993,1 @@
+@@ -2992,4 +2995,1 @@
 -#if defined(MT7990) && defined(HWIFI_SUPPORT) && defined(DOT11_EHT_BE)
 -	be14_record_rx(pAd, pRxBlk);
 -#endif
 -	/* pass this 802.3 packet to upper layer or forward this packet to WM directly*/
 +	/* pass this 802.3 packet to upper layer or forward this packet to WM directly*/
-@@ -3055,1 +3055,4 @@
+@@ -3057,1 +3057,4 @@
 -	} else {
 +	} else {
 +#if defined(MT7990) && defined(HWIFI_SUPPORT) && defined(DOT11_EHT_BE)
 +		be14_record_rx(pAd, pRxBlk);
 +#endif
-@@ -6377,1 +6380,130 @@
+@@ -6383,1 +6386,130 @@
 -static void be14_record_rx(RTMP_ADAPTER *ad, struct _RX_BLK *rx)
 +/* A bridge can forward station traffic without populating the AP's ARP
 + * cache. Keep only an address observation, never packet contents. Readers
@@ -157,10 +157,10 @@
 +}
 +
 +static void be14_record_rx(RTMP_ADAPTER *ad, struct _RX_BLK *rx)
-@@ -6398,1 +6530,1 @@
+@@ -6404,1 +6536,1 @@
 -	if ((stamp & 3) != 2 || !(stamp >> 2) ||
 +	if (((stamp & 3) != 2 && (stamp & 3) != 1) || !(stamp >> 2) ||
-@@ -6414,1 +6546,5 @@
+@@ -6420,1 +6552,5 @@
 -	now = get_jiffies_64();
 +	now = get_jiffies_64();
 +	if (RX_BLK_TEST_FLAG(rx, fRX_HDR_TRANS))
@@ -179,36 +179,36 @@
 +#endif
 --- a/mt_wifi/ap/ap_cfg.c
 +++ b/mt_wifi/ap/ap_cfg.c
-@@ -24814,1 +24814,3 @@
+@@ -24732,1 +24732,3 @@
 -#define BE14_STATS_FLAG 0x4d33
 +#define BE14_STATS_FLAG 0x4d33
 +#define BE14_UPLINK_FLAG 0x4d35
 +#define BE14_UPLINK_SIZE 13
-@@ -24872,1 +24874,1 @@
+@@ -24790,1 +24792,1 @@
 -	bool stats;
 +	bool stats, uplink;
-@@ -24884,1 +24886,4 @@
+@@ -24802,1 +24804,4 @@
 -	stats = wrq->u.data.flags == BE14_STATS_FLAG;
 +	uplink = wrq->u.data.flags == BE14_UPLINK_FLAG;
 +	if (uplink && !capable(CAP_NET_ADMIN))
 +		return -EPERM;
 +	stats = uplink || wrq->u.data.flags == BE14_STATS_FLAG;
-@@ -24885,1 +24890,3 @@
+@@ -24803,1 +24808,3 @@
 -	stride = stats ? BE14_STATS_ROW : BE14_ASSOC_ROW;
 +	stride = stats ? BE14_STATS_ROW : BE14_ASSOC_ROW;
 +	if (uplink)
 +		stride += BE14_UPLINK_SIZE;
-@@ -24895,1 +24902,1 @@
+@@ -24813,1 +24820,1 @@
 -	memcpy(buf, stats ? "BML3" : "BML2", 4);
 +	memcpy(buf, uplink ? "BML4" : stats ? "BML3" : "BML2", 4);
-@@ -24966,1 +24973,5 @@
+@@ -24884,1 +24891,5 @@
 -		}
 +		}
 +#if defined(MT7990) && defined(HWIFI_SUPPORT)
 +		if (uplink && IS_MT7990(ad) && be14_native_peer(ap, e))
 +			be14_read_ipv4(e, stamp, i, row + 12, row + BE14_STATS_ROW);
 +#endif
-@@ -25129,1 +25140,2 @@
+@@ -25047,1 +25058,2 @@
 -                            wrq->u.data.flags == BE14_STATS_FLAG)) {
 +                            wrq->u.data.flags == BE14_STATS_FLAG ||
 +                            wrq->u.data.flags == BE14_UPLINK_FLAG)) {

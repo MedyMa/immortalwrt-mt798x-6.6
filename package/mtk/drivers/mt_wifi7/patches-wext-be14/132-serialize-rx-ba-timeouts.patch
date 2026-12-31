@@ -48,7 +48,7 @@ Leave hardware RRO, WED ownership and the negotiated BA window unchanged.
  #endif
  }
  
-@@ -174,7 +174,7 @@ void dump_ba_list(struct BA_REC_ENTRY *pBAEntry)
+@@ -176,7 +176,7 @@ void dump_ba_list(struct BA_REC_ENTRY *pBAEntry)
  			MTWF_PRINT("mpdu:SN = %d, AMSDU type = %d, cnt = %d\n", blk->Sequence, blk->bAMSDU, amsdu_cnt);
  			amsdu_cnt = 1;
  		}
@@ -57,7 +57,7 @@ Leave hardware RRO, WED ownership and the negotiated BA window unchanged.
  	}
  }
  #else
-@@ -341,7 +341,7 @@ static inline void ba_indicate_reordering_mpdus_blk(PRTMP_ADAPTER pAd,
+@@ -345,7 +345,7 @@ static inline void ba_indicate_reordering_mpdus_blk(PRTMP_ADAPTER pAd,
  	struct reordering_mpdu *blk = NULL;
  	struct reordering_mpdu *next_blk = NULL;
  
@@ -66,7 +66,7 @@ Leave hardware RRO, WED ownership and the negotiated BA window unchanged.
  		do {
  			if (next_blk)
  				blk = next_blk;
-@@ -349,6 +349,8 @@ static inline void ba_indicate_reordering_mpdus_blk(PRTMP_ADAPTER pAd,
+@@ -353,6 +353,8 @@ static inline void ba_indicate_reordering_mpdus_blk(PRTMP_ADAPTER pAd,
  				blk = reorder_buf[idx];
  
  			next_blk = blk->next;
@@ -75,7 +75,7 @@ Leave hardware RRO, WED ownership and the negotiated BA window unchanged.
  
  			if (pAd)
  				announce_ba_reorder_pkt(pAd, blk);
-@@ -372,7 +374,7 @@ static inline void __ba_refresh_reordering_mpdus(RTMP_ADAPTER *pAd, struct ba_co
+@@ -376,7 +378,7 @@ static inline void __ba_refresh_reordering_mpdus(RTMP_ADAPTER *pAd, struct ba_co
  	while (pBAEntry->stored_mpdu_num > 0) {
  		ba_indicate_reordering_mpdus_blk(pAd, ba_ctl, pBAEntry, i);
  		head_sn = SEQ_INC(head_sn, 1, MAXSEQ);
@@ -84,7 +84,7 @@ Leave hardware RRO, WED ownership and the negotiated BA window unchanged.
  
  		/* Traverse one round */
  		if (i == pBAEntry->head_index) {
-@@ -1121,45 +1123,54 @@ void ba_clean_reorder_buf(struct BA_REC_ENTRY *pBAEntry, struct ba_control *ba_c
+@@ -1125,45 +1127,54 @@ void ba_clean_reorder_buf(struct BA_REC_ENTRY *pBAEntry, struct ba_control *ba_c
  }
  #endif
  
@@ -163,7 +163,7 @@ Leave hardware RRO, WED ownership and the negotiated BA window unchanged.
  		NdisReleaseSpinLock(&pBAEntry->RxReRingLock);
  	}
  
-@@ -1253,7 +1264,9 @@ static USHORT __ba_indicate_reordering_mpdus_in_order(PRTMP_ADAPTER pAd,
+@@ -1257,7 +1268,9 @@ static USHORT __ba_indicate_reordering_mpdus_in_order(PRTMP_ADAPTER pAd,
  	struct reordering_mpdu **reorder_buf = pBAEntry->reorder_buf;
  	struct reordering_mpdu *blk = NULL;
  
@@ -174,7 +174,7 @@ Leave hardware RRO, WED ownership and the negotiated BA window unchanged.
  
  	if ((pBAEntry->stored_mpdu_num == 0) &&	(reorder_buf[i])) {
  		blk = reorder_buf[i];
-@@ -1268,26 +1281,13 @@ static USHORT __ba_indicate_reordering_mpdus_in_order(PRTMP_ADAPTER pAd,
+@@ -1272,26 +1285,13 @@ static USHORT __ba_indicate_reordering_mpdus_in_order(PRTMP_ADAPTER pAd,
  		/* pass this frame up */
  		ba_indicate_reordering_mpdus_blk(pAd, ba_ctl, pBAEntry, i);
  		StartSeq = SEQ_INC(StartSeq, 1, MAXSEQ);
@@ -202,7 +202,7 @@ Leave hardware RRO, WED ownership and the negotiated BA window unchanged.
  
  static void __ba_indicate_reordering_mpdus_le_seq(PRTMP_ADAPTER pAd,
  		struct ba_control *ba_ctl,
-@@ -1299,26 +1299,14 @@ static void __ba_indicate_reordering_mpdus_le_seq(PRTMP_ADAPTER pAd,
+@@ -1303,26 +1303,14 @@ static void __ba_indicate_reordering_mpdus_le_seq(PRTMP_ADAPTER pAd,
  
  	while ((pBAEntry->stored_mpdu_num > 0) &&
  		((head_sn == Sequence) || SEQ_SMALLER(head_sn, Sequence, MAXSEQ))) {
@@ -231,7 +231,7 @@ Leave hardware RRO, WED ownership and the negotiated BA window unchanged.
  		struct ba_control *ba_ctl,
  		struct BA_REC_ENTRY *pBAEntry,
  		USHORT StartSeq)
-@@ -1326,8 +1314,6 @@ static USHORT ba_indicate_reordering_mpdus_in_order(PRTMP_ADAPTER pAd,
+@@ -1330,8 +1318,6 @@ static USHORT ba_indicate_reordering_mpdus_in_order(PRTMP_ADAPTER pAd,
  	struct reordering_mpdu *mpdu_blk, *msdu_blk;
  	USHORT  LastIndSeq = INVALID_RCV_SEQ;
  
@@ -240,7 +240,7 @@ Leave hardware RRO, WED ownership and the negotiated BA window unchanged.
  	while ((mpdu_blk = ba_reordering_mpdu_probe(&pBAEntry->list))) {
  		/* find in-order frame */
  		if (!SEQ_STEPONE(mpdu_blk->Sequence, StartSeq, MAXSEQ))
-@@ -1346,24 +1332,22 @@ static USHORT ba_indicate_reordering_mpdus_in_order(PRTMP_ADAPTER pAd,
+@@ -1350,24 +1336,22 @@ static USHORT ba_indicate_reordering_mpdus_in_order(PRTMP_ADAPTER pAd,
  			ba_mpdu_blk_free(ba_ctl, msdu_blk);
  		}
  
@@ -268,7 +268,7 @@ Leave hardware RRO, WED ownership and the negotiated BA window unchanged.
  	while ((mpdu_blk = ba_reordering_mpdu_probe(&pBAEntry->list))) {
  		/* find in-order frame */
  		if ((mpdu_blk->Sequence == Sequence) || SEQ_SMALLER(mpdu_blk->Sequence, Sequence, MAXSEQ)) {
-@@ -1377,16 +1361,39 @@ static void ba_indicate_reordering_mpdus_le_seq(PRTMP_ADAPTER pAd,
+@@ -1381,16 +1365,39 @@ static void ba_indicate_reordering_mpdus_le_seq(PRTMP_ADAPTER pAd,
  				ba_mpdu_blk_free(ba_ctl, msdu_blk);
  			}
  
@@ -310,7 +310,7 @@ Leave hardware RRO, WED ownership and the negotiated BA window unchanged.
  #ifdef RRO_CHECK_RX
  #ifdef RX_RPS_SUPPORT
  void ba_timeout_flush_by_cpu(PRTMP_ADAPTER pAd)
-@@ -1547,130 +1554,115 @@ void ba_timeout_monitor(PRTMP_ADAPTER pAd)
+@@ -1551,130 +1558,115 @@ void ba_timeout_monitor(PRTMP_ADAPTER pAd)
  }
  #endif
  
@@ -529,7 +529,7 @@ Leave hardware RRO, WED ownership and the negotiated BA window unchanged.
  
  VOID ba_reorder_timeout_Exec(
  	IN PVOID SystemSpecific1,
-@@ -1678,39 +1670,28 @@ VOID ba_reorder_timeout_Exec(
+@@ -1682,39 +1674,28 @@ VOID ba_reorder_timeout_Exec(
  	IN PVOID SystemSpecific2,
  	IN PVOID SystemSpecific3)
  {
@@ -583,7 +583,7 @@ Leave hardware RRO, WED ownership and the negotiated BA window unchanged.
  static struct BA_ORI_ENTRY *ba_alloc_ori_entry(RTMP_ADAPTER *pAd, USHORT *Idx)
  {
  	int i;
-@@ -2317,6 +2298,10 @@ static struct BA_REC_ENTRY *ba_alloc_rec_entry(RTMP_ADAPTER *pAd, USHORT *Idx)
+@@ -2321,6 +2302,10 @@ static struct BA_REC_ENTRY *ba_alloc_rec_entry(RTMP_ADAPTER *pAd, USHORT *Idx)
  
  	NdisAcquireSpinLock(&ba_ctl->BATabLock);
  
@@ -594,7 +594,7 @@ Leave hardware RRO, WED ownership and the negotiated BA window unchanged.
  	if (ba_ctl->numAsRecipient >= (MAX_LEN_OF_BA_REC_TABLE - 1)) {
  		MTWF_DBG(pAd, DBG_CAT_PROTO, CATPROTO_BA, DBG_LVL_ERROR, "BA Recipeint Session (%ld) > %d\n",
  				 ba_ctl->numAsRecipient, (MAX_LEN_OF_BA_REC_TABLE - 1));
-@@ -2335,7 +2320,15 @@ static struct BA_REC_ENTRY *ba_alloc_rec_entry(RTMP_ADAPTER *pAd, USHORT *Idx)
+@@ -2339,7 +2324,15 @@ static struct BA_REC_ENTRY *ba_alloc_rec_entry(RTMP_ADAPTER *pAd, USHORT *Idx)
  #endif
  
  	if (atomic_read(&ba_ctl->SetFlushTimer) == -1) {
@@ -610,7 +610,7 @@ Leave hardware RRO, WED ownership and the negotiated BA window unchanged.
  		atomic_set(&ba_ctl->SetFlushTimer, 0);
  	}
  
-@@ -2402,6 +2395,13 @@ BOOLEAN ba_resrc_rec_add(
+@@ -2406,6 +2399,13 @@ BOOLEAN ba_resrc_rec_add(
  	uint16_t mld_sta_idx = 0;
  #endif
  
@@ -624,7 +624,7 @@ Leave hardware RRO, WED ownership and the negotiated BA window unchanged.
  	if (tid >= NUM_OF_TID || !VALID_UCAST_ENTRY_WCID(pAd, wcid))
  		return FALSE;
  	pEntry = entry_get(pAd, wcid);
-@@ -2664,6 +2664,7 @@ VOID ba_free_rec_entry_locked(RTMP_ADAPTER *pAd, ULONG Idx)
+@@ -2668,6 +2668,7 @@ VOID ba_free_rec_entry_locked(RTMP_ADAPTER *pAd, ULONG Idx)
  
  	if (ba->REC_BA_Status == Recipient_NONE)
  		return;
@@ -632,7 +632,7 @@ Leave hardware RRO, WED ownership and the negotiated BA window unchanged.
  
  #ifdef DOT11_EHT_BE
  	mt_rcu_read_lock();
-@@ -2690,6 +2691,8 @@ VOID ba_free_rec_entry_locked(RTMP_ADAPTER *pAd, ULONG Idx)
+@@ -2694,6 +2695,8 @@ VOID ba_free_rec_entry_locked(RTMP_ADAPTER *pAd, ULONG Idx)
  	}
  #ifdef CONFIG_BA_REORDER_ARRAY_SUPPORT
  	release_ba_buf(ba_ctl, &ba_ctl->free_ba_buf[ba->reorder_buf_id]);
@@ -641,7 +641,7 @@ Leave hardware RRO, WED ownership and the negotiated BA window unchanged.
  #endif
  	if (ba_ctl->numAsRecipient > 0)
  		ba_ctl->numAsRecipient--;
-@@ -3524,10 +3527,53 @@ void convert_reordering_packet_to_preAMSDU_or_802_3_packet(
+@@ -3528,10 +3531,53 @@ void convert_reordering_packet_to_preAMSDU_or_802_3_packet(
  	}
  }
  
@@ -696,7 +696,7 @@ Leave hardware RRO, WED ownership and the negotiated BA window unchanged.
  	struct _RX_BLK *pRxBlk,
  	UCHAR wdev_idx)
  {
-@@ -3542,13 +3588,19 @@ static VOID ba_enqueue_reordering_packet(
+@@ -3546,13 +3592,19 @@ static VOID ba_enqueue_reordering_packet(
  #endif
  
  	msdu_blk = ba_mpdu_blk_alloc(pAd, pRxBlk);
@@ -717,7 +717,7 @@ Leave hardware RRO, WED ownership and the negotiated BA window unchanged.
  		msdu_blk->OpMode = pRxBlk->OpMode;
  		msdu_blk->bAMSDU = RX_BLK_TEST_FLAG(pRxBlk, fRX_AMSDU);
  		msdu_blk->next = NULL;
-@@ -3577,7 +3629,7 @@ static VOID ba_enqueue_reordering_packet(
+@@ -3581,7 +3633,7 @@ static VOID ba_enqueue_reordering_packet(
  
  		if (!pBAEntry->CurMpdu) {
  			struct reordering_mpdu **reorder_buf = pBAEntry->reorder_buf;
@@ -726,7 +726,7 @@ Leave hardware RRO, WED ownership and the negotiated BA window unchanged.
  
  			if (reorder_buf[index]) {
  				tr_cnt->ba_err_dup2++;
-@@ -3600,10 +3652,7 @@ static VOID ba_enqueue_reordering_packet(
+@@ -3604,10 +3656,7 @@ static VOID ba_enqueue_reordering_packet(
  			pBAEntry->stored_mpdu_num++;
  		}
  
@@ -738,7 +738,7 @@ Leave hardware RRO, WED ownership and the negotiated BA window unchanged.
  	} else {
  		if (msdu_blk)
  			ba_mpdu_blk_free(ba_ctl, msdu_blk);
-@@ -3617,20 +3666,7 @@ static VOID ba_enqueue_reordering_packet(
+@@ -3621,20 +3670,7 @@ static VOID ba_enqueue_reordering_packet(
  				pBAEntry->stored_mpdu_num, list->qlen);
  		}
  
@@ -760,7 +760,7 @@ Leave hardware RRO, WED ownership and the negotiated BA window unchanged.
  	}
  
  	NdisReleaseSpinLock(&pBAEntry->RxReRingLock);
-@@ -3639,7 +3675,7 @@ static VOID ba_enqueue_reordering_packet(
+@@ -3643,7 +3679,7 @@ static VOID ba_enqueue_reordering_packet(
  #else
  static VOID ba_enqueue_reordering_packet(
  	RTMP_ADAPTER *pAd,
@@ -769,7 +769,7 @@ Leave hardware RRO, WED ownership and the negotiated BA window unchanged.
  	struct _RX_BLK *pRxBlk,
  	UCHAR wdev_idx)
  {
-@@ -3653,12 +3689,19 @@ static VOID ba_enqueue_reordering_packet(
+@@ -3657,12 +3693,19 @@ static VOID ba_enqueue_reordering_packet(
  #endif
  
  	msdu_blk = ba_mpdu_blk_alloc(pAd, pRxBlk);
@@ -790,7 +790,7 @@ Leave hardware RRO, WED ownership and the negotiated BA window unchanged.
  		msdu_blk->OpMode = pRxBlk->OpMode;
  		msdu_blk->bAMSDU = RX_BLK_TEST_FLAG(pRxBlk, fRX_AMSDU);
  
-@@ -3706,11 +3749,8 @@ static VOID ba_enqueue_reordering_packet(
+@@ -3710,11 +3753,8 @@ static VOID ba_enqueue_reordering_packet(
  				"(qlen:%d, BAWinSize:%d)\n",
  				pBAEntry->list.qlen, pBAEntry->BAWinSize);
  			dump_ba_list(&pBAEntry->list);
@@ -803,7 +803,7 @@ Leave hardware RRO, WED ownership and the negotiated BA window unchanged.
  	} else {
  		if (msdu_blk)
  			ba_mpdu_blk_free(ba_ctl, msdu_blk);
-@@ -3722,21 +3762,9 @@ static VOID ba_enqueue_reordering_packet(
+@@ -3726,21 +3766,9 @@ static VOID ba_enqueue_reordering_packet(
  			NdisReleaseSpinLock(&ba_ctl->mpdu_blk_pool[pRxBlk->band].lock);
  		}
  
@@ -827,7 +827,7 @@ Leave hardware RRO, WED ownership and the negotiated BA window unchanged.
  }
  #endif
  
-@@ -3749,11 +3777,11 @@ VOID ba_reorder(RTMP_ADAPTER *pAd, struct _RX_BLK *rx_blk, UCHAR wdev_idx)
+@@ -3753,11 +3781,11 @@ VOID ba_reorder(RTMP_ADAPTER *pAd, struct _RX_BLK *rx_blk, UCHAR wdev_idx)
  	UINT16 seq = rx_blk->SN;
  	struct BA_REC_ENTRY *ba_entry = NULL;
  
@@ -841,7 +841,7 @@ Leave hardware RRO, WED ownership and the negotiated BA window unchanged.
  
  #ifdef DOT11_EHT_BE
  		if (IS_ENTRY_MLO(pEntry)) {
-@@ -3763,15 +3791,16 @@ VOID ba_reorder(RTMP_ADAPTER *pAd, struct _RX_BLK *rx_blk, UCHAR wdev_idx)
+@@ -3767,15 +3795,16 @@ VOID ba_reorder(RTMP_ADAPTER *pAd, struct _RX_BLK *rx_blk, UCHAR wdev_idx)
  			mld_entry = rcu_dereference(pEntry->mld_entry);
  			if (!mld_entry) {
  				mt_rcu_read_unlock();
@@ -861,7 +861,7 @@ Leave hardware RRO, WED ownership and the negotiated BA window unchanged.
  			indicate_rx_pkt(pAd, rx_blk, wdev_idx);
  			tr_cnt->ba_err_tear_down++;
  			return;
-@@ -3905,7 +3934,7 @@ ba_reorder_check:
+@@ -3909,7 +3938,7 @@ ba_reorder_check:
  	else if (SEQ_SMALLER(seq, (((ba_entry->LastIndSeq + ba_entry->BAWinSize + 1)) & MAXSEQ), MAXSEQ)) {
  		if (ba_ctl->dbg_flag & SN_DUMP_WITHIN)
  			ba_resource_dump_all(pAd, SN_HISTORY);
@@ -870,7 +870,7 @@ Leave hardware RRO, WED ownership and the negotiated BA window unchanged.
  		ba_entry->PreviousReorderCase = WITHIN;
  	}
  	/* V. Receive seq surpasses Win(lastseq + nMSDU). So refresh all reorder buffer*/
-@@ -4196,6 +4225,7 @@ VOID ba_ctl_init(struct physical_device *ph_dev)
+@@ -4200,6 +4229,7 @@ VOID ba_ctl_init(struct physical_device *ph_dev)
  #ifdef RX_RPS_SUPPORT
  	os_zero_mem((UCHAR *)&ba_ctl->ba_timeout_bitmap_per_cpu[0][0], sizeof(UINT32) * BA_TIMEOUT_BITMAP_LEN * NR_CPUS);
  #endif

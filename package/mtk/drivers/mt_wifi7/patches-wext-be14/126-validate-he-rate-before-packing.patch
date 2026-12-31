@@ -1,6 +1,6 @@
 --- a/mt_wifi/common/cmm_info.c
 +++ b/mt_wifi/common/cmm_info.c
-@@ -7594,1 +7594,13 @@
+@@ -7605,1 +7605,13 @@
 -static BOOLEAN mtk_rate_map_bw_for_wdev(struct wifi_dev *wdev, UINT8 raw_bw, UINT8 *out_bw)
 +/* The WEXT tuple has two GI bits and shares the MCS byte with NSS.
 + * A high MCS bit may carry an HE DCM indication. Do not publish it
@@ -15,11 +15,11 @@
 +}
 +
 +static BOOLEAN mtk_rate_map_bw_for_wdev(struct wifi_dev *wdev, UINT8 raw_bw, UINT8 *out_bw)
-@@ -7704,2 +7716 @@
+@@ -7715,2 +7727 @@
 -		    ((raw_mode == MODE_EHT || raw_mode >= MODE_EHT_ER_SU) &&
 -		     (raw_mcs > 15 || rTxStatResult.rEntryTxRate.ShortGI > 2)))
 +		    !be14_rate_fits(raw_mode, raw_mcs, rTxStatResult.rEntryTxRate.ShortGI, mapped_bw))
-@@ -7766,2 +7777,2 @@
+@@ -7777,2 +7788,2 @@
 -	if ((raw_mode == MODE_EHT || raw_mode >= MODE_EHT_ER_SU) &&
 -	    (raw_nsts > 3 || raw_mcs > 15 || rRxStatResult.u1Gi > 2))
 +	if (raw_mode >= MODE_HE && (raw_nsts > 3 ||

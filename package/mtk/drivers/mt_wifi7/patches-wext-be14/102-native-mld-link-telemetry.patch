@@ -1,6 +1,6 @@
 --- a/mt_wifi/ap/ap_cfg.c
 +++ b/mt_wifi/ap/ap_cfg.c
-@@ -24811,6 +24811,39 @@
+@@ -24729,6 +24729,39 @@
   */
  #define BE14_ASSOC_FLAG 0x4d32
  #define BE14_ASSOC_ROW (3 * MAC_ADDR_LEN + 1 + 8 + 8)
@@ -40,7 +40,7 @@
  
  /* Module reload can reset admission counters while userspace survives. No
   * per-station data are cached; the random cookie only discriminates loads.
-@@ -24836,7 +24869,8 @@
+@@ -24754,7 +24787,8 @@
  static INT be14_assoc_snapshot(PRTMP_ADAPTER ad, RTMP_IOCTL_INPUT_STRUCT *wrq,
  	struct wifi_dev *ap)
  {
@@ -50,7 +50,7 @@
  	UINT used = 12;
  	u64 cookie;
  	INT i, ret = NDIS_STATUS_SUCCESS;
-@@ -24847,17 +24881,19 @@
+@@ -24765,17 +24799,19 @@
  		return RTMP_IO_EINVAL;
  	if (!wrq || !wrq->u.data.pointer)
  		return RTMP_IO_EFAULT;
@@ -74,7 +74,7 @@
  	NdisAcquireSpinLock(ad->MacTabLock);
  	mt_rcu_read_lock();
  	for (i = 1; VALID_UCAST_ENTRY_WCID(ad, i); i++) {
-@@ -24869,13 +24905,13 @@
+@@ -24787,13 +24823,13 @@
  
  		if (e->wdev != ap || !IS_ENTRY_CLIENT(e) || e->Sst != SST_ASSOC)
  			continue;
@@ -91,7 +91,7 @@
  		COPY_MAC_ADDR(row, ap->bssid);
  		COPY_MAC_ADDR(row + 6, e->Addr);
  		stamp = (u64)atomic64_read_acquire(&e->be14_assoc_stamp);
-@@ -24889,16 +24925,8 @@
+@@ -24807,16 +24843,8 @@
  				continue;
  			COPY_MAC_ADDR(row + 12, row + 6);
  		} else {
@@ -109,7 +109,7 @@
  			ticket = READ_ONCE(e->be14_group_token);
  			if (!m || !READ_ONCE(m->valid) || !READ_ONCE(e->mlo.mlo_en) ||
  			    !be14_group_alive(m->mld_sta_idx, ticket))
-@@ -24911,6 +24939,31 @@
+@@ -24829,6 +24857,31 @@
  				continue;
  			COPY_MAC_ADDR(row + 12, m->addr);
  		}
@@ -141,7 +141,7 @@
  		/* A transition can invalidate the ticket independently of MacTabLock.
  		 * Recheck after reading the immutable RCU record. Userspace brackets
  		 * station counters with two such snapshots at the same generation.
-@@ -24921,16 +24974,14 @@
+@@ -24839,16 +24892,14 @@
  		    memcmp(row, ap->bssid, MAC_ADDR_LEN) ||
  		    memcmp(row + 6, e->Addr, MAC_ADDR_LEN) ||
  		    (role == 2 && READ_ONCE(e->be14_group_token) != ticket) ||
@@ -163,7 +163,7 @@
  	}
  	mt_rcu_read_unlock();
  	NdisReleaseSpinLock(ad->MacTabLock);
-@@ -24940,7 +24991,7 @@
+@@ -24858,7 +24909,7 @@
  		else
  			wrq->u.data.length = used;
  	}
@@ -172,7 +172,7 @@
  	return ret;
  }
  
-@@ -25074,7 +25125,8 @@
+@@ -24992,7 +25043,8 @@
  #endif /* DBG */
          case CMD_RTPRIV_IOCTL_GET_MAC_TABLE_STRUCT:
  #ifdef DOT11_EHT_BE
@@ -208,7 +208,7 @@
  struct mld_mac_table_entry_t {
 --- a/mt_wifi/chip/mcu/cmm_fw_uni_event.c
 +++ b/mt_wifi/chip/mcu/cmm_fw_uni_event.c
-@@ -7560,6 +7560,9 @@
+@@ -7575,6 +7575,9 @@
  
  		if (pEntry && pEntry->wdev && (IS_ENTRY_CLIENT(pEntry) ||
  			IS_ENTRY_PEER_AP(pEntry) || IS_ENTRY_REPEATER(pEntry)) && pEntry->Sst == SST_ASSOC) {
@@ -218,7 +218,7 @@
  			tx_bytes = 0;
  			rx_bytes = 0;
  			for (k = 0; k < MAX_ACCESS_CAT_NUM; k++) {
-@@ -7572,6 +7575,9 @@
+@@ -7587,6 +7590,9 @@
  			/* sta counter by mpdu, per link */
  			pEntry->TxBytes += tx_bytes;
  			pEntry->RxBytes += rx_bytes;
@@ -228,7 +228,7 @@
  			pEntry->OneSecTxBytes = tx_bytes;
  			pEntry->OneSecRxBytes = rx_bytes;
  
-@@ -7740,8 +7746,14 @@
+@@ -7755,8 +7761,14 @@
  			struct UNI_EVENT_ONE_STA_TRX_MSDU_COUNT_T *prTRxMsduCountResult =
  				(struct UNI_EVENT_ONE_STA_TRX_MSDU_COUNT_T *)&prEventResult->arTRxMsduCountResult[Idx];
  
@@ -243,7 +243,7 @@
  			pEntry->one_sec_rx_pkts = le2cpu32(prTRxMsduCountResult->u4RxMsduCnt);
  			pEntry->one_sec_tx_pkts = le2cpu32(prTRxMsduCountResult->u4TxMsduCnt);
  
-@@ -7938,6 +7950,9 @@
+@@ -7953,6 +7965,9 @@
  			struct UNI_EVENT_ONE_STA_DATA_TX_RETRY_COUNT_T *prDataTxRetryCountResult =
  							(struct UNI_EVENT_ONE_STA_DATA_TX_RETRY_COUNT_T *)&prEventResult->arDataTxRetryCountResult[Idx];
  
@@ -253,7 +253,7 @@
  #ifdef TXRX_STAT_SUPPORT
  			pEntry->TxPacketsRetryCnt.QuadPart += prDataTxRetryCountResult->u2TxRetryCnt;
  			if (pEntry->pAd) {
-@@ -7953,6 +7968,9 @@
+@@ -7968,6 +7983,9 @@
  #endif
  #ifdef TR181_SUPPORT
  			pEntry->TxRetriedPktCount += le2cpu16(prDataTxRetryCountResult->u2TxRetryCnt);
