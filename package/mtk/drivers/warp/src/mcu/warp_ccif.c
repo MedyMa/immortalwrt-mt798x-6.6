@@ -131,7 +131,15 @@ static int ccif_pre_rx(struct woif_bus *bus)
 */
 static int ccif_post_rx(struct woif_bus *bus)
 {
-	warp_ccif_set_ack(bus->hw);
+	/* A WO exception may have arrived while RX was masked. Only ACK
+	 * the data channel here, without changing the shared IRQ mask.
+	 */
+	struct ccif_entry ack = *(struct ccif_entry *)bus->hw;
+	struct ccif_ring_ctrl rx = *ack.rx_ring;
+
+	rx.irq_mask = BIT(AP2WO_RXCH_NUM);
+	ack.rx_ring = &rx;
+	warp_ccif_set_ack(&ack);
 	if (READ_ONCE(bus->online))
 		warp_ccif_isr_ctrl(bus->hw, true);
 	return 0;

@@ -182,6 +182,12 @@ static int ser_reserve_l1_event(UINT32 chip_id, UINT32 hw_id, UINT32 event)
 			if (cb->ser_level != SER_LV_1_0 || cb->chip_id != chip_id ||
 			    cb->hw_id != hw_id)
 				continue;
+			if ((event & SER_DMA_RETRY_EVENT) &&
+			    (cb->ser_state != SER_LV_1_0_STATE_STOP_PDMA0 ||
+			     !READ_ONCE(cb->ser_timer.Valid) ||
+			     !READ_ONCE(cb->ser_timer.Repeat) ||
+			     READ_ONCE(cb->dma_retry) != ((event >> 16) & 3U)))
+				break;
 			if (cb->reserved_event && cb->reserved_event != event)
 				break;
 			cb->reserved_event = event;
@@ -879,15 +885,22 @@ VOID ser_l1_timeout(PVOID SystemSpecific1, PVOID FunctionContext,
 		return;
 	retry = READ_ONCE(ser_cb->dma_retry);
 	if (retry) {
-		/* The worker looks up current adapters. No cached pointers,
-		 * MMIO, or DMA operations from timer context.
+		/* Values above the wire retry tag count 5 s ticks. Never
+		 * overwrite an abort, or enqueue a countdown as a DMA event.
 		 */
+		if (state != SER_LV_1_0_STATE_STOP_PDMA0 ||
+		    retry > SER_DMA_RETRY_LIMIT + SER_DMA_BACKOFF_TICKS)
+			return;
+		if (retry > SER_DMA_RETRY_LIMIT) {
+			if (cmpxchg(&ser_cb->dma_retry, retry, retry - 1) != retry)
+				return;
+			retry--;
+		}
 		if (retry <= SER_DMA_RETRY_LIMIT) {
 			UINT32 event = SER_DMA_RETRY_EVENT | (retry << 16);
 
-			if (ser_event_enq(ser_cb->chip_id, SER_LV_1_0, event,
-					  ser_cb->hw_id) == NDIS_STATUS_RESOURCES)
-				ser_reserve_l1_event(ser_cb->chip_id, ser_cb->hw_id, event);
+			/* Coalesce watchdog ticks while the worker is busy. */
+			ser_reserve_l1_event(ser_cb->chip_id, ser_cb->hw_id, event);
 		}
 		return;
 	}
@@ -1136,8 +1149,8 @@ static int ser_handler(
 	}
 
 #ifdef MTK_FE_RESET_RECOVER
-	if (level == SER_LV_1_0 && event == SER_LV_1_0_EVT_STOP_PDMA_PRE &&
-	    !ser_begin_fe_resume(ser_cb, state))
+	if (level == SER_LV_1_0 && (event & SER_LV_1_0_EVT_STOP_PDMA_PRE) &&
+	    (event != SER_LV_1_0_EVT_STOP_PDMA_PRE || !ser_begin_fe_resume(ser_cb, state)))
 		return NDIS_STATUS_FAILURE;
 #endif
 	_ser_handler(ser_cb);
@@ -1286,5 +1299,47 @@ INT ser_mngr_exit(
 	NdisFreeSpinLock(&_ser_ctrl->cb_lsit_lock);
 
 	return status;
+}
+
+/* Last close invalidates the physical device's timers, but the SER manager
+ * survives. Retire only a parked retry before the first firmware command.
+ * HWIFI still owns the rings and must verify that DMA has stopped.
+ */
+void ser_reset_expired_l1(struct _RTMP_ADAPTER *ad)
+{
+	struct physical_device *device = ad->physical_dev;
+	struct ser_ctrl_t *ctrl = ser_get_ser_ctrl();
+	struct ser_cb_t *cb;
+	unsigned long flags;
+
+	if (!device || device->chip_id != 0x7990 ||
+	    READ_ONCE(ctrl->ser_func_state) != RTMP_TASK_STAT_RUNNING)
+		return;
+
+	RTMP_SPIN_LOCK_IRQSAVE(&ctrl->cb_lsit_lock, &flags);
+	DlListForEach(cb, &ctrl->ser_cb_list, struct ser_cb_t, list) {
+		UINT8 retry;
+
+		if (cb->ser_level != SER_LV_1_0 || cb->chip_id != device->chip_id ||
+		    cb->hw_id != device->hw_id)
+			continue;
+		/* A final watchdog tick may already have read Valid. */
+recheck:
+		retry = READ_ONCE(cb->dma_retry);
+		if (cb->ser_state != SER_LV_1_0_STATE_STOP_PDMA0 ||
+		    cb->ser_timer.ph_dev != device || READ_ONCE(cb->ser_timer.Valid) ||
+		    !retry || retry > SER_DMA_RETRY_LIMIT + SER_DMA_BACKOFF_TICKS ||
+		    (cb->reserved_event && !(cb->reserved_event & SER_DMA_RETRY_EVENT)))
+			break;
+		if (cmpxchg(&cb->dma_retry, retry, 0) != retry)
+			goto recheck;
+		WRITE_ONCE(cb->ser_timer.Repeat, FALSE);
+		cb->reserved_event = 0;
+		cb->dma_stopped = FALSE;
+		cb->ser_state = SER_LV_1_0_STATE_STOP_IDLE;
+		device->ErrRecoveryCtl.errRecovStage = ERR_RECOV_STAGE_STOP_IDLE;
+		break;
+	}
+	RTMP_SPIN_UNLOCK_IRQRESTORE(&ctrl->cb_lsit_lock, &flags);
 }
 #endif /* ERR_RECOVERY */

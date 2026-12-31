@@ -38,6 +38,7 @@
 
 #define SER_DMA_RETRY_EVENT BIT(29)
 #define SER_DMA_RETRY_LIMIT 3
+#define SER_DMA_BACKOFF_TICKS 6
 #define SER_DMA_IN_PROGRESS 0xff
 #define SER_LV_1_0_TIMEOUT                     5000 /* 5sec */
 
@@ -121,7 +122,7 @@ struct ser_cb_t {
 	UINT32 reserved_event;
 	UINT32 ser_times[SER_TIME_ID_END];
 	RALINK_TIMER_STRUCT ser_timer;
-	/* Only the SER worker changes the budget. The timer only posts events. */
+	/* Worker owns each attempt. Timer can only count down and post. */
 	UINT8 dma_retry;
 	BOOLEAN dma_stopped;
 };
@@ -203,6 +204,7 @@ void ser_dump_timelog(
 	struct _RTMP_ADAPTER *ad,
 	UINT8 ser_lv);
 
+void ser_reset_expired_l1(struct _RTMP_ADAPTER *ad);
 void ser_cancel_l1_watchdog(struct ser_cb_t *ser_cb);
 VOID ser_l1_timeout(
 	PVOID SystemSpecific1,

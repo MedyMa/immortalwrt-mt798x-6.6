@@ -1077,6 +1077,7 @@ mtk_rx_tk_cache_init(struct mtk_hw_dev *dev, struct mtk_rx_tk_mgmt *tk)
 err:
 	mtk_idr_for_each_entry(&tk->base, tk_entry, id) {
 		list_del(&tk_entry->list);
+		mtk_idr_entry_unregister(&tk->base, &tk_entry->sid);
 		mtk_rx_tk_free_entry(tk, tk_entry);
 	}
 

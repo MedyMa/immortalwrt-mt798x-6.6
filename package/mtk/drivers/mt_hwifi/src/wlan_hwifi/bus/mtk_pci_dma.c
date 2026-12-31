@@ -707,6 +707,8 @@ pci_dma_init_rx_event_queue(
 		buf = &cb->dma_buf;
 		buf->alloc_size = rq->rx_buf_size;
 		cb->pkt = pci_dma_rx_pkt_alloc(to_device(trans), rq, buf, true);
+		if (!cb->pkt)
+			break;
 
 		/*write rxd*/
 		fill_rxd(cb, 0, 0);
@@ -715,7 +717,7 @@ pci_dma_init_rx_event_queue(
 		desc_pa += q->desc_size;
 	}
 	q->head = q->q_size - 1;
-	q->tail = q->q_size;
+	q->tail = i;
 }
 
 #ifdef CONFIG_HWIFI_RX_PROCESS_WORKQUEUE
@@ -779,7 +781,7 @@ pci_dma_init_rx_data_queue(
 	u16 q_sz = q->q_size;
 	dma_addr_t desc_pa;
 	int i;
-	u32 id = 0;
+	int id = 0;
 
 	rq->magic_cnt = 0;
 	desc_va = desc->alloc_va;
@@ -800,14 +802,24 @@ pci_dma_init_rx_data_queue(
 		buf = &cb->dma_buf;
 		buf->alloc_size = rq->rx_buf_size;
 		cb->pkt = pci_dma_rx_pkt_alloc(to_device(trans), rq, buf, true);
+		if (!cb->pkt)
+			break;
 
 		if (rq->q.q_attr == Q_RX_DATA_MSDU_PG) {
-			rro_msdu_page_hash_init(trans, cb->pkt, buf->alloc_va,
-				buf->alloc_pa);
+			id = rro_msdu_page_hash_init(trans, cb->pkt, buf->alloc_va,
+						     buf->alloc_pa);
 		} else if (test_bit(RQ_FLAG_RX_DATA_TKID, &rq->rq_flags)) {
 			id = mtk_rx_tk_request_entry(to_rx_tk_mgmt(trans),
 				cb->pkt, buf->alloc_size, buf->alloc_va,
 				buf->alloc_pa);
+		}
+		if (id < 0) {
+			/* Neither the token pool nor the page hash took ownership. */
+			dma_unmap_single(to_device(trans), buf->alloc_pa,
+					 buf->alloc_size, DMA_FROM_DEVICE);
+			put_page(virt_to_head_page(cb->pkt));
+			cb->pkt = NULL;
+			break;
 		}
 
 		/*write rxd*/
@@ -816,10 +828,10 @@ update_desc:
 		desc_va = (unsigned char *) desc_va + q->desc_size;
 		desc_pa += q->desc_size;
 	}
-	if (rq->q.q_attr == Q_RX_DATA_RRO)
+	if (i == q_sz && rq->q.q_attr == Q_RX_DATA_RRO)
 		rq->tail_sid = id;
 	q->head = q->q_size - 1;
-	q->tail = q->q_size;
+	q->tail = i;
 
 #ifdef CONFIG_HWIFI_RX_PROCESS_WORKQUEUE
 	if (rq->rx_offload.kfifo_enable)
@@ -1834,12 +1846,11 @@ pci_dma_queue_napi_init(struct pci_trans *trans,
 	struct pci_queue *q, u8 res_id, void *cb)
 {
 	u8 map_id = ffs(q->hw_int_mask)-1;
-	u8 vec_id = pci_dma_get_vec_id_by_int_mask(trans, q->isr_map_idx, 1 << map_id);
 
 	if (map_id >= 32)
 		return -EINVAL;
 
-	q->vec_id = vec_id;
+	q->vec_id = pci_dma_get_vec_id_by_int_mask(trans, q->isr_map_idx, BIT(map_id));
 	q->resource_idx = res_id;
 	trans->isr_map[q->isr_map_idx][map_id] = &q->napi;
 	netif_napi_add_weight(&trans->napi_dev, &q->napi, cb, NAPI_POLL_WEIGHT);
@@ -1906,9 +1917,18 @@ pci_dma_sw_init_tx_queue(struct pci_trans *trans)
 		ret = pci_dma_queue_napi_init(trans,
 			(struct pci_queue *) tq, i, pci_dma_tx_done_poll);
 		if (ret)
-			goto end;
+			goto err;
 	}
-end:
+	return 0;
+err:
+	pci_dma_exit_tx_queue(trans, tq);
+	while (i-- > 0) {
+		tq = &trans->txq[i];
+		if (tq->q.disable)
+			continue;
+		pci_dma_queue_napi_exit(trans, &tq->q);
+		pci_dma_exit_tx_queue(trans, tq);
+	}
 	return ret;
 }
 
@@ -1972,6 +1992,13 @@ pci_dma_init_rx_queue(struct pci_trans *trans, struct pci_rx_queue *rq)
 		rq->q_ops->init(trans, rq);
 }
 
+static inline void
+pci_dma_exit_rx_queue(struct pci_trans *trans, struct pci_rx_queue *rq)
+{
+	if (rq->q_ops->exit)
+		rq->q_ops->exit(trans, rq);
+}
+
 static int
 pci_dma_sw_init_rx_queue(struct pci_trans *trans)
 {
@@ -1987,20 +2014,31 @@ pci_dma_sw_init_rx_queue(struct pci_trans *trans)
 			continue;
 
 		pci_dma_init_rx_queue(trans, rq);
+		/* These two void callbacks publish the prepared descriptor count.
+		 * RRO, NPU and offloaded queues retain their own conventions.
+		 */
+		if ((rq->q_ops->init == pci_dma_init_rx_event_queue ||
+		     rq->q_ops->init == pci_dma_init_rx_data_queue) &&
+		    rq->q.tail != rq->q.q_size) {
+			ret = -ENOMEM;
+			goto err;
+		}
 		ret = pci_dma_queue_napi_init(trans,
 			(struct pci_queue *) rq, i, pci_dma_rx_poll);
 		if (ret)
-			goto end;
+			goto err;
 	}
-end:
+	return 0;
+err:
+	pci_dma_exit_rx_queue(trans, rq);
+	while (i-- > 0) {
+		rq = &trans->rxq[i];
+		if (rq->q.disable)
+			continue;
+		pci_dma_queue_napi_exit(trans, &rq->q);
+		pci_dma_exit_rx_queue(trans, rq);
+	}
 	return ret;
-}
-
-static inline void
-pci_dma_exit_rx_queue(struct pci_trans *trans, struct pci_rx_queue *rq)
-{
-	if (rq->q_ops->exit)
-		rq->q_ops->exit(trans, rq);
 }
 
 static int
@@ -2152,6 +2190,7 @@ pci_dma_preinit_device(void *hw)
 	ret = pci_dma_sw_preinit_device(trans);
 	if (ret)
 		goto err;
+	set_bit(BUS_TRANS_FLAG_RRO_PREPARED, &to_bus_trans(hw)->flag);
 
 	ret = pci_dma_hw_preinit_device(trans);
 	if (ret)
@@ -2173,54 +2212,65 @@ pci_dma_sw_init_device(struct pci_trans *trans)
 	if (ret) {
 		dev_err(to_device(trans), "%s(): TXQ init failed, ret = %d\n",
 			__func__, ret);
-		goto err;
+		goto err_tx;
 	}
 
 	ret = pci_dma_sw_init_rx_queue(trans);
 	if (ret) {
 		dev_err(to_device(trans), "%s(): RXQ init failed, ret = %d\n",
 			__func__, ret);
-		goto err;
+		goto err_rx;
 	}
 
 	ret = pci_dma_sw_init_mcu2host_swi(trans);
 	if (ret) {
 		dev_err(to_device(trans), "%s(): MCU2HOST init failed, ret = %d\n",
 			__func__, ret);
-		goto err;
+		goto err_swi;
 	}
 
 	ret = pci_dma_sw_init_host_int(trans);
 	if (ret) {
 		dev_err(to_device(trans), "%s(): Host interrupt init failed, ret = %d\n",
 			__func__, ret);
-		goto err;
+		goto err_irq;
 	}
 	/*interrupt sw initial*/
 	ret = pci_dma_sw_init_irq(trans);
 	if (ret) {
 		dev_err(to_device(trans), "%s(): IRQ init failed, ret = %d\n",
 			__func__, ret);
-		goto err;
+		goto err_irq;
 	}
 
 	ret = pci_dma_sw_init_dbg(trans);
 	if (ret) {
 		dev_err(to_device(trans), "%s(): debug init failed, ret = %d\n",
 			__func__, ret);
-		goto err;
+		goto err_dbg;
 	}
 
 	ret = pci_dma_sw_init_dmy(trans);
 	if (ret) {
 		dev_err(to_device(trans), "%s(): dmy init failed, ret = %d\n",
 			__func__, ret);
-		goto err;
+		goto err_dmy;
 	}
 
 	return 0;
-err:
-	return -EINVAL;
+err_dmy:
+	pci_dma_sw_exit_dbg(trans);
+err_dbg:
+	pci_dma_sw_exit_irq(trans);
+err_irq:
+	pci_dma_sw_exit_mcu2host_swi(trans);
+err_swi:
+	pci_dma_sw_exit_rx_queue(trans);
+err_rx:
+	pci_dma_sw_exit_tx_queue(trans);
+err_tx:
+	rro_sw_exit(trans);
+	return ret;
 }
 
 static int
@@ -2239,6 +2289,8 @@ pci_dma_init_device(void *hw)
 	struct pci_trans *trans = to_pci_trans(hw);
 	int ret;
 
+	/* From here the queue unwind owns RRO, even on failure. */
+	clear_bit(BUS_TRANS_FLAG_RRO_PREPARED, &to_bus_trans(hw)->flag);
 	/*init txrx queue*/
 	ret = pci_dma_sw_init_device(trans);
 	if (ret)
@@ -2309,6 +2361,10 @@ pci_dma_exit_device(void *hw)
 {
 	struct pci_trans *trans = to_pci_trans(hw);
 
+	if (test_and_clear_bit(BUS_TRANS_FLAG_RRO_PREPARED, &to_bus_trans(hw)->flag)) {
+		rro_sw_exit(trans);
+		return;
+	}
 	pci_dma_hw_exit_device(trans);
 	pci_dma_sw_exit_device(trans);
 }

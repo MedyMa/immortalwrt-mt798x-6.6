@@ -1239,8 +1239,8 @@ EXPORT_SYMBOL(warp_client_remove);
 /*
 *
 */
-int
-warp_ring_init(void *priv_data)
+static int
+warp_prepare_rings(void *priv_data, bool recovering)
 {
 	int ret = 0;
 	struct warp_entry *warp = NULL;
@@ -1320,7 +1320,12 @@ warp_ring_init(void *priv_data)
 #ifdef WED_RX_D_SUPPORT
 #ifdef WED_RX_HW_RRO_2_0
 	/* setup cfg to wo*/
-	warp_set_rrocfg(wed, warp->idx, &warp->wifi.hw);
+	/* During SER, the old WO configuration may have been lost. Do not
+	 * enable DMA without an ACK for the new MIOD and feedback rings.
+	 * Leave ownership with the local stop path, not interface HALT.
+	 */
+	if (warp_set_rrocfg(wed, warp->idx, &warp->wifi.hw) && recovering)
+		return -EINPROGRESS;
 #endif
 #endif
 
@@ -1342,14 +1347,33 @@ warp_ring_init(void *priv_data)
 #endif
 end:
 #ifdef CONFIG_WARP_V3
-	/* The failed bus has no START flag. Its normal stop path will
-	 * skip it, so tear down any partial allocations here. */
+	/* SER must keep the local WO client alive. Its caller marks this
+	 * bus STOP_PENDING, including failures before the START flag.
+	 */
+	if (ret && recovering)
+		return -EINPROGRESS;
+	/* The ordinary attach path has no recovery worker. */
 	if (ret)
 		warp_ring_exit(priv_data);
 #endif
 	return ret;
 }
+
+int warp_ring_init(void *priv_data)
+{
+	return warp_prepare_rings(priv_data, false);
+}
 EXPORT_SYMBOL(warp_ring_init);
+
+int warp_ring_init_ser(void *priv_data)
+{
+#ifdef CONFIG_WARP_V3
+	return warp_prepare_rings(priv_data, true);
+#else
+	return warp_ring_init(priv_data);
+#endif
+}
+EXPORT_SYMBOL(warp_ring_init_ser);
 
 /*
 *

@@ -370,8 +370,12 @@ hwifi_start(struct _RTMP_ADAPTER *ad)
 
 	MTWF_DBG(ad, DBG_CAT_INTF, CATINTF_UP, DBG_LVL_NOTICE, "\n");
 
-	if (hwifi_get_inf_num(ad) == 0)
+	if (hwifi_get_inf_num(ad) == 0) {
+#ifdef ERR_RECOVERY
+		ser_reset_expired_l1(ad);
+#endif
 		HwCmdThreadInit(ad->physical_dev);
+	}
 
 
 	mac_dev->ops->set_fw_mode(&mac_dev->hw, WM_CPU, ph_dev->TestModeEn);

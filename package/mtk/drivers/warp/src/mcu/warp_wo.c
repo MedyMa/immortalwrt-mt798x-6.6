@@ -367,9 +367,16 @@ static void bus_ring_exit(struct woif_bus *bus)
 }
 
 
-/*
-*
-*/
+static void bus_rx_retry(struct timer_list *timer)
+{
+	struct woif_bus *bus = container_of(timer, struct woif_bus, rx_retry);
+
+	spin_lock(&bus->tx_ring.lock);
+	if (bus->online)
+		tasklet_hi_schedule(&bus->rx_task);
+	spin_unlock(&bus->tx_ring.lock);
+}
+
 static void bus_rx_task(unsigned long data)
 {
 	struct woif_entry *woif = (struct woif_entry *)data;
@@ -384,7 +391,7 @@ static void bus_rx_task(unsigned long data)
 	u32 didx, cidx;
 	u32 ctrl;
 	u32 budget;
-	bool reschedule = false;
+	bool stalled = false;
 
 	if (!smp_load_acquire(&bus->online))
 		return;
@@ -457,31 +464,44 @@ static void bus_rx_task(unsigned long data)
 			/* update dma_idx */
 			warp_woif_bus_get_rx_res(bus, &didx, &cidx);
 
-			bus->post_rx(bus);
-
 			rx_ctrl->dbg_ddone_check = 0;
 		} else {
-			/* Never spin in softirq on a stalled firmware producer. */
-			if (++rx_ctrl->dbg_ddone_check < 10)
-				reschedule = true;
-			else {
-				warp_dbg(WARP_DBG_ERR, "CCIF descriptor %u stalled\n", cidx);
-				rx_ctrl->dbg_ddone_check = 0;
-			}
+			/* Leave CIDX unchanged until the producer publishes DDONE. */
+			stalled = true;
 			goto end;
 		}
 	}
 
-	if (didx != cidx) {
-		warp_dbg(WARP_DBG_INF, "%s(): didx is updated, so re-schedule, dma_idx:%d->%d\n",
-			__func__, cidx, didx);
-		reschedule = true;
-	}
-
 end:
 	spin_unlock(&rx_ctrl->lock);
-	if (reschedule && READ_ONCE(bus->online))
-		tasklet_hi_schedule(&bus->rx_task);
+	/* Serialize timer rearming and IRQ unmasking with woif_bus_exit(). */
+	spin_lock(&bus->tx_ring.lock);
+	if (!bus->online)
+		goto out;
+	if (stalled && ++rx_ctrl->dbg_ddone_check < 10) {
+		mod_timer(&bus->rx_retry, jiffies + 1);
+		goto out;
+	}
+	if (stalled)
+		warp_dbg(WARP_DBG_ERR, "CCIF descriptor %u stalled\n", cidx);
+	rx_ctrl->dbg_ddone_check = 0;
+
+	/* Even an empty IRQ must be acknowledged. Recheck after unmasking
+	 * to catch a producer update racing the ACK. Never spin on a
+	 * descriptor that exhausted its retries or on invalid indices.
+	 */
+	bus->post_rx(bus);
+	warp_woif_bus_get_rx_res(bus, &didx, &cidx);
+	if (didx != cidx && didx < rx_ctrl->ring_len && cidx < rx_ctrl->ring_len) {
+		cidx = (cidx + 1) % rx_ctrl->ring_len;
+		rxd = rx_ring->cell[cidx].alloc_va;
+		if (!stalled || (le32_to_cpu(READ_ONCE(rxd->ctrl)) & WED_CTL_DMA_DONE)) {
+			bus->pre_rx(bus);
+			tasklet_hi_schedule(&bus->rx_task);
+		}
+	}
+out:
+	spin_unlock(&bus->tx_ring.lock);
 }
 
 /*
@@ -509,6 +529,7 @@ static int woif_bus_init(struct woif_entry *woif,
 	ccif_bus_register(bus);
 	bus->pdev = pdev;
 	tasklet_init(&bus->rx_task, bus_rx_task, (unsigned long)woif);
+	timer_setup(&bus->rx_retry, bus_rx_retry, 0);
 	bus->rx_ring.dbg_ddone_check = 0;
 	if (bus_ring_init(bus))
 		return -ENOMEM;
@@ -525,6 +546,7 @@ static void woif_bus_exit(struct woif_entry *woif)
 	spin_lock_bh(&bus->tx_ring.lock);
 	WRITE_ONCE(bus->online, false);
 	spin_unlock_bh(&bus->tx_ring.lock);
+	del_timer_sync(&bus->rx_retry);
 	if (bus->exit)
 		bus->exit(bus);
 	bus_ring_exit(bus);

@@ -259,11 +259,12 @@ err_bus_start:
 	    (ret == -EINPROGRESS && test_bit(HWIFI_STATE_RESET, &dev->state)))
 		return -EINPROGRESS;
 err_bus_init:
-	mtk_bus_exit_device(dev->bus_trans);
 err_bus_preinit:
+	mtk_bus_exit_device(dev->bus_trans);
 	mtk_tk_exit(dev);
 err_tk_init:
-	return ret;
+	/* The shared pool and all prepared queues have been unwound. */
+	return ret == -ENOMEM ? -ENOBUFS : ret;
 }
 
 int

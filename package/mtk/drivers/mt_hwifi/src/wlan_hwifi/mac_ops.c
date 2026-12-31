@@ -219,13 +219,46 @@ mtk_ge_mld_remove_link(struct mtk_hw_dev *dev, struct mtk_hw_bss *hw_bss)
 	return ret;
 }
 
+/* A close can take over an unfinished SER stop. Never release tokens
+ * while either PCI function or its WED still owns the rings.
+ */
+static bool mtk_ge_stop_pending(struct mtk_hw_dev *dev)
+{
+	struct mtk_bus_trans *bus;
+
+	for (bus = dev->bus_trans; bus; bus = bus->next)
+		if (test_bit(BUS_TRANS_FLAG_STOP_PENDING, &bus->flag))
+			return true;
+	return false;
+}
+
+static int mtk_ge_drain_dma(struct mtk_hw_dev *dev)
+{
+	if (mtk_ge_stop_pending(dev))
+		set_bit(HWIFI_STATE_RESET, &dev->state);
+	mtk_bus_stop_device(dev->bus_trans);
+	if (mtk_ge_stop_pending(dev))
+		return -EBUSY;
+	clear_bit(HWIFI_STATE_RESET_FAILED, &dev->state);
+	clear_bit(HWIFI_STATE_RESET, &dev->state);
+	return 0;
+}
+
 static int
 mtk_ge_start(struct mtk_hw_dev *dev)
 {
 	int ret = 0;
 
 	if (!test_bit(HWIFI_STATE_RUNNING, &dev->state)) {
-		mtk_bus_stop_device(dev->bus_trans);
+		bool retained = mtk_ge_stop_pending(dev);
+
+		ret = mtk_ge_drain_dma(dev);
+		if (ret)
+			return ret;
+		if (retained) {
+			mtk_bus_exit_device(dev->bus_trans);
+			mtk_tk_exit(dev);
+		}
 		ret = mtk_tk_init(dev);
 		if (ret)
 			goto err_tk_init;
@@ -261,9 +294,9 @@ err_init_after_fwdl:
 err_mcu_start:
 	mtk_bus_stop_device(dev->bus_trans);
 err_bus_start:
-	mtk_bus_exit_device(dev->bus_trans);
 err_bus_init:
 err_bus_preinit:
+	mtk_bus_exit_device(dev->bus_trans);
 	mtk_tk_exit(dev);
 err_tk_init:
 	return ret;
@@ -273,10 +306,14 @@ static int
 mtk_ge_stop(struct mtk_hw_dev *dev)
 {
 	mutex_lock(&dev->mutex);
-	clear_bit(HWIFI_STATE_RUNNING, &dev->state);
+	if (!test_and_clear_bit(HWIFI_STATE_RUNNING, &dev->state)) {
+		mutex_unlock(&dev->mutex);
+		return mtk_ge_stop_pending(dev) ? -EBUSY : 0;
+	}
 	mutex_unlock(&dev->mutex);
 	mtk_mcu_stop_device(dev);
-	mtk_bus_stop_device(dev->bus_trans);
+	if (mtk_ge_drain_dma(dev))
+		return -EBUSY;
 	mtk_bus_exit_device(dev->bus_trans);
 	mtk_tk_exit(dev);
 	return 0;

@@ -2187,7 +2187,44 @@ static int reset_wed_rx_page_bm(struct wed_entry *wed, u32 reset_type)
 static bool warp_ser_dma_idle(struct wed_entry *wed, struct wdma_entry *wdma)
 {
 	struct warp_entry *warp = wed->warp;
+	u32 reset_mask = BIT(WED_MOD_RST_FLD_WPDMA_INT_AGT) |
+			 BIT(WED_MOD_RST_FLD_WPDMA_RX_D_DRV) |
+			 BIT(WED_MOD_RST_FLD_RX_RRO_QM) |
+			 BIT(WED_MOD_RST_FLD_RX_ROUTE_QM) |
+			 BIT(WED_MOD_RST_FLD_WDMA_TX_DRV) |
+			 BIT(WED_MOD_RST_FLD_WED_RX_DMA) |
+			 BIT(WED_MOD_RST_FLD_RX_BM);
 	u32 val;
+
+	/* WHNAT_RESET only logs timeouts. A module held in reset may look
+	 * idle, so verify deassertion before resuming WO or freeing rings.
+	 * Check only the modules used by this SER path.
+	 */
+#ifdef WED_TX_SUPPORT
+	reset_mask |= BIT(WED_MOD_RST_FLD_WED_TX_DMA) |
+		      BIT(WED_MOD_RST_FLD_WPDMA_TX_DRV);
+#endif
+#ifdef WED_HW_TX_SUPPORT
+	reset_mask |= BIT(WED_MOD_RST_FLD_WDMA_INT_AGT) |
+		      BIT(WED_MOD_RST_FLD_WDMA_RX_DRV) |
+		      BIT(WED_MOD_RST_FLD_TX_FREE_AGT) |
+		      BIT(WED_MOD_RST_FLD_TX_BM);
+#endif
+#ifdef WED_PAO_SUPPORT
+	reset_mask |= BIT(WED_MOD_RST_FLD_TX_PAO);
+#endif
+#ifdef WED_RX_SUPPORT
+	reset_mask |= BIT(WED_MOD_RST_FLD_WPDMA_RX_DRV);
+#endif
+	if (warp->wifi.hw.hw_cap & BIT(WIFI_HW_CAP_RRO_3_0))
+		reset_mask |= BIT(WED_MOD_RST_FLD_RRO_RX_TO_PG) |
+			      BIT(WED_MOD_RST_FLD_RX_PG_BM);
+	warp_io_read32(wed, WED_MOD_RST, &val);
+	if (val & reset_mask) {
+		warp_dbg(WARP_DBG_ERR, "%s(): pending WED module reset 0x%x\n",
+			 __func__, val & reset_mask);
+		return false;
+	}
 
 	warp_io_read32(wed, WED_CTRL, &val);
 #ifdef WED_HW_TX_SUPPORT

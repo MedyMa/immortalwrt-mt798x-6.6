@@ -225,6 +225,9 @@ warp_reset_handler(void *priv_data, u32 ser_status);
 void
 warp_dma_handler(void *priv_data, int dma_ctrl);
 
+#define WARP_HAS_SER_RING_INIT 1
+int warp_ring_init_ser(void *priv_data);
+
 #define WARP_HAS_CHECKED_DMA_START 1
 int warp_dma_start_checked(void *priv_data);
 

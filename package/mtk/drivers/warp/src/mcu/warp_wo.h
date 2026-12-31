@@ -17,6 +17,7 @@
 #ifndef _WARP_WO_H_
 #define _WARP_WO_H_
 
+#include <linux/timer.h>
 #include "warp_utility.h"
 #include "warp_fwdl.h"
 #include "warp_woctrl.h"
@@ -52,6 +53,7 @@ struct woif_bus {
 	struct wo_ring_ctrl tx_ring;
 	struct wo_ring_ctrl rx_ring;
 	struct tasklet_struct rx_task;
+	struct timer_list rx_retry;
 	int (*init) (struct woif_bus *bus, u8 idx, void *isr, unsigned long trig_flag);
 	void (*exit) (struct woif_bus *bus);
 	void (*kickout) (struct woif_bus *bus);

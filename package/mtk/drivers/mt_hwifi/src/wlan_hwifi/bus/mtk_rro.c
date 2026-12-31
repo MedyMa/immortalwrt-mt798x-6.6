@@ -1293,6 +1293,8 @@ static int rro_init_addr_elem(struct pci_trans *trans)
 		rro_cfg->max_rro_se_cnt + HW_RRO_PARTICULAR_SESSION_CNT;
 	rro_cfg->win_sz = MAX_HW_RRO_WIN_SIZE;
 
+	if (rro_cfg->addr_elem_cr_cnt > ARRAY_SIZE(rro_cfg->addr_elem_alloc_va))
+		return -EINVAL;
 	for (i = 0; i < rro_cfg->addr_elem_cr_cnt; i++) {
 		rro_cfg->addr_elem_alloc_va[i] =
 			dma_alloc_coherent(to_device(trans),
@@ -1320,6 +1322,8 @@ static int rro_init_addr_elem(struct pci_trans *trans)
 			rro_cfg->win_sz * sizeof(struct addr_elem),
 			&rro_cfg->particular_session_pa,
 			GFP_KERNEL);
+	if (!rro_cfg->particular_session_va)
+		goto err;
 	ptr = (struct addr_elem *) rro_cfg->particular_session_va;
 	for (j = 0; j < rro_cfg->win_sz; j++) {
 		ptr->signature = 0xff;
@@ -1472,7 +1476,7 @@ static int rro_init_ddr(struct pci_trans *trans)
 
 	return 0;
 err:
-	return -EINVAL;
+	return ret;
 }
 
 static int rro_exit_addr_elem(struct pci_trans *trans)
@@ -1481,12 +1485,13 @@ static int rro_exit_addr_elem(struct pci_trans *trans)
 	u16 i;
 
 	for (i = 0; i < HW_RRO_ADDR_ELEM_CR_CNT; i++) {
-	     if (rro_cfg->addr_elem_alloc_va[i])
+		if (rro_cfg->addr_elem_alloc_va[i])
 			dma_free_coherent(to_device(trans),
 				HW_RRO_SESSION_CNT_PER_CR *
 				rro_cfg->win_sz * sizeof(struct addr_elem),
 				rro_cfg->addr_elem_alloc_va[i],
 				rro_cfg->addr_elem_alloc_pa[i]);
+		rro_cfg->addr_elem_alloc_va[i] = NULL;
 	}
 
 	if (rro_cfg->particular_session_va)
@@ -1494,6 +1499,7 @@ static int rro_exit_addr_elem(struct pci_trans *trans)
 			rro_cfg->win_sz * sizeof(struct addr_elem),
 			rro_cfg->particular_session_va,
 			rro_cfg->particular_session_pa);
+	rro_cfg->particular_session_va = NULL;
 
 #ifdef CONFIG_HWIFI_DBG
 	if (rro_cfg->addr_elem_cp_va)
@@ -1501,6 +1507,7 @@ static int rro_exit_addr_elem(struct pci_trans *trans)
 			rro_cfg->win_sz * sizeof(struct addr_elem),
 			rro_cfg->addr_elem_cp_va,
 			rro_cfg->addr_elem_cp_pa);
+	rro_cfg->addr_elem_cp_va = NULL;
 #endif
 
 	return 0;
@@ -1518,6 +1525,7 @@ static int rro_exit_ba_bitmap_cache(struct pci_trans *trans)
 			BA_BITMAP_CACHE_SIZE_PER_CR,
 			rro_cfg->ba_bitmap_cache_va[i],
 			rro_cfg->ba_bitmap_cache_pa[i]);
+		rro_cfg->ba_bitmap_cache_va[i] = NULL;
 	}
 
 	return 0;
@@ -1534,6 +1542,7 @@ static int rro_exit_msdu_page(struct pci_trans *trans)
 			HW_RRO_MSDU_PG_SIZE_PER_CR,
 			rro_cfg->msdu_pg_alloc_va[i],
 			rro_cfg->msdu_pg_alloc_pa[i]);
+		rro_cfg->msdu_pg_alloc_va[i] = NULL;
 	}
 
 	return 0;
@@ -1548,12 +1557,14 @@ static int rro_exit_cidx_didx_emi(struct pci_trans *trans)
 			sizeof(struct rro_cidx_didx_emi),
 			rro_cfg->cidx_va,
 			rro_cfg->cidx_pa);
+	rro_cfg->cidx_va = NULL;
 
 	if (rro_cfg->didx_va)
 		dma_free_coherent(to_device(trans),
 			sizeof(struct rro_cidx_didx_emi),
 			rro_cfg->didx_va,
 			rro_cfg->didx_pa);
+	rro_cfg->didx_va = NULL;
 
 	return 0;
 }
@@ -1796,14 +1807,15 @@ int rro_sw_init(struct pci_trans *trans)
 
 	return 0;
 err_init_dbg:
-	rro_exit_msdu_page(trans);
 err_init_msdu_page:
 #ifdef CONFIG_RRO_PRELINK
-	rro_exit_free_pool_tk(trans);
+	if (trans->rro_mode == HW_RRO_V3_0_PRE_LINK)
+		rro_exit_free_pool_tk(trans);
 err_init_free_pool:
 #endif
-	rro_exit_ddr(trans);
 err_init_ddr:
+	/* One owner for the coherent arrays, including partial allocation. */
+	rro_exit_ddr(trans);
 	return ret;
 }
 

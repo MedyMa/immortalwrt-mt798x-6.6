@@ -85,7 +85,7 @@ Count it only in the final phase and keep the earlier DMA barriers intact.
 +	}
  	spin_unlock_irqrestore(&eth->reset.lock, flags);
  }
-@@ -189,6 +200,29 @@
+@@ -189,15 +200,39 @@
  		    !test_bit(MTK_STOPPING, &eth->state)) {
  			mtk_reset_flag = MTK_FE_START_RESET;
 -			mtk_eth_queue_reset(eth);
@@ -105,17 +105,29 @@ Count it only in the final phase and keep the earlier DMA barriers intact.
 +		complete(event == MTK_WIFI_STOP_FAILED ? &wait_ser_done : &wait_ack_done);
 +		break;
 +	case MTK_WIFI_RESUME_FAILED:
-+		/* Terminal only after FE init. This does not acknowledge
-+		 * a DMA stop, a completed L1 SER or any other WiFi client.
-+		 */
-+		if (eth->reset.wait_phase != MTK_WIFI_WAIT_FINISH ||
-+		    mtk_rest_cnt <= 0 || !mtk_wifi_take_ack(eth, ptr))
-+			break;
-+		eth->reset.wifi_resume_failed = true;
-+		if (!--mtk_rest_cnt)
-+			complete(&wait_ack_done);
-+		break;
  	case MTK_WIFI_L1SER_DONE:
+ 		if (eth->reset.wait_phase != MTK_WIFI_WAIT_FINISH ||
+ 		    mtk_rest_cnt <= 0 || !mtk_wifi_take_ack(eth, ptr))
+ 			break;
+-		pr_info("%s rcv wifi done ack :%lx\n", __func__, event);
++		if (event == MTK_WIFI_RESUME_FAILED)
++			eth->reset.wifi_resume_failed = true;
+-		if (!--mtk_rest_cnt)
++		if (!--mtk_rest_cnt) {
++			unsigned long flags;
++
+ 			complete(&wait_ack_done);
++			/* RTNL protects the phase. Pair scheduling with teardown. */
++			if (eth->reset.finish_port && !eth->reset.wifi_failed) {
++				spin_lock_irqsave(&eth->reset.lock, flags);
++				if (!test_bit(MTK_STOPPING, &eth->state))
++					schedule_work(&eth->pending_work);
++				spin_unlock_irqrestore(&eth->reset.lock, flags);
++			}
++		}
+ 		break;
+ 	default:
+ 		break;
 --- a/drivers/net/ethernet/mediatek/mtk_eth_reset.h
 +++ b/drivers/net/ethernet/mediatek/mtk_eth_reset.h
 @@ -32,6 +32,10 @@
@@ -157,7 +169,15 @@ Count it only in the final phase and keep the earlier DMA barriers intact.
 -		mtk_eth_queue_reset(eth);
 +		mtk_eth_queue_reset(eth, MTK_FE_STOP_TRAFFIC, true);
  }
-@@ -4888,12 +4892,13 @@
+@@ -4842,4 +4846,7 @@ static int mtk_open(struct net_device *dev)
+ 	if (test_bit(MTK_STOPPING, &eth->state))
+ 		return -ENODEV;
++	/* A late WiFi ACK must only wake queues from the same open. */
++	if (eth->reset.finish_port)
++		return -EBUSY;
+ 	if (mac->started)
+ 		return 0;
+@@ -4888,12 +4895,13 @@
 -static void ethsys_reset(struct mtk_eth *eth, u32 reset_bits)
 +static int ethsys_reset(struct mtk_eth *eth, u32 reset_bits)
  {
@@ -178,7 +198,7 @@ Count it only in the final phase and keep the earlier DMA barriers intact.
  	mdelay(10);
 +	return ret ? ret : release;
  }
-@@ -5130,6 +5135,22 @@
+@@ -5130,6 +5138,22 @@
 -static void mtk_hw_reset(struct mtk_eth *eth)
 +/* Probe and other SoCs always use a full reset. During MT7988 SER the
 + * worker owns these fields from the stop ACK until the final restore.
@@ -202,7 +222,7 @@ Count it only in the final phase and keep the earlier DMA barriers intact.
  
  	if (mtk_is_netsys_v2_or_greater(eth))
  		regmap_write(eth->ethsys, ETHSYS_FE_RST_CHK_IDLE_EN, 0);
-@@ -5143,5 +5164,6 @@
+@@ -5143,5 +5167,6 @@
  			val |= RSTCTRL_PPE2;
  
 -		val |= RSTCTRL_WDMA0 | RSTCTRL_WDMA1 | RSTCTRL_WDMA2;
@@ -210,7 +230,7 @@ Count it only in the final phase and keep the earlier DMA barriers intact.
 +			val |= RSTCTRL_WDMA0 | RSTCTRL_WDMA1 | RSTCTRL_WDMA2;
  	} else if (mtk_is_netsys_v2_or_greater(eth)) {
  		val = RSTCTRL_PPE0_V2;
-@@ -5154,7 +5176,9 @@
+@@ -5154,7 +5179,9 @@
  		val = RSTCTRL_PPE0;
  	}
  
@@ -221,7 +241,7 @@ Count it only in the final phase and keep the earlier DMA barriers intact.
  
  	if (mtk_is_netsys_v3_or_greater(eth))
  		regmap_write(eth->ethsys, ETHSYS_FE_RST_CHK_IDLE_EN,
-@@ -5162,6 +5186,17 @@
+@@ -5162,6 +5189,17 @@
  	else if (mtk_is_netsys_v2_or_greater(eth))
  		regmap_write(eth->ethsys, ETHSYS_FE_RST_CHK_IDLE_EN,
  			     0x3ffffff);
@@ -239,7 +259,7 @@ Count it only in the final phase and keep the earlier DMA barriers intact.
  }
  
  static u32 mtk_hw_reset_read(struct mtk_eth *eth)
-@@ -5168,10 +5203,11 @@
+@@ -5168,10 +5206,11 @@
  {
  	u32 val;
  
@@ -253,14 +273,14 @@ Count it only in the final phase and keep the earlier DMA barriers intact.
 +static int mtk_hw_warm_reset(struct mtk_eth *eth)
  {
  	u32 rst_mask, val;
-@@ -5180,5 +5216,4 @@
+@@ -5180,5 +5219,4 @@
  				      val & RSTCTRL_FE, 1, 1000)) {
  		dev_err(eth->dev, "warm reset failed\n");
 -		mtk_hw_reset(eth);
 -		return;
 +		return mtk_hw_reset(eth);
  	}
-@@ -5188,17 +5223,20 @@
+@@ -5188,17 +5226,20 @@
  	if (mtk_is_netsys_v3_or_greater(eth)) {
 -		rst_mask = RSTCTRL_ETH | RSTCTRL_PPE0_V3;
 +		rst_mask = RSTCTRL_PPE0_V3;
@@ -286,7 +306,7 @@ Count it only in the final phase and keep the earlier DMA barriers intact.
 +		rst_mask |= RSTCTRL_ETH;
 +
  	regmap_update_bits(eth->ethsys, ETHSYS_RSTCTRL, rst_mask, rst_mask);
-@@ -5210,6 +5248,17 @@
+@@ -5210,6 +5251,17 @@
  	udelay(1);
  	val = mtk_hw_reset_read(eth);
 -	if (!(val & rst_mask))
@@ -305,7 +325,7 @@ Count it only in the final phase and keep the earlier DMA barriers intact.
  		dev_err(eth->dev, "warm reset stage0 failed %08x (%08x)\n",
  			val, rst_mask);
  
-@@ -5217,8 +5266,17 @@
+@@ -5217,8 +5269,17 @@
  	regmap_update_bits(eth->ethsys, ETHSYS_RSTCTRL, rst_mask, ~rst_mask);
  
  	udelay(1);
@@ -323,13 +343,13 @@ Count it only in the final phase and keep the earlier DMA barriers intact.
  			val, rst_mask);
 +	return 0;
  }
-@@ -5300,4 +5358,4 @@
+@@ -5300,4 +5361,4 @@
 -static bool mtk_hw_check_dma_hang(struct mtk_eth *eth)
 +static bool mtk_hw_check_dma_hang(struct mtk_eth *eth, u32 *event, bool *reset_mac)
  {
  	const struct mtk_reg_map *reg_map = eth->soc->reg_map;
  	struct mtk_hw_stats *hw_stats;
-@@ -5340,6 +5398,6 @@
+@@ -5340,6 +5401,6 @@
  			if (++eth->reset.wdma_hang_count[i] > 2) {
  				dev_warn(eth->dev, "detect WDMA%d Tx hang!\n", i);
 -				eth->reset.event = MTK_FE_START_RESET;
@@ -337,14 +357,14 @@ Count it only in the final phase and keep the earlier DMA barriers intact.
  				eth->reset.wdma_hang_count[i] = 0;
  				ret = true;
  			}
-@@ -5365,6 +5423,5 @@
+@@ -5365,6 +5426,5 @@
  		if (++eth->reset.qdma_hang_count > 2) {
  			dev_warn(eth->dev, "detect QDMA Tx hang !\n");
 -			eth->reset.event = MTK_FE_STOP_TRAFFIC;
  			eth->reset.qdma_hang_count = 0;
  			ret = true;
  		}
-@@ -5395,6 +5452,6 @@
+@@ -5395,6 +5455,6 @@
  			if (++eth->reset.mac_tx_hang_count[i] > 2) {
  				dev_warn(eth->dev, "detect GMAC%d Tx hang!\n", i + 1);
 -				eth->reset.event = MTK_FE_STOP_TRAFFIC;
@@ -352,7 +372,7 @@ Count it only in the final phase and keep the earlier DMA barriers intact.
  				eth->reset.mac_tx_hang_count[i] = 0;
  				ret = true;
  			}
-@@ -5410,6 +5467,6 @@
+@@ -5410,6 +5470,6 @@
  			if (++eth->reset.mac_rx_hang_count[i] > 2) {
  				dev_warn(eth->dev, "detect GMAC%d Rx hang!\n", i + 1);
 -				eth->reset.event = MTK_FE_STOP_TRAFFIC;
@@ -360,7 +380,7 @@ Count it only in the final phase and keep the earlier DMA barriers intact.
  				eth->reset.mac_rx_hang_count[i] = 0;
  				ret = true;
  			}
-@@ -5428,6 +5485,6 @@
+@@ -5428,6 +5488,6 @@
  			if (++eth->reset.gdm_tx_hang_count[i] > 2) {
  				dev_warn(eth->dev, "detect GDM%d Tx hang!\n", i + 1);
 -				eth->reset.event = MTK_FE_STOP_TRAFFIC;
@@ -368,7 +388,7 @@ Count it only in the final phase and keep the earlier DMA barriers intact.
  				eth->reset.gdm_tx_hang_count[i] = 0;
  				ret = true;
  			}
-@@ -5453,6 +5510,6 @@
+@@ -5453,6 +5513,6 @@
  			if (++eth->reset.gdm_rx_hang_count[i] > 2) {
  				dev_warn(eth->dev, "detect GDM%d Rx hang!\n", i + 1);
 -				eth->reset.event = MTK_FE_STOP_TRAFFIC;
@@ -376,14 +396,14 @@ Count it only in the final phase and keep the earlier DMA barriers intact.
  				eth->reset.gdm_rx_hang_count[i] = 0;
  				ret = true;
  			}
-@@ -5480,6 +5537,5 @@
+@@ -5480,6 +5540,5 @@
  		if (++eth->reset.adma_hang_count > 2) {
  			dev_warn(eth->dev, "detect ADMA Rx hang!\n");
 -			eth->reset.event = MTK_FE_STOP_TRAFFIC;
  			eth->reset.adma_hang_count = 0;
  			ret = true;
  		}
-@@ -5500,5 +5556,7 @@
+@@ -5500,5 +5559,7 @@
  	struct mtk_eth *eth = container_of(del_work, struct mtk_eth,
  					   reset.monitor_work);
 +	u32 event = MTK_FE_STOP_TRAFFIC;
@@ -391,7 +411,7 @@ Count it only in the final phase and keep the earlier DMA barriers intact.
  
  	if (test_bit(MTK_STOPPING, &eth->state))
  		return;
-@@ -5509,5 +5567,14 @@
+@@ -5509,5 +5570,14 @@
 -	/* DMA stuck checks */
 -	if (mtk_hw_check_dma_hang(eth) && atomic_read(&eth->reset.force))
 -		mtk_eth_queue_reset(eth);
@@ -409,7 +429,7 @@ Count it only in the final phase and keep the earlier DMA barriers intact.
 +	rtnl_unlock();
  
  out:
-@@ -5565,13 +5632,17 @@
+@@ -5565,13 +5635,17 @@
  	msleep(100);
  
 -	if (reset)
@@ -433,7 +453,7 @@ Count it only in the final phase and keep the earlier DMA barriers intact.
  
  	if (mtk_is_netsys_v3_or_greater(eth)) {
  		/* Set FE to PDMAv2 if necessary */
-@@ -6289,10 +6360,22 @@
+@@ -6289,10 +6363,22 @@
  static void mtk_prepare_for_reset(struct mtk_eth *eth)
  {
 +	static const u8 ingress[] = {
@@ -459,13 +479,30 @@ Count it only in the final phase and keep the earlier DMA barriers intact.
 +	}
  
  	/* adjust PPE configurations to prepare for reset */
-@@ -6375,4 +6458,4 @@
+@@ -6375,4 +6461,4 @@
  	unsigned long restart = 0;
 -	bool wait_wifi;
-+	bool wait_wifi, use_wed;
++	bool wait_wifi, use_wed, resumed = false;
  	u32 reset_event;
  	unsigned long flags;
-@@ -6386,5 +6469,14 @@
+@@ -6386,5 +6472,31 @@
++	/* A late final ACK resumes only the tail of this transaction. The
++	 * original worker has already reinitialised the FE and its ports.
++	 */
++	if (eth->reset.finish_port) {
++		spin_unlock_irqrestore(&eth->reset.lock, flags);
++		i = eth->reset.finish_port - 1;
++		eth->reset.finish_port = 0;
++		if (!test_bit(MTK_RESETTING, &eth->state) ||
++		    eth->reset.wait_phase != MTK_WIFI_WAIT_FINISH ||
++		    eth->reset.wifi_failed || eth->reset.wifi_pending ||
++		    i >= MTK_MAX_DEVS || !eth->netdev[i] ||
++		    !try_wait_for_completion(&wait_ack_done))
++			goto reset_aborted;
++		resumed = true;
++		use_wed = false;
++		goto finish_wifi;
++	}
  	set_bit(MTK_RESETTING, &eth->state);
 -	reset_event = READ_ONCE(eth->reset.event);
 +	eth->reset.queued = false;
@@ -481,14 +518,14 @@ Count it only in the final phase and keep the earlier DMA barriers intact.
  	spin_unlock_irqrestore(&eth->reset.lock, flags);
  
  	mtk_hw_dump_all(eth);
-@@ -6430,4 +6522,5 @@
+@@ -6430,4 +6542,5 @@
  				reset_event = MTK_FE_START_RESET;
 -				WRITE_ONCE(eth->reset.event, reset_event);
 +				eth->reset.event = reset_event;
 +				eth->reset.reset_mac = true;
  				mtk_eth_reset_prepare(eth, MTK_WIFI_WAIT_RESET);
  				call_netdevice_notifiers(MTK_FE_START_RESET,
-@@ -6460,6 +6553,7 @@
+@@ -6460,6 +6573,7 @@
  		goto reset_aborted;
  	}
 -	//mtk_wed_fe_reset();
@@ -497,7 +534,7 @@ Count it only in the final phase and keep the earlier DMA barriers intact.
  	/* Run again reset preliminary configuration in order to avoid any
  	 * possible race during FE reset since it can run releasing RTNL lock.
  	 */
-@@ -6482,7 +6576,10 @@
+@@ -6482,7 +6596,10 @@
  	if (eth->dev->pins)
  		pinctrl_select_state(eth->dev->pins->p,
  				     eth->dev->pins->default_state);
@@ -509,7 +546,7 @@ Count it only in the final phase and keep the earlier DMA barriers intact.
  
  #if !defined(CONFIG_NET_MEDIATEK_HNAT) && !defined(CONFIG_NET_MEDIATEK_HNAT_MODULE)
  	for (i = 0; i < ARRAY_SIZE(eth->ppe); i++)
-@@ -6500,6 +6597,7 @@
+@@ -6500,6 +6617,7 @@
  			netif_alert(eth, ifup, eth->netdev[i],
  				    "Driver up/down cycle failed\n");
  			dev_close(eth->netdev[i]);
@@ -517,7 +554,62 @@ Count it only in the final phase and keep the earlier DMA barriers intact.
  		}
  
  		if (mtk_is_netsys_v3_or_greater(eth) &&
-@@ -6560,7 +6658,10 @@
+@@ -6545,22 +6663,79 @@
+ 			if (mtk_is_netsys_v3_or_greater(eth) && mtk_wifi_num > 0) {
++				bool acked;
++
+ 				pr_info("waiting done ack from wifi\n");
+ 				rtnl_unlock();
+-				if (!mtk_wait_for_reset_ack(eth, &wait_ack_done, "WiFi recovery complete"))
+-					goto reset_wait_failed;
++				acked = mtk_wait_for_reset_ack(eth, &wait_ack_done,
++							       "WiFi recovery complete");
+ 				rtnl_lock();
+ 				if (test_bit(MTK_STOPPING, &eth->state) || eth->reset.wifi_failed)
+ 					goto reset_aborted;
++				/* Catch a final ACK racing the timeout before we
++				 * publish the deferred state under the same RTNL.
++				 */
++				if (!acked && !try_wait_for_completion(&wait_ack_done)) {
++					int port;
++
++					if (use_wed || !eth->reset.wifi_pending ||
++					    eth->reset.wait_phase != MTK_WIFI_WAIT_FINISH)
++						goto reset_aborted;
++					eth->reset.finish_port = i + 1;
++					for (port = 0; port < MTK_MAX_DEVS; port++) {
++						struct net_device *ndev = eth->netdev[port];
++						unsigned int q;
++
++						eth->reset.paused[port] = 0;
++						if (!ndev || !netif_running(ndev))
++							continue;
++						if (ndev->real_num_tx_queues > BITS_PER_LONG) {
++							eth->reset.finish_port = 0;
++							goto reset_aborted;
++						}
++						for (q = 0; q < ndev->real_num_tx_queues; q++) {
++							struct netdev_queue *txq = netdev_get_tx_queue(ndev, q);
++
++							if (!netif_tx_queue_stopped(txq)) {
++								eth->reset.paused[port] |= BIT(q);
++								netif_tx_stop_queue(txq);
++							}
++						}
++					}
++					rtnl_unlock();
++					return;
++				}
++				if (eth->reset.wifi_pending)
++					goto reset_aborted;
+ 			}
+ 		}
++finish_wifi:
+ 		call_netdevice_notifiers(MTK_FE_RESET_NAT_DONE,
+ 					 eth->netdev[i]);
+ 		break;
+ 	}
+ 	eth->reset.wait_phase = MTK_WIFI_WAIT_NONE;
  	eth->reset.npu_waiting = false;
 +	if (eth->reset.wifi_resume_failed)
 +		dev_err(eth->dev, "WiFi DMA stopped; completing wired recovery only\n");
@@ -528,9 +620,25 @@ Count it only in the final phase and keep the earlier DMA barriers intact.
 -	mtk_restore_qdma_cfg(eth);
 +	if (use_wed)
 +		mtk_wed_fe_reset_complete();
++	if (resumed) {
++		for (i = 0; i < MTK_MAX_DEVS; i++) {
++			struct net_device *ndev = eth->netdev[i];
++			struct mtk_mac *mac;
++			unsigned int q;
++
++			if (!ndev || !netif_running(ndev) || !netif_device_present(ndev))
++				continue;
++			mac = netdev_priv(ndev);
++			if (!mac->started)
++				continue;
++			for_each_set_bit(q, &eth->reset.paused[i], BITS_PER_LONG)
++				if (q < ndev->real_num_tx_queues)
++					netif_tx_wake_queue(netdev_get_tx_queue(ndev, q));
++		}
++	}
  
  	rtnl_unlock();
-@@ -7388,4 +7489,6 @@
+@@ -7388,4 +7563,6 @@
  	spin_lock_init(&eth->page_lock);
  	spin_lock_init(&eth->reset.lock);
 +	eth->reset.event = MTK_FE_START_RESET;
@@ -539,10 +647,12 @@ Count it only in the final phase and keep the earlier DMA barriers intact.
  	spin_lock_init(&eth->rx_irq_lock);
 --- a/drivers/net/ethernet/mediatek/mtk_eth_soc.h
 +++ b/drivers/net/ethernet/mediatek/mtk_eth_soc.h
-@@ -1704,5 +1704,8 @@
+@@ -1704,5 +1704,10 @@
  		bool npu_waiting;
  		bool npu_failed;
 +		bool wifi_resume_failed;
++		u8 finish_port; /* one-based, only while waiting for late WiFi ACKs */
++		unsigned long paused[MTK_MAX_DEVS];
 +		bool queued;
 +		bool reset_mac;
  		atomic_t force;

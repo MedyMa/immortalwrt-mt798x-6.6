@@ -730,6 +730,11 @@ connac_if_remove_sta(struct mtk_mac_hw *hw, struct mtk_mac_bss *mac_bss, struct 
 	return ret;
 }
 
+/* Serialize lifecycle operations with the SER worker. No packet,
+ * completion, IRQ or MCU callback takes this mutex.
+ */
+static DEFINE_MUTEX(connac_dma_lock);
+
 static int
 connac_if_start(struct mtk_mac_hw *hw)
 {
@@ -740,11 +745,13 @@ connac_if_start(struct mtk_mac_hw *hw)
 
 	dev_info(hw_dev->dev, "%s()\n", __func__);
 
+	mutex_lock(&connac_dma_lock);
 	if (test_bit(HWIFI_STATE_RUNNING, &hw_dev->state)) {
 		set_bit(HWIFI_FLAG_EFUSE_READY, &hw_dev->flags);
 		goto inf_setting;
 	}
 
+	clear_bit(BUS_TRANS_FLAG_IO_BLOCKED, &hw_dev->bus_trans->flag);
 	ret = mtk_hdev_start(hw_dev);
 
 	if (ret)
@@ -792,6 +799,7 @@ inf_setting:
 	}
 
 end:
+	mutex_unlock(&connac_dma_lock);
 	return ret;
 }
 
@@ -800,10 +808,12 @@ connac_if_stop(struct mtk_mac_hw *hw)
 {
 	struct mtk_hw_phy *hw_phy = hw->priv;
 	struct mtk_hw_dev *hw_dev = hw_phy->hw_dev;
+	int ret = 0;
 
 	/*only when last interface stop can do device stop*/
+	mutex_lock(&connac_dma_lock);
 	if (mtk_idr_count(&hw_dev->hw_ctrl.bss_mgmt) > 0)
-		return 0;
+		goto out;
 
 	clear_bit(HWIFI_FLAG_EFUSE_READY, &hw_dev->flags);
 
@@ -812,7 +822,10 @@ connac_if_stop(struct mtk_mac_hw *hw)
 	connac_if_md_coex_unregister_notifier(hw_dev);
 #endif
 
-	return mtk_hdev_stop(hw_dev);
+	ret = mtk_hdev_stop(hw_dev);
+out:
+	mutex_unlock(&connac_dma_lock);
+	return ret;
 }
 
 static int
@@ -918,7 +931,9 @@ connac_if_io_read(struct mtk_mac_hw *hw, u32 addr, u32 *val)
 	struct mtk_hw_phy *hw_phy = hw->priv;
 	struct mtk_hw_dev *hw_dev = hw_phy->hw_dev;
 
-	if (!test_bit(BUS_TRANS_FLAG_START, &hw_dev->bus_trans->flag))
+	if ((READ_ONCE(hw_dev->bus_trans->flag) &
+	     (BIT(BUS_TRANS_FLAG_START) | BIT(BUS_TRANS_FLAG_IO_BLOCKED))) !=
+	    BIT(BUS_TRANS_FLAG_START))
 		return -EINVAL;
 
 	*val = bus_dbg_read(hw_dev->bus_trans, addr);
@@ -931,7 +946,9 @@ connac_if_io_write(struct mtk_mac_hw *hw, u32 addr, u32 val)
 	struct mtk_hw_phy *hw_phy = hw->priv;
 	struct mtk_hw_dev *hw_dev = hw_phy->hw_dev;
 
-	if (!test_bit(BUS_TRANS_FLAG_START, &hw_dev->bus_trans->flag))
+	if ((READ_ONCE(hw_dev->bus_trans->flag) &
+	     (BIT(BUS_TRANS_FLAG_START) | BIT(BUS_TRANS_FLAG_IO_BLOCKED))) !=
+	    BIT(BUS_TRANS_FLAG_START))
 		return -EINVAL;
 
 	bus_dbg_write(hw_dev->bus_trans, addr, val);
@@ -950,22 +967,27 @@ connac_if_ser_handler(struct mtk_mac_hw *hw, u32 action, u32 status)
 	switch (action) {
 	case SER_ACTION_IO_SWITCH:
 		if (enable)
-			set_bit(BUS_TRANS_FLAG_START,
-				&hw_dev->bus_trans->flag);
+			clear_bit(BUS_TRANS_FLAG_IO_BLOCKED, &trans->flag);
 		else
-			clear_bit(BUS_TRANS_FLAG_START,
-				&hw_dev->bus_trans->flag);
+			set_bit(BUS_TRANS_FLAG_IO_BLOCKED, &trans->flag);
 		return 0;
 	case SER_ACTION_INT_TO_MCU:
 		return mtk_bus_dma_int_to_mcu(trans, status);
 	case SER_ACTION_SET_DMA_TK:
+		mutex_lock(&connac_dma_lock);
+		if (!test_bit(HWIFI_STATE_RUNNING, &hw_dev->state) ||
+		    !test_bit(HWIFI_STATE_RESET, &hw_dev->state) ||
+		    test_bit(HWIFI_STATE_REMOVED, &hw_dev->state)) {
+			ret = -ENODEV;
+			goto dma_out;
+		}
 		if (enable) {
 			ret = mtk_hdev_set_dma_tk(hw_dev, hw_phy, enable);
 #ifdef CONFIG_HWIFI_MD_COEX_SUPPORT
 			if (ret == 0)
 				connac_if_md_coex_register_info(hw_dev);
 #endif
-			return ret;
+			goto dma_out;
 		}
 #ifdef CONFIG_HWIFI_MD_COEX_SUPPORT
 		connac_if_md_coex_unregister_info(hw_dev);
@@ -973,7 +995,8 @@ connac_if_ser_handler(struct mtk_mac_hw *hw, u32 action, u32 status)
 		ret = mtk_hdev_set_dma_tk(hw_dev, hw_phy, enable);
 		if (test_and_clear_bit(HWIFI_STATE_RESET_FAILED, &hw_dev->state))
 			ret = -EIO;
-
+dma_out:
+		mutex_unlock(&connac_dma_lock);
 		return ret;
 	case SER_ACTION_PAUSE_TRXQ:
 		/* Included in bus_init flow, not need to do again
@@ -990,10 +1013,16 @@ connac_if_ser_handler(struct mtk_mac_hw *hw, u32 action, u32 status)
 	case SER_ACTION_HW_RESET:
 		return mtk_hdev_hw_reset(hw_dev);
 	case SER_ACTION_L1_START_END:
+		mutex_lock(&connac_dma_lock);
+		if (!test_bit(HWIFI_STATE_RUNNING, &hw_dev->state)) {
+			mutex_unlock(&connac_dma_lock);
+			return -ENODEV;
+		}
 		if (enable)
 			set_bit(HWIFI_STATE_RESET, &hw_dev->state);
 		else
 			clear_bit(HWIFI_STATE_RESET, &hw_dev->state);
+		mutex_unlock(&connac_dma_lock);
 
 		mtk_dbg(MTK_MCU, "%s(): SER action = %u, state:0x%lx\n",
 			__func__, action, hw_dev->state);

@@ -251,8 +251,16 @@ mtk_bus_exit_device(struct mtk_bus_trans *trans)
 	int ret;
 
 	while (trans) {
-		if (!test_bit(BUS_TRANS_FLAG_READY, &trans->flag))
+		if (!test_bit(BUS_TRANS_FLAG_READY, &trans->flag)) {
+			/* A later bus can fail before this one's queues are ready.
+			 * Final close also releases any client retained across SER.
+			 */
+			if (test_bit(BUS_TRANS_FLAG_RRO_PREPARED, &trans->flag) ||
+			    (test_bit(BUS_TRANS_FLAG_WARP_RETAINED, &trans->flag) &&
+			     !test_bit(HWIFI_STATE_RESET, &trans->dev->state)))
+				mtk_bus_dma_exit_device(trans);
 			goto next;
+		}
 
 		clear_bit(BUS_TRANS_FLAG_READY, &trans->flag);
 		mtk_bus_dma_exit_device(trans);

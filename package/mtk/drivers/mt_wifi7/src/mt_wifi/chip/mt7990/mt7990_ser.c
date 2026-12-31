@@ -252,7 +252,8 @@ void mt7990_ser_1_0_v1(struct ser_cb_t *ser_cb)
 			if ((event == SER_DMA_RETRY_EVENT) != !!retries ||
 			    retries > SER_DMA_RETRY_LIMIT)
 				break;
-			WRITE_ONCE(ser_cb->dma_retry, SER_DMA_IN_PROGRESS);
+			if (cmpxchg(&ser_cb->dma_retry, retries, SER_DMA_IN_PROGRESS) != retries)
+				break;
 			if (!retries) {
 				pSerTimes[SER_TIME_ID_T2] = ser_get_time();
 				for (i = 0; i < pAd_num; i++)
@@ -272,6 +273,11 @@ void mt7990_ser_1_0_v1(struct ser_cb_t *ser_cb)
 				/* HWIFI retained the initialized bus for another stop. */
 				retryable = ret == -EINPROGRESS;
 				stop_needed = retryable;
+				if (ret == -ENOBUFS) {
+					/* Allocation failed after a clean unwind. Retry start only. */
+					ser_cb->dma_stopped = TRUE;
+					retryable = TRUE;
+				}
 			}
 			if (!ret) {
 				BOOLEAN qm_ready = FALSE;
@@ -306,13 +312,20 @@ void mt7990_ser_1_0_v1(struct ser_cb_t *ser_cb)
 					retryable = TRUE;
 				}
 			}
-			if (ret && retryable && retries < SER_DMA_RETRY_LIMIT &&
-			    READ_ONCE(ser_cb->ser_timer.Valid) &&
+			if (ret && retryable && READ_ONCE(ser_cb->ser_timer.Valid) &&
 			    READ_ONCE(ser_cb->ser_timer.Repeat)) {
+				UINT8 next = retries + 1;
+
+				/* Retain the transaction, bus ownership and FE phase.
+				 * Back off after three fast retries instead of losing
+				 * the only worker able to verify a delayed DMA stop.
+				 */
+				if (retries == SER_DMA_RETRY_LIMIT)
+					next = SER_DMA_RETRY_LIMIT + SER_DMA_BACKOFF_TICKS;
 				MTWF_DBG(main_pAd, DBG_CAT_HW, CATHW_SER, DBG_LVL_WARN,
-					 "DMA recovery %d, waiting for watchdog retry %u\n",
-					 ret, retries + 1);
-				WRITE_ONCE(ser_cb->dma_retry, retries + 1);
+					 "DMA recovery %d, %s watchdog retry pending\n",
+					 ret, retries == SER_DMA_RETRY_LIMIT ? "slow" : "fast");
+				WRITE_ONCE(ser_cb->dma_retry, next);
 				break;
 			}
 			if (ret) {

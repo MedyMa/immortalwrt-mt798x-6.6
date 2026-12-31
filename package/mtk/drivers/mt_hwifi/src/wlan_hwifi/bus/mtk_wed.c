@@ -997,6 +997,8 @@ wed_init_device(void *hw)
 
 end:
 	ret = trans->dma_ops->init_device(hw);
+	if (!ret)
+		clear_bit(BUS_TRANS_FLAG_WARP_RETAINED, &bus_trans->flag);
 	if (ret && trans->enable && !resetting) {
 		warp_client_remove(hw);
 		trans->wifi_hw = NULL;
@@ -1011,9 +1013,16 @@ wed_exit_device(void *hw)
 	struct wed_trans *trans = to_wed_trans(hw);
 	struct mtk_hw_dev *dev = to_hw_dev(trans);
 
-	trans->dma_ops->exit_device(hw);
+	/* SER can retain the WARP client and IRQ without the PCI queues. */
+	if (!test_and_clear_bit(BUS_TRANS_FLAG_WARP_RETAINED, &to_bus_trans(hw)->flag) ||
+	    test_bit(BUS_TRANS_FLAG_RRO_PREPARED, &to_bus_trans(hw)->flag))
+		trans->dma_ops->exit_device(hw);
+	if (trans->enable && test_bit(HWIFI_STATE_RESET, &dev->state)) {
+		set_bit(BUS_TRANS_FLAG_WARP_RETAINED, &to_bus_trans(hw)->flag);
+		return;
+	}
 
-	if (trans->enable && !test_bit(HWIFI_STATE_RESET, &dev->state)) {
+	if (trans->enable) {
 		warp_client_remove(hw);
 		trans->wifi_hw = NULL;
 		trans->enable = false;
