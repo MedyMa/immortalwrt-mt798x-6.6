@@ -369,7 +369,7 @@
  
  	if ((eth->qos_toggle == 2 || eth->qos_toggle == 3) && mtk_ppe_check_pppq_path(mac, idev, dsa_port)) {
 @@ -394,6 +396,12 @@
- 	if (rhashtable_lookup(&eth->flow_table, &f->cookie, mtk_flow_ht_params))
+ 	if (rhashtable_lookup_fast(&eth->flow_table, &f->cookie, mtk_flow_ht_params))
  		return -EEXIST;
  
 +#ifdef CONFIG_NF_CONNTRACK_MARK

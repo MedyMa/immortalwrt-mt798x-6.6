@@ -1,44 +1,598 @@
-Subject: [PATCH] net: ethernet: mediatek: release partially set up WED rings
+Subject: [PATCH] net: ethernet: mediatek: preserve WED ring ownership across setup and reset
 
 A primary ring allocated for initial setup belongs to WED before its
 matching WDMA ring is ready. Return that allocation on setup error
 instead of waiting for detach, which only releases configured rings.
-Never free a primary ring reused by a reset. Clear the descriptor
-pointer after release so that ownership is unambiguous to other paths.
+Reuse allocated WED and WDMA rings, including a WDMA fallback ring.
+Do not rewind a live queue on a duplicate setup. A real reset needs
+both rings, and must restore the hardware registers. Only unwind a
+primary allocation made by the current call. Clear the descriptor
+pointer, DMA address and configured flag together on release. Restore
+standalone WDMA fallback registers after reset, even with retained DMA.
+Clear RX and RRO ownership on free, unwind partial allocation, and never
+replace the RX pool on a duplicate start or an incomplete WO reset.
+Retry only a failed synchronous WO reset/enable transition once, keeping
+the MCU mutex and original response budget. A late reply from the first
+attempt cannot release the RX pool. Gate the RRO reset path as well.
+
+Check the DMA mask before publishing the device and drop the slot,
+module reference and hardware lock if that check fails.
+Let the flow block own its callback data until unbind has drained users.
+Fence sleeping TC callbacks before withdrawing hardware. Do not hold
+the hardware lock across the drain or debugfs removal.
 
 --- a/drivers/net/ethernet/mediatek/mtk_wed.c
 +++ b/drivers/net/ethernet/mediatek/mtk_wed.c
-@@ -993,6 +993,7 @@
+@@ -52,9 +52,16 @@
+ static struct mtk_wed_hw *hw_list[3];
+ static DEFINE_MUTEX(hw_lock);
+ 
++/* TC commands can sleep. Entries in old blocks must not outlive their
++ * hardware or bind to a reused index after driver re-probe.
++ */
++static DECLARE_RWSEM(wed_tc_sem);
++static unsigned long wed_tc_generation;
++
+ struct mtk_wed_flow_block_priv {
+ 	struct mtk_wed_hw *hw;
+ 	struct net_device *dev;
++	unsigned long generation;
+ };
+ 
+ static const struct mtk_wed_soc_data mt7622_data = {
+@@ -809,10 +816,11 @@
+ 	if (!page_list)
+ 		return -ENOMEM;
+ 
+-	dev->hw_rro.size = dev->wlan.rx_nbuf & ~(MTK_WED_BUF_PER_PAGE - 1);
++	/* Cover every page descriptor and free exactly the allocated size. */
++	dev->hw_rro.size = max_t(int, dev->wlan.rx_nbuf, MTK_WED_RX_PG_BM_CNT);
+ 	dev->hw_rro.pages = page_list;
+ 	desc = dma_alloc_coherent(dev->hw->dev,
+-				  dev->wlan.rx_nbuf * sizeof(*desc),
++				  dev->hw_rro.size * sizeof(*desc),
+ 				  &desc_phys, GFP_KERNEL);
+ 	if (!desc)
+ 		return -ENOMEM;
+@@ -914,7 +922,10 @@
+ 			  desc, dev->hw_rro.desc_phys);
+ 
+ free_pagelist:
+ 	kfree(page_list);
++	dev->hw_rro.pages = NULL;
++	dev->hw_rro.desc = NULL;
++	dev->hw_rro.desc_phys = 0;
+ }
+ 
+ static void
+@@ -928,6 +939,8 @@
+ 	dev->wlan.release_rx_buf(dev);
+ 	dma_free_coherent(dev->hw->dev, dev->rx_buf_ring.size * sizeof(*desc),
+ 			  desc, dev->rx_buf_ring.desc_phys);
++	dev->rx_buf_ring.desc = NULL;
++	dev->rx_buf_ring.desc_phys = 0;
+ 
+ 	mtk_wed_hwrro_free_buffer(dev);
+ }
+@@ -993,8 +1006,16 @@
  
  	dma_free_coherent(dev->hw->dev, ring->size * ring->desc_size,
  			  ring->desc, ring->desc_phys);
 +	ring->desc = NULL;
++	ring->desc_phys = 0;
++	ring->flags &= ~MTK_WED_RING_CONFIGURED;
  }
  
++static bool mtk_wed_ring_ready(const struct mtk_wed_ring *ring)
++{
++	return ring->desc && (ring->flags & MTK_WED_RING_CONFIGURED);
++}
++
  static void
-@@ -2881,8 +2882,11 @@
+ mtk_wed_free_rx_rings(struct mtk_wed_device *dev)
+ {
+@@ -2099,6 +2120,7 @@
+ 	u32 val;
+ 	int i;
+ 
++	dev->running = false;
+ 	mtk_pse_wdma_enable(dev->hw->eth, dev->wdma_idx, false);
+ 
+ 	for (i = 0; i < ARRAY_SIZE(dev->tx_ring); i++) {
+@@ -2179,7 +2201,9 @@
+ 		return -EINVAL;
+ 
+ 	wdma = &dev->rx_wdma[idx];
+-	if (!reset && mtk_wed_ring_alloc(dev, wdma, MTK_WED_WDMA_RING_SIZE,
++	if (reset && !mtk_wed_ring_ready(wdma))
++		return -EINVAL;
++	if (!wdma->desc && mtk_wed_ring_alloc(dev, wdma, MTK_WED_WDMA_RING_SIZE,
+ 					 dev->hw->soc->wdma_desc_size, true))
  		return -ENOMEM;
  
- 	if (mtk_wed_wdma_rx_ring_setup(dev, idx, MTK_WED_WDMA_RING_SIZE,
--				       reset))
-+				       reset)) {
-+		if (!reset)
-+			mtk_wed_free_ring(dev, ring);
+@@ -2211,7 +2235,9 @@
+ 		return -EINVAL;
+ 
+ 	wdma = &dev->tx_wdma[idx];
+-	if (!reset && mtk_wed_ring_alloc(dev, wdma, MTK_WED_WDMA_RING_SIZE,
++	if (reset && !mtk_wed_ring_ready(wdma))
++		return -EINVAL;
++	if (!wdma->desc && mtk_wed_ring_alloc(dev, wdma, MTK_WED_WDMA_RING_SIZE,
+ 					 dev->hw->soc->wdma_desc_size, true))
  		return -ENOMEM;
+ 
+@@ -2511,6 +2537,10 @@
+ mtk_wed_start_hw_rro(struct mtk_wed_device *dev, u32 irq_mask, bool reset)
+ {
+ 	int i;
++
++	/* A reset callback must not re-enable RRO behind a failed start. */
++	if (!dev->init_done || !dev->running)
++		return;
+ 
+ 	wed_w32(dev, MTK_WED_WPDMA_INT_MASK, irq_mask);
+ 	wed_w32(dev, MTK_WED_INT_MASK, irq_mask);
+@@ -2714,24 +2744,44 @@
+ 	int i;
+ 
+-	if (mtk_wed_get_rx_capa(dev) && mtk_wed_rx_buffer_alloc(dev))
++	/* A failed WO reset can leave RX memory owned by hardware. */
++	if (!dev->init_done && dev->rx_buf_ring.desc) {
++		dev_err(dev->hw->dev, "RX reset incomplete, refusing DMA restart\n");
+ 		return;
++	}
+ 
+-	for (i = 0; i < ARRAY_SIZE(dev->rx_wdma); i++)
+-		if (!dev->rx_wdma[i].desc)
+-			if (mtk_wed_wdma_rx_ring_setup(dev, i, 16, false)) {
+-				dev_err(dev->hw->dev, "wdma rx ring %d setup failed\n", i);
+-				return;
+-			}
++	/* Paired queues are programmed by tx_ring_setup(). The remaining
++	 * WDMA RX rings only have a 16-entry fallback. Their descriptors
++	 * survive reset, but their base and producer registers may not.
++	 */
++	for (i = 0; i < ARRAY_SIZE(dev->rx_wdma); i++) {
++		bool reuse = !!dev->rx_wdma[i].desc;
++
++		if ((i < ARRAY_SIZE(dev->tx_ring) && dev->tx_ring[i].desc) ||
++		    (reuse && dev->init_done))
++			continue;
++
++		if (mtk_wed_wdma_rx_ring_setup(dev, i, 16, reuse)) {
++			dev_err(dev->hw->dev, "wdma rx ring %d setup failed\n", i);
++			return;
++		}
++	}
+ 
+ 	/*
+ 	 * non-DBDC MT7986 allocates only rx_ring[1] and tx_wdma[1] during setup
+ 	 * but tx_wdma[0] is also needed for WED to function.
+ 	 */
+-	if (mtk_wed_is_v2(dev->hw) && !dev->rx_ring[0].desc)
++	if (mtk_wed_is_v2(dev->hw) && !dev->rx_ring[0].desc &&
++	    (!dev->init_done || !dev->tx_wdma[0].desc))
+ 		if (mtk_wed_wdma_tx_ring_setup(dev, 0, MTK_WED_WDMA_RING_SIZE, !!dev->tx_wdma[0].desc)) {
+ 			dev_err(dev->hw->dev, "wdma tx ring 0 setup failed\n");
+ 			return;
+ 		}
+ 
++	if (mtk_wed_get_rx_capa(dev) && !dev->rx_buf_ring.desc &&
++	    mtk_wed_rx_buffer_alloc(dev)) {
++		mtk_wed_free_rx_buffer(dev);
++		return;
++	}
++
+ 	if (dev->wlan.hw_rro) {
+ 		for (i = 0; i < MTK_WED_RX_PAGE_QUEUES; i++) {
+@@ -2802,15 +2852,20 @@
+ 		? &dev->wlan.pci_dev->dev
+ 		: &dev->wlan.platform_dev->dev;
+ 
++	/* Only the slot and module reference are owned at this point. */
++	ret = dma_set_mask_and_coherent(hw->dev, DMA_BIT_MASK(32));
++	if (ret) {
++		hw->wed_dev = NULL;
++		module_put(THIS_MODULE);
++		goto unlock;
++	}
++
+ 	dev->hw = hw;
+ 	dev->dev = hw->dev;
+ 	dev->irq = hw->irq;
+ 	dev->wdma_idx = hw->index;
+ 	dev->version = hw->version;
+ 	dev->hw->pcie_base = mtk_wed_get_pcie_base(dev);
+-	ret = dma_set_mask_and_coherent(hw->dev, DMA_BIT_MASK(32));
+-	if (ret)
+-		return ret;
+ 
+ 	if (hw->eth->dma_dev == hw->eth->dev &&
+ 	    of_dma_is_coherent(hw->eth->dev->of_node))
+@@ -2860,7 +2915,9 @@
+ mtk_wed_tx_ring_setup(struct mtk_wed_device *dev, int idx, void __iomem *regs,
+ 		      bool reset)
+ {
+-	struct mtk_wed_ring *ring = &dev->tx_ring[idx];
++	struct mtk_wed_ring *ring, *wdma;
++	bool allocate;
++	int err;
+ 
+ 	/*
+ 	 * Tx ring redirection:
+@@ -2873,16 +2930,33 @@
+ 	 * WDMA RX.
+ 	 */
+ 
+-	if (WARN_ON(idx >= ARRAY_SIZE(dev->tx_ring)))
++	if (WARN_ON(idx >= ARRAY_SIZE(dev->tx_ring) ||
++		    idx >= ARRAY_SIZE(dev->rx_wdma)))
+ 		return -EINVAL;
+ 
++	ring = &dev->tx_ring[idx];
++	wdma = &dev->rx_wdma[idx];
++	if (reset && (!mtk_wed_ring_ready(ring) || !mtk_wed_ring_ready(wdma)))
++		return -EINVAL;
++	if (!reset && dev->init_done && (ring->desc || wdma->desc)) {
++		if (!mtk_wed_ring_ready(ring) || !mtk_wed_ring_ready(wdma) ||
++		    ring->wpdma != regs)
++			return -EBUSY;
++		return 0;
++	}
++
+-	if (!reset && mtk_wed_ring_alloc(dev, ring, MTK_WED_TX_RING_SIZE,
++	allocate = !ring->desc;
++	if (allocate && mtk_wed_ring_alloc(dev, ring, MTK_WED_TX_RING_SIZE,
+ 					 sizeof(*ring->desc), true))
+ 		return -ENOMEM;
+ 
+-	if (mtk_wed_wdma_rx_ring_setup(dev, idx, MTK_WED_WDMA_RING_SIZE,
+-				       reset))
+-		return -ENOMEM;
++	err = mtk_wed_wdma_rx_ring_setup(dev, idx, MTK_WED_WDMA_RING_SIZE,
++					 reset);
++	if (err) {
++		if (allocate)
++			mtk_wed_free_ring(dev, ring);
++		return err;
 +	}
  
  	ring->reg_base = MTK_WED_RING_TX(idx);
  	ring->wpdma = regs;
-@@ -2957,8 +2961,11 @@
+@@ -2947,18 +3021,37 @@
+ mtk_wed_rx_ring_setup(struct mtk_wed_device *dev, int idx, void __iomem *regs,
+ 		      bool reset)
+ {
+-	struct mtk_wed_ring *ring = &dev->rx_ring[idx];
++	struct mtk_wed_ring *ring, *wdma;
++	bool allocate;
++	int err;
+ 
+-	if (WARN_ON(idx >= ARRAY_SIZE(dev->rx_ring)))
++	if (WARN_ON(idx >= ARRAY_SIZE(dev->rx_ring) ||
++		    idx >= ARRAY_SIZE(dev->tx_wdma)))
+ 		return -EINVAL;
+ 
++	ring = &dev->rx_ring[idx];
++	wdma = &dev->tx_wdma[idx];
++	if (reset && (!mtk_wed_ring_ready(ring) || !mtk_wed_ring_ready(wdma)))
++		return -EINVAL;
++	if (!reset && dev->init_done && (ring->desc || wdma->desc)) {
++		if (!mtk_wed_ring_ready(ring) || !mtk_wed_ring_ready(wdma) ||
++		    ring->wpdma != regs)
++			return -EBUSY;
++		return 0;
++	}
++
+-	if (!reset && mtk_wed_ring_alloc(dev, ring, MTK_WED_RX_RING_SIZE,
++	allocate = !ring->desc;
++	if (allocate && mtk_wed_ring_alloc(dev, ring, MTK_WED_RX_RING_SIZE,
+ 					 sizeof(*ring->desc), false))
  		return -ENOMEM;
  
- 	if (mtk_wed_wdma_tx_ring_setup(dev, idx, MTK_WED_WDMA_RING_SIZE,
+-	if (mtk_wed_wdma_tx_ring_setup(dev, idx, MTK_WED_WDMA_RING_SIZE,
 -				       reset))
-+				       reset)) {
-+		if (!reset)
+-		return -ENOMEM;
++	err = mtk_wed_wdma_tx_ring_setup(dev, idx, MTK_WED_WDMA_RING_SIZE,
++					 reset);
++	if (err) {
++		if (allocate)
 +			mtk_wed_free_ring(dev, ring);
- 		return -ENOMEM;
++		return err;
 +	}
  
  	ring->reg_base = MTK_WED_RING_RX_DATA(idx);
  	ring->wpdma = regs;
+@@ -3008,11 +3101,13 @@
+ 
+ int mtk_wed_flow_add(int index)
+ {
+-	struct mtk_wed_hw *hw = hw_list[index];
++	struct mtk_wed_hw *hw;
+ 	int ret = 0;
+ 
++	if ((unsigned int)index >= ARRAY_SIZE(hw_list))
++		return -ENODEV;
+ 	mutex_lock(&hw_lock);
+-
++	hw = hw_list[index];
+ 	if (!hw || !hw->wed_dev) {
+ 		ret = -ENODEV;
+ 		goto out;
+@@ -3040,17 +3135,16 @@
+ 
+ void mtk_wed_flow_remove(int index)
+ {
+-	struct mtk_wed_hw *hw = hw_list[index];
++	struct mtk_wed_hw *hw;
+ 
++	if ((unsigned int)index >= ARRAY_SIZE(hw_list))
++		return;
+ 	mutex_lock(&hw_lock);
+-
+-	if (!hw || !hw->wed_dev)
++	hw = hw_list[index];
++	if (!hw || !hw->num_flows)
+ 		goto out;
+ 
+-	if (!hw->wed_dev->wlan.offload_disable)
+-		goto out;
+-
+-	if (--hw->num_flows)
++	if (--hw->num_flows || !hw->wed_dev || !hw->wed_dev->wlan.offload_disable)
+ 		goto out;
+ 
+ 	hw->wed_dev->wlan.offload_disable(hw->wed_dev);
+@@ -3064,16 +3158,23 @@
+ {
+ 	struct mtk_wed_flow_block_priv *priv = cb_priv;
+ 	struct flow_cls_offload *cls = type_data;
+-	struct mtk_wed_hw *hw = NULL;
++	int ret = -EOPNOTSUPP;
+ 
+-	if (!priv || !tc_can_offload(priv->dev))
++	if (!priv || type != TC_SETUP_CLSFLOWER)
+ 		return -EOPNOTSUPP;
+ 
+-	if (type != TC_SETUP_CLSFLOWER)
++	if (!down_read_trylock(&wed_tc_sem))
+ 		return -EOPNOTSUPP;
+ 
+-	hw = priv->hw;
+-	return mtk_flow_offload_cmd(hw->eth, cls, hw->index);
++	if (priv->generation == wed_tc_generation && tc_can_offload(priv->dev))
++		ret = mtk_flow_offload_cmd(priv->hw->eth, cls, priv->hw->index);
++	up_read(&wed_tc_sem);
++	return ret;
++}
++
++static void mtk_wed_flow_block_release(void *priv)
++{
++	kfree(priv);
+ }
+ 
+ static int
+@@ -3083,10 +3184,9 @@
+ 	struct mtk_wed_flow_block_priv *priv;
+ 	static LIST_HEAD(block_cb_list);
+ 	struct flow_block_cb *block_cb;
+-	struct mtk_eth *eth = hw->eth;
+ 	flow_setup_cb_t *cb;
+ 
+-	if (!eth->soc->offload_version)
++	if (f->command == FLOW_BLOCK_BIND && (!hw || !hw->eth->soc->offload_version))
+ 		return -EOPNOTSUPP;
+ 
+ 	if (f->binder_type != FLOW_BLOCK_BINDER_TYPE_CLSACT_INGRESS)
+@@ -3097,6 +3197,9 @@
+ 	case FLOW_BLOCK_BIND:
+ 		block_cb = flow_block_cb_lookup(f->block, cb, dev);
+ 		if (block_cb) {
++			priv = block_cb->cb_priv;
++			if (!priv || priv->generation != wed_tc_generation || priv->hw != hw)
++				return -EBUSY;
+ 			flow_block_cb_incref(block_cb);
+ 			return 0;
+ 		}
+@@ -3110,7 +3213,8 @@
+ 
+ 		priv->hw = hw;
+ 		priv->dev = dev;
+-		block_cb = flow_block_cb_alloc(cb, dev, priv, NULL);
++		priv->generation = wed_tc_generation;
++		block_cb = flow_block_cb_alloc(cb, dev, priv, mtk_wed_flow_block_release);
+ 		if (IS_ERR(block_cb)) {
+ 			kfree(priv);
+ 			return PTR_ERR(block_cb);
+@@ -3127,8 +3231,6 @@
+ 		if (!flow_block_cb_decref(block_cb)) {
+ 			flow_block_cb_remove(block_cb, f);
+ 			list_del(&block_cb->driver_list);
+-			kfree(block_cb->cb_priv);
+-			block_cb->cb_priv = NULL;
+ 		}
+ 		return 0;
+ 	default:
+@@ -3139,17 +3241,27 @@
+ 		 enum tc_setup_type type, void *type_data)
+ {
+-	struct mtk_wed_hw *hw = wed->hw;
++	struct flow_block_offload *f = type_data;
++	struct mtk_wed_hw *hw;
+-
+-	if (mtk_wed_is_v1(hw))
++	int i, ret = -EOPNOTSUPP;
++
++	if (type != TC_SETUP_BLOCK && type != TC_SETUP_FT)
+ 		return -EOPNOTSUPP;
+-
+-	switch (type) {
+-	case TC_SETUP_BLOCK:
+-	case TC_SETUP_FT:
+-		return mtk_wed_setup_tc_block(hw, dev, type_data);
+-	default:
++	/* Unbind only needs the block and netdev, even during exit. */
++	if (f->command == FLOW_BLOCK_UNBIND)
++		return mtk_wed_setup_tc_block(NULL, dev, f);
++	if (!down_read_trylock(&wed_tc_sem))
+ 		return -EOPNOTSUPP;
++
++	hw = READ_ONCE(wed->hw);
++	for (i = 0; hw && i < ARRAY_SIZE(hw_list); i++) {
++		if (hw != READ_ONCE(hw_list[i]))
++			continue;
++		if (!mtk_wed_is_v1(hw))
++			ret = mtk_wed_setup_tc_block(hw, dev, f);
++		break;
+ 	}
++	up_read(&wed_tc_sem);
++	return ret;
+ }
+ 
+ static int
+@@ -3284,20 +3396,31 @@
+ 
+ void mtk_wed_exit(void)
+ {
++	struct mtk_wed_hw *old[ARRAY_SIZE(hw_list)];
+ 	int i;
+ 
+ 	rcu_assign_pointer(mtk_soc_wed_ops, NULL);
+ 
+ 	synchronize_rcu();
+ 
++	/* Block callbacks may outlive the RCU-protected ops pointer. Wait
++	 * outside hw_lock since an admitted command may need it.
++	 */
++	down_write(&wed_tc_sem);
++	mutex_lock(&hw_lock);
++	wed_tc_generation++;
++	memcpy(old, hw_list, sizeof(old));
++	memset(hw_list, 0, sizeof(hw_list));
++	mutex_unlock(&hw_lock);
++	up_write(&wed_tc_sem);
++
+ 	for (i = 0; i < ARRAY_SIZE(hw_list); i++) {
+ 		struct mtk_wed_hw *hw;
+ 
+-		hw = hw_list[i];
++		hw = old[i];
+ 		if (!hw)
+ 			continue;
+ 
+-		hw_list[i] = NULL;
+ 		debugfs_remove(hw->debugfs_dir);
+ 		put_device(hw->dev);
+ 		of_node_put(hw->node);
+--- a/drivers/net/ethernet/mediatek/mtk_wed_mcu.c
++++ b/drivers/net/ethernet/mediatek/mtk_wed_mcu.c
+@@ -5,6 +5,7 @@
+  *	   Sujuan Chen <sujuan.chen@mediatek.com>
+  */
+ 
++#include <linux/delay.h>
+ #include <linux/firmware.h>
+ #include <linux/of_address.h>
+ #include <linux/of_reserved_mem.h>
+@@ -74,11 +75,13 @@
+ static struct sk_buff *
+ mtk_wed_mcu_get_response(struct mtk_wed_wo *wo, unsigned long expires)
+ {
+-	if (!time_is_after_jiffies(expires))
++	unsigned long now = jiffies;
++
++	if (time_after_eq(now, expires))
+ 		return NULL;
+ 
+ 	wait_event_timeout(wo->mcu.wait, !skb_queue_empty(&wo->mcu.res_q),
+-			   expires - jiffies);
++			   expires - now);
+ 	return skb_dequeue(&wo->mcu.res_q);
+ }
+ 
+@@ -185,6 +188,8 @@
+ 	hdr = (struct mtk_wed_mcu_hdr *)skb->data;
+ 	if (le16_to_cpu(hdr->seq) != seq)
+ 		return -EAGAIN;
++	if (cmd == MTK_WED_WO_CMD_CHANGE_STATE && le32_to_cpu(hdr->status))
++		return -EIO;
+ 
+ 	skb_pull(skb, sizeof(*hdr));
+ 	switch (cmd) {
+@@ -201,30 +206,72 @@
+ int mtk_wed_mcu_send_msg(struct mtk_wed_wo *wo, int id, int cmd,
+ 			 const void *data, int len, bool wait_resp)
+ {
+-	unsigned long expires;
++	unsigned long expires, deadline = 0;
++	const u8 *state = data;
++	bool retry = wait_resp && id == MTK_WED_MODULE_ID_WO &&
++		     cmd == MTK_WED_WO_CMD_CHANGE_STATE && state && len == 1 &&
++		     (*state == MTK_WED_WO_STATE_SER_RESET ||
++		      *state == MTK_WED_WO_STATE_ENABLE);
++	bool resent = false;
+ 	struct sk_buff *skb;
+ 	u16 seq;
+ 	int ret;
+ 
+ 	skb = mtk_wed_mcu_msg_alloc(data, len);
+-	if (!skb)
++	if (!skb && !retry)
+ 		return -ENOMEM;
+ 
+ 	mutex_lock(&wo->mcu.mutex);
+ 
++send:
++	if (!skb) {
++		ret = -ENOMEM;
++		goto finish;
++	}
+ 	ret = mtk_wed_mcu_skb_send_msg(wo, skb, id, cmd, &seq, wait_resp);
+ 	if (ret || !wait_resp)
+-		goto unlock;
++		goto finish;
+ 
+-	expires = jiffies + wo->mcu.timeout;
++	if (!resent)
++		deadline = jiffies + wo->mcu.timeout;
++	expires = deadline;
++	if (retry)
++		expires -= wo->mcu.timeout / 4;
+ 	do {
+ 		skb = mtk_wed_mcu_get_response(wo, expires);
++		if (!skb && retry && time_before(jiffies, deadline)) {
++			ret = -ETIMEDOUT;
++			break;
++		}
+ 		ret = mtk_wed_mcu_parse_response(wo, skb, cmd, seq);
+ 		dev_kfree_skb(skb);
+ 	} while (ret == -EAGAIN);
+ 
++finish:
++	if (ret && retry) {
++		/* No command was queued on ENOMEM. Otherwise stay within
++		 * the first command's deadline, including an explicit NACK.
++		 */
++		if (ret == -ENOMEM) {
++			usleep_range(10000, 20000);
++		} else if ((ret == -ETIMEDOUT || ret == -EIO) &&
++			   time_before(jiffies, deadline)) {
++			dev_warn_ratelimited(wo->hw->dev, "retrying WO state %u (%d)\n",
++					     *state, ret);
++			resent = true;
++		} else {
++			goto unlock;
++		}
++
++		/* TX consumed the old skb. Use a fresh sequence so that a
++		 * delayed first response cannot complete this attempt.
++		 */
++		retry = false;
++		skb = mtk_wed_mcu_msg_alloc(data, len);
++		goto send;
++	}
+ unlock:
+ 	mutex_unlock(&wo->mcu.mutex);
+ 
+ 	return ret;
+ }

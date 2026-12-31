@@ -18,6 +18,13 @@ Serialize reset producers against teardown and drain failed probe paths
 with HNAT enabled as well. The proprietary HNAT owner remains independent
 of the upstream PPE.
 
+Protect cookie lookup against concurrent bucket migration with RCU.
+The TC mutex still pins the object after lookup returns.
+Publish the shared flow table only once initialization succeeds. Block
+new TC commands and release flows before removing WED or per-PPE L2
+tables. Unlink before freeing and drain residual entries outside the
+hash table mutex. Drop debugfs nodes even on partial probe failure.
+
 Signed-off-by: MedyMa <75345465+MedyMa@users.noreply.github.com>
 
 --- a/drivers/net/ethernet/mediatek/mtk_eth_dbg.c
@@ -601,7 +608,7 @@ Signed-off-by: MedyMa <75345465+MedyMa@users.noreply.github.com>
  }
  
  static int mtk_add_mux_channel(struct mtk_mux *mux, struct device_node *np)
-@@ -7065,6 +7166,22 @@
+@@ -7065,6 +7166,25 @@
  	}
  }
  
@@ -619,12 +626,15 @@ Signed-off-by: MedyMa <75345465+MedyMa@users.noreply.github.com>
 +	}
 +	cancel_delayed_work_sync(&eth->reset.monitor_work);
 +	cancel_work_sync(&eth->pending_work);
++#if !defined(CONFIG_NET_MEDIATEK_HNAT) && !defined(CONFIG_NET_MEDIATEK_HNAT_MODULE)
++	mtk_eth_offload_deinit(eth);
++#endif
 +}
 +
  static int mtk_probe(struct platform_device *pdev)
  {
  	struct resource *res = NULL, *res_sram;
-@@ -7120,6 +7237,7 @@
+@@ -7120,6 +7240,7 @@
  	}
  
  	spin_lock_init(&eth->page_lock);
@@ -632,7 +642,26 @@ Signed-off-by: MedyMa <75345465+MedyMa@users.noreply.github.com>
  	spin_lock_init(&eth->tx_irq_lock);
  	spin_lock_init(&eth->rx_irq_lock);
  	spin_lock_init(&eth->dim_lock);
-@@ -7477,27 +7595,26 @@
+@@ -7380,12 +7501,13 @@
+ 				err = -ENOMEM;
+ 				goto err_deinit_ppe;
+ 			}
+-			err = mtk_eth_offload_init(eth, i);
+-
+-			if (err)
+-				goto err_deinit_ppe;
+ 		}
++
++		err = mtk_eth_offload_init(eth);
++		if (err)
++			goto err_deinit_ppe;
+-		mtk_ppe_internal_debugfs_init(eth);
++		if (mtk_ppe_internal_debugfs_init(eth))
++			dev_warn(eth->dev, "PPE debugfs unavailable\n");
+ 	}
+ #endif
+ 
+@@ -7477,27 +7599,26 @@
  	return 0;
  
  err_unreg_netdev:
@@ -666,7 +695,7 @@ Signed-off-by: MedyMa <75345465+MedyMa@users.noreply.github.com>
  	mtk_free_dev(eth);
  	if (eth->esw_base)
  		iounmap(eth->esw_base);
-@@ -7506,20 +7630,14 @@
+@@ -7506,20 +7627,14 @@
  static int mtk_remove(struct platform_device *pdev)
  {
  	struct mtk_eth *eth = platform_get_drvdata(pdev);
@@ -690,7 +719,7 @@ Signed-off-by: MedyMa <75345465+MedyMa@users.noreply.github.com>
  
  	/* unregister_netdev() closes each running port under RTNL, while its
  	 * NAPI, phylink and PCS dependencies are still alive.
-@@ -7534,7 +7650,9 @@
+@@ -7534,7 +7649,9 @@
  	mtk_wed_exit();
  	mtk_cleanup(eth);
  	free_netdev(eth->dummy_dev);
@@ -702,7 +731,16 @@ Signed-off-by: MedyMa <75345465+MedyMa@users.noreply.github.com>
  
 --- a/drivers/net/ethernet/mediatek/mtk_eth_soc.h
 +++ b/drivers/net/ethernet/mediatek/mtk_eth_soc.h
-@@ -1691,8 +1691,13 @@
+@@ -1676,6 +1676,8 @@
+ 	u8				qos_toggle;
+ 	struct mtk_ppe			*ppe[3];
+ 	struct rhashtable		flow_table;
++	bool				flow_table_ready;
++	struct dentry			*ppe_debugfs;
+ 
+ 	struct socket			*ppe_roam_sock;
+ 	struct work_struct		ppe_roam_work;
+@@ -1691,8 +1693,13 @@
  
  	struct {
  		struct delayed_work monitor_work;
@@ -716,7 +754,7 @@ Signed-off-by: MedyMa <75345465+MedyMa@users.noreply.github.com>
  		atomic_t force;
  		u32 event;
  		u32 wdidx[3];
-@@ -1741,6 +1746,7 @@
+@@ -1741,6 +1748,7 @@
  	u32				tx_lpi_timer;
  	struct notifier_block		device_notifier;
  	bool				notifier_registered;
@@ -724,6 +762,17 @@ Signed-off-by: MedyMa <75345465+MedyMa@users.noreply.github.com>
  };
  
  /* struct mtk_mux_data -	the structure that holds the private data about the
+@@ -1870,7 +1878,9 @@
+ int mtk_gmac_rgmii_path_setup(struct mtk_eth *eth, int mac_id);
+ int mtk_gmac_usxgmii_path_setup(struct mtk_eth *eth, int mac_id);
+ 
+-int mtk_eth_offload_init(struct mtk_eth *eth, u8 id);
++int mtk_eth_offload_init(struct mtk_eth *eth);
++void mtk_eth_offload_deinit(struct mtk_eth *eth);
++void mtk_ppe_debugfs_exit(struct mtk_eth *eth);
+ int mtk_eth_setup_tc(struct net_device *dev, enum tc_setup_type type,
+ 		     void *type_data);
+ int mtk_flow_offload_cmd(struct mtk_eth *eth, struct flow_cls_offload *cls,
 --- a/drivers/net/ethernet/mediatek/mtk_eth_path.c
 +++ b/drivers/net/ethernet/mediatek/mtk_eth_path.c
 @@ -201,32 +201,28 @@
@@ -801,3 +850,240 @@ Signed-off-by: MedyMa <75345465+MedyMa@users.noreply.github.com>
  
  	dev_dbg(eth->dev, "path %s in %s updated = %d\n",
  		mtk_eth_path_name(path), __func__, updated);
+--- a/drivers/net/ethernet/mediatek/mtk_ppe.c
++++ b/drivers/net/ethernet/mediatek/mtk_ppe.c
+@@ -1220,7 +1220,8 @@
+ 	if (!ppe)
+ 		return NULL;
+ 
+-	rhashtable_init(&ppe->l2_flows, &mtk_flow_l2_ht_params);
++	if (rhashtable_init(&ppe->l2_flows, &mtk_flow_l2_ht_params))
++		return NULL;
+ 
+ 	/* need to allocate a separate device, since it PPE DMA access is
+ 	 * not coherent.
+--- a/drivers/net/ethernet/mediatek/mtk_ppe.h
++++ b/drivers/net/ethernet/mediatek/mtk_ppe.h
+@@ -313,7 +313,10 @@
+ 	u8 ppe_index;
+ 	u16 hash;
+ 	struct mtk_foe_entry data;
+-	struct rhash_head node;
++	union {
++		struct rhash_head node;
++		struct mtk_flow_entry *teardown_next;
++	};
+ 	unsigned long cookie;
+ 	u64 prev_packets, prev_bytes;
+ 	u64 packets, bytes;
+@@ -346,6 +349,7 @@
+ 	int version;
+ 	char dirname[5];
+ 	bool accounting;
++	struct dentry *debugfs_dir;
+ 
+ 	void *foe_table;
+ 	dma_addr_t foe_phys;
+--- a/drivers/net/ethernet/mediatek/mtk_ppe_offload.c
++++ b/drivers/net/ethernet/mediatek/mtk_ppe_offload.c
+@@ -391,7 +391,7 @@
+ 	int err = 0;
+ 	int i;
+ 
+-	if (rhashtable_lookup(&eth->flow_table, &f->cookie, mtk_flow_ht_params))
++	if (rhashtable_lookup_fast(&eth->flow_table, &f->cookie, mtk_flow_ht_params))
+ 		return -EEXIST;
+ 
+ 	if (flow_rule_match_key(rule, FLOW_DISSECTOR_KEY_META)) {
+@@ -619,12 +619,14 @@
+ 	if (err)
+ 		return err;
+ 
+-	if (wed_index >= 0 && (err = mtk_wed_flow_add(wed_index)) < 0)
+-		return err;
+-
+ 	entry = kzalloc(sizeof(*entry), GFP_KERNEL);
+ 	if (!entry)
+ 		return -ENOMEM;
++
++	if (wed_index >= 0 && (err = mtk_wed_flow_add(wed_index)) < 0) {
++		kfree(entry);
++		return err;
++	}
+ 
+ #if IS_ENABLED(CONFIG_NET_MEDIATEK_NPU_FLOW)
+ 	if (data.npu.entry && (data.npu.flags & MTK_NPU_FLOW_F_ENCAP)) {
+@@ -668,24 +670,27 @@
+ {
+ 	struct mtk_flow_entry *entry;
+ 
+-	entry = rhashtable_lookup(&eth->flow_table, &f->cookie,
+-				  mtk_flow_ht_params);
++	entry = rhashtable_lookup_fast(&eth->flow_table, &f->cookie,
++				       mtk_flow_ht_params);
+ 	if (!entry)
+ 		return -ENOENT;
+ 
++	/* Only the command which removes the cookie owns the release. */
++	if (rhashtable_remove_fast(&eth->flow_table, &entry->node,
++				   mtk_flow_ht_params))
++		return -ENOENT;
++
+ #if IS_ENABLED(CONFIG_NET_MEDIATEK_NPU_FLOW)
+ 	if (entry->npu.entry) {
+ 		u64 packets, bytes;
+ 
+ 		mtk_npu_flow_retire_entry(eth->ppe[entry->ppe_index], entry,
+ 					  &packets, &bytes);
+ 		f->stats.pkts += packets;
+ 		f->stats.bytes += bytes;
+ 	} else
+ #endif
+ 		mtk_foe_entry_clear(eth->ppe[entry->ppe_index], entry);
+-	rhashtable_remove_fast(&eth->flow_table, &entry->node,
+-			       mtk_flow_ht_params);
+ 	if (entry->wed_index >= 0)
+ 		mtk_wed_flow_remove(entry->wed_index);
+ 	kfree(entry);
+@@ -700,8 +705,8 @@
+ 	u64 packets, bytes;
+ 	int idle;
+ 
+-	entry = rhashtable_lookup(&eth->flow_table, &f->cookie,
+-				  mtk_flow_ht_params);
++	entry = rhashtable_lookup_fast(&eth->flow_table, &f->cookie,
++				       mtk_flow_ht_params);
+ 	if (!entry)
+ 		return -ENOENT;
+ 
+@@ -714,6 +719,17 @@
+ 	int err;
+ 
+ 	mutex_lock(&mtk_flow_offload_mutex);
++	/* WED can register a TC callback before native PPE probe completes.
++	 * Private HNAT never publishes a native flow table.
++	 */
++	if (!eth->flow_table_ready ||
++	    (cls->command == FLOW_CLS_REPLACE &&
++	     ((unsigned int)ppe_index >= ARRAY_SIZE(eth->ppe) ||
++	      !eth->ppe[ppe_index]))) {
++		mutex_unlock(&mtk_flow_offload_mutex);
++		return -EOPNOTSUPP;
++	}
++
+ 	switch (cls->command) {
+ 	case FLOW_CLS_REPLACE:
+ 		err = mtk_flow_offload_replace(eth, cls, ppe_index);
+@@ -822,9 +838,60 @@
+ 	}
+ }
+ 
++/* rhashtable_free_and_destroy() calls us under the table mutex.
++ * Only TC uses node, and its readers have already been drained.
++ * Keep the separate PPE and L2 links intact until we take ppe_lock.
++ */
++static void mtk_eth_flow_collect(void *obj, void *arg)
++{
++	struct mtk_flow_entry **head = arg;
++	struct mtk_flow_entry *entry = obj;
++
++	entry->teardown_next = *head;
++	*head = entry;
++}
++
++void mtk_eth_offload_deinit(struct mtk_eth *eth)
++{
++	struct mtk_flow_entry *head = NULL;
++	bool ready;
++
++	/* Close admission and wait for the last TC command before freeing
++	 * entries. The L2 tables, WED and PPE registers are still live.
++	 */
++	mutex_lock(&mtk_flow_offload_mutex);
++	ready = eth->flow_table_ready;
++	eth->flow_table_ready = false;
++	mutex_unlock(&mtk_flow_offload_mutex);
++
++	mtk_ppe_debugfs_exit(eth);
++	if (!ready)
++		return;
++
++	rhashtable_free_and_destroy(&eth->flow_table, mtk_eth_flow_collect,
++				    &head);
++	while (head) {
++		struct mtk_flow_entry *entry = head;
++
++		head = entry->teardown_next;
++		mtk_foe_entry_clear(eth->ppe[entry->ppe_index], entry);
++		if (entry->wed_index >= 0)
++			mtk_wed_flow_remove(entry->wed_index);
++		kfree(entry);
++		cond_resched();
++	}
++}
++
+-int mtk_eth_offload_init(struct mtk_eth *eth, u8 id)
++int mtk_eth_offload_init(struct mtk_eth *eth)
+ {
+-	if (!eth->ppe[id] || !eth->ppe[id]->foe_table)
+-		return 0;
+-	return rhashtable_init(&eth->flow_table, &mtk_flow_ht_params);
++	int err;
++
++	err = rhashtable_init(&eth->flow_table, &mtk_flow_ht_params);
++	if (err)
++		return err;
++
++	mutex_lock(&mtk_flow_offload_mutex);
++	eth->flow_table_ready = true;
++	mutex_unlock(&mtk_flow_offload_mutex);
++	return 0;
+ }
+--- a/drivers/net/ethernet/mediatek/mtk_ppe_debugfs.c
++++ b/drivers/net/ethernet/mediatek/mtk_ppe_debugfs.c
+@@ -190,6 +190,9 @@
+ 	snprintf(ppe->dirname, sizeof(ppe->dirname), "ppe%d", index);
+ 
+ 	root = debugfs_create_dir(ppe->dirname, NULL);
++	if (IS_ERR_OR_NULL(root))
++		return 0;
++	ppe->debugfs_dir = root;
+ 	debugfs_create_file("entries", S_IRUGO, root, ppe, &mtk_ppe_debugfs_foe_all_fops);
+ 	debugfs_create_file("bind", S_IRUGO, root, ppe, &mtk_ppe_debugfs_foe_bind_fops);
+ 
+@@ -401,16 +404,33 @@
+ }
+ DEFINE_SHOW_ATTRIBUTE(mtk_ppe_internal_debugfs_foe_bind);
+ 
++void mtk_ppe_debugfs_exit(struct mtk_eth *eth)
++{
++	int i;
++
++	debugfs_remove_recursive(eth->ppe_debugfs);
++	eth->ppe_debugfs = NULL;
++	for (i = 0; i < ARRAY_SIZE(eth->ppe); i++) {
++		struct mtk_ppe *ppe = eth->ppe[i];
++
++		if (!ppe)
++			continue;
++		debugfs_remove_recursive(ppe->debugfs_dir);
++		ppe->debugfs_dir = NULL;
++	}
++}
++
+ int mtk_ppe_internal_debugfs_init(struct mtk_eth *eth)
+ {
+ 	struct dentry *root;
+ 	char name[16], name_symlink[48];
+ 	long i;
+ 	int ret = 0;
+ 
+ 	root = debugfs_create_dir("mtk_ppe", NULL);
+-	if (!root)
+-		return -ENOMEM;
++	if (IS_ERR_OR_NULL(root))
++		return 0;
++	eth->ppe_debugfs = root;
+ 
+ 	debugfs_create_file("entries", S_IRUGO, root, eth,
+ 			    &mtk_ppe_internal_debugfs_foe_all_fops);
