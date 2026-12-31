@@ -2,6 +2,7 @@
 #ifndef MTK_HISTORY_ABI_H
 #define MTK_HISTORY_ABI_H
 #include <net/if.h>
+#include <stdbool.h>
 #include <stdint.h>
 #include <stddef.h>
 #ifndef HISTORY_PATH
@@ -15,6 +16,27 @@
 #define NET_COUNT 62
 #define AES_COUNT 22
 #define MAX_ROWS (MAX_PORTS+1)
+
+/* Linux /proc/net/dev, shared by the writer and live RPC. Validate
+ * all 16 columns in one pass, including the counters we do not publish. */
+static inline bool dev_counters(const char *p, uint64_t v[16])
+{
+	for (unsigned i = 0; i < 16; i++) {
+		if (i && *p != ' ' && *p != '\t') return false;
+		while (*p == ' ' || *p == '\t') p++;
+		const char *first = p;
+		uint64_t n = 0;
+		while (*p >= '0' && *p <= '9') {
+			unsigned digit = *p++ - '0';
+			if (p - first > 20 || n > (UINT64_MAX - digit) / 10) return false;
+			n = n * 10 + digit;
+		}
+		if (p == first) return false;
+		v[i] = n;
+	}
+	while (*p == ' ' || *p == '\t') p++;
+	return *p == '\n' && !p[1];
+}
 
 struct sample { uint64_t ms, first, second; };
 struct key { char name[IFNAMSIZ]; uint64_t id, ns; };

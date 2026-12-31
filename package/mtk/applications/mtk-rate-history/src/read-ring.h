@@ -75,7 +75,8 @@ static inline void read_ring(int fd, struct target *t, unsigned i)
 	unsigned head = n == cap ? s->next : 0;
 	t->count = 0;
 	for (unsigned j = 0; j < n; j++) {
-		struct sample p = raw[(head+j) % cap];
+		struct sample p = raw[head];
+		if (++head == cap) head = 0;
 		if (!p.ms || p.ms > t->now || t->now - p.ms > (i ? 305000 : 63000)) continue;
 		if (t->count) {
 			struct sample prev = t->points[t->count-1];
@@ -96,9 +97,11 @@ static inline void snapshot(struct target *targets, unsigned n, bool crypto)
 	size_t len = crypto ? sizeof(*slots) : base;
 	if (!flock(fd, LOCK_SH|LOCK_NB) && !fstat(fd, &st) && S_ISREG(st.st_mode) &&
 	    st.st_size == (off_t)size && pread(fd, slots, len, 0) == (ssize_t)len) {
-		for (unsigned i = crypto ? 0 : 1; i < (crypto ? 1 : MAX_ROWS); i++)
+		for (unsigned i = crypto ? 0 : 1; i < (crypto ? 1 : MAX_ROWS); i++) {
+			if (!slots[i].count) continue;
 			for (unsigned j = 0; j < n; j++)
 				read_ring(fd, &targets[j], i);
+		}
 	}
 	close(fd); /* Never block the writer on RPC output. */
 }

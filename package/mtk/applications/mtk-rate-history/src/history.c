@@ -102,15 +102,18 @@ static unsigned links(struct reading *rows, unsigned n, uint64_t ns, bool lab)
 	char line[512];
 	while (sock>=0 && n<MAX_PORTS && fgets(line,sizeof(line),f)) {
 		struct ifreq req={0};
-		uint64_t rx, tx;
-		if (sscanf(line," %15[^:]: %" SCNu64 " %*s %*s %*s %*s %*s %*s %*s %" SCNu64,
-		           req.ifr_name,&rx,&tx)!=3 || !strcmp(req.ifr_name,"lo")) continue;
+		uint64_t v[16];
+		char *name = line + strspn(line, " \t"), *sep = strchr(name, ':');
+		if (!sep || sep == name || (size_t)(sep - name) >= IFNAMSIZ) continue;
+		*sep = 0;
+		if (!strcmp(name, "lo") || !dev_counters(sep + 1, v)) continue;
+		memcpy(req.ifr_name, name, sep - name);
 		if (lab && strcmp(req.ifr_name,"dpdkmirror0") &&
 		    strcmp(req.ifr_name,"dpdklab0") && strcmp(req.ifr_name,"dpdklab1")) continue;
 		if (ioctl(sock,SIOCGIFFLAGS,&req) ||
 		    (req.ifr_flags & (IFF_UP|IFF_RUNNING))!=(IFF_UP|IFF_RUNNING) ||
 		    ioctl(sock,SIOCGIFINDEX,&req) || req.ifr_ifindex<=0) continue;
-		rows[n]=(struct reading){.key={.id=req.ifr_ifindex,.ns=ns},.data={stamp(),rx,tx}};
+		rows[n]=(struct reading){.key={.id=req.ifr_ifindex,.ns=ns},.data={stamp(),v[0],v[8]}};
 		memcpy(rows[n++].key.name,req.ifr_name,IFNAMSIZ);
 	}
 	if (sock>=0) close(sock);
@@ -139,19 +142,24 @@ static unsigned interfaces(struct reading *rows)
 
 static void publish_links(int fd, const struct reading *rows, unsigned n)
 {
+	/* Usually a slot keeps its previous input position. This is only a
+	 * hint: recheck name, namespace and ifindex even for a direct hit. */
+	static unsigned char hint[MAX_ROWS];
 	bool used[MAX_PORTS]={0};
-	// Keep active slots stable even when an unrelated device disappears.
 	for (unsigned i=1;i<=MAX_PORTS;i++) {
 		if (!slots[i].count) continue;
-		unsigned j=0;
-		while (j<n && !same(&slots[i].key,&rows[j].key)) j++;
+		unsigned j=hint[i];
+		if (j>=n || used[j] || !same(&slots[i].key,&rows[j].key)) {
+			j=0;
+			while (j<n && (used[j] || !same(&slots[i].key,&rows[j].key))) j++;
+		}
 		if (j==n) slots[i]=(struct slot){0};
-		else { store(fd,i,&rows[j]); used[j]=true; }
+		else { store(fd,i,&rows[j]); used[j]=true; hint[i]=j; }
 	}
 	unsigned i=1;
 	for (unsigned j=0;j<n;j++) if (!used[j]) {
 		while (i<=MAX_PORTS && slots[i].count) i++;
-		if (i<=MAX_PORTS) store(fd,i++,&rows[j]);
+		if (i<=MAX_PORTS) { hint[i]=j; store(fd,i++,&rows[j]); }
 	}
 }
 

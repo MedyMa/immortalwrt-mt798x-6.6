@@ -842,10 +842,19 @@ def _display_census(ports):
     return _census(ports, query=_display_roles)
 
 
+def _local_addresses(ipv4_only=False):
+    reader = getattr(native_collect, "addresses", None)
+    rows = reader(ipv4_only=ipv4_only) if reader else None
+    if rows is not None:
+        return rows
+    args = ["ip", "-j", "-4"] if ipv4_only else ["ip", "-j"]
+    return _json_rows(args + ["address", "show"], list)
+
+
 def _local_subnets(rows=None):
     subnets, own = defaultdict(set), set()
     if rows is None:
-        rows = _json_rows(["ip", "-j", "-4", "address", "show"], list)
+        rows = _local_addresses(ipv4_only=True)
     for row in rows:
         if not isinstance(row, dict) or not isinstance(row.get("addr_info"), list):
             continue
@@ -1077,7 +1086,7 @@ def _observed_ipv6(keys, vaps, bad, before, after, domains, devices, learned, cl
     if pending:
         links, local, prefixes = set(), set(), set()
         if local_addresses is None:
-            local_addresses = _json_rows(["ip", "-j", "address", "show"], list)
+            local_addresses = _local_addresses()
         for row in local_addresses:
             if (not isinstance(row, dict) or type(row.get("ifindex")) is not int or
                     not isinstance(row.get("ifname"), str) or not isinstance(row.get("addr_info"), list)):
@@ -1435,7 +1444,7 @@ class InformIdentity:
         local_leases = {} if any(p[:2] in pins or p[:2] in lan for p in l3_domains) else None
         local_addresses, lan_ndp, lan_evidence = None, None, None
         if lan and devices.get("br-lan") == {"lan"}:
-            local_addresses = _json_rows(["ip", "-j", "address", "show"], list)
+            local_addresses = _local_addresses()
             lan_ndp = defaultdict(list)
             lan_evidence = {}
         neighbors, hostnames = _l3_evidence(devices, cache if observe or not self.controller else None,

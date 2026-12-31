@@ -614,6 +614,8 @@ def observation(hardware, copies, paths, rx_state):
 
 def observe(stack, path):
     try:
+        if path in (PPE_LOCAL, PPE_WINDOW):
+            return stack.enter_context(open(path, 'rb'))
         return stack.enter_context(open(path, 'r', encoding='ascii'))
     except OSError:
         return None
@@ -704,6 +706,7 @@ PPE_RULES = '/etc/dpdk-flow.rules'
 PPE_DEVICE = '/proc/npu/mirror'
 PPE_IOCTL = 0xc0005274 | (2116 << 16)  # _IOWR('R', 0x74, dpdk_delta_batch)
 PPE_LIMIT = 196608
+PPE_BINARY_WINDOW = True  # callers may submit a sealed bytes buffer
 
 
 def ppe_lan():
@@ -853,18 +856,20 @@ _PPE_CLIENT_SIZE = 56  # canonical address, upload, download
 def ppe_native(raw, lan, rules, bank, encoded=None):
     global _ppe_parser
     if (_ppe_parser is False or len(raw) > PPE_LIMIT or len(lan) > 32 or
-            not raw.endswith('\n') or not raw.isascii() or len(bank) != 192):
-        return None
-    count = raw.count('\n') - 1
-    if not 0 < count <= 1024 or '\r' in raw:
+            not raw.isascii() or len(bank) != 192):
         return None
     try:
+        data = raw if isinstance(raw, bytes) else raw.encode('ascii')
+        count = data.count(b'\n') - 1
+        if not 0 < count <= 1024 or not data.endswith(b'\n') or b'\r' in data:
+            return None
         import ctypes as ct
         import struct
         if _ppe_parser is None:
             lib = ct.CDLL(PPE_LIBRARY)
-            fn = lib.dpdk_ppe_v1
-            fn.argtypes = [ct.c_void_p, ct.c_size_t, ct.c_char_p, ct.c_size_t,
+            # A v1 library may tokenize in place. Only v2 accepts immutable bytes.
+            fn = lib.dpdk_ppe_v2
+            fn.argtypes = [ct.c_char_p, ct.c_size_t, ct.c_char_p, ct.c_size_t,
                            ct.c_char_p, ct.c_size_t, ct.c_void_p, ct.c_size_t]
             fn.restype = ct.c_int
             reduce = lib.dpdk_ppe_reduce_v1
@@ -878,10 +883,8 @@ def ppe_native(raw, lan, rules, bank, encoded=None):
         fn, reduce, encode = _ppe_parser
         prefixes = b''.join(struct.pack('BB16s', v.version, v.network.prefixlen, v.ip.packed)
                             for v in lan)
-        data = bytearray(raw, 'ascii')
-        data.append(0)
         buf = bytearray(64 + ((count + 31) // 32) * _PPE_BATCH_SIZE)
-        if not fn(ct.byref(ct.c_char.from_buffer(data)), len(raw),
+        if not fn(data, len(data),
                   prefixes, len(lan), bank, len(rules),
                   ct.byref(ct.c_char.from_buffer(buf)), len(buf)):
             return None
@@ -1022,6 +1025,8 @@ def ppe_window(raw, load, lan, flow=None, client_bytes=None, review=None, *,
     encoded = client_bytes if isinstance(client_bytes, bytearray) else None
     native = ppe_native(raw, lan, rules or [], bank, encoded)
     if native is None:
+        if isinstance(raw, bytes):
+            raw = raw.decode('ascii')
         rows, report = ppe_rows(raw, lan)
         totals, by_client, split = [0] * 11, {}, {}
     else:
@@ -2127,6 +2132,7 @@ def monitor_loop(key):
                     except (OSError, UnicodeError):
                         pass
             stats = json.loads(output)
+            child = output = None
             validate_sample(stats)
             for field in ('tdma_rx', 'ppe_copies', 'path_l2'):
                 stats.pop(field, None)
@@ -2195,6 +2201,8 @@ def monitor_loop(key):
                         review = None
                 except (OSError, ValueError, ImportError, OverflowError):
                     pass
+                finally:
+                    raw = None
             if stopping:
                 break
             if flow is not None:
@@ -2222,6 +2230,7 @@ def monitor_loop(key):
             if 'ppe_delta' in stats:
                 data['session'] = session
                 save_clients(data, client_bytes, review)
+            client_bytes = None
             # The top list contains local IPs. Never publish a world-readable cache.
             with os.fdopen(os.open(tmp, os.O_CREAT | os.O_WRONLY | os.O_TRUNC |
                                    os.O_NOFOLLOW, 0o600), 'w') as f:

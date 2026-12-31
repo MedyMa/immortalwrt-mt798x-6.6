@@ -1,4 +1,5 @@
 """Read-only, process-local bindings to the packaged MT7990 collector."""
+from contextlib import contextmanager
 from pathlib import Path
 from ipaddress import IPv6Address
 from socket import inet_ntoa, if_nametoindex
@@ -38,6 +39,10 @@ def _load(path):
         library.be14_activity_batch.argtypes = [c_void_p, c_size_t]
     if hasattr(library, "be14_radio_totals"):
         library.be14_radio_totals.argtypes = [c_void_p, c_size_t, c_void_p]
+    if hasattr(library, "be14_lan_table") and hasattr(library, "be14_free_lan"):
+        library.be14_lan_table.argtypes = [c_uint, c_int, POINTER(c_void_p)]
+        library.be14_free_lan.argtypes = [c_void_p]
+        library.be14_free_lan.restype = None
     return library
 
 
@@ -70,6 +75,7 @@ _LINK = struct.Struct("=2Q4i")
 _TOTALS = struct.Struct("=6Q")
 _RADIO_DELTA = struct.Struct("=3I")
 _RADIO_TOTALS = struct.Struct("=2Id")
+_LAN_ENTRY = struct.Struct("=I4B16s6sH3I")
 _MISSING = 0xffffffff
 _NO_PAIR = (2**64 - 1, 2**64 - 1)
 _DEVICE_FIELDS = ("rx_bytes", "rx_packets", "rx_errors", "rx_dropped",
@@ -465,6 +471,85 @@ def sensors(root):
         return None
     finally:
         library.be14_free_sensors(ptr)
+
+
+@contextmanager
+def _lan_table(index, neigh):
+    # The C allocation is live only while the caller consumes the records.
+    # iter_unpack copies each fixed-size field, never a second full dump.
+    lib = library
+    if not (hasattr(lib, "be14_lan_table") and hasattr(lib, "be14_free_lan")):
+        yield None
+        return
+    from ctypes import c_char
+    ptr = c_void_p()
+    try:
+        count = lib.be14_lan_table(index, neigh, byref(ptr))
+        if count == 0:
+            yield ()
+        elif 0 < count <= 4096 and ptr.value:
+            data = (c_char * (count * _LAN_ENTRY.size)).from_address(ptr.value)
+            yield _LAN_ENTRY.iter_unpack(data)
+        else:
+            yield None
+    finally:
+        lib.be14_free_lan(ptr)
+
+
+def addresses(name=None, ipv4_only=False):
+    """Project only the ip-address fields used for local ownership checks."""
+    if not hasattr(library, "be14_lan_table"):
+        return None
+    import socket
+    try:
+        # Include links without addresses, just like 'ip -j address show'.
+        def links():
+            return {if_nametoindex(name): name} if name else dict(socket.if_nameindex())
+
+        names = links()
+        with _lan_table(next(iter(names)) if name else 0, False) as rows:
+            if rows is None or names != links():
+                return None
+            result = {i: dict(ifindex=i, ifname=dev, addr_info=[]) for i, dev in names.items()}
+            for i, family, prefix, scope, peer, addr, _, _, flags, preferred, valid in rows:
+                v4 = family == socket.AF_INET
+                if ipv4_only and not v4:
+                    continue
+                local = socket.inet_ntop(family, addr[:4] if v4 else addr)
+                info = dict(local=local, family="inet" if v4 else "inet6", prefixlen=prefix,
+                            scope="global" if scope == 0 else "non-global",
+                            preferred_life_time=preferred, valid_life_time=valid)
+                if peer:
+                    info["peer"] = True
+                for mask, key in ((4, "optimistic"), (8, "dadfailed"), (32, "deprecated"), (64, "tentative")):
+                    if flags & mask:
+                        info[key] = True
+                result[i]["addr_info"].append(info)
+        return list(result.values())
+    except (OSError, ValueError, KeyError, AttributeError):
+        return None
+
+
+def lan_neighbors(name):
+    """For the local PPE comparison only. Conflicting MACs always veto a join."""
+    if not hasattr(library, "be14_lan_table"):
+        return None
+    from ipaddress import ip_address
+    from socket import AF_INET
+    try:
+        index = if_nametoindex(name)
+        with _lan_table(index, True) as rows:
+            if rows is None or index != if_nametoindex(name):
+                return None
+            direct = {}
+            for row in rows:
+                addr = ip_address(row[5][:4] if row[1] == AF_INET else row[5])
+                mac = row[6].hex(":")
+                if direct.setdefault(addr, mac) != mac:
+                    direct[addr] = None
+        return direct
+    except (OSError, ValueError):
+        return None
 
 
 def devices():

@@ -154,23 +154,43 @@ static inline void digits(Json *obj, const char *key, unsigned __int128 value)
 	text(obj, key, p);
 }
 
-/* Ring reader drops the nonblocking shared lock before allocating any JSON. */
+/* Output-only RPC series. Write unsigned values directly into one owned
+ * buffer after unlocking, without a JSON tree per point. No external strings. */
+static inline char *series_u64(char *p, uint64_t v)
+{
+	char digits[20], *end = digits + sizeof(digits), *q = end;
+	do { *--q = '0' + v % 10; } while ((v /= 10));
+	memcpy(p, q, end - q);
+	return p + (end - q);
+}
+
 static inline Json *series(const struct target *t, bool as_strings)
 {
-	Json *rows = json_object_new_array_ext(t->count);
+	if (t->count > COUNT(t->points)) return NULL;
+	Json *rows = json_object_new_array_ext(1);
+	if (!rows || !t->count) return rows;
+	/* Three u64s, two brackets, two commas, up to four quotes and a separator. */
+	char *buf = malloc(3 + t->count * 69);
+	if (!buf) { json_object_put(rows); return NULL; }
+	char *p = buf;
+	*p++ = '[';
 	for (unsigned i = 0; i < t->count; i++) {
 		const struct sample *point = &t->points[i];
-		Json *row = json_object_new_array_ext(3);
-		json_object_array_add(row, json_object_new_uint64(point->ms));
-		uint64_t values[] = { point->first, point->second };
-		EACH(j, values) {
-			char buf[24];
-			if (as_strings) snprintf(buf, sizeof(buf), "%" PRIu64, values[j]);
-			json_object_array_add(row, as_strings ? json_object_new_string(buf) :
-			                      json_object_new_uint64(values[j]));
+		if (i) *p++ = ',';
+		*p++ = '[';
+		p = series_u64(p, point->ms);
+		for (unsigned j = 0; j < 2; j++) {
+			*p++ = ',';
+			if (as_strings) *p++ = '"';
+			p = series_u64(p, j ? point->second : point->first);
+			if (as_strings) *p++ = '"';
 		}
-		json_object_array_add(rows, row);
+		*p++ = ']';
 	}
+	*p++ = ']';
+	*p = 0;
+	json_object_set_serializer(rows, json_object_userdata_to_json_string,
+	                           buf, json_object_free_userdata);
 	return rows;
 }
 
@@ -225,13 +245,46 @@ static inline bool parse_sa(char *p, struct direction dir[2])
 	return true;
 }
 
+/* seq_file may split any field. Carry only the incomplete four-line
+ * record, never publish a prefix of a failed or oversized snapshot. */
+static inline bool read_sa(struct direction dir[2])
+{
+	int fd = open("/sys/kernel/debug/mtk_crypto/xfrm_params",
+	              O_RDONLY | O_CLOEXEC | O_NONBLOCK | O_NOFOLLOW);
+	if (fd < 0) return false;
+	char buf[2049];
+	size_t used = 0, total = 0;
+	bool valid = false;
+	while (used < sizeof(buf) - 1) {
+		size_t want = sizeof(buf) - 1 - used;
+		if (want > 65537 - total) want = 65537 - total;
+		ssize_t n = read(fd, buf + used, want);
+		if (n < 0 && errno == EINTR) continue;
+		if (n < 0 || total + n > 65536 || memchr(buf + used, 0, n)) break;
+		if (!n) { valid = !used; break; }
+		total += n;
+		used += n;
+		unsigned lines = 0;
+		size_t complete = 0;
+		for (size_t i = 0; i < used; i++)
+			if (buf[i] == '\n' && !(++lines % 4)) complete = i + 1;
+		if (!complete) continue;
+		buf[used] = 0;
+		char carry = buf[complete];
+		buf[complete] = 0;
+		if (!parse_sa(buf, dir)) break;
+		buf[complete] = carry;
+		used -= complete;
+		if (used) memmove(buf, buf + complete, used);
+	}
+	close(fd);
+	return valid;
+}
+
 static inline void inline_counts(Json *out, bool detail)
 {
 	struct direction dir[2] = {0};
-	char *buf = malloc(65537);
-	bool valid = buf && read_text("/sys/kernel/debug/mtk_crypto/xfrm_params", buf, 65537) &&
-	             parse_sa(buf, dir);
-	free(buf);
+	bool valid = read_sa(dir);
 	flag(out, "sa_valid", valid);
 	if (!valid) return;
 	num(out, "sa", dir[0].active + dir[1].active);

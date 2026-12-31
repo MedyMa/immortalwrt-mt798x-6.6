@@ -5,7 +5,9 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <glob.h>
+#ifndef MTK_USAGE_ONLY
 #include <json-c/json.h>
+#endif
 #include <math.h>
 #include <signal.h>
 #include <stdbool.h>
@@ -24,6 +26,9 @@
 #define HNAT SYSROOT "/sys/kernel/debug/hnat/"
 #define LEN(a) (sizeof(a) / sizeof((a)[0]))
 
+#ifdef MTK_USAGE_ONLY
+static char buf[512 + 1];
+#else
 typedef struct json_object Json;
 #define put json_object_object_add
 #define number(j,k,n) put((j), (k), json_object_new_int64(n))
@@ -33,6 +38,7 @@ typedef struct json_object Json;
 
 /* One process, one output. All strings are copied before reusing the buffer. */
 static char buf[65536 + 1];
+#endif
 static size_t trailing;
 static volatile sig_atomic_t expired;
 
@@ -92,6 +98,7 @@ static const char *read_node(const char *path, size_t limit, bool device_tree)
 	return NULL;
 }
 
+#ifndef MTK_USAGE_ONLY
 /* Firmware properties and device-tree strings are not necessarily UTF-8.
  * Reject one malformed property before it can poison the whole snapshot. */
 static const char *read_text(const char *path, size_t limit, bool device_tree)
@@ -117,6 +124,7 @@ invalid:
 	buf[0] = 0;
 	return "invalid";
 }
+#endif
 
 static bool decimal(const char *s, uint64_t limit, uint64_t *out)
 {
@@ -134,6 +142,7 @@ static bool decimal(const char *s, uint64_t limit, uint64_t *out)
 	return true;
 }
 
+#ifndef MTK_USAGE_ONLY
 static bool field(Json *obj, const char *key, enum json_type kind, Json **result)
 {
 	Json *value;
@@ -210,6 +219,7 @@ static Json *optional(const char *path, size_t limit, const char *source)
 	text(obj, "read_coverage", error);
 	return obj;
 }
+#endif
 
 static size_t words(char *line, char **cols, size_t capacity)
 {
@@ -289,23 +299,43 @@ static const char *sample(unsigned int cores[5])
 	return seen == 31 ? NULL : "invalid";
 }
 
-static Json *utilization(bool ready, bool standalone)
+static unsigned int mean_milli(const unsigned int cores[5])
 {
-	unsigned int cores[5] = {0}, total = 0;
+	unsigned int total = 0;
+	for (size_t i = 0; i < LEN(names); i++)
+		total += cores[i];
+	return total && total < 5 ? 1 : total / 5;
+}
+
+/* Short-lived load probes do not need the full status JSON tree or libjson-c.
+ * Only fixed keys, unsigned values and sample()'s literal errors reach stdout. */
+static int print_usage(void)
+{
+	unsigned int cores[5] = {0};
+	const char *error = sample(cores);
+	if (error)
+		return printf("{\"schema\":1,\"available\":false,\"unit\":\"mean_core_busy_percent\","
+		              "\"coverage\":\"%s\"}\n", error) < 0;
+	return printf("{\"schema\":1,\"available\":true,\"unit\":\"mean_core_busy_percent\","
+	              "\"coverage\":\"complete\",\"percent_milli\":%u,\"core_count\":5,"
+	              "\"cores\":{\"Core0\":%u,\"Core1\":%u,\"Core2\":%u,\"Core3\":%u,\"CoreM\":%u}}\n",
+	              mean_milli(cores), cores[0], cores[1], cores[2], cores[3], cores[4]) < 0;
+}
+
+#ifndef MTK_USAGE_ONLY
+static Json *utilization(bool ready)
+{
+	unsigned int cores[5] = {0};
 	const char *error = ready ? sample(cores) : "driver_not_ready";
 	Json *u = object();
-	if (standalone)
-		number(u, "schema", 1);
 	flag(u, "available", !error);
 	text(u, "unit", "mean_core_busy_percent");
 	text(u, "coverage", error ? error : "complete");
 	if (!error) {
 		Json *values = object();
-		for (size_t i = 0; i < LEN(names); i++) {
+		for (size_t i = 0; i < LEN(names); i++)
 			number(values, names[i], cores[i]);
-			total += cores[i];
-		}
-		number(u, "percent_milli", total && total < 5 ? 1 : total / 5);
+		number(u, "percent_milli", mean_milli(cores));
 		number(u, "core_count", 5);
 		put(u, "cores", values);
 	}
@@ -424,7 +454,7 @@ static Json *npu_state(Json *tunnels, Json *dma)
 	text(out, "coverage", error ? error : "complete");
 	flag(out, "packet_offload_verified", verified);
 	text(out, "verification_scope", "rx_dma_tunnel_reason_5s");
-	put(out, "utilization", utilization(ready && alive, false));
+	put(out, "utilization", utilization(ready && alive));
 	return out;
 }
 
@@ -719,7 +749,7 @@ static const char *ledger_coverage(void)
 					return "invalid";
 				*v++ = 0;
 				for (size_t i = 0; i < LEN(fields); i++) {
-					if (strcmp(p, fields[i]))
+					if (*p != fields[i][0] || strcmp(p, fields[i]))
 						continue;
 					if ((seen[id] & (1u << i)) || !decimal(v, UINT64_MAX, &row[id][i]))
 						return "invalid";
@@ -947,6 +977,8 @@ static Json *status(void)
 	return out;
 }
 
+#endif
+
 int main(int argc, char **argv)
 {
 	struct sigaction sa = { .sa_handler = expire };
@@ -955,13 +987,18 @@ int main(int argc, char **argv)
 	sigemptyset(&sa.sa_mask);
 	if (sigaction(SIGALRM, &sa, NULL))
 		return 1;
+#ifdef MTK_USAGE_ONLY
+	return print_usage();
+#else
 	const char *base = strrchr(argv[0], '/');
 	base = base ? base + 1 : argv[0];
-	Json *out = !strcmp(base, "mtk-npu-usage") ? utilization(true, true) :
-		argc == 2 && !strcmp(argv[1], "--snapshot") ? snapshot_status() : status();
+	if (!strcmp(base, "mtk-npu-usage"))
+		return print_usage();
+	Json *out = argc == 2 && !strcmp(argv[1], "--snapshot") ? snapshot_status() : status();
 	const char *data = json_object_to_json_string_ext(out, JSON_C_TO_STRING_PLAIN);
 	int rc = !data || puts(data) == EOF;
 	json_object_put(out);
 	if (tok) json_tokener_free(tok);
 	return rc;
+#endif
 }

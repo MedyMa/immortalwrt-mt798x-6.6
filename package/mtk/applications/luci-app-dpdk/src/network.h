@@ -226,16 +226,8 @@ static void live_counters(struct link *links, size_t n)
 		for (size_t i = 0; i < n; i++) {
 			struct link *r = &links[i];
 			if (!r->index || r->sampled || !eq(name, r->name)) continue;
-			char *cursor = p;
 			uint64_t v[16];
-			unsigned j = 0;
-			for (; j < COUNT(v); j++) {
-				if (!cursor) break;
-				cursor += strspn(cursor, " \t");
-				char *token = strsep(&cursor, " \t\n");
-				if (!decimal(token, &v[j])) break;
-			}
-			if (j == COUNT(v) && cursor && !cursor[strspn(cursor, " \t\n")]) {
+			if (dev_counters(p, v)) {
 				r->rx = v[0]; r->rx_packets = v[1]; r->tx = v[8]; r->tx_packets = v[9];
 				r->sampled = true;
 				remaining--;

@@ -102,20 +102,33 @@ static bool valid_prefix(const uint8_t *p)
 	return (p[0] == 4 && p[1] <= 32) || (p[0] == 6 && p[1] <= 128);
 }
 
-/* The input is a private writable copy with a trailing NUL. Reject anything
- * outside the kernel's ASCII grammar before the first hardware operation.
- * Return zero for unsupported syntax so the legacy parser remains authoritative. */
-int dpdk_ppe_v1(char *raw, size_t len, const uint8_t *lan, size_t nets,
+/* Never edit the caller's ledger. Only one bounded line needs writable
+ * storage for word() and inet_pton(). Non-kernel syntax goes to the fallback. */
+static bool next_row(const char **p, const char *end, char *buf, size_t capacity)
+{
+	const char *nl = memchr(*p, '\n', end - *p);
+	if (!nl || (size_t)(nl - *p) >= capacity) return false;
+	memcpy(buf, *p, nl - *p);
+	buf[nl - *p] = 0;
+	*p = nl + 1;
+	return true;
+}
+
+int dpdk_ppe_v2(const char *raw, size_t len, const uint8_t *lan, size_t nets,
                 const uint8_t *bank, size_t rules, uint8_t *out, size_t capacity)
 {
-	if (!len || len > 196608 || raw[len-1] != '\n' || memchr(raw, 0, len) ||
+	if (!raw || !out || (nets && !lan) || (rules && !bank) ||
+	    !len || len > 196608 || raw[len-1] != '\n' || memchr(raw, 0, len) ||
 	    nets > 32 || rules > 8 || capacity < 64) return 0;
 	for (size_t i = 0; i < nets; i++)
 		if (!valid_prefix(lan + i*18) || !lan[i*18+1]) return 0;
 	for (size_t i = 0; i < rules; i++)
 		if (!valid_prefix(bank + i*24)) return 0;
 
-	char *line = strsep(&raw, "\n"), *name = word(&line);
+	const char *end = raw + len;
+	char row[256], *line = row;
+	if (!next_row(&raw, end, row, sizeof(row))) return 0;
+	char *name = word(&line);
 	if (!name) return 0;
 	bool bridge = !strcmp(name, "ppe-delta-v2");
 	if (!bridge && strcmp(name, "ppe-delta-v1")) return 0;
@@ -128,7 +141,7 @@ int dpdk_ppe_v1(char *raw, size_t len, const uint8_t *lan, size_t nets,
 	uint64_t left = total - skipped, remaining = packets - unassigned, sums[43];
 	unsigned rows = 0, slots = 0;
 	struct batch *batch = NULL;
-	while (raw && *raw) {
+	while (raw < end) {
 		if (rows >= 1024 || rows >= reads - missed) return 0;
 		unsigned pos = rows % 32;
 		if (!pos) {
@@ -139,7 +152,8 @@ int dpdk_ppe_v1(char *raw, size_t len, const uint8_t *lan, size_t nets,
 			memset(sums, 0, sizeof(sums));
 			slots = 0;
 		}
-		line = strsep(&raw, "\n");
+		if (!next_row(&raw, end, row, sizeof(row))) return 0;
+		line = row;
 		char *src = word(&line), *dst = word(&line);
 		uint64_t sp, dp, proto, dir, bytes, count;
 		if (!src || !dst || !number(&line, 65535, &sp) || !number(&line, 65535, &dp) ||
@@ -196,7 +210,7 @@ int dpdk_ppe_v1(char *raw, size_t len, const uint8_t *lan, size_t nets,
 		sums[34 + match] += bytes;
 		batch->expected[348 + pos] = match;
 		rows++;
-		if (pos == 31 || !*raw) {
+		if (pos == 31 || raw == end) {
 			unsigned best = 0;
 			for (unsigned i = 0; i < 43; i++) {
 				if (i < 32 && sums[i] > sums[best]) best = i;
@@ -211,6 +225,13 @@ int dpdk_ppe_v1(char *raw, size_t len, const uint8_t *lan, size_t nets,
 	                           bridge ? bridged : UINT64_MAX};
 	for (unsigned i = 0; i < 8; i++) put64(out + i*8, header[i]);
 	return 1;
+}
+
+/* Keep the original entry point for older monitor processes. */
+int dpdk_ppe_v1(char *raw, size_t len, const uint8_t *lan, size_t nets,
+                const uint8_t *bank, size_t rules, uint8_t *out, size_t capacity)
+{
+	return dpdk_ppe_v2(raw, len, lan, nets, bank, rules, out, capacity);
 }
 
 /* The window ABI is independent of the CX0 mailbox. All integers are
@@ -318,6 +339,14 @@ int dpdk_ppe_reduce_v1(const uint8_t *data, size_t len, size_t rows, uint64_t to
 	return known == 0;
 }
 
+static char *write_counter(char *out, uint64_t value)
+{
+	char digits[20], *end = digits + sizeof(digits), *p = end;
+	do { *--p = '0' + value % 10; } while ((value /= 10));
+	memcpy(out, p, end - p);
+	return out + (end - p);
+}
+
 /* Only the private clients object. The monitor owns the enclosing JSON,
  * session checks, size limit and atomic publication. */
 size_t dpdk_ppe_clients_v1(const uint8_t *data, size_t len, char *out, size_t capacity)
@@ -330,11 +359,25 @@ size_t dpdk_ppe_clients_v1(const uint8_t *data, size_t len, char *out, size_t ca
 	size_t used = 1;
 	for (unsigned i = 0; i < count; i++) {
 		const struct client *c = &s->clients[i];
-		if (!c->addr[0] || !memchr(c->addr, 0, sizeof(c->addr)) ||
-		    c->addr[strspn(c->addr, "0123456789abcdefABCDEF:.")]) return 0;
-		int n = snprintf(out + used, capacity - used, "%s\"%s\":[%" PRIu64 ",%" PRIu64 "]",
-		                 i ? "," : "", c->addr, get64(c->bytes[0]), get64(c->bytes[1]));
-		if (n < 0 || (size_t)n >= capacity - used) return 0;
+		size_t len_addr = strnlen(c->addr, sizeof(c->addr));
+		if (!len_addr || len_addr == sizeof(c->addr) ||
+		    strspn(c->addr, "0123456789abcdefABCDEF:.") != len_addr) return 0;
+		/* Format only the two numeric fields in bounded scratch space. */
+		char pair[43], *p = pair;
+		*p++ = '[';
+		p = write_counter(p, get64(c->bytes[0]));
+		*p++ = ',';
+		p = write_counter(p, get64(c->bytes[1]));
+		*p++ = ']';
+		size_t n = p - pair;
+		if (capacity - used < (i != 0) + len_addr + 3 + n) return 0;
+		if (i) out[used++] = ',';
+		out[used++] = '"';
+		memcpy(out + used, c->addr, len_addr);
+		used += len_addr;
+		out[used++] = '"';
+		out[used++] = ':';
+		memcpy(out + used, pair, n);
 		used += n;
 	}
 	if (capacity - used < 2) return 0;

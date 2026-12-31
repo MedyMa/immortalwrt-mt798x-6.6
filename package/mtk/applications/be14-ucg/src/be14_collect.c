@@ -7,7 +7,10 @@
 #include <glob.h>
 #include <limits.h>
 #include <linux/genetlink.h>
+#include <linux/if_addr.h>
+#include <linux/neighbour.h>
 #include <linux/nl80211.h>
+#include <linux/rtnetlink.h>
 #include <linux/wireless.h>
 #include <poll.h>
 #include <stdbool.h>
@@ -1116,6 +1119,166 @@ static int64_t monotonic_ms(void)
 	if (clock_gettime(CLOCK_MONOTONIC, &ts))
 		return -1;
 	return (int64_t)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
+}
+
+/* Only the fields used by the identity and observation readers. Neighbour
+ * records are for the LAN assistant only: MLO needs a different set of
+ * flags, ages and negative evidence from other interfaces. */
+struct lan_entry {
+	uint32_t index;
+	uint8_t family, prefix, scope, peer;
+	uint8_t address[16], mac[6];
+	uint16_t state;
+	uint32_t flags, preferred, valid;
+};
+_Static_assert(sizeof(struct lan_entry) == 44, "LAN observation layout");
+
+static int lan_entry(const struct nlmsghdr *h, unsigned index, bool neigh, struct lan_entry *r)
+{
+	size_t header = neigh ? sizeof(struct ndmsg) : sizeof(struct ifaddrmsg);
+	if (h->nlmsg_len < NLMSG_LENGTH(header))
+		return -1;
+	const struct ndmsg *nd = NLMSG_DATA(h);
+	const struct ifaddrmsg *ifa = NLMSG_DATA(h);
+	r->index = neigh ? (unsigned)nd->ndm_ifindex : ifa->ifa_index;
+	if (index && r->index != index)
+		return 0;
+	r->family = neigh ? nd->ndm_family : ifa->ifa_family;
+	if (r->family != AF_INET && r->family != AF_INET6)
+		return 0;
+	size_t size = r->family == AF_INET ? 4 : 16;
+	unsigned left = h->nlmsg_len - NLMSG_LENGTH(header);
+	const struct rtattr *a = (const void *)((const uint8_t *)NLMSG_DATA(h) + header);
+	const struct rtattr *attr[IFA_MAX + NDA_MAX + 1] = {0};
+	for (; RTA_OK(a, left); a = RTA_NEXT(a, left)) {
+		if ((unsigned)RTA_ALIGN(a->rta_len) > left)
+			return -1;
+		unsigned type = a->rta_type & NLA_TYPE_MASK;
+		if (type <= (unsigned)(neigh ? NDA_MAX : IFA_MAX)) {
+			if (attr[type] || type != a->rta_type)
+				return -1;
+			attr[type] = a;
+		}
+	}
+	if (left || !r->index)
+		return -1;
+	if (neigh) {
+		r->state = nd->ndm_state;
+		if (!(r->state & (NUD_REACHABLE | NUD_STALE | NUD_DELAY | NUD_PROBE | NUD_PERMANENT)) ||
+		    !attr[NDA_LLADDR])
+			return 0;
+		if ((r->state & (r->state - 1)) || !attr[NDA_DST] ||
+		    RTA_PAYLOAD(attr[NDA_DST]) != size || RTA_PAYLOAD(attr[NDA_LLADDR]) != 6)
+			return -1;
+		memcpy(r->address, RTA_DATA(attr[NDA_DST]), size);
+		memcpy(r->mac, RTA_DATA(attr[NDA_LLADDR]), 6);
+		return valid_mac(r->mac);
+	}
+	const struct rtattr *addr = attr[IFA_ADDRESS], *local = attr[IFA_LOCAL];
+	if (!local)
+		local = addr;
+	if (!local || RTA_PAYLOAD(local) != size || (addr && RTA_PAYLOAD(addr) != size) ||
+	    ifa->ifa_prefixlen > size * 8)
+		return -1;
+	r->scope = ifa->ifa_scope;
+	r->prefix = ifa->ifa_prefixlen;
+	memcpy(r->address, RTA_DATA(local), size);
+	r->peer = addr && memcmp(r->address, RTA_DATA(addr), size);
+	r->flags = ifa->ifa_flags;
+	if (attr[IFA_FLAGS]) {
+		if (RTA_PAYLOAD(attr[IFA_FLAGS]) != sizeof(r->flags))
+			return -1;
+		memcpy(&r->flags, RTA_DATA(attr[IFA_FLAGS]), sizeof(r->flags));
+	}
+	r->preferred = r->valid = UINT32_MAX;
+	if (attr[IFA_CACHEINFO]) {
+		struct ifa_cacheinfo cache;
+		if (RTA_PAYLOAD(attr[IFA_CACHEINFO]) != sizeof(cache))
+			return -1;
+		memcpy(&cache, RTA_DATA(attr[IFA_CACHEINFO]), sizeof(cache));
+		r->preferred = cache.ifa_prefered;
+		r->valid = cache.ifa_valid;
+	}
+	return 1;
+}
+
+/* One socket per fence. A partial or interrupted dump must never be used
+ * to infer that a conflicting address or neighbour disappeared. */
+int be14_lan_table(unsigned index, int neigh, struct lan_entry **rows)
+{
+	struct {
+		struct nlmsghdr h;
+		union { struct ifaddrmsg ifa; struct ndmsg nd; } body;
+	} req = { .h = { .nlmsg_seq = 1, .nlmsg_flags = NLM_F_REQUEST | NLM_F_DUMP } };
+	struct sockaddr_nl kernel = { .nl_family = AF_NETLINK };
+	int64_t start = monotonic_ms();
+	int result = -1;
+	unsigned count = 0, capacity = 0, scanned = 0;
+	*rows = NULL;
+	if (start < 0 || (neigh && !index))
+		return -1;
+	int fd = socket(AF_NETLINK, SOCK_RAW | SOCK_CLOEXEC | SOCK_NONBLOCK, NETLINK_ROUTE);
+	if (fd < 0)
+		return -1;
+	req.h.nlmsg_type = neigh ? RTM_GETNEIGH : RTM_GETADDR;
+	req.h.nlmsg_len = NLMSG_LENGTH(neigh ? sizeof(req.body.nd) : sizeof(req.body.ifa));
+	if (sendto(fd, &req, req.h.nlmsg_len, 0, (void *)&kernel, sizeof(kernel)) !=
+	    (ssize_t)req.h.nlmsg_len)
+		goto done;
+	for (;;) {
+		struct pollfd pfd = { .fd = fd, .events = POLLIN };
+		int64_t now = monotonic_ms();
+		if (now < start || now - start >= 1000 || poll(&pfd, 1, 1000 - (now - start)) <= 0)
+			break;
+		uint32_t buffer[8192];
+		struct sockaddr_nl from = {0};
+		socklen_t len = sizeof(from);
+		ssize_t n = recvfrom(fd, buffer, sizeof(buffer), MSG_TRUNC, (void *)&from, &len);
+		if (n <= 0 || (size_t)n > sizeof(buffer) || len != sizeof(from) ||
+		    from.nl_family != AF_NETLINK || from.nl_pid)
+			break;
+		unsigned left = n;
+		for (struct nlmsghdr *h = (void *)buffer; NLMSG_OK(h, left); h = NLMSG_NEXT(h, left)) {
+			if (NLMSG_ALIGN(h->nlmsg_len) > left || h->nlmsg_seq != 1 ||
+			    (h->nlmsg_flags & NLM_F_DUMP_INTR))
+				goto done;
+			if (h->nlmsg_type == NLMSG_DONE) {
+				int status;
+				if (NLMSG_ALIGN(h->nlmsg_len) != left || h->nlmsg_len < NLMSG_LENGTH(sizeof(status)))
+					goto done;
+				memcpy(&status, NLMSG_DATA(h), sizeof(status));
+				if (!status)
+					result = count;
+				goto done;
+			}
+			if (h->nlmsg_type != (neigh ? RTM_NEWNEIGH : RTM_NEWADDR))
+				goto done;
+			struct lan_entry row = {0};
+			int keep = lan_entry(h, index, neigh, &row);
+			if (keep < 0 || ((row.index == index || !index) && ++scanned > 4096))
+				goto done;
+			if (!keep)
+				continue;
+			if (count == capacity) {
+				capacity = capacity ? capacity * 2 : 16;
+				struct lan_entry *more = realloc(*rows, capacity * sizeof(row));
+				if (!more)
+					goto done;
+				*rows = more;
+			}
+			(*rows)[count++] = row;
+		}
+		if (left)
+			break;
+	}
+done:
+	close(fd);
+	return result;
+}
+
+void be14_free_lan(struct lan_entry *rows)
+{
+	free(rows);
 }
 
 static int dump_radio(int fd, uint32_t index, uint32_t freq, void *rows)
