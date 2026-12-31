@@ -2276,8 +2276,14 @@ static void
 pci_dma_stop(void *hw)
 {
 	struct pci_trans *trans = to_pci_trans(hw);
+	struct mtk_hw_dev *dev = to_hw_dev(trans);
 
-	pci_chip_dma_disable(trans);
+	/* The chip poll returns a positive value on timeout. Keep both
+	 * functions and their shared tokens live until DMA has stopped. */
+	if (pci_chip_dma_disable(trans) && dev && test_bit(HWIFI_STATE_RESET, &dev->state)) {
+		set_bit(BUS_TRANS_FLAG_STOP_PENDING, &to_bus_trans(hw)->flag);
+		set_bit(HWIFI_STATE_RESET_FAILED, &dev->state);
+	}
 }
 
 static void

@@ -127,8 +127,12 @@ static INT ge_qm_exit(RTMP_ADAPTER *pAd)
 	struct tx_rx_ctl *tr_ctl = &pAd->tr_ctl;
 	BOOLEAN que_agg_timer_cancelled;
 #endif
+	UINT8 band_idx = hc_get_hw_band_idx(pAd);
 	struct tx_swq_fifo *fifo_swq;
 
+	/* A failed SER may be followed by device removal. */
+	if (!PD_GET_QM_TX_SWQ_PER_BAND(pAd->physical_dev, band_idx))
+		return NDIS_STATUS_SUCCESS;
 
 #ifdef DBG_AMSDU
 	RTMPReleaseTimer(&pAd->amsdu_history_timer, &cancelled);
@@ -138,8 +142,8 @@ static INT ge_qm_exit(RTMP_ADAPTER *pAd)
 	RTMPReleaseTimer(&tr_ctl->tx_delay_ctl.que_agg_timer, &que_agg_timer_cancelled);
 #endif
 
-	OS_SEM_LOCK(PD_GET_QM_MGMT_SWQ_LOCK(pAd->physical_dev, 0));
-	que = PD_GET_QM_MGMT_SWQ(pAd->physical_dev, 0);
+	OS_SEM_LOCK(PD_GET_QM_MGMT_SWQ_LOCK(pAd->physical_dev, band_idx));
+	que = PD_GET_QM_MGMT_SWQ(pAd->physical_dev, band_idx);
 
 	while (que->Head) {
 		entry = RemoveHeadQueue(que);
@@ -149,8 +153,8 @@ static INT ge_qm_exit(RTMP_ADAPTER *pAd)
 			RELEASE_NDIS_PACKET(pAd, pkt, NDIS_STATUS_FAILURE);
 	}
 
-	OS_SEM_UNLOCK(PD_GET_QM_MGMT_SWQ_LOCK(pAd->physical_dev, 0));
-	NdisFreeSpinLock(PD_GET_QM_MGMT_SWQ_LOCK(pAd->physical_dev, 0));
+	OS_SEM_UNLOCK(PD_GET_QM_MGMT_SWQ_LOCK(pAd->physical_dev, band_idx));
+	NdisFreeSpinLock(PD_GET_QM_MGMT_SWQ_LOCK(pAd->physical_dev, band_idx));
 
 	OS_SEM_LOCK(PD_GET_QM_HIGH_PRI_SWQ_LOCK(pAd->physical_dev));
 	que = PD_GET_QM_HIGH_PRI_SWQ(pAd->physical_dev);
@@ -171,7 +175,7 @@ static INT ge_qm_exit(RTMP_ADAPTER *pAd)
 	for (i = 0; i < WMM_NUM_OF_AC; i++)
 		NdisFreeSpinLock(PD_GET_QM_TX_SWQ_LOCK(pAd->physical_dev, hc_get_hw_band_idx(pAd), i));
 
-	fifo_swq = PD_GET_QM_TX_SWQ_PER_BAND(pAd->physical_dev, hc_get_hw_band_idx(pAd));
+	fifo_swq = xchg(&PD_GET_QM_TX_SWQ_PER_BAND(pAd->physical_dev, band_idx), NULL);
 	if (fifo_swq)
 		os_free_mem(fifo_swq);
 
@@ -1815,7 +1819,12 @@ static INT ge_qm_init(RTMP_ADAPTER *pAd)
 	struct _RTMP_CHIP_CAP *cap = hc_get_chip_cap(pAd->hdev_ctrl);
 	struct tx_rx_ctl *tr_ctl = &pAd->tr_ctl;
 	UINT8 band_idx = hc_get_hw_band_idx(pAd);
-	struct tx_swq_fifo *fifo_swq;
+	struct tx_swq_fifo *fifo_swq = NULL;
+
+	/* Allocate before publishing queues, initializing locks or dereferencing. */
+	os_alloc_mem(NULL, (UCHAR **)&fifo_swq, WMM_NUM_OF_AC * sizeof(struct tx_swq_fifo));
+	if (!fifo_swq)
+		return NDIS_STATUS_RESOURCES;
 
 	NdisAllocateSpinLock(pAd, PD_GET_QM_MGMT_SWQ_LOCK(pAd->physical_dev, band_idx));
 	InitializeQueueHeader(PD_GET_QM_MGMT_SWQ(pAd->physical_dev, band_idx));
@@ -1824,14 +1833,6 @@ static INT ge_qm_init(RTMP_ADAPTER *pAd)
 	pAd->tx_schedule_run = 0;
 
 	pAd->TxSwQMaxLen = MAX_PACKETS_IN_QUEUE;
-
-	/* init fifo swq by dynamically allocate */
-	os_alloc_mem(NULL, (UCHAR **)&fifo_swq, WMM_NUM_OF_AC * sizeof(struct tx_swq_fifo));
-
-	if (!fifo_swq) {
-		MTWF_DBG(NULL, DBG_CAT_TX, CATTX_DATA, DBG_LVL_ERROR,
-				"os_alloc_mem p_fifo_swq[%d] fail\n", band_idx);
-	}
 
 	PD_SET_QM_TX_SWQ_PER_BAND(pAd->physical_dev, band_idx, fifo_swq);
 

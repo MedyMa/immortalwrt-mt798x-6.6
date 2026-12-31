@@ -162,6 +162,14 @@ static int warp_woctrl_send_msg_and_wait_rsp(struct warp_entry *warp, u8 state)
 	cmd.param.to_id = MODULE_ID_WO;
 	cmd.param.wait_type = WARP_MSG_WAIT_TYPE_RSP_STATUS;
 	cmd.param.timeout = 3000;
+#ifdef CONFIG_WARP_V3
+	/* Both PCI functions share the L1 recovery window. Leave time for
+	 * one local retry without changing power-management timeouts.
+	 */
+	if (state == WO_STATE_SER_RESET ||
+	    (state == WO_STATE_ENABLE && warp->woif.wo_ctrl.cur_state == WO_STATE_SER_RESET))
+		cmd.param.timeout = 750;
+#endif
 	cmd.msg = &wo_state;
 	cmd.msg_len = sizeof(u8);
 
@@ -353,6 +361,17 @@ void warp_woctrl_enter_state(struct warp_entry *warp, u8 state)
 	struct warp_wo_ctrl *wo_ctrl = &warp->woif.wo_ctrl;
 	int ret;
 
+#ifdef CONFIG_WARP_V3
+	/* ENABLE may have reached WO even if its reply was lost. A fresh
+	 * stop response is required before touching the RRO rings again.
+	 */
+	if (state == WO_STATE_SER_RESET && wo_ctrl->cur_state == state &&
+	    wo_ctrl->prev_state == WO_STATE_UNDEFINED) {
+		if (warp_woctrl_send_msg_and_wait_rsp(warp, state) == WARP_OK_STATUS)
+			wo_ctrl->prev_state = WO_STATE_ENABLE;
+		return;
+	}
+#endif
 	if (!warp_woctrl_sanity_check(warp, state))
 		return;
 
@@ -394,6 +413,10 @@ void warp_woctrl_enter_state(struct warp_entry *warp, u8 state)
 		wo_ctrl->prev_state = wo_ctrl->cur_state;
 		wo_ctrl->cur_state = state;
 	}
+#ifdef CONFIG_WARP_V3
+	else if (state == WO_STATE_ENABLE && wo_ctrl->cur_state == WO_STATE_SER_RESET)
+		wo_ctrl->prev_state = WO_STATE_UNDEFINED;
+#endif
 }
 
 void warp_woctrl_init_state(struct warp_entry *warp)

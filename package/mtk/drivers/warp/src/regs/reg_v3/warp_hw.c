@@ -1115,29 +1115,37 @@ reset_wdma_rx_idx(struct wdma_entry *wdma)
 static int
 reset_wdma_rx(struct wdma_entry *wdma)
 {
-	int ret = 0;
+	int busy, ret = 0;
+	u32 cfg;
 	struct wdma_res_ctrl *res = &wdma->res_ctrl;
 	struct wdma_rx_ctrl *rx_ctrl = &res->rx_ctrl;
 
 	/* Check if WDMA has been reset */
-	if (wdma_rx_ring_reset_state(wdma, &rx_ctrl->rx_ring_ctrl) &&
-	    !wdma_rx_glo_busy_check(wdma))
+	warp_io_read32(wdma, WDMA_GLO_CFG0, &cfg);
+	if (!(cfg & BIT(WDMA_GLO_CFG0_FLD_RX_DMA_EN)) &&
+	    wdma_rx_ring_reset_state(wdma, &rx_ctrl->rx_ring_ctrl) &&
+	    !wdma_rx_glo_busy_check(wdma) && !wdma_rx_pref_busy_check(wdma) &&
+	    !wdma_rx_wrbk_busy_check(wdma))
 		return 0;
 
 	/*check WDMA status*/
-	if (wdma_rx_ring_poll_to_idle(wdma, &rx_ctrl->rx_ring_ctrl)) {
+	/* A disabled engine cannot advance stale producer indices during
+	 * the local retry. Still close and verify all three DMA gates.
+	 */
+	if ((cfg & BIT(WDMA_GLO_CFG0_FLD_RX_DMA_EN)) &&
+	    wdma_rx_ring_poll_to_idle(wdma, &rx_ctrl->rx_ring_ctrl)) {
 		warp_dbg(WARP_DBG_ERR, "%s(): polling wdma rx ring timeout\n", __func__);
 		ret = -EIO;
 	}
 
-	if (wdma_pref_ctrl(wdma, WARP_DMA_TX_DISABLE))
-		ret = -EIO;
-
-	if (wdma_dma_ctrl(wdma, WARP_DMA_TX_DISABLE))
-		ret = -EIO;
-
-	if (wdma_wrbk_ctrl(wdma, WARP_DMA_TX_DISABLE))
-		ret = -EIO;
+	/* Attempt every gate, but never reset indices under a live engine. */
+	busy = wdma_pref_ctrl(wdma, WARP_DMA_TX_DISABLE);
+	busy |= wdma_dma_ctrl(wdma, WARP_DMA_TX_DISABLE);
+	busy |= wdma_wrbk_ctrl(wdma, WARP_DMA_TX_DISABLE);
+	warp_io_read32(wdma, WDMA_GLO_CFG0, &cfg);
+	if (busy || (cfg & (BIT(WDMA_GLO_CFG0_FLD_RX_DMA_EN) |
+			    BIT(WDMA_GLO_CFG0_FLD_RX_DMA_BUSY))))
+		return -EBUSY;
 
 	reset_wdma_rx_fifo(wdma);
 	reset_wdma_rx_idx(wdma);
@@ -1224,29 +1232,37 @@ reset_wdma_tx_idx(struct wdma_entry *wdma)
 static int
 reset_wdma_tx(struct wdma_entry *wdma)
 {
-	int ret = 0;
+	int busy, ret = 0;
+	u32 cfg;
 	struct wdma_res_ctrl *res = &wdma->res_ctrl;
 	struct wdma_tx_ctrl *tx_ctrl = &res->tx_ctrl;
 
 	/* Check if WDMA has been reset */
-	if (wdma_tx_ring_reset_state(wdma, &tx_ctrl->tx_ring_ctrl) &&
-	    !wdma_tx_glo_busy_check(wdma))
+	warp_io_read32(wdma, WDMA_GLO_CFG0, &cfg);
+	if (!(cfg & BIT(WDMA_GLO_CFG0_FLD_TX_DMA_EN)) &&
+	    wdma_tx_ring_reset_state(wdma, &tx_ctrl->tx_ring_ctrl) &&
+	    !wdma_tx_glo_busy_check(wdma) && !wdma_tx_pref_busy_check(wdma) &&
+	    !wdma_tx_wrbk_busy_check(wdma))
 		return 0;
 
 	/*check WDMA TX status*/
-	if (wdma_tx_ring_poll_to_idle(wdma, &tx_ctrl->tx_ring_ctrl)) {
+	/* A disabled engine cannot advance stale producer indices during
+	 * the local retry. Still close and verify all three DMA gates.
+	 */
+	if ((cfg & BIT(WDMA_GLO_CFG0_FLD_TX_DMA_EN)) &&
+	    wdma_tx_ring_poll_to_idle(wdma, &tx_ctrl->tx_ring_ctrl)) {
 		warp_dbg(WARP_DBG_ERR, "%s(): polling wdma tx ring timeout\n", __func__);
 		ret = -EIO;
 	}
 
-	if (wdma_pref_ctrl(wdma, WARP_DMA_RX_DISABLE))
-		ret = -EIO;
-
-	if (wdma_dma_ctrl(wdma, WARP_DMA_RX_DISABLE))
-		ret = -EIO;
-
-	if (wdma_wrbk_ctrl(wdma, WARP_DMA_RX_DISABLE))
-		ret = -EIO;
+	/* Attempt every gate, but never reset indices under a live engine. */
+	busy = wdma_pref_ctrl(wdma, WARP_DMA_RX_DISABLE);
+	busy |= wdma_dma_ctrl(wdma, WARP_DMA_RX_DISABLE);
+	busy |= wdma_wrbk_ctrl(wdma, WARP_DMA_RX_DISABLE);
+	warp_io_read32(wdma, WDMA_GLO_CFG0, &cfg);
+	if (busy || (cfg & (BIT(WDMA_GLO_CFG0_FLD_TX_DMA_EN) |
+			    BIT(WDMA_GLO_CFG0_FLD_TX_DMA_BUSY))))
+		return -EBUSY;
 
 	reset_wdma_tx_fifo(wdma);
 	reset_wdma_tx_idx(wdma);
@@ -1458,24 +1474,8 @@ static int reset_wed_rx_drv(struct wed_entry *wed, u32 reset_type)
 		ret = -1;
 	}
 
-	if (ret) {
-		/*Reset WDMA Interrupt Agent*/
-		value &= ~(1 << WED_CTRL_FLD_WDMA_INT_AGT_EN);
-		warp_io_write32(wed, WED_CTRL, value);
-
-		if (wed_agt_dis_ck(wed, WED_CTRL, WED_CTRL_FLD_WDMA_INT_AGT_BUSY) < 0)
-			warp_dbg(WARP_DBG_ERR, "%s():wed wdma int. agent can't return idle state!\n", __func__);
-
-		value = 1 << WED_MOD_RST_FLD_WDMA_INT_AGT;
-		WHNAT_RESET(wed, WED_MOD_RST, value);
-		/*Reset WED RX Driver Engin*/
-		value = 1 << WED_MOD_RST_FLD_WDMA_RX_DRV;
-		WHNAT_RESET(wed, WED_MOD_RST, value);
-		return 0;
-	}
-
-	/*Reset WED WDMA RX Driver Engin DRV/CRX index only*/
-	if (reset_type == WARP_RESET_IDX_ONLY) {
+	/* A timed-out engine needs the same module reset as a SER retry. */
+	if (!ret && reset_type == WARP_RESET_IDX_ONLY) {
 		/*1.a. Disable Prefetch HW*/
 		warp_io_read32(wed, WED_WDMA_RX_PREF_CFG, &value);
 		value &= ~(1 << WED_WDMA_RX_PREF_CFG_FLD_ENABLE);
@@ -1539,7 +1539,8 @@ static int reset_wed_rx_drv(struct wed_entry *wed, u32 reset_type)
 		value &= ~(1 << WED_WDMA_GLO_CFG_FLD_RST_INIT_COMPLETE_FLAG);
 		warp_io_write32(wed, WED_WDMA_GLO_CFG, value);
 	} else {
-		/*Reset WDMA Interrupt Agent*/
+		/* Preserve the other agents on this WED. */
+		warp_io_read32(wed, WED_CTRL, &value);
 		value &= ~(1 << WED_CTRL_FLD_WDMA_INT_AGT_EN);
 		warp_io_write32(wed, WED_CTRL, value);
 
@@ -1816,7 +1817,7 @@ reset_rx_traffic(struct wed_entry *wed, u32 reset_type)
 #ifdef WED_RX_D_SUPPORT
 static int reset_wed_rx_rro(struct wed_entry *wed, u32 reset_type)
 {
-	int cnt = 0;
+	int cnt = 0, ret = 0;
 	u32 value;
 
 	/* Disable Indicate cmd handle */
@@ -1833,14 +1834,18 @@ static int reset_wed_rx_rro(struct wed_entry *wed, u32 reset_type)
 
 	} while (cnt++ < WED_POLL_MAX);
 
-	if (cnt >= WED_POLL_MAX)
+	if (value) {
+		ret = -ETIMEDOUT;
 		warp_dbg(WARP_DBG_ERR, "%s(): in chip RRO can't return idle state!\n", __func__);
+	}
 
 	/* Reset IND_CMD/INFO_PAGE/PN_CHK */
 	value = (1 << WED_MOD_RST_FLD_RRO_RX_TO_PG);
 	WHNAT_RESET(wed, WED_MOD_RST, value);
+	if (value & BIT(WED_MOD_RST_FLD_RRO_RX_TO_PG))
+		ret = -ETIMEDOUT;
 
-	return 0;
+	return ret;
 }
 
 static int reset_wed_rx_d_drv(struct wed_entry *wed, u32 reset_type)
@@ -1911,7 +1916,7 @@ static int reset_wed_rx_d_drv(struct wed_entry *wed, u32 reset_type)
 
 static int reset_wed_rx_rro_qm(struct wed_entry *wed, u32 reset_type)
 {
-	int cnt = 0;
+	int cnt = 0, ret = 0;
 	u32 value;
 
 	warp_io_read32(wed, WED_CTRL, &value);
@@ -1926,10 +1931,15 @@ static int reset_wed_rx_rro_qm(struct wed_entry *wed, u32 reset_type)
 			break;
 	} while (cnt++ < WED_POLL_MAX);
 
-	if (cnt >= WED_POLL_MAX) {
+	if (value & BIT(WED_CTRL_FLD_WED_RX_RRO_QM_BUSY)) {
+		ret = -ETIMEDOUT;
 		warp_dbg(WARP_DBG_ERR, "%s(): wed_rro_qm can't return idle state!\n", __func__);
-		value = 1 << WED_MOD_RST_FLD_RX_RRO_QM;
+	}
+	if (ret || reset_type == WARP_RESET_IDX_MODULE) {
+		value = BIT(WED_MOD_RST_FLD_RX_RRO_QM);
 		WHNAT_RESET(wed, WED_MOD_RST, value);
+		if (value & BIT(WED_MOD_RST_FLD_RX_RRO_QM))
+			ret = -ETIMEDOUT;
 	}
 	if (reset_type == WARP_RESET_IDX_ONLY) {
 		warp_io_read32(wed, WED_RROQM_RST_IDX, &value);
@@ -1937,17 +1947,34 @@ static int reset_wed_rx_rro_qm(struct wed_entry *wed, u32 reset_type)
 		value |= (1 << WED_RROQM_RST_IDX_FLD_MIOD);
 		warp_io_write32(wed, WED_RROQM_RST_IDX, value);
 		warp_io_write32(wed, WED_RROQM_RST_IDX, 0);
-	} else if (reset_type == WARP_RESET_IDX_MODULE) {
-		value = 1 << WED_MOD_RST_FLD_RX_RRO_QM;
-		WHNAT_RESET(wed, WED_MOD_RST, value);
 	}
 
-	return 0;
+	return ret;
+}
+
+/* Each self-clearing bit gets its own timeout, including on a retry. */
+static int warp_wait_rro_clear(struct wed_entry *wed, u32 reg, u32 mask)
+{
+	u32 value;
+	int cnt;
+
+	for (cnt = 0; ; cnt++) {
+		warp_io_read32(wed, reg, &value);
+		if (!(value & mask))
+			return 0;
+		if (cnt == WED_POLL_MAX)
+			break;
+		udelay(100);
+	}
+
+	warp_dbg(WARP_DBG_ERR, "%s(): RRO clear timeout at 0x%x (0x%x)\n",
+		 __func__, reg, value);
+	return -ETIMEDOUT;
 }
 
 static int reset_wed_rx_rro_drv(struct wed_entry *wed, u32 reset_type)
 {
-	int cnt = 0;
+	int ret;
 	u32 value;
 
 	/* Disable RRO MSDU Page Drv */
@@ -1960,37 +1987,17 @@ static int reset_wed_rx_rro_drv(struct wed_entry *wed, u32 reset_type)
 	value &= ~(1 << RRO_RX_D_RING_CFG_ADDR_2_FLD_DRV_EN);
 	warp_io_write32(wed, RRO_RX_D_RING_CFG_ADDR_2, value);
 
-	/* RRO MSDU Page Drv Reset */
-	value = (1 << RRO_MSDU_PG_RING2_CFG1_FLD_DRV_CLR);
+	/* Try to stop both engines even if the first one times out. */
+	value = BIT(RRO_MSDU_PG_RING2_CFG1_FLD_DRV_CLR);
 	warp_io_write32(wed, RRO_MSDU_PG_RING2_CFG1, value);
+	ret = warp_wait_rro_clear(wed, RRO_MSDU_PG_RING2_CFG1, value);
 
-	do {
-		udelay(100);
-		warp_io_read32(wed, RRO_MSDU_PG_RING2_CFG1, &value);
-
-		if (!(value & (1 << RRO_MSDU_PG_RING2_CFG1_FLD_DRV_CLR)))
-			break;
-	} while (cnt++ < WED_POLL_MAX);
-
-	if (cnt >= WED_POLL_MAX)
-		warp_dbg(WARP_DBG_ERR, "%s(): rro msdu pg drv can't return idle!\n", __func__);
-
-	/* RRO Data Drv Reset */
-	value = (1 << RRO_RX_D_RING_CFG_ADDR_2_FLD_DRV_CLR);
+	value = BIT(RRO_RX_D_RING_CFG_ADDR_2_FLD_DRV_CLR);
 	warp_io_write32(wed, RRO_RX_D_RING_CFG_ADDR_2, value);
+	if (warp_wait_rro_clear(wed, RRO_RX_D_RING_CFG_ADDR_2, value))
+		ret = -ETIMEDOUT;
 
-	do {
-		udelay(100);
-		warp_io_read32(wed, RRO_RX_D_RING_CFG_ADDR_2, &value);
-
-		if (!(value & (1 << RRO_RX_D_RING_CFG_ADDR_2_FLD_DRV_CLR)))
-			break;
-	} while (cnt++ < WED_POLL_MAX);
-
-	if (cnt >= WED_POLL_MAX)
-		warp_dbg(WARP_DBG_ERR, "%s(): rro_rx_d pg drv can't return idle!\n", __func__);
-
-	return 0;
+	return ret;
 }
 
 static int reset_wed_rx_route_qm(struct wed_entry *wed, u32 reset_type)
@@ -2047,7 +2054,7 @@ static int reset_wed_rx_dma(struct wed_entry *wed, u32 reset_type)
 		udelay(100);
 		warp_io_read32(wed, WED_GLO_CFG, &value);
 
-		if (!(value & WED_GLO_CFG_FLD_RX_DMA_BUSY))
+		if (!(value & BIT(WED_GLO_CFG_FLD_RX_DMA_BUSY)))
 			break;
 	} while (cnt++ < WED_POLL_MAX);
 
@@ -2174,10 +2181,75 @@ static int reset_wed_rx_page_bm(struct wed_entry *wed, u32 reset_type)
 	return 0;
 }
 
-static int
-reset_rx_d_traffic(struct wed_entry *wed, u32 reset_type)
+/* SER only. A timeout from a self-clearing reset must not let HWIFI
+ * recycle memory while this WED/WDMA can still access the old rings.
+ */
+static bool warp_ser_dma_idle(struct wed_entry *wed, struct wdma_entry *wdma)
 {
-	int ret = 0;
+	struct warp_entry *warp = wed->warp;
+	u32 val;
+
+	warp_io_read32(wed, WED_CTRL, &val);
+#ifdef WED_HW_TX_SUPPORT
+	if (val & (BIT(WED_CTRL_FLD_WED_TX_FREE_AGT_BUSY) |
+		   BIT(WED_CTRL_FLD_WED_TX_BM_BUSY)))
+		return false;
+#endif
+	if (val & (BIT(WED_CTRL_FLD_WED_RX_BM_BUSY) |
+		   BIT(WED_CTRL_FLD_WED_RX_ROUTE_QM_BUSY) |
+		   BIT(WED_CTRL_FLD_WED_RX_RRO_QM_EN) |
+		   BIT(WED_CTRL_FLD_WED_RX_RRO_QM_BUSY)))
+		return false;
+	if (warp->wifi.hw.hw_cap & BIT(WIFI_HW_CAP_RRO_3_0)) {
+		if (val & (BIT(WED_CTRL_FLD_WED_RX_IND_CMD_EN) |
+			   BIT(WED_CTRL_FLD_WED_RX_PG_BM_BUSY)))
+			return false;
+		warp_io_read32(wed, RRO_MSDU_PG_RING2_CFG1, &val);
+		if (val & (BIT(RRO_MSDU_PG_RING2_CFG1_FLD_DRV_EN) |
+			   BIT(RRO_MSDU_PG_RING2_CFG1_FLD_BUSY_FLAG) |
+			   BIT(RRO_MSDU_PG_RING2_CFG1_FLD_DRV_CLR)))
+			return false;
+		warp_io_read32(wed, RRO_RX_D_RING_CFG_ADDR_2, &val);
+		if (val & (BIT(RRO_RX_D_RING_CFG_ADDR_2_FLD_DRV_EN) |
+			   BIT(RRO_RX_D_RING_CFG_ADDR_2_FLD_BUSY_FLAG) |
+			   BIT(RRO_RX_D_RING_CFG_ADDR_2_FLD_DRV_CLR)))
+			return false;
+	}
+
+	warp_io_read32(wed, WED_GLO_CFG, &val);
+	if (val & (BIT(WED_GLO_CFG_FLD_TX_DMA_EN) |
+		   BIT(WED_GLO_CFG_FLD_TX_DMA_BUSY) |
+		   BIT(WED_GLO_CFG_FLD_RX_DMA_EN) |
+		   BIT(WED_GLO_CFG_FLD_RX_DMA_BUSY)))
+		return false;
+	warp_io_read32(wed, WED_WPDMA_GLO_CFG, &val);
+	if (val & (BIT(WED_WPDMA_GLO_CFG_FLD_TX_DRV_EN) |
+		   BIT(WED_WPDMA_GLO_CFG_FLD_TX_DRV_BUSY) |
+		   BIT(WED_WPDMA_GLO_CFG_FLD_RX_DRV_EN) |
+		   BIT(WED_WPDMA_GLO_CFG_FLD_RX_DRV_BUSY)))
+		return false;
+	warp_io_read32(wed, WED_WPDMA_RX_D_GLO_CFG, &val);
+	if (val & (BIT(WED_WPDMA_RX_D_GLO_CFG_FLD_RX_DRV_EN) |
+		   BIT(WED_WPDMA_RX_D_GLO_CFG_FLD_RX_DRV_BUSY)))
+		return false;
+	warp_io_read32(wed, WED_WDMA_GLO_CFG, &val);
+	if (val & (BIT(WED_WDMA_GLO_CFG_FLD_RX_DRV_EN) |
+		   BIT(WED_WDMA_GLO_CFG_FLD_RX_DRV_BUSY) |
+		   BIT(WED_WDMA_GLO_CFG_FLD_TX_DRV_EN)))
+		return false;
+	warp_io_read32(wed, WED_WDMA_ST, &val);
+	if (val & (0xffU << WED_WDMA_ST_FLD_TX_DRV_ST))
+		return false;
+	warp_io_read32(wdma, WDMA_GLO_CFG0, &val);
+	return !(val & (BIT(WDMA_GLO_CFG0_FLD_TX_DMA_EN) |
+			BIT(WDMA_GLO_CFG0_FLD_TX_DMA_BUSY) |
+			BIT(WDMA_GLO_CFG0_FLD_RX_DMA_EN) |
+			BIT(WDMA_GLO_CFG0_FLD_RX_DMA_BUSY)));
+}
+
+static int
+reset_rx_d_traffic(struct wed_entry *wed, u32 reset_type, int ret)
+{
 	struct warp_entry *warp = (struct warp_entry *)wed->warp;
 	struct wdma_entry *wdma = &warp->wdma;
 	struct wifi_entry *wifi = &warp->wifi;
@@ -2186,14 +2258,21 @@ reset_rx_d_traffic(struct wed_entry *wed, u32 reset_type)
 
 	/* WOCPU Enter SER */
 #ifdef WED_RX_HW_RRO_2_0
-	warp_woctrl_enter_state((struct warp_entry *)wed->warp, WO_STATE_SER_RESET);
-	warp_dbg(WARP_DBG_INF, "%s(): WOCPU Enter SER\n", __func__);
+	/* Reuse only a confirmed stop. A lost ENABLE reply invalidates it. */
+	if (warp->woif.wo_ctrl.cur_state == WO_STATE_ENABLE ||
+	    (warp->woif.wo_ctrl.cur_state == WO_STATE_SER_RESET &&
+	     warp->woif.wo_ctrl.prev_state == WO_STATE_UNDEFINED))
+		warp_woctrl_enter_state(warp, WO_STATE_SER_RESET);
+	if (warp->woif.wo_ctrl.cur_state != WO_STATE_SER_RESET ||
+	    warp->woif.wo_ctrl.prev_state != WO_STATE_ENABLE)
+		return -EIO;
 #endif
 
 	if (wifi->hw.hw_cap & BIT(WIFI_HW_CAP_RRO_3_0)) {
 		if (reset_wed_rx_rro(wed, reset_type)) {
 			warp_dbg(WARP_DBG_ERR, "%s():wed_rx_d_drv fail\n", __func__);
 			busy_cnt->reset_wed_rx_rro++;
+			ret = -ETIMEDOUT;
 		}
 	}
 
@@ -2205,6 +2284,7 @@ reset_rx_d_traffic(struct wed_entry *wed, u32 reset_type)
 	if (reset_wed_rx_rro_qm(wed, reset_type)) {
 		warp_dbg(WARP_DBG_ERR, "%s(): reset_wed_rx_rro_qm fail\n", __func__);
 		busy_cnt->reset_wed_rx_rro_qm++;
+		ret = -ETIMEDOUT;
 	}
 
 	if (wifi->hw.hw_cap & BIT(WIFI_HW_CAP_RRO_3_0)) {
@@ -2212,6 +2292,7 @@ reset_rx_d_traffic(struct wed_entry *wed, u32 reset_type)
 			warp_dbg(WARP_DBG_ERR,
 				"%s(): reset_wed_rx_rro_drv reset fail\n", __func__);
 			busy_cnt->reset_wed_rx_rro_drv++;
+			ret = -ETIMEDOUT;
 		}
 	}
 
@@ -2248,10 +2329,15 @@ reset_rx_d_traffic(struct wed_entry *wed, u32 reset_type)
 		}
 	}
 
-	/* WOCPU Enter SER */
+	if (!warp_ser_dma_idle(wed, wdma))
+		ret = -EBUSY;
 #ifdef WED_RX_HW_RRO_2_0
-	warp_woctrl_exit_state((struct warp_entry *)wed->warp, WO_STATE_SER_RESET);
-	warp_dbg(WARP_DBG_INF, "%s(): WOCPU Exit SER\n", __func__);
+	/* Keep WO stopped across a failed drain. Resume only after retry. */
+	if (!ret) {
+		warp_woctrl_exit_state(warp, WO_STATE_SER_RESET);
+		if (warp->woif.wo_ctrl.cur_state != WO_STATE_ENABLE)
+			return -EIO;
+	}
 #endif
 	return ret;
 }
@@ -3001,7 +3087,7 @@ warp_eint_clr_dybm_stat_hw(struct wed_entry *wed)
 /*
 *
 */
-void
+int
 warp_dma_ctrl_hw(struct wed_entry *wed, u8 txrx)
 {
 #ifdef WED_HW_RX_SUPPORT
@@ -3009,14 +3095,27 @@ warp_dma_ctrl_hw(struct wed_entry *wed, u8 txrx)
 	struct wdma_entry *wdma = &warp->wdma;
 #endif
 
+#if defined(WED_RX_D_SUPPORT) && defined(WED_RX_HW_RRO_3_0)
+	/* Ring setup asserts CLR again. Check before enabling either RX engine. */
+	if ((txrx == WARP_DMA_TXRX || txrx == WARP_DMA_RX) &&
+	    (((struct warp_entry *)wed->warp)->wifi.hw.hw_cap & BIT(WIFI_HW_CAP_RRO_3_0))) {
+		if (warp_wait_rro_clear(wed, RRO_MSDU_PG_RING2_CFG1,
+					BIT(RRO_MSDU_PG_RING2_CFG1_FLD_DRV_CLR)) ||
+		    warp_wait_rro_clear(wed, RRO_RX_D_RING_CFG_ADDR_2,
+					BIT(RRO_RX_D_RING_CFG_ADDR_2_FLD_DRV_CLR)))
+			return -ETIMEDOUT;
+	}
+#endif
 	wed_dma_ctrl(wed, txrx);
 #ifdef WED_HW_RX_SUPPORT
 	if ((txrx == WARP_DMA_TX) || (txrx == WARP_DMA_TXRX)) {
-		if (wdma_all_rx_ring_rdy_ck_en(wed, wdma)) {
+		/* Retry the readiness poll once, never reprogram a live ring. */
+		if (wdma_all_rx_ring_rdy_ck_en(wed, wdma) &&
+		    wdma_all_rx_ring_rdy_ck_en(wed, wdma)) {
 			warp_dbg(WARP_DBG_OFF,
 				"%s(): WDMA rx ring rdy fail, pls check txbm\n",
 				__func__);
-			return;
+			return -ETIMEDOUT;
 		}
 
 		/* Enable wdma pse port */
@@ -3030,6 +3129,7 @@ warp_dma_ctrl_hw(struct wed_entry *wed, u8 txrx)
 		cmpxchg(&wed->shadow_stage, WED_SHADOW_RX_READY, WED_SHADOW_WDMA_READY);
 #endif
 #endif
+	return 0;
 }
 
 void
@@ -4487,20 +4587,22 @@ warp_reset_hw(struct wed_entry *wed, u32 reset_type)
 #endif
 	switch (reset_type) {
 	case WARP_RESET_IDX_ONLY:
-
-		/* TX data offload path reset */
+	case WARP_RESET_IDX_MODULE:
+		/* Only the affected WED instance. Never reset the shared FE. */
 		if (reset_tx_traffic(wed, reset_type)) {
 			warp_dbg(WARP_DBG_ERR, "%s():reset_tx_traffic fail\n", __func__);
 			ret = -EIO;
 		}
 
 		/* TX free done reset - rx path */
-		if (reset_rx_traffic(wed, reset_type))
+		if (reset_rx_traffic(wed, reset_type)) {
 			warp_dbg(WARP_DBG_ERR, "%s():reset_rx_traffic fail\n", __func__);
+			ret = -EIO;
+		}
 
 #ifdef WED_RX_D_SUPPORT
 		/* Rx data offload path reset */
-		if (reset_rx_d_traffic(wed, reset_type)) {
+		if (reset_rx_d_traffic(wed, reset_type, ret)) {
 			warp_dbg(WARP_DBG_ERR, "%s():reset_rx_d_traffic fail\n", __func__);
 			ret = -EIO;
 		}
@@ -4513,6 +4615,8 @@ warp_reset_hw(struct wed_entry *wed, u32 reset_type)
 			reset_interface(wed, wdma);
 		}
 		break;
+	default:
+		return -EINVAL;
 	}
 
 	return ret;

@@ -1210,6 +1210,7 @@ wed_stop(void *hw)
 {
 	struct wed_trans *trans = to_wed_trans(hw);
 	struct mtk_hw_dev *dev = to_hw_dev(trans);
+	bool warp_stopped = false;
 
 	if (trans->enable) {
 		if (!test_bit(HWIFI_STATE_RESET, &dev->state)) {
@@ -1217,8 +1218,15 @@ wed_stop(void *hw)
 			warp_ring_exit(hw);
 		} else {
 #if (WARP_VERSION(3, 0) <= WARP_VERSION_CODE)
-			if (warp_reset_handler(hw, WIFI_ERR_RECOV_STOP_PDMA0))
+			/* WARP may have already released its buffers while PCI
+			 * alone timed out. Retry only the unfinished engine. */
+			if (test_and_clear_bit(BUS_TRANS_FLAG_WARP_STOPPED, &to_bus_trans(hw)->flag) ||
+			    !warp_reset_handler(hw, WIFI_ERR_RECOV_STOP_PDMA0)) {
+				warp_stopped = true;
+			} else {
+				set_bit(BUS_TRANS_FLAG_STOP_PENDING, &to_bus_trans(hw)->flag);
 				set_bit(HWIFI_STATE_RESET_FAILED, &dev->state);
+			}
 #else
 			warp_ser_handler(hw, WIFI_ERR_RECOV_STOP_PDMA0);
 #endif
@@ -1227,6 +1235,8 @@ wed_stop(void *hw)
 
 	if (trans->dma_ops->stop)
 		trans->dma_ops->stop(hw);
+	if (warp_stopped && test_bit(BUS_TRANS_FLAG_STOP_PENDING, &to_bus_trans(hw)->flag))
+		set_bit(BUS_TRANS_FLAG_WARP_STOPPED, &to_bus_trans(hw)->flag);
 }
 
 static int

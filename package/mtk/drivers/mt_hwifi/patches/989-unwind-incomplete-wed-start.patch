@@ -1,12 +1,13 @@
 --- a/wlan_hwifi/bus/mtk_wed.c
 +++ b/wlan_hwifi/bus/mtk_wed.c
-@@ -1191,17 +1191,27 @@
+@@ -1191,17 +1191,53 @@
  wed_start(void *hw)
  {
  	struct wed_trans *trans = to_wed_trans(hw);
 -
 +	int ret;
  
++	clear_bit(BUS_TRANS_FLAG_WARP_STOPPED, &to_bus_trans(hw)->flag);
  	if (trans->enable) {
  		if (trans->wed_ver == 1)
  			wed_v1_compatible_mode_config(to_bus_trans(hw), trans->wifi_hw);
@@ -15,7 +16,23 @@
 +
 +		if (ret)
 +			return ret;
++#ifdef WARP_HAS_CHECKED_DMA_START
++		ret = warp_dma_start_checked(hw);
++		if (ret) {
++			/* Use the local SER stop path, including this unstarted bus.
++			 * A full interface exit would halt WO and discard live rings.
++			 */
++			if (test_bit(HWIFI_STATE_RESET, &to_hw_dev(trans)->state)) {
++				set_bit(BUS_TRANS_FLAG_STOP_PENDING, &to_bus_trans(hw)->flag);
++				return -EINPROGRESS;
++			}
++			warp_dma_handler(hw, WARP_DMA_DISABLE);
++			warp_ring_exit(hw);
++			return ret;
++		}
++#else
  		warp_dma_handler(hw, WARP_DMA_TXRX);
++#endif
  	}
  
 -	if (trans->dma_ops->start)
@@ -24,6 +41,15 @@
 +		ret = trans->dma_ops->start(hw);
 +
 +		if (ret && trans->enable) {
++#if defined(WARP_HAS_CHECKED_DMA_START) && (WARP_VERSION(3, 0) <= WARP_VERSION_CODE)
++			/* Use the local SER stop path, including this unstarted bus.
++			 * A full interface exit would halt WO and discard live rings.
++			 */
++			if (test_bit(HWIFI_STATE_RESET, &to_hw_dev(trans)->state)) {
++				set_bit(BUS_TRANS_FLAG_STOP_PENDING, &to_bus_trans(hw)->flag);
++				return -EINPROGRESS;
++			}
++#endif
 +			warp_dma_handler(hw, WARP_DMA_DISABLE);
 +			warp_ring_exit(hw);
 +		}
@@ -34,7 +60,7 @@
  
 --- a/wlan_hwifi/bus.c
 +++ b/wlan_hwifi/bus.c
-@@ -271,13 +271,17 @@
+@@ -272,13 +272,17 @@
  int
  mtk_bus_start_device(struct mtk_bus_trans *trans)
  {

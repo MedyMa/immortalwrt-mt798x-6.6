@@ -429,7 +429,11 @@ warp_probe(struct platform_device *pdev)
 	warp->initialized = false;
 	/* register warp msg */
 #ifdef WED_RX_HW_RRO_2_0
-	warp_msg_init(warp->idx);
+	ret = warp_msg_init(warp->idx);
+	if (ret) {
+		warp_entry_release_pdev(warp);
+		return ret;
+	}
 #endif
 
 	/*pre-allocate wifi information*/
@@ -581,6 +585,8 @@ warp_remove(struct platform_device *pdev)
 	wo_proc_exit(warp);
 	wo_exep_proc_exit(warp);
 	woif_exit(&warp->woif);
+	/* Join the control worker before freeing rings or reusing this slot. */
+	warp_msg_deinit(warp->idx);
 #endif
 
 	/*free irq*/
@@ -605,10 +611,6 @@ warp_remove(struct platform_device *pdev)
 
 	/*reomve warp entry from warp_ctrl*/
 	warp_entry_release_pdev(warp);
-#ifdef WED_RX_HW_RRO_2_0
-	/* unregister warp msg */
-	warp_msg_deinit(warp->idx);
-#endif
 	return 0;
 }
 
@@ -1541,6 +1543,22 @@ warp_dma_handler(void *priv_data, int dma_cfg)
 }
 EXPORT_SYMBOL(warp_dma_handler);
 
+/* Keep the legacy void handler for existing clients and other DMA modes. */
+int warp_dma_start_checked(void *priv_data)
+{
+#if defined(CONFIG_WARP_V3) && defined(WED_INTER_AGENT_SUPPORT)
+	struct warp_entry *warp = warp_entry_get_by_privdata(priv_data);
+
+	if (!warp)
+		return -ENODEV;
+	return warp_dma_ctrl_hw(&warp->wed, WARP_DMA_TXRX);
+#else
+	warp_dma_handler(priv_data, WARP_DMA_TXRX);
+	return 0;
+#endif
+}
+EXPORT_SYMBOL(warp_dma_start_checked);
+
 void
 warp_dma_handler_after_fwdl(void *priv_data, int dma_cfg)
 {
@@ -1585,7 +1603,14 @@ warp_reset_handler(void *priv_data, u32 ser_status)
 		if (ret) {
 			warp_dbg(WARP_DBG_INF, "%s(): Reset index failed, change to reset module!\n",
 				 __func__);
+#ifdef CONFIG_WARP_V3
+			/* V3 retries only this WED. Keep ring ownership on failure. */
+			ret = warp_reset_hw(wed, WARP_RESET_IDX_MODULE);
+			if (ret)
+				return -EBUSY; /* rings still owned by WARP */
+#else
 			warp_reset_hw(wed, WARP_RESET_IDX_MODULE);
+#endif
 		}
 
 		wed_tx_ring_reset(wed);

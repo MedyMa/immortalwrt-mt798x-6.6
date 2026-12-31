@@ -144,7 +144,7 @@ Upstream: https://github.com/benboguan/immortalwrt-mt799x/commit/0703434f81dc
  	u32				rx_packets;
  	u32				rx_bytes;
  	struct dim			rx_dim;
-@@ -1706,6 +1706,7 @@
+@@ -1710,6 +1710,7 @@
  		u32 gdm_rxgp_cnt[3];
  		u32 gdm_rxfc_cnt[3];
  		u32 gdm_txfsm[3];

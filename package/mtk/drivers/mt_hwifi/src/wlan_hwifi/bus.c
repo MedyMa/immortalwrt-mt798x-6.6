@@ -261,7 +261,8 @@ mtk_bus_exit_device(struct mtk_bus_trans *trans)
 		if (test_bit(BUS_TRANS_FLAG_MASTER, &trans->flag)) {
 			ret = mtk_hw_set_driver_own(trans->dev, trans, false);
 			if (ret)
-				break;
+				dev_warn(to_device(trans),
+					 "FW handoff failed (%d), draining remaining buses\n", ret);
 		}
 next:
 		trans = trans->next;
@@ -291,10 +292,11 @@ void
 mtk_bus_stop_device(struct mtk_bus_trans *trans)
 {
 	while (trans) {
-		if (!test_bit(BUS_TRANS_FLAG_START, &trans->flag))
-			goto next;
+		bool started = test_and_clear_bit(BUS_TRANS_FLAG_START, &trans->flag);
+		bool pending = test_and_clear_bit(BUS_TRANS_FLAG_STOP_PENDING, &trans->flag);
 
-		clear_bit(BUS_TRANS_FLAG_START, &trans->flag);
+		if (!started && !pending)
+			goto next;
 		mtk_bus_dma_stop(trans);
 next:
 		trans = trans->next;

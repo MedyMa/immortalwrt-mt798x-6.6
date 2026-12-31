@@ -89,7 +89,6 @@ int ser_event_enq(
 	UINT32 ser_event,
 	UINT32 hw_id)
 {
-	int status = NDIS_STATUS_SUCCESS;
 	struct ser_ctrl_t *_ser_ctrl = &ser_ctrl;
 	NDIS_SPIN_LOCK *lock = &_ser_ctrl->event_q_lock;
 	unsigned long flags;
@@ -103,23 +102,137 @@ int ser_event_enq(
 	if (ser_func_state != RTMP_TASK_STAT_RUNNING)
 		return NDIS_STATUS_FAILURE;
 
-	status = os_alloc_mem(NULL, (UINT8 **)&event_cb, sizeof(struct ser_event_cb_t));
-	if (!event_cb)
-		return NDIS_STATUS_RESOURCES;
+	os_alloc_mem(NULL, (UINT8 **)&event_cb, sizeof(*event_cb));
+	if (event_cb)
+		NdisZeroMemory(event_cb, sizeof(*event_cb));
 
-	NdisZeroMemory(event_cb, sizeof(struct ser_event_cb_t));
-
+	/* Serialize final publication with shutdown, including the wakeup. */
 	RTMP_SPIN_LOCK_IRQSAVE(lock, &flags);
+	if (READ_ONCE(_ser_ctrl->ser_func_state) != RTMP_TASK_STAT_RUNNING) {
+		RTMP_SPIN_UNLOCK_IRQRESTORE(lock, &flags);
+		if (event_cb)
+			os_free_mem(event_cb);
+		return NDIS_STATUS_FAILURE;
+	}
+#ifdef MTK_FE_RESET_RECOVER
+	/* Keep FIFO order even under pressure. The synthetic PRE and timer
+	 * events retain their own bounded retry and per-chip fallback.
+	 */
+	if (!event_cb && (ser_level == FE_WDMA_RESET || ser_level == FE_RESET ||
+	    (ser_level == SER_LV_1_0 && (ser_event & (SER_LV_1_0_EVT_STOP_PDMA |
+	     SER_LV_1_0_EVT_RESET_DONE | SER_LV_1_0_EVT_RECOVERY_DONE |
+	     SER_LV_1_0_EVT_N9_NORMAL_STATE))))) {
+		unsigned int i;
+
+		for (i = 0; i < ARRAY_SIZE(_ser_ctrl->emergency); i++) {
+			if (_ser_ctrl->emergency[i].pooled)
+				continue;
+			event_cb = &_ser_ctrl->emergency[i];
+			event_cb->pooled = TRUE;
+			break;
+		}
+	}
+#endif
+	if (!event_cb) {
+		RTMP_SPIN_UNLOCK_IRQRESTORE(lock, &flags);
+		return NDIS_STATUS_RESOURCES;
+	}
 	event_cb->chip_id = chip_id;
 	event_cb->ser_level = ser_level;
 	event_cb->ser_event = ser_event;
 	event_cb->hw_id = hw_id;
 	DlListAddTail(&_ser_ctrl->event_q, &event_cb->list);
+	RTCMDUp(&_ser_ctrl->ser_task);
 	RTMP_SPIN_UNLOCK_IRQRESTORE(lock, &flags);
 
-	RTCMDUp(&_ser_ctrl->ser_task);
+	return NDIS_STATUS_SUCCESS;
+}
 
-	return status;
+/* All consumers, including shutdown and reset-time drains, return a node
+ * only after its last use. Never pass an embedded node to os_free_mem().
+ */
+static void ser_release_event(struct ser_ctrl_t *ctrl, struct ser_event_cb_t *event)
+{
+	unsigned long flags;
+
+	if (!event->pooled) {
+		os_free_mem(event);
+		return;
+	}
+	RTMP_SPIN_LOCK_IRQSAVE(&ctrl->event_q_lock, &flags);
+	event->pooled = FALSE;
+	RTMP_SPIN_UNLOCK_IRQRESTORE(&ctrl->event_q_lock, &flags);
+}
+
+/* A resume or watchdog retry already owns an L1 context. Use its single
+ * reserved slot only when allocating a normal queue item failed. Publish
+ * under the shutdown barrier, without retaining an adapter or waiting.
+ */
+static int ser_reserve_l1_event(UINT32 chip_id, UINT32 hw_id, UINT32 event)
+{
+	struct ser_ctrl_t *ctrl = ser_get_ser_ctrl();
+	struct ser_cb_t *cb;
+	unsigned long flags, list_flags;
+	int ret = NDIS_STATUS_FAILURE;
+
+	RTMP_SPIN_LOCK_IRQSAVE(&ctrl->event_q_lock, &flags);
+	if (READ_ONCE(ctrl->ser_func_state) == RTMP_TASK_STAT_RUNNING) {
+		RTMP_SPIN_LOCK_IRQSAVE(&ctrl->cb_lsit_lock, &list_flags);
+		DlListForEach(cb, &ctrl->ser_cb_list, struct ser_cb_t, list) {
+			if (cb->ser_level != SER_LV_1_0 || cb->chip_id != chip_id ||
+			    cb->hw_id != hw_id)
+				continue;
+			if (cb->reserved_event && cb->reserved_event != event)
+				break;
+			cb->reserved_event = event;
+			ret = NDIS_STATUS_SUCCESS;
+			break;
+		}
+		RTMP_SPIN_UNLOCK_IRQRESTORE(&ctrl->cb_lsit_lock, &list_flags);
+		if (ret == NDIS_STATUS_SUCCESS)
+			RTCMDUp(&ctrl->ser_task);
+	}
+	RTMP_SPIN_UNLOCK_IRQRESTORE(&ctrl->event_q_lock, &flags);
+	return ret;
+}
+
+#ifdef MTK_FE_RESET_RECOVER
+/* Called under RTNL. Do not delay or run the DMA restart inline. */
+int ser_post_fe_resume(UINT32 chip_id, UINT32 hw_id)
+{
+	int ret, attempt;
+
+	for (attempt = 0; attempt < 3; attempt++) {
+		ret = ser_event_enq(chip_id, SER_LV_1_0,
+				    SER_LV_1_0_EVT_STOP_PDMA_PRE, hw_id);
+		if (ret != NDIS_STATUS_RESOURCES)
+			return ret;
+	}
+	return ser_reserve_l1_event(chip_id, hw_id, SER_LV_1_0_EVT_STOP_PDMA_PRE);
+}
+#endif
+
+/* Only the worker consumes this slot. ser_handler() checks the phase
+ * and retry number of a DMA retry again before touching the hardware.
+ */
+static struct ser_cb_t *ser_take_reserved_event(struct ser_ctrl_t *ctrl)
+{
+	struct ser_cb_t *cb, *ready = NULL;
+	unsigned long flags;
+
+	RTMP_SPIN_LOCK_IRQSAVE(&ctrl->cb_lsit_lock, &flags);
+	DlListForEach(cb, &ctrl->ser_cb_list, struct ser_cb_t, list) {
+		UINT32 event = cb->reserved_event;
+
+		if (!event)
+			continue;
+		cb->reserved_event = 0;
+		cb->ser_event = event;
+		ready = cb;
+		break;
+	}
+	RTMP_SPIN_UNLOCK_IRQRESTORE(&ctrl->cb_lsit_lock, &flags);
+	return ready;
 }
 
 static struct ser_event_cb_t *ser_event_deq(
@@ -212,6 +325,16 @@ static void ser_create_ser_cb(
 			event_cb->chip_id, event_cb->hw_id, event_cb->ser_level);
 
 		RTMP_SPIN_LOCK_IRQSAVE(lock, &flags);
+		/* Registration may race the first firmware event. */
+		DlListForEach(ser_cb, &_ser_ctrl->ser_cb_list, struct ser_cb_t, list) {
+			if (ser_cb->chip_id == event_cb->chip_id &&
+			    ser_cb->hw_id == event_cb->hw_id &&
+			    ser_cb->ser_level == event_cb->ser_level) {
+				RTMP_SPIN_UNLOCK_IRQRESTORE(lock, &flags);
+				os_free_mem(ser_cb_new);
+				return;
+			}
+		}
 		ser_cb_new->chip_id = event_cb->chip_id;
 		ser_cb_new->ser_level = event_cb->ser_level;
 		ser_cb_new->ser_state = ser_get_first_state(event_cb->ser_level);
@@ -238,6 +361,46 @@ static void ser_create_ser_cb(
 		"ser_cb_num=%d\n", ser_cb_num);
 }
 
+#ifdef MTK_FE_RESET_RECOVER
+/* Prepare the same persistent contexts the worker would create on first
+ * use. The worker can still create a missing context if setup ran low.
+ */
+void ser_prepare_fe_contexts(UINT32 chip_id, UINT32 hw_id)
+{
+	struct ser_ctrl_t *ctrl = ser_get_ser_ctrl();
+	struct ser_event_cb_t event = { .chip_id = chip_id, .hw_id = hw_id };
+	const UINT8 levels[] = { SER_LV_1_0, FE_WDMA_RESET, FE_RESET };
+	UINT32 state = READ_ONCE(ctrl->ser_func_state);
+	unsigned int i;
+
+	if (state != RTMP_TASK_STAT_INITED && state != RTMP_TASK_STAT_RUNNING)
+		return;
+	for (i = 0; i < ARRAY_SIZE(levels); i++) {
+		event.ser_level = levels[i];
+		ser_create_ser_cb(ctrl, &event);
+	}
+}
+#endif
+
+/* Worker or manager shutdown only. Do not hold the SER list lock here:
+ * a running callback takes it to read the state. Block watchdog dispatch
+ * until the last callback has finished, even if the timer was invalidated.
+ */
+void ser_cancel_l1_watchdog(struct ser_cb_t *ser_cb)
+{
+	RALINK_TIMER_STRUCT *timer = &ser_cb->ser_timer;
+	BOOLEAN cancelled = TRUE;
+
+	WRITE_ONCE(ser_cb->dma_retry, SER_DMA_IN_PROGRESS);
+	if (timer->timer_lock) {
+		WRITE_ONCE(timer->Repeat, FALSE);
+		del_timer_sync(&timer->TimerObj);
+		if (READ_ONCE(timer->Valid))
+			RTMPReleaseTimer(timer, &cancelled);
+	}
+	WRITE_ONCE(ser_cb->dma_retry, 0);
+}
+
 static void ser_free_ser_cb(
 	struct ser_ctrl_t *_ser_ctrl)
 {
@@ -245,13 +408,17 @@ static void ser_free_ser_cb(
 	unsigned long flags;
 	struct ser_cb_t *ser_cb = NULL;
 
-	RTMP_SPIN_LOCK_IRQSAVE(lock, &flags);
+	/* The worker has joined. Cancel outside the list lock: timer
+	 * callbacks may need this same lock before they can return.
+	 */
 	while (!DlListEmpty(&_ser_ctrl->ser_cb_list)) {
 		ser_cb = DlListFirst(&_ser_ctrl->ser_cb_list, struct ser_cb_t, list);
+		ser_cancel_l1_watchdog(ser_cb);
+		RTMP_SPIN_LOCK_IRQSAVE(lock, &flags);
 		DlListDel(&ser_cb->list);
+		RTMP_SPIN_UNLOCK_IRQRESTORE(lock, &flags);
 		os_free_mem(ser_cb);
 	}
-	RTMP_SPIN_UNLOCK_IRQRESTORE(lock, &flags);
 }
 
 UINT8 ser_get_ser_state(
@@ -279,6 +446,10 @@ void ser_tans_ser_state(
 
 	RTMP_SPIN_LOCK_IRQSAVE(lock, &flags);
 	ser_cb->ser_state = ser_state;
+	/* A PRE event still owes FE a result even after a state mismatch. */
+	if (ser_state == SER_LV_1_0_STATE_STOP_IDLE &&
+	    (ser_cb->reserved_event & SER_DMA_RETRY_EVENT))
+		ser_cb->reserved_event = 0;
 	RTMP_SPIN_UNLOCK_IRQRESTORE(lock, &flags);
 }
 
@@ -295,10 +466,18 @@ void ser_ack_event(
 	struct _RTMP_ADAPTER *pAd2 = NULL;
 #endif
 
+#ifdef MTK_FE_RESET_RECOVER
+	if (ack_event > BIT(10))
+		rtnl_lock();
+#endif
 	pAd_num = ser_get_all_pAd_by_chipid_hwid(pAd_list, chip_id, hw_id);
 	main_pAd = pAd_list[0];
 
-	if (pAd_num == 0 || main_pAd == NULL) {
+	if (pAd_num == 0 || !main_pAd || !main_pAd->physical_dev) {
+#ifdef MTK_FE_RESET_RECOVER
+		if (ack_event > BIT(10))
+			rtnl_unlock();
+#endif
 		MTWF_DBG(NULL, DBG_CAT_HW, CATHW_SER, DBG_LVL_ERROR,
 			"pAd_num is 0 or main_pAd is NULL\n");
 		return;
@@ -306,28 +485,35 @@ void ser_ack_event(
 
 	if (ack_event > BIT(10)) {
 #ifdef MTK_FE_RESET_RECOVER
-		rtnl_lock();
 		pAd2 = ser_get_fe_pAd_by_mainpAd(main_pAd);
 		if (!pAd2 || !pAd2->net_dev)
 			goto fe_unlock;
-		if (ack_event == MTK_WIFI_L1SER_DONE) {
+		if (ack_event == MTK_WIFI_L1SER_DONE ||
+		    ack_event == MTK_WIFI_RESUME_UNSAFE) {
 			struct mtk_notifier_block *nb =
 				&main_pAd->physical_dev->ErrRecoveryCtl.mtk_nb;
 
-			if (nb->reset_pending) {
-				nb->reset_pending = FALSE;
-				call_netdevice_notifiers(MTK_WIFI_L1SER_DONE, pAd2->net_dev);
+			if (nb->reset_phase == MTK_WIFI_FE_RESUMING) {
+				nb->reset_phase = MTK_WIFI_FE_IDLE;
+				call_netdevice_notifiers(ack_event, pAd2->net_dev);
 			}
 			goto fe_unlock;
 		}
-		if (ack_event == FE_WIFI_RESET_DONE)
-			call_netdevice_notifiers(MTK_WIFI_RESET_DONE, pAd2->net_dev);
+		if (ack_event == FE_WIFI_RESET_DONE) {
+			struct mtk_notifier_block *nb =
+				&main_pAd->physical_dev->ErrRecoveryCtl.mtk_nb;
+
+			if (nb->reset_phase == MTK_WIFI_FE_WAIT_STOP) {
+				nb->reset_phase = MTK_WIFI_FE_WAIT_RESUME;
+				call_netdevice_notifiers(MTK_WIFI_RESET_DONE, pAd2->net_dev);
+			}
+		}
 		if (ack_event == FE_WIFI_TARFFIC_DONE)
 			call_netdevice_notifiers(MTK_FE_STOP_TRAFFIC_DONE, pAd2->net_dev);
 		if (ack_event == FE_WIFI_TARFFIC_DONE_FAIL)
 			call_netdevice_notifiers(MTK_FE_STOP_TRAFFIC_DONE_FAIL, pAd2->net_dev);
 		if (ack_event == FE_WIFI_WDMA_FAIL_RESET) {
-			main_pAd->physical_dev->ErrRecoveryCtl.mtk_nb.reset_pending = FALSE;
+			main_pAd->physical_dev->ErrRecoveryCtl.mtk_nb.reset_phase = MTK_WIFI_FE_IDLE;
 			call_netdevice_notifiers(MTK_FE_START_RESET_INIT, pAd2->net_dev);
 		}
 fe_unlock:
@@ -363,7 +549,8 @@ UINT8 ser_get_curr_state(
 	/* get ser state from ser_cb */
 	RTMP_SPIN_LOCK_IRQSAVE(lock, &flags);
 	DlListForEach(ser_cb, &_ser_ctrl->ser_cb_list, struct ser_cb_t, list) {
-		if (ser_cb->hw_id == hw_id) {
+		if (ser_cb->hw_id == hw_id && ser_cb->ser_level == SER_LV_1_0 &&
+		    ad->physical_dev && ser_cb->chip_id == ad->physical_dev->chip_id) {
 			found = 1;
 			ser_state = ser_cb->ser_state;
 			break;
@@ -564,14 +751,14 @@ int ser_get_all_pAd_by_chipid_hwid(
 {
 	int pAd_num = 0;
 
-	pAd_num = physical_device_get_mac_list_by_chip_hw_id(chip_id, hw_id, NULL);
+	/* Take the count and adapters under the same physical device list lock. */
+	BUILD_BUG_ON(CFG_WIFI_RAM_BAND_NUM > MAX_NUM_OF_INF);
+	pAd_num = physical_device_get_mac_list_by_chip_hw_id(chip_id, hw_id, ret_pAd_list);
 	if (pAd_num > MAX_NUM_OF_INF) {
 		MTWF_DBG(NULL, DBG_CAT_HW, CATHW_SER, DBG_LVL_ERROR,
 			"pAd_num(%d) > MAX_NUM_OF_INF(%d)\n", pAd_num, MAX_NUM_OF_INF);
 		return 0;
 	}
-
-	physical_device_get_mac_list_by_chip_hw_id(chip_id, hw_id, ret_pAd_list);
 
 	return pAd_num;
 }
@@ -634,7 +821,8 @@ void ser_dump_timelog(
 	unsigned long flags;
 
 	struct ser_cb_t *ser_cb = NULL;
-	struct ser_cb_t *_ser_cb = NULL;
+	struct ser_cb_t snapshot;
+	UINT8 i;
 	UINT8 found = 0;
 	UINT32 chip_id = 0;
 	UINT32 hw_id = 0;
@@ -651,20 +839,21 @@ void ser_dump_timelog(
 		return;
 	}
 
+	RTMP_SPIN_LOCK_IRQSAVE(lock, &flags);
 	DlListForEach(ser_cb, &_ser_ctrl->ser_cb_list, struct ser_cb_t, list) {
 		if ((ser_cb->chip_id == chip_id) &&
 			(ser_cb->hw_id == hw_id) &&
 			(ser_cb->ser_level == ser_lv)) {
-			_ser_cb = ser_cb;
+			for (i = 0; i < SER_TIME_ID_END; i++)
+				snapshot.ser_times[i] = READ_ONCE(ser_cb->ser_times[i]);
 			found = 1;
 			break;
 		}
 	}
+	RTMP_SPIN_UNLOCK_IRQRESTORE(lock, &flags);
 
 	if (found) {
-		RTMP_SPIN_LOCK_IRQSAVE(lock, &flags);
-		_ser_dump_timelog(_ser_cb);
-		RTMP_SPIN_UNLOCK_IRQRESTORE(lock, &flags);
+		_ser_dump_timelog(&snapshot);
 		return;
 	}
 
@@ -675,40 +864,40 @@ void ser_dump_timelog(
 VOID ser_l1_timeout(PVOID SystemSpecific1, PVOID FunctionContext,
 			PVOID SystemSpecific2, PVOID SystemSpecific3)
 {
-	struct _RTMP_ADAPTER *ad = (struct _RTMP_ADAPTER *)FunctionContext;
-	struct ser_ctrl_t *_ser_ctrl = ser_get_ser_ctrl();
-	struct ser_cb_t *ser_cb = NULL;
-	UINT32 chip_id = 0;
-	UINT32 hw_id = 0;
-	UINT32 last_t0 = 0;
+	RALINK_TIMER_STRUCT *timer = SystemSpecific3;
+	struct ser_cb_t *ser_cb;
+	UINT8 retry, state;
 
-	MTWF_DBG(NULL, DBG_CAT_HW, CATHW_SER, DBG_LVL_ERROR,
-			"ser stuck check\n");
-	if (ser_is_idle_state(ad))
+	/* The FE and L1 contexts share a hardware ID. Use the owner of
+	 * this timer, not the first context in the global list.
+	 */
+	if (!timer || !READ_ONCE(timer->Valid))
 		return;
-
-	if (ser_get_chip_by_pAd(ad, &chip_id)) {
-		MTWF_DBG(NULL, DBG_CAT_HW, CATHW_SER, DBG_LVL_INFO,
-			"chip_id not found\n");
+	ser_cb = container_of(timer, struct ser_cb_t, ser_timer);
+	state = ser_get_ser_state(ser_cb);
+	if (state == SER_LV_1_0_STATE_STOP_IDLE)
 		return;
-	}
+	retry = READ_ONCE(ser_cb->dma_retry);
+	if (retry) {
+		/* The worker looks up current adapters. No cached pointers,
+		 * MMIO, or DMA operations from timer context.
+		 */
+		if (retry <= SER_DMA_RETRY_LIMIT) {
+			UINT32 event = SER_DMA_RETRY_EVENT | (retry << 16);
 
-	if (ser_get_hwid_by_pAd(ad, &hw_id)) {
-		MTWF_DBG(NULL, DBG_CAT_HW, CATHW_SER, DBG_LVL_INFO,
-			"hw_id not found\n");
-		return;
-	}
-
-	DlListForEach(ser_cb, &_ser_ctrl->ser_cb_list, struct ser_cb_t, list) {
-		if ((ser_cb->chip_id == chip_id) &&
-			(ser_cb->hw_id == hw_id) &&
-			(ser_cb->ser_level == SER_LV_1_0)) {
-			last_t0 =  ser_cb->ser_times[0];
+			if (ser_event_enq(ser_cb->chip_id, SER_LV_1_0, event,
+					  ser_cb->hw_id) == NDIS_STATUS_RESOURCES)
+				ser_reserve_l1_event(ser_cb->chip_id, ser_cb->hw_id, event);
 		}
+		return;
 	}
-
-	if (last_t0 != 0)
-		ShowSerProc2(ad, "");
+	/* The adapter cookie may already be stale. No driver or firmware
+	 * diagnostics from timer context, even before the first retry.
+	 */
+	if (READ_ONCE(ser_cb->ser_times[0]))
+		MTWF_DBG(NULL, DBG_CAT_HW, CATHW_SER, DBG_LVL_ERROR,
+			 "L1 SER timeout chip=0x%x hw=%u state=%u\n",
+			 ser_cb->chip_id, ser_cb->hw_id, state);
 }
 
 UINT32 ser_get_t0(struct _RTMP_ADAPTER *ad)
@@ -718,6 +907,8 @@ UINT32 ser_get_t0(struct _RTMP_ADAPTER *ad)
 	struct ser_cb_t *ser_cb = NULL;
 	UINT32 chip_id = 0;
 	UINT32 hw_id = 0;
+	UINT32 t0 = 0;
+	unsigned long flags;
 
 	if (ser_get_chip_by_pAd(ad, &chip_id)) {
 		MTWF_DBG(NULL, DBG_CAT_HW, CATHW_SER, DBG_LVL_ERROR,
@@ -731,14 +922,17 @@ UINT32 ser_get_t0(struct _RTMP_ADAPTER *ad)
 		return 0;
 	}
 
+	RTMP_SPIN_LOCK_IRQSAVE(&_ser_ctrl->cb_lsit_lock, &flags);
 	DlListForEach(ser_cb, &_ser_ctrl->ser_cb_list, struct ser_cb_t, list) {
 		if ((ser_cb->chip_id == chip_id) &&
 			(ser_cb->hw_id == hw_id) &&
 			(ser_cb->ser_level == SER_LV_1_0)) {
-			return ser_cb->ser_times[0];
+			t0 = READ_ONCE(ser_cb->ser_times[0]);
+			break;
 		}
 	}
-	return 0;
+	RTMP_SPIN_UNLOCK_IRQRESTORE(&_ser_ctrl->cb_lsit_lock, &flags);
+	return t0;
 }
 
 #ifdef WF_RESET_SUPPORT
@@ -753,7 +947,7 @@ INT ser_mngr_free_event_cb(
 		if (event_cb == NULL)
 			continue;
 
-		os_free_mem(event_cb);
+		ser_release_event(_ser_ctrl, event_cb);
 	}
 
 	return 0;
@@ -769,11 +963,92 @@ static void ser_free_event_cb(
 		if (event_cb == NULL)
 			continue;
 
-		os_free_mem(event_cb);
+		ser_release_event(_ser_ctrl, event_cb);
 	}
 }
 #endif
 
+
+#ifdef MTK_FE_RESET_RECOVER
+/* Look up the registered owner under RTNL, never carry an adapter from
+ * the event producer into the worker or across an RTNL wait.
+ */
+static struct mtk_notifier_block *ser_fe_client(UINT32 chip_id, UINT32 hw_id)
+{
+	RTMP_ADAPTER *ad_list[MAX_NUM_OF_INF] = {NULL};
+
+	if (!ser_get_all_pAd_by_chipid_hwid(ad_list, chip_id, hw_id) ||
+	    !ad_list[0] || !ad_list[0]->physical_dev)
+		return NULL;
+	return &ad_list[0]->physical_dev->ErrRecoveryCtl.mtk_nb;
+}
+
+/* If both early allocation and the worker's first-use allocation failed,
+ * do not leave a registered client waiting on a nonexistent context.
+ */
+static void ser_fe_missing_context(struct ser_event_cb_t *event)
+{
+	struct mtk_notifier_block *nb;
+	RTMP_ADAPTER *owner;
+	unsigned long result;
+
+	if (event->ser_level != FE_WDMA_RESET && event->ser_level != FE_RESET &&
+	    event->ser_level != SER_LV_1_0)
+		return;
+	rtnl_lock();
+	nb = ser_fe_client(event->chip_id, event->hw_id);
+	if (!nb || !nb->registered || !nb->priv)
+		goto out;
+	owner = nb->priv;
+	if (event->ser_level == FE_RESET && event->ser_event == SER_FE_STOP) {
+		result = MTK_FE_STOP_TRAFFIC_DONE_FAIL;
+	} else if (nb->reset_phase == MTK_WIFI_FE_WAIT_STOP) {
+		atomic_set(&owner->physical_dev->ErrRecoveryCtl.notify_fe, 0);
+		nb->reset_phase = MTK_WIFI_FE_IDLE;
+		result = MTK_WIFI_STOP_FAILED;
+	} else if (nb->reset_phase == MTK_WIFI_FE_QUEUED ||
+		   nb->reset_phase == MTK_WIFI_FE_RESUMING) {
+		nb->reset_phase = MTK_WIFI_FE_IDLE;
+		result = MTK_WIFI_RESUME_UNSAFE;
+	} else {
+		goto out;
+	}
+	if (owner->net_dev)
+		call_netdevice_notifiers(result, owner->net_dev);
+out:
+	rtnl_unlock();
+}
+
+/* Both FIFO and reserved PRE events pass through the same gate. The
+ * single SER worker owns L1 transitions. RTNL protects the FE phase.
+ */
+static BOOLEAN ser_begin_fe_resume(struct ser_cb_t *cb, UINT8 state)
+{
+	struct mtk_notifier_block *nb;
+	struct _RTMP_ADAPTER *owner;
+	BOOLEAN ready = FALSE;
+
+	rtnl_lock();
+	nb = ser_fe_client(cb->chip_id, cb->hw_id);
+	if (!nb)
+		goto out;
+	owner = nb->priv;
+	if (nb->reset_phase == MTK_WIFI_FE_QUEUED) {
+		if (state == SER_LV_1_0_STATE_STOP_PDMA0_PRE && nb->registered &&
+		    owner && owner->net_dev) {
+			nb->reset_phase = MTK_WIFI_FE_RESUMING;
+			ready = TRUE;
+		} else {
+			nb->reset_phase = MTK_WIFI_FE_IDLE;
+			if (owner && owner->net_dev)
+				call_netdevice_notifiers(MTK_WIFI_RESUME_UNSAFE, owner->net_dev);
+		}
+	}
+out:
+	rtnl_unlock();
+	return ready;
+}
+#endif
 
 static int ser_handler(
 	struct ser_ctrl_t *_ser_ctrl,
@@ -810,7 +1085,17 @@ static int ser_handler(
 		return NDIS_STATUS_FAILURE;
 	}
 
-	if (ser_invalid_event(level, event)) {
+	if (level == SER_LV_1_0 && (event & ~(3U << 16)) == SER_DMA_RETRY_EVENT) {
+		UINT8 retry = READ_ONCE(ser_cb->dma_retry);
+
+		if (!retry || retry > SER_DMA_RETRY_LIMIT ||
+		    state != SER_LV_1_0_STATE_STOP_PDMA0 ||
+		    event != (SER_DMA_RETRY_EVENT | (retry << 16)))
+			return NDIS_STATUS_FAILURE;
+		RTMP_SPIN_LOCK_IRQSAVE(lock, &flags);
+		ser_cb->ser_event = SER_DMA_RETRY_EVENT;
+		RTMP_SPIN_UNLOCK_IRQRESTORE(lock, &flags);
+	} else if (ser_invalid_event(level, event)) {
 		MTWF_DBG(NULL, DBG_CAT_HW, CATHW_SER, DBG_LVL_ERROR,
 			"invalid event=%u, error\n", event);
 		return NDIS_STATUS_FAILURE;
@@ -850,10 +1135,20 @@ static int ser_handler(
 		return NDIS_STATUS_FAILURE;
 	}
 
-	if (_ser_handler)
-		_ser_handler(ser_cb);
+#ifdef MTK_FE_RESET_RECOVER
+	if (level == SER_LV_1_0 && event == SER_LV_1_0_EVT_STOP_PDMA_PRE &&
+	    !ser_begin_fe_resume(ser_cb, state))
+		return NDIS_STATUS_FAILURE;
+#endif
+	_ser_handler(ser_cb);
 
 #ifdef MTK_FE_RESET_RECOVER
+	if (level == SER_LV_1_0 && event == SER_LV_1_0_EVT_STOP_PDMA_PRE &&
+	    ser_get_ser_state(ser_cb) == SER_LV_1_0_STATE_STOP_PDMA0_PRE) {
+		ser_ack_event(ser_cb, MTK_WIFI_RESUME_UNSAFE);
+		return NDIS_STATUS_FAILURE;
+	}
+
 	/* The FE waits for this host ACK after resuming the stopped L1 SER.
 	 * Only an actual N9-normal transition counts, never a timeout/re-entry.
 	 */
@@ -880,10 +1175,17 @@ static int ser_action(
 
 		ser_create_ser_cb(_ser_ctrl, event_cb);
 		ser_cb = ser_get_ser_cb(_ser_ctrl, event_cb);
-		ser_handler(_ser_ctrl, ser_cb);
+		if (ser_cb)
+			ser_handler(_ser_ctrl, ser_cb);
+#ifdef MTK_FE_RESET_RECOVER
+		else
+			ser_fe_missing_context(event_cb);
+#endif
 
-		os_free_mem(event_cb);
+		ser_release_event(_ser_ctrl, event_cb);
 	}
+	while ((ser_cb = ser_take_reserved_event(_ser_ctrl)) != NULL)
+		ser_handler(_ser_ctrl, ser_cb);
 
 	return ret;
 }
@@ -965,16 +1267,20 @@ INT ser_mngr_exit(
 	void)
 {
 	struct ser_ctrl_t *_ser_ctrl = ser_get_ser_ctrl();
-	NDIS_STATUS status = NDIS_STATUS_SUCCESS;
+	struct ser_event_cb_t *event;
+	NDIS_STATUS status;
+	unsigned long flags;
 
-	MTWF_DBG(NULL, DBG_CAT_HW, CATHW_SER, DBG_LVL_WARN,
-		"cb_num=%d (before)\n", DlListLen(&_ser_ctrl->ser_cb_list));
-	ser_free_ser_cb(_ser_ctrl);
-	MTWF_DBG(NULL, DBG_CAT_HW, CATHW_SER, DBG_LVL_WARN,
-		"cb_num=%d (after)\n", DlListLen(&_ser_ctrl->ser_cb_list));
-
-	/*kill task*/
+	RTMP_SPIN_LOCK_IRQSAVE(&_ser_ctrl->event_q_lock, &flags);
+	WRITE_ONCE(_ser_ctrl->ser_func_state, RTMP_TASK_STAT_UNKNOWN);
+	RTMP_SPIN_UNLOCK_IRQRESTORE(&_ser_ctrl->event_q_lock, &flags);
 	status = RtmpOSTaskKill(&_ser_ctrl->ser_task);
+	if (status != NDIS_STATUS_SUCCESS)
+		return status;
+
+	ser_free_ser_cb(_ser_ctrl);
+	while ((event = ser_event_deq(_ser_ctrl)) != NULL)
+		ser_release_event(_ser_ctrl, event);
 	NdisFreeSpinLock(&_ser_ctrl->ser_lock);
 	NdisFreeSpinLock(&_ser_ctrl->event_q_lock);
 	NdisFreeSpinLock(&_ser_ctrl->cb_lsit_lock);

@@ -68,7 +68,7 @@ Signed-off-by: MedyMa <75345465+MedyMa@users.noreply.github.com>
  		ret = eth_debug.root ? PTR_ERR(eth_debug.root) : -ENOMEM;
 --- a/drivers/net/ethernet/mediatek/mtk_eth_reset.c
 +++ b/drivers/net/ethernet/mediatek/mtk_eth_reset.c
-@@ -37,49 +37,107 @@
+@@ -37,49 +37,167 @@
  }
  EXPORT_SYMBOL(mtk_set_pse_drop);
  
@@ -97,11 +97,39 @@ Signed-off-by: MedyMa <75345465+MedyMa@users.noreply.github.com>
 +	return stopping;
 +}
 +
++/* One slot per registered radio, not per BSS. RTNL serializes ONLINE,
++ * OFFLINE and FE handshakes. The netdev is an identity only, never
++ * dereferenced. A new registration cannot inherit an outstanding ACK.
++ */
++static int mtk_wifi_slot(struct mtk_eth *eth, void *ptr)
++{
++	struct net_device *dev = netdev_notifier_info_to_dev(ptr);
++	unsigned int i;
++
++	for_each_set_bit(i, &eth->reset.wifi_online, BITS_PER_LONG)
++		if (eth->reset.wifi_client[i] == dev)
++			return i;
++	return -1;
++}
++
++static bool mtk_wifi_take_ack(struct mtk_eth *eth, void *ptr)
++{
++	int slot = mtk_wifi_slot(eth, ptr);
++
++	if (slot < 0 || !(eth->reset.wifi_pending & BIT(slot)))
++		return false;
++	eth->reset.wifi_pending &= ~BIT(slot);
++	return true;
++}
++
 +/* The notifier and its callers serialize reset phase changes with RTNL. */
 +void mtk_eth_reset_prepare(struct mtk_eth *eth, u8 phase)
 +{
 +	ASSERT_RTNL();
++	if (eth->reset.wait_phase == MTK_WIFI_WAIT_NONE)
++		WRITE_ONCE(eth->reset.wifi_failed, false);
 +	eth->reset.wait_phase = phase;
++	eth->reset.wifi_pending = eth->reset.wifi_online;
 +	mtk_rest_cnt = mtk_wifi_num;
 +	if (phase == MTK_WIFI_WAIT_FINISH)
 +		reinit_completion(&wait_ack_done);
@@ -114,6 +142,7 @@ Signed-off-by: MedyMa <75345465+MedyMa@users.noreply.github.com>
  int mtk_eth_netdevice_event(struct notifier_block *n, unsigned long event, void *ptr)
  {
  	struct mtk_eth *eth = container_of(n, struct mtk_eth, reset.netdevice_notifier);
++	int slot;
  
  	switch (event) {
 +	case MTK_TOPS_ONLINE:
@@ -137,7 +166,7 @@ Signed-off-by: MedyMa <75345465+MedyMa@users.noreply.github.com>
 +		     eth->reset.wait_phase != MTK_WIFI_WAIT_RESET) ||
 +		    (event == MTK_FE_STOP_TRAFFIC_DONE &&
 +		     eth->reset.wait_phase != MTK_WIFI_WAIT_STOP) ||
-+		    mtk_rest_cnt <= 0)
++		    mtk_rest_cnt <= 0 || !mtk_wifi_take_ack(eth, ptr))
 +			break;
  		pr_info("%s rcv done event:%lx\n", __func__, event);
 -		mtk_rest_cnt--;
@@ -148,18 +177,49 @@ Signed-off-by: MedyMa <75345465+MedyMa@users.noreply.github.com>
 -		}
  		break;
  	case MTK_WIFI_CHIP_ONLINE:
++		if (mtk_wifi_slot(eth, ptr) >= 0)
++			break;
++		/* RTNL was dropped for ACKs. A new DMA owner did not receive STOP. */
++		if (eth->reset.wait_phase == MTK_WIFI_WAIT_STOP ||
++		    eth->reset.wait_phase == MTK_WIFI_WAIT_RESET) {
++			dev_err(eth->dev, "New WiFi client during DMA stop\n");
++			WRITE_ONCE(eth->reset.wifi_failed, true);
++		}
++		if (eth->reset.wifi_online == ~0UL) {
++			/* Never let an untracked DMA owner disappear from the wait. */
++			dev_err(eth->dev, "WiFi reset client table full\n");
++			mtk_wifi_num++;
++			break;
++		}
++		slot = __ffs(~eth->reset.wifi_online);
++		eth->reset.wifi_client[slot] = netdev_notifier_info_to_dev(ptr);
++		eth->reset.wifi_online |= BIT(slot);
  		mtk_wifi_num++;
 -		mtk_rest_cnt = mtk_wifi_num;
  		break;
  	case MTK_WIFI_CHIP_OFFLINE:
 -		mtk_wifi_num--;
 -		mtk_rest_cnt = mtk_wifi_num;
++		slot = mtk_wifi_slot(eth, ptr);
++		if (slot < 0)
++			break;
++		if (eth->reset.wait_phase == MTK_WIFI_WAIT_STOP ||
++		    eth->reset.wait_phase == MTK_WIFI_WAIT_RESET ||
++		    (eth->reset.wait_phase == MTK_WIFI_WAIT_FINISH &&
++		     (eth->reset.wifi_pending & BIT(slot)))) {
++			dev_err(eth->dev, "WiFi client left during reset handshake\n");
++			WRITE_ONCE(eth->reset.wifi_failed, true);
++		}
++		eth->reset.wifi_online &= ~BIT(slot);
++		eth->reset.wifi_pending &= ~BIT(slot);
++		eth->reset.wifi_client[slot] = NULL;
 +		if (mtk_wifi_num > 0)
 +			mtk_wifi_num--;
 +		/* Do not mistake unregistering a client for a DMA-stop ACK. */
  		break;
  	case MTK_FE_STOP_TRAFFIC_DONE_FAIL:
-+		if (eth->reset.wait_phase != MTK_WIFI_WAIT_STOP)
++		if (eth->reset.wait_phase != MTK_WIFI_WAIT_STOP ||
++		    !mtk_wifi_take_ack(eth, ptr))
 +			break;
  		mtk_stop_fail = true;
  		mtk_reset_flag = MTK_FE_START_RESET;
@@ -178,7 +238,7 @@ Signed-off-by: MedyMa <75345465+MedyMa@users.noreply.github.com>
  		break;
  	case MTK_WIFI_L1SER_DONE:
 +		if (eth->reset.wait_phase != MTK_WIFI_WAIT_FINISH ||
-+		    mtk_rest_cnt <= 0)
++		    mtk_rest_cnt <= 0 || !mtk_wifi_take_ack(eth, ptr))
 +			break;
  		pr_info("%s rcv wifi done ack :%lx\n", __func__, event);
 -		complete(&wait_ack_done);
@@ -187,7 +247,7 @@ Signed-off-by: MedyMa <75345465+MedyMa@users.noreply.github.com>
  		break;
  	default:
  		break;
-@@ -107,6 +165,4 @@
+@@ -107,6 +225,4 @@
  		unregister_netdevice_notifier(&eth->reset.netdevice_notifier);
  		eth->reset.notifier_registered = false;
  	}
@@ -405,12 +465,12 @@ Signed-off-by: MedyMa <75345465+MedyMa@users.noreply.github.com>
 +{
 +	unsigned long deadline = jiffies + msecs_to_jiffies(30000);
 +
-+	while (!test_bit(MTK_STOPPING, &eth->state)) {
++	while (!test_bit(MTK_STOPPING, &eth->state) && !READ_ONCE(eth->reset.wifi_failed)) {
 +		if (done == &wait_tops_done &&
 +		    (!READ_ONCE(eth->reset.npu_present) || READ_ONCE(eth->reset.npu_failed)))
 +			return false;
 +		if (wait_for_completion_timeout(done, msecs_to_jiffies(100)))
-+			return !test_bit(MTK_STOPPING, &eth->state);
++			return !test_bit(MTK_STOPPING, &eth->state) && !READ_ONCE(eth->reset.wifi_failed);
 +		if (time_after_eq(jiffies, deadline)) {
 +			dev_err(eth->dev, "FE reset timed out waiting for %s; keeping reset blocked\n",
 +				phase);
@@ -474,7 +534,7 @@ Signed-off-by: MedyMa <75345465+MedyMa@users.noreply.github.com>
 +				goto reset_wait_failed;
  			if (mtk_is_netsys_v3_or_greater(eth) && mtk_stop_fail) {
  				rtnl_lock();
-+				if (test_bit(MTK_STOPPING, &eth->state))
++				if (test_bit(MTK_STOPPING, &eth->state) || eth->reset.wifi_failed)
 +					goto reset_aborted;
 +				reset_event = MTK_FE_START_RESET;
 +				WRITE_ONCE(eth->reset.event, reset_event);
@@ -495,7 +555,7 @@ Signed-off-by: MedyMa <75345465+MedyMa@users.noreply.github.com>
 +		    !mtk_wait_for_reset_ack(eth, &wait_tops_done, "NPU quiesce"))
 +			goto reset_wait_failed;
  		rtnl_lock();
-+		if (test_bit(MTK_STOPPING, &eth->state))
++		if (test_bit(MTK_STOPPING, &eth->state) || eth->reset.wifi_failed)
 +			goto reset_aborted;
  		break;
 +	}
@@ -528,7 +588,7 @@ Signed-off-by: MedyMa <75345465+MedyMa@users.noreply.github.com>
 +				if (!mtk_wait_for_reset_ack(eth, &wait_ack_done, "WiFi recovery complete"))
 +					goto reset_wait_failed;
  				rtnl_lock();
-+				if (test_bit(MTK_STOPPING, &eth->state))
++				if (test_bit(MTK_STOPPING, &eth->state) || eth->reset.wifi_failed)
 +					goto reset_aborted;
  			}
  		}
@@ -740,13 +800,17 @@ Signed-off-by: MedyMa <75345465+MedyMa@users.noreply.github.com>
  
  	struct socket			*ppe_roam_sock;
  	struct work_struct		ppe_roam_work;
-@@ -1691,8 +1693,13 @@
+@@ -1691,8 +1693,17 @@
  
  	struct {
  		struct delayed_work monitor_work;
 +		spinlock_t lock;
  		struct notifier_block netdevice_notifier;
  		bool notifier_registered;
++		struct net_device *wifi_client[BITS_PER_LONG];
++		unsigned long wifi_online;
++		unsigned long wifi_pending;
++		bool wifi_failed;
 +		u8 wait_phase;
 +		bool npu_present;
 +		bool npu_waiting;
@@ -754,7 +818,7 @@ Signed-off-by: MedyMa <75345465+MedyMa@users.noreply.github.com>
  		atomic_t force;
  		u32 event;
  		u32 wdidx[3];
-@@ -1741,6 +1748,7 @@
+@@ -1741,6 +1752,7 @@
  	u32				tx_lpi_timer;
  	struct notifier_block		device_notifier;
  	bool				notifier_registered;
@@ -762,7 +826,7 @@ Signed-off-by: MedyMa <75345465+MedyMa@users.noreply.github.com>
  };
  
  /* struct mtk_mux_data -	the structure that holds the private data about the
-@@ -1870,7 +1878,9 @@
+@@ -1870,7 +1882,9 @@
  int mtk_gmac_rgmii_path_setup(struct mtk_eth *eth, int mac_id);
  int mtk_gmac_usxgmii_path_setup(struct mtk_eth *eth, int mac_id);
  

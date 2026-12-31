@@ -216,8 +216,14 @@ mtk_ge_set_dma_tk(struct mtk_hw_phy *phy, bool enable)
 	struct mtk_hw_dev *dev = phy->hw_dev;
 	int ret = 0;
 
+	/* The PCI functions share HWIFI tokens. Do not tear them down or
+	 * reinitialise them while either WED still owns its old rings.
+	 */
+	mtk_bus_stop_device(dev->bus_trans);
+	if (test_bit(HWIFI_STATE_RESET_FAILED, &dev->state))
+		return -EBUSY;
+
 	if (enable) {
-		mtk_bus_stop_device(dev->bus_trans);
 		ret = mtk_tk_init(dev);
 		if (ret)
 			goto err_tk_init;
@@ -238,7 +244,6 @@ mtk_ge_set_dma_tk(struct mtk_hw_phy *phy, bool enable)
 		if (ret)
 			goto err_bus_init_after_fwdl;
 	} else {
-		mtk_bus_stop_device(dev->bus_trans);
 		mtk_bus_exit_device(dev->bus_trans);
 		mtk_tk_exit(dev);
 	}
@@ -247,8 +252,14 @@ mtk_ge_set_dma_tk(struct mtk_hw_phy *phy, bool enable)
 err_bus_init_after_fwdl:
 	mtk_bus_stop_device(dev->bus_trans);
 err_bus_start:
-	mtk_bus_exit_device(dev->bus_trans);
+	/* A failed unwind still owns shared tokens. On a ready timeout
+	 * the watchdog must resume with stop, even if WED drained now.
+	 */
+	if (test_and_clear_bit(HWIFI_STATE_RESET_FAILED, &dev->state) ||
+	    (ret == -EINPROGRESS && test_bit(HWIFI_STATE_RESET, &dev->state)))
+		return -EINPROGRESS;
 err_bus_init:
+	mtk_bus_exit_device(dev->bus_trans);
 err_bus_preinit:
 	mtk_tk_exit(dev);
 err_tk_init:

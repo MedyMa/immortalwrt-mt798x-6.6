@@ -341,42 +341,72 @@ static int mtk_fe_event(struct notifier_block *this, unsigned long event, void *
 	struct physical_device *device;
 	P_ERR_RECOVERY_CTRL_T pErrRecoveryCtrl;
 
-	if (!pAd)
+	if (!pAd || !nb->registered)
 		return NOTIFY_DONE;
 	device = pAd->physical_dev;
 	pErrRecoveryCtrl = &device->ErrRecoveryCtl;
 
-	if (!RTMP_TEST_FLAG(pAd, fRTMP_ADAPTER_START_UP))
+	if (!RTMP_TEST_FLAG(pAd, fRTMP_ADAPTER_START_UP) &&
+	    !(event == MTK_FE_RESET_DONE && nb->reset_phase == MTK_WIFI_FE_WAIT_RESUME))
 		return NOTIFY_DONE;
 
 	switch (event) {
 	case MTK_FE_START_RESET:
+		if (nb->reset_phase != MTK_WIFI_FE_IDLE)
+			break;
 		MTWF_DBG(pAd, DBG_CAT_HW, CATHW_SER, DBG_LVL_ERROR,
 			"receive fe reset(hang) event, trigger ser by FE\n");
-		nb->reset_pending = TRUE;
+		nb->reset_phase = MTK_WIFI_FE_WAIT_STOP;
 		atomic_set(&pErrRecoveryCtrl->notify_fe, 1);
 		if (ser_event_enq(device->chip_id, FE_WDMA_RESET, SER_FE_STOP,
-				  device->hw_id) != NDIS_STATUS_SUCCESS)
-			nb->reset_pending = FALSE;
+				  device->hw_id) != NDIS_STATUS_SUCCESS) {
+			atomic_set(&pErrRecoveryCtrl->notify_fe, 0);
+			nb->reset_phase = MTK_WIFI_FE_IDLE;
+			if (pAd->net_dev)
+				call_netdevice_notifiers(MTK_WIFI_STOP_FAILED, pAd->net_dev);
+		}
 		break;
 
 	case MTK_FE_RESET_DONE:
+		/* Only our own stop ACK arms a single matching resume. */
+		if (nb->reset_phase != MTK_WIFI_FE_WAIT_RESUME)
+			break;
+		nb->reset_phase = MTK_WIFI_FE_QUEUED;
 		MTWF_DBG(pAd, DBG_CAT_HW, CATHW_SER, DBG_LVL_ERROR,
 			"receive fe reset done event, continue SER\n");
-		/* use SER_L1 ser_cb */
-		ser_event_enq(device->chip_id, SER_LV_1_0, SER_LV_1_0_EVT_STOP_PDMA_PRE, device->hw_id);
+		if (ser_post_fe_resume(device->chip_id, device->hw_id) != NDIS_STATUS_SUCCESS) {
+			/* DMA was stopped and the worker never accepted a restart.
+			 * Report this outcome separately from an N9 success ACK.
+			 */
+			atomic_set(&pErrRecoveryCtrl->notify_fe, 0);
+			nb->reset_phase = MTK_WIFI_FE_IDLE;
+			MTWF_DBG(pAd, DBG_CAT_HW, CATHW_SER, DBG_LVL_ERROR,
+				 "FE resume unavailable, checking stopped state\n");
+			if (pAd->net_dev) {
+				unsigned long result = MTK_WIFI_RESUME_UNSAFE;
+
+				if (ser_get_curr_state(pAd) == SER_LV_1_0_STATE_STOP_PDMA0_PRE)
+					result = MTK_WIFI_RESUME_FAILED;
+				call_netdevice_notifiers(result, pAd->net_dev);
+			}
+		}
 		break;
 
 	case MTK_FE_STOP_TRAFFIC:
 		MTWF_DBG(pAd, DBG_CAT_HW, CATHW_SER, DBG_LVL_ERROR,
 			"receive fe stop traffic event, stop wifi traffic\n");
-		ser_event_enq(device->chip_id, FE_RESET, SER_FE_STOP, device->hw_id);
+		if (ser_event_enq(device->chip_id, FE_RESET, SER_FE_STOP,
+				  device->hw_id) != NDIS_STATUS_SUCCESS && pAd->net_dev)
+			call_netdevice_notifiers(MTK_FE_STOP_TRAFFIC_DONE_FAIL, pAd->net_dev);
 		break;
 
 	case MTK_FE_START_TRAFFIC:
 		 MTWF_DBG(pAd, DBG_CAT_HW, CATHW_SER, DBG_LVL_ERROR,
 			"receive fe start traffic event, start wifi traffic\n");
-		ser_event_enq(device->chip_id, FE_RESET, SER_FE_START, device->hw_id);
+		if (ser_event_enq(device->chip_id, FE_RESET, SER_FE_START,
+				  device->hw_id) != NDIS_STATUS_SUCCESS)
+			MTWF_DBG(pAd, DBG_CAT_HW, CATHW_SER, DBG_LVL_ERROR,
+				 "FE traffic restart unavailable\n");
 		break;
 
 	default:
@@ -398,8 +428,9 @@ unsigned int mtk_fe_reset_notifier_init(struct physical_device *device)
 		return NDIS_STATUS_SUCCESS;
 	if (!pAd || !pAd->net_dev)
 		return NDIS_STATUS_FAILURE;
+	ser_prepare_fe_contexts(device->chip_id, device->hw_id);
 	atomic_set(&pErrRecoveryCtrl->notify_fe, 0);
-	mtk_nb->reset_pending = FALSE;
+	mtk_nb->reset_phase = MTK_WIFI_FE_IDLE;
 	mtk_nb->priv = pAd;
 	mtk_nb->nb.notifier_call = mtk_fe_event;
 	err = register_netdevice_notifier(&mtk_nb->nb);
@@ -430,7 +461,8 @@ void mtk_fe_reset_notifier_exit(struct physical_device *device)
 	pAd = mtk_nb->priv;
 	if (pAd && pAd->net_dev)
 		call_netdevice_notifiers(MTK_WIFI_CHIP_OFFLINE, pAd->net_dev);
-	mtk_nb->reset_pending = FALSE;
+	atomic_set(&pErrRecoveryCtrl->notify_fe, 0);
+	mtk_nb->reset_phase = MTK_WIFI_FE_IDLE;
 	mtk_nb->registered = FALSE;
 	mtk_nb->priv = NULL;
 	rtnl_unlock();

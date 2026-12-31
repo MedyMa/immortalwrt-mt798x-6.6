@@ -36,6 +36,9 @@
 		     i < pAd_num && pAd;		\
 		     i += 1, pAd = pAd_list[i])
 
+#define SER_DMA_RETRY_EVENT BIT(29)
+#define SER_DMA_RETRY_LIMIT 3
+#define SER_DMA_IN_PROGRESS 0xff
 #define SER_LV_1_0_TIMEOUT                     5000 /* 5sec */
 
 enum SER_LEVEL {
@@ -101,6 +104,7 @@ struct ser_event_cb_t {
 	UINT8 ser_level;
 	UINT32 ser_event;
 	UINT32 hw_id;
+	BOOLEAN pooled;
 };
 
 
@@ -114,8 +118,12 @@ struct ser_cb_t {
 #ifdef MTK_FE_RESET_RECOVER
 	BOOLEAN need_reset;
 #endif
+	UINT32 reserved_event;
 	UINT32 ser_times[SER_TIME_ID_END];
 	RALINK_TIMER_STRUCT ser_timer;
+	/* Only the SER worker changes the budget. The timer only posts events. */
+	UINT8 dma_retry;
+	BOOLEAN dma_stopped;
 };
 
 typedef void (*ser_handler_t)(struct ser_cb_t *ser);
@@ -143,6 +151,10 @@ struct ser_ctrl_t {
 	/* ser event queue */
 	NDIS_SPIN_LOCK event_q_lock;
 	DL_LIST event_q;
+#ifdef MTK_FE_RESET_RECOVER
+	/* Emergency FIFO nodes for FE commands and firmware transitions. */
+	struct ser_event_cb_t emergency[8];
+#endif
 	/* ser_cb list */
 	NDIS_SPIN_LOCK cb_lsit_lock;
 	DL_LIST ser_cb_list;
@@ -178,6 +190,8 @@ int ser_get_all_pAd_by_chipid_hwid(
 	UINT32 chip_id,
 	UINT32 hw_id);
 #ifdef MTK_FE_RESET_RECOVER
+void ser_prepare_fe_contexts(UINT32 chip_id, UINT32 hw_id);
+int ser_post_fe_resume(UINT32 chip_id, UINT32 hw_id);
 struct _RTMP_ADAPTER *ser_get_fe_pAd_by_mainpAd(
 	struct _RTMP_ADAPTER *ad);
 #endif
@@ -189,6 +203,7 @@ void ser_dump_timelog(
 	struct _RTMP_ADAPTER *ad,
 	UINT8 ser_lv);
 
+void ser_cancel_l1_watchdog(struct ser_cb_t *ser_cb);
 VOID ser_l1_timeout(
 	PVOID SystemSpecific1,
 	PVOID FunctionContext,

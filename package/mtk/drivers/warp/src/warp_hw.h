@@ -135,7 +135,11 @@ void warp_wed_init_hw(struct wed_entry *wed, struct wdma_entry *wdma);
 void warp_wed_512_support_hw(struct wed_entry *wed, u8 *enable);
 void warp_wdma_init_hw(struct wed_entry *wed, struct wdma_entry *wdma, int idx);
 void warp_wdma_ring_init_hw(struct wed_entry *wed, struct wdma_entry *wdma);
+#ifdef CONFIG_WARP_V3
+int warp_dma_ctrl_hw(struct wed_entry *wed, u8 txrx);
+#else
 void warp_dma_ctrl_hw(struct wed_entry *wed, u8 txrx);
+#endif
 void warp_dma_ctrl_hw_after_fwdl(struct wed_entry *wed, u8 txrx);
 void warp_trace_set_hw(struct warp_cputracer *tracer);
 void warp_bfm_update_hw(struct wed_entry *wed, u8 reduce);

@@ -24,6 +24,65 @@
 #include "chip/mt7990_cr.h"
 
 #ifdef ERR_RECOVERY
+#ifdef MTK_FE_RESET_RECOVER
+/* The SER worker may sleep before it takes RTNL. Recheck the device
+ * and the outstanding phase before notifying the registered FE client.
+ */
+static void mt7990_ser_fail_fe(struct ser_cb_t *cb, struct physical_device *expected,
+			       BOOLEAN stopped)
+{
+	RTMP_ADAPTER *list[MAX_NUM_OF_INF] = {NULL};
+	struct mtk_notifier_block *nb;
+	RTMP_ADAPTER *owner;
+	unsigned long result;
+
+	rtnl_lock();
+	if (!expected || !ser_get_all_pAd_by_chipid_hwid(list, cb->chip_id, cb->hw_id) ||
+	    !list[0] || list[0]->physical_dev != expected)
+		goto out;
+	nb = &expected->ErrRecoveryCtl.mtk_nb;
+	owner = nb->priv;
+	if (!nb->registered || !owner || !owner->net_dev)
+		goto out;
+	if (nb->reset_phase == MTK_WIFI_FE_WAIT_STOP)
+		result = MTK_WIFI_STOP_FAILED;
+	else if (nb->reset_phase == MTK_WIFI_FE_RESUMING && cb->ser_level == SER_LV_1_0)
+		result = stopped ? MTK_WIFI_RESUME_FAILED : MTK_WIFI_RESUME_UNSAFE;
+	else
+		goto out;
+	atomic_set(&expected->ErrRecoveryCtl.notify_fe, 0);
+	nb->reset_phase = MTK_WIFI_FE_IDLE;
+	call_netdevice_notifiers(result, owner->net_dev);
+out:
+	rtnl_unlock();
+}
+#endif
+
+/* Abort only the current DMA recovery. Never follow the saved adapter
+ * pointer or signal L1 success for a cancelled transaction.
+ */
+static void mt7990_ser_abort_dma(struct ser_cb_t *ser_cb, struct _RTMP_ADAPTER *ad)
+{
+	struct physical_device *device = ad ? ad->physical_dev : NULL;
+	BOOLEAN owner = device && device == ser_cb->ser_timer.ph_dev;
+
+	ser_cancel_l1_watchdog(ser_cb);
+	if (owner) {
+		P_ERR_RECOVERY_CTRL_T ctrl = &device->ErrRecoveryCtl;
+
+		ctrl->errRecovStage = ERR_RECOV_STAGE_STOP_IDLE;
+		/* Clear HWIFI's reset bit only on the original live device. */
+		if (!RTMP_TEST_FLAG(ad, fRTMP_ADAPTER_HALT_IN_PROGRESS |
+					fRTMP_ADAPTER_NIC_NOT_EXIST))
+			asic_ser_handler(ad, SER_ACTION_L1_START_END, 0);
+#ifdef MTK_FE_RESET_RECOVER
+		mt7990_ser_fail_fe(ser_cb, device, ser_cb->dma_stopped);
+#endif
+	}
+	ser_cb->dma_stopped = FALSE;
+	ser_tans_ser_state(ser_cb, SER_LV_1_0_STATE_STOP_IDLE);
+}
+
 void mt7990_ser_1_0_v1(struct ser_cb_t *ser_cb)
 {
 	UINT32 chip_id = ser_cb->chip_id;
@@ -38,7 +97,7 @@ void mt7990_ser_1_0_v1(struct ser_cb_t *ser_cb)
 	UINT32 *pSerTimes = NULL;
 	struct wifi_dev *wdev = NULL;
 	int i, pAd_num;
-	INT8 ret = 0;
+	int ret = 0;
 
 	MTWF_DBG(NULL, DBG_CAT_HW, CATHW_SER, DBG_LVL_INFO,
 		"chip_id=0x%x,hw_id=%d,level=%d,state=%d,event=0x%x\n",
@@ -47,7 +106,9 @@ void mt7990_ser_1_0_v1(struct ser_cb_t *ser_cb)
 	pAd_num = ser_get_all_pAd_by_chipid_hwid(pAd_list, chip_id, hw_id);
 	main_pAd = pAd_list[0];
 
-	if (pAd_num == 0 || main_pAd == NULL) {
+	if (!pAd_num || !main_pAd || !main_pAd->physical_dev) {
+		if (state == SER_LV_1_0_STATE_STOP_PDMA0)
+			mt7990_ser_abort_dma(ser_cb, NULL);
 		MTWF_DBG(NULL, DBG_CAT_HW, CATHW_SER, DBG_LVL_ERROR,
 			"pAd_num is 0 or main_pAd is NULL\n");
 		return;
@@ -55,6 +116,8 @@ void mt7990_ser_1_0_v1(struct ser_cb_t *ser_cb)
 
 #ifdef CONFIG_ATE
 	if (ATE_ON(main_pAd)) {
+		if (state == SER_LV_1_0_STATE_STOP_PDMA0)
+			mt7990_ser_abort_dma(ser_cb, main_pAd);
 		MTWF_DBG(NULL, DBG_CAT_HW, CATHW_SER, DBG_LVL_ERROR,
 			"The driver is in ATE mode now\n");
 		return;
@@ -62,28 +125,41 @@ void mt7990_ser_1_0_v1(struct ser_cb_t *ser_cb)
 #endif /* CONFIG_ATE */
 
 	device = main_pAd->physical_dev;
+	if (state == SER_LV_1_0_STATE_STOP_PDMA0 &&
+	    (!READ_ONCE(ser_cb->ser_timer.Valid) ||
+	     !READ_ONCE(ser_cb->ser_timer.Repeat) ||
+	     ser_cb->ser_timer.ph_dev != device ||
+	     ser_cb->ser_timer.cookie != (ULONG)main_pAd ||
+	     RTMP_TEST_FLAG(main_pAd, fRTMP_ADAPTER_HALT_IN_PROGRESS |
+				      fRTMP_ADAPTER_NIC_NOT_EXIST))) {
+		MTWF_DBG(NULL, DBG_CAT_HW, CATHW_SER, DBG_LVL_ERROR,
+			 "DMA recovery lost its adapter or watchdog\n");
+		mt7990_ser_abort_dma(ser_cb, main_pAd);
+		return;
+	}
 	pErrRecoveryCtrl = &device->ErrRecoveryCtl;
-	pErrRecoveryCtrl->errRecovStage = state;
+	pErrRecoveryCtrl->errRecovStage = (ERR_RECOVERY_STAGE)state;
 	pSerTimes = &ser_cb->ser_times[0];
 	MTWF_DBG(NULL, DBG_CAT_HW, CATHW_SER, DBG_LVL_INFO, "state=0x%08X\n", state);
 
 	switch (state) {
 	case SER_LV_1_0_STATE_STOP_IDLE:
 	case SER_LV_1_0_STATE_EVENT_REENTRY:
-		/* Start L1 SER and notify Hwifi change state */
-		asic_ser_handler(main_pAd, SER_ACTION_L1_START_END, 1);
-
 		if ((event & SER_LV_1_0_EVT_STOP_PDMA) == SER_LV_1_0_EVT_STOP_PDMA) {
+			/* A stale event must not put HWIFI back into reset. */
+			asic_ser_handler(main_pAd, SER_ACTION_L1_START_END, 1);
 			os_zero_mem(pSerTimes, (sizeof(pSerTimes[SER_TIME_ID_T0]) * SER_TIME_ID_END));
 			pSerTimes[SER_TIME_ID_T0] = ser_get_time();
 
 			MTWF_DBG(NULL, DBG_CAT_HW, CATHW_SER, DBG_LVL_INFO, "SER TIMEOUT check\n");
-			RTMPInitTimer(main_pAd,
-						  &ser_cb->ser_timer,
-						  GET_TIMER_FUNCTION(ser_l1_timeout),
-						  main_pAd,
-						  TRUE);
-			RTMPSetTimer(&ser_cb->ser_timer, SER_LV_1_0_TIMEOUT);
+			WRITE_ONCE(ser_cb->dma_retry, 0);
+			ser_cb->dma_stopped = FALSE;
+			if (state != SER_LV_1_0_STATE_EVENT_REENTRY) {
+				RTMPInitTimer(main_pAd, &ser_cb->ser_timer,
+					      GET_TIMER_FUNCTION(ser_l1_timeout),
+					      main_pAd, TRUE);
+				RTMPSetTimer(&ser_cb->ser_timer, SER_LV_1_0_TIMEOUT);
+			}
 			ser_tans_ser_state(ser_cb, SER_LV_1_0_STATE_STOP_IDLE_DONE);
 
 			for (i = 0; i < pAd_num; i++) {
@@ -105,7 +181,13 @@ void mt7990_ser_1_0_v1(struct ser_cb_t *ser_cb)
 			/* exit DMA_SW rxq queues */
 
 			/* send PDMA0 stop to N9 through interrupt. */
-			ser_ack_event(ser_cb, SER_LV_1_0_INT_PDMA0_STOP_DONE);
+			if (asic_ser_handler(main_pAd, SER_ACTION_INT_TO_MCU,
+					     SER_LV_1_0_INT_PDMA0_STOP_DONE)) {
+				MTWF_DBG(main_pAd, DBG_CAT_HW, CATHW_SER, DBG_LVL_ERROR,
+					 "Failed to signal PDMA0 stop to N9\n");
+				mt7990_ser_abort_dma(ser_cb, main_pAd);
+				return;
+			}
 
 			/* all mmio need to be stop till hw reset done. */
 			for (i = 0; i < pAd_num; i++) {
@@ -136,13 +218,12 @@ void mt7990_ser_1_0_v1(struct ser_cb_t *ser_cb)
 	case SER_LV_1_0_STATE_STOP_IDLE_DONE:
 #ifdef MTK_FE_RESET_RECOVER
 		if (atomic_read(&pErrRecoveryCtrl->notify_fe)) {
-			struct _RTMP_ADAPTER *pAd2;
-
+			/* Arm the wait before FE can signal completion. Keep the
+			 * adapter down until the DMA restart really succeeds.
+			 */
 			atomic_set(&pErrRecoveryCtrl->notify_fe, 0);
-			ser_ack_event(ser_cb, FE_WIFI_RESET_DONE);
-			pAd2 = ser_get_fe_pAd_by_mainpAd(main_pAd);
-			RTMP_SET_FLAG(pAd2, fRTMP_ADAPTER_START_UP);
 			ser_tans_ser_state(ser_cb, SER_LV_1_0_STATE_STOP_PDMA0_PRE);
+			ser_ack_event(ser_cb, FE_WIFI_RESET_DONE);
 		} else
 #endif
 			ser_tans_ser_state(ser_cb, SER_LV_1_0_STATE_STOP_PDMA0);
@@ -161,34 +242,91 @@ void mt7990_ser_1_0_v1(struct ser_cb_t *ser_cb)
 #endif
 
 	case SER_LV_1_0_STATE_STOP_PDMA0:
-		if ((event & SER_LV_1_0_EVT_RESET_DONE) == SER_LV_1_0_EVT_RESET_DONE) {
+		if (event == SER_DMA_RETRY_EVENT || (event & SER_LV_1_0_EVT_RESET_DONE)) {
+			UINT8 retries = READ_ONCE(ser_cb->dma_retry);
+			BOOLEAN retryable, stop_needed = FALSE;
 
-			pSerTimes[SER_TIME_ID_T2] = ser_get_time();
-
-			for (i = 0; i < pAd_num; i++) {
-				pAd = pAd_list[i];
-				/* exit queue mgmt */
-				if (pAd)
-					qm_exit_perband(pAd);
+			/* Reject duplicate RESET_DONE and stale timer events. A retry
+			 * resumes the DMA phase. Never tear down the queues twice.
+			 */
+			if ((event == SER_DMA_RETRY_EVENT) != !!retries ||
+			    retries > SER_DMA_RETRY_LIMIT)
+				break;
+			WRITE_ONCE(ser_cb->dma_retry, SER_DMA_IN_PROGRESS);
+			if (!retries) {
+				pSerTimes[SER_TIME_ID_T2] = ser_get_time();
+				for (i = 0; i < pAd_num; i++)
+					if (pAd_list[i])
+						qm_exit_perband(pAd_list[i]);
 			}
 
-			ret = asic_ser_handler(main_pAd, SER_ACTION_SET_DMA_TK, 0);
-#ifdef MTK_FE_RESET_RECOVER
-			if (ret) {
-				atomic_set(&pErrRecoveryCtrl->notify_fe, 1);
-				ser_cb->need_reset = TRUE;
+			/* A queue allocation failure may have already released the
+			 * bus and tokens. Do not exit them twice on the next tick.
+			 */
+			if (!ser_cb->dma_stopped)
+				ret = asic_ser_handler(main_pAd, SER_ACTION_SET_DMA_TK, 0);
+			retryable = ret == -EIO || ret == -EBUSY;
+			if (!ret) {
+				ser_cb->dma_stopped = FALSE;
+				ret = asic_ser_handler(main_pAd, SER_ACTION_SET_DMA_TK, 1);
+				/* HWIFI retained the initialized bus for another stop. */
+				retryable = ret == -EINPROGRESS;
+				stop_needed = retryable;
 			}
-#endif
-			asic_ser_handler(main_pAd, SER_ACTION_SET_DMA_TK, 1);
+			if (!ret) {
+				BOOLEAN qm_ready = FALSE;
 
-			for (i = 0; i < pAd_num; i++) {
-				pAd = pAd_list[i];
-				if (pAd) {
-				/* init queue and tasklet mgmt */
-					qm_init_perband(pAd);
-					tm_init(pAd);
+				for (i = 0; i < pAd_num; i++) {
+					pAd = pAd_list[i];
+					if (!pAd)
+						continue;
+					ret = qm_init_perband(pAd);
+					if (ret)
+						break;
+					ret = tm_init(pAd);
+					if (ret) {
+						qm_ready = TRUE;
+						break;
+					}
+				}
+				if (ret) {
+					/* Quiesce immediately rather than leave DMA running
+					 * until the next watchdog tick.
+					 */
+					ser_cb->dma_stopped = !asic_ser_handler(main_pAd,
+								       SER_ACTION_SET_DMA_TK, 0);
+					if (qm_ready)
+						qm_exit_perband(pAd);
+					while (i-- > 0) {
+						if (!pAd_list[i])
+							continue;
+						tm_exit(pAd_list[i]);
+						qm_exit_perband(pAd_list[i]);
+					}
+					retryable = TRUE;
 				}
 			}
+			if (ret && retryable && retries < SER_DMA_RETRY_LIMIT &&
+			    READ_ONCE(ser_cb->ser_timer.Valid) &&
+			    READ_ONCE(ser_cb->ser_timer.Repeat)) {
+				MTWF_DBG(main_pAd, DBG_CAT_HW, CATHW_SER, DBG_LVL_WARN,
+					 "DMA recovery %d, waiting for watchdog retry %u\n",
+					 ret, retries + 1);
+				WRITE_ONCE(ser_cb->dma_retry, retries + 1);
+				break;
+			}
+			if (ret) {
+				/* Never publish unready queues, or reset unrelated FE ports. */
+				if (stop_needed)
+					ser_cb->dma_stopped = !asic_ser_handler(main_pAd,
+									       SER_ACTION_SET_DMA_TK, 0);
+				MTWF_DBG(main_pAd, DBG_CAT_HW, CATHW_SER, DBG_LVL_ERROR,
+					 "DMA recovery failed (%d) after %u retries, queues stopped\n",
+					 ret, retries);
+				mt7990_ser_abort_dma(ser_cb, main_pAd);
+				break;
+			}
+			WRITE_ONCE(ser_cb->dma_retry, 0);
 			for (i = 0; i < pAd_num; i++) {
 				pAd = pAd_list[i];
 				if (pAd) {
@@ -244,7 +382,6 @@ void mt7990_ser_1_0_v1(struct ser_cb_t *ser_cb)
 			mt7990_ser_1_0_v1(ser_cb);
 		} else if ((event & SER_LV_1_0_EVT_N9_NORMAL_STATE)
 			== SER_LV_1_0_EVT_N9_NORMAL_STATE) {
-			BOOLEAN Cancelled = TRUE;
 			pSerTimes[SER_TIME_ID_T6] = ser_get_time();
 			ser_tans_ser_state(ser_cb, SER_LV_1_0_STATE_STOP_IDLE);
 			pSerTimes[SER_TIME_ID_T7] = ser_get_time();
@@ -278,24 +415,14 @@ void mt7990_ser_1_0_v1(struct ser_cb_t *ser_cb)
 
 			MTWF_DBG(NULL, DBG_CAT_HW, CATHW_SER, DBG_LVL_INFO,
 					 "RELEASE SER TIMEOUT TIMER\n");
-			RTMPReleaseTimer(&ser_cb->ser_timer, &Cancelled);
+			ser_cancel_l1_watchdog(ser_cb);
+			pErrRecoveryCtrl->errRecovStage = ERR_RECOV_STAGE_STOP_IDLE;
+			asic_ser_handler(main_pAd, SER_ACTION_L1_START_END, 0);
 		} else {
 			MTWF_DBG(NULL, DBG_CAT_HW, CATHW_SER, DBG_LVL_INFO,
 				"!!! SER CurStat=%u Event=0x%x !!!\n",
 				ser_get_curr_state(main_pAd), event);
 		}
-
-		/* End L1 SER and notify Hwifi change state */
-		asic_ser_handler(main_pAd, SER_ACTION_L1_START_END, 0);
-#ifdef MTK_FE_RESET_RECOVER
-		if (ser_cb->need_reset) {
-			ser_cb->need_reset = FALSE;
-			if (atomic_read(&pErrRecoveryCtrl->notify_fe)) {
-				atomic_set(&pErrRecoveryCtrl->notify_fe, 0);
-				ser_ack_event(ser_cb, FE_WIFI_WDMA_FAIL_RESET);
-			}
-		}
-#endif
 		break;
 
 	default:
@@ -526,8 +653,13 @@ void mt7990_fe_wdma_reset(struct ser_cb_t *ser_cb)
 		return;
 	}
 
-	if (event == SER_FE_STOP)
-		UniCmdSER(pAd, UNI_SER_ACTION_SET_TRIGGER, SER_SET_ETH_HANDLER_RECOVER, DBDC_BAND0);
+	if (event == SER_FE_STOP) {
+		struct physical_device *device = pAd->physical_dev;
+
+		if (UniCmdSER(pAd, UNI_SER_ACTION_SET_TRIGGER, SER_SET_ETH_HANDLER_RECOVER,
+			      DBDC_BAND0) != NDIS_STATUS_SUCCESS)
+			mt7990_ser_fail_fe(ser_cb, device, FALSE);
+	}
 }
 
 #endif

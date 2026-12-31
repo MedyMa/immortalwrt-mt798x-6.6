@@ -19,6 +19,7 @@
 
 #include "warp_utility.h"
 #include <linux/kthread.h>
+#include <linux/refcount.h>
 #include "warp_evt.h"
 
 #define WARP_MSG_TIMEOUT_DEFAULT 3000  /* millisecond */
@@ -67,6 +68,7 @@ struct warp_msg_wait_node {
 	u32 rsp_msg_len;            /* rsp message length*/
 	int rsp_status;
 	struct warp_msg_wait_node *next;
+	refcount_t refs;
 };
 
 struct warp_msg_wait_queue {
@@ -130,7 +132,7 @@ int warp_msg_register(u8 id, u8 wed_idx, void *cmd_event_process);
 
 int warp_msg_unregister(u8 id, u8 wed_idx);
 
-void warp_msg_init(u8 wed_idx);
+int warp_msg_init(u8 wed_idx);
 void warp_msg_deinit(u8 wed_idx);
 
 int warp_msg_send_cmd(u8 wed_idx, struct warp_msg_cmd *msg);

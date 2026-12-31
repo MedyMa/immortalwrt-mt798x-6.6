@@ -897,12 +897,24 @@ void mtk_fe_reset_notifier_exit(struct physical_device *device);
 #define MTK_FE_STOP_TRAFFIC_DONE_FAIL 0x2008
 #define MTK_FE_START_RESET_INIT 0x2009
 #define MTK_WIFI_L1SER_DONE 0x200a
+#define MTK_WIFI_RESUME_FAILED 0x200b
+#define MTK_WIFI_STOP_FAILED 0x200c
+#define MTK_WIFI_RESUME_UNSAFE 0x200d
+
+/* Phase transitions and notifier lifetime are serialized by RTNL. */
+enum mtk_wifi_fe_phase {
+	MTK_WIFI_FE_IDLE,
+	MTK_WIFI_FE_WAIT_STOP,
+	MTK_WIFI_FE_WAIT_RESUME,
+	MTK_WIFI_FE_QUEUED,
+	MTK_WIFI_FE_RESUMING,
+};
 
 struct mtk_notifier_block {
 	struct notifier_block nb;
 	void *priv;
 	BOOLEAN registered;
-	BOOLEAN reset_pending;
+	UINT8 reset_phase;
 
 };
 #endif

@@ -7,6 +7,8 @@ Keep the existing phylink stop/start for SFP and mux reconfiguration.
 WiFi DMA reset is a separate decision negotiated with the WiFi owner.
 Keep the existing NPU and WiFi ACK barriers, locked PSE writes and HQoS
 restore. Only MT7988 uses the selective MAC and ingress port policy.
+A stopped WiFi client can explicitly decline a restart after FE init.
+Count it only in the final phase and keep the earlier DMA barriers intact.
 
 --- a/drivers/net/ethernet/mediatek/mtk_eth_dbg.c
 +++ b/drivers/net/ethernet/mediatek/mtk_eth_dbg.c
@@ -58,7 +60,7 @@ restore. Only MT7988 uses the selective MAC and ingress port policy.
  			pr_info(" stat:disable\n");
 --- a/drivers/net/ethernet/mediatek/mtk_eth_reset.c
 +++ b/drivers/net/ethernet/mediatek/mtk_eth_reset.c
-@@ -42,10 +42,21 @@
+@@ -43,10 +43,21 @@
 -void mtk_eth_queue_reset(struct mtk_eth *eth)
 +void mtk_eth_queue_reset(struct mtk_eth *eth, u32 event, bool reset_mac)
  {
@@ -83,20 +85,47 @@ restore. Only MT7988 uses the selective MAC and ingress port policy.
 +	}
  	spin_unlock_irqrestore(&eth->reset.lock, flags);
  }
-@@ -139,6 +150,6 @@
+@@ -189,6 +200,29 @@
  		    !test_bit(MTK_STOPPING, &eth->state)) {
  			mtk_reset_flag = MTK_FE_START_RESET;
 -			mtk_eth_queue_reset(eth);
 +			mtk_eth_queue_reset(eth, MTK_FE_START_RESET, true);
  		}
  		break;
++	case MTK_WIFI_STOP_FAILED:
++	case MTK_WIFI_RESUME_UNSAFE:
++		/* Wake the waiter with a failure, never a DMA acknowledgement. */
++		if (eth->reset.wait_phase != (event == MTK_WIFI_STOP_FAILED ?
++					     MTK_WIFI_WAIT_RESET : MTK_WIFI_WAIT_FINISH) ||
++		    !mtk_wifi_take_ack(eth, ptr))
++			break;
++		dev_err(eth->dev, "WiFi SER failed in phase %u; blocking DMA\n",
++			eth->reset.wait_phase);
++		WRITE_ONCE(eth->reset.wifi_failed, true);
++		complete(event == MTK_WIFI_STOP_FAILED ? &wait_ser_done : &wait_ack_done);
++		break;
++	case MTK_WIFI_RESUME_FAILED:
++		/* Terminal only after FE init. This does not acknowledge
++		 * a DMA stop, a completed L1 SER or any other WiFi client.
++		 */
++		if (eth->reset.wait_phase != MTK_WIFI_WAIT_FINISH ||
++		    mtk_rest_cnt <= 0 || !mtk_wifi_take_ack(eth, ptr))
++			break;
++		eth->reset.wifi_resume_failed = true;
++		if (!--mtk_rest_cnt)
++			complete(&wait_ack_done);
++		break;
  	case MTK_WIFI_L1SER_DONE:
 --- a/drivers/net/ethernet/mediatek/mtk_eth_reset.h
 +++ b/drivers/net/ethernet/mediatek/mtk_eth_reset.h
-@@ -30,6 +30,6 @@
+@@ -32,6 +32,10 @@
  	MTK_WIFI_WAIT_FINISH,
  };
  
++#define MTK_WIFI_RESUME_FAILED		(0x200b)
++#define MTK_WIFI_STOP_FAILED		(0x200c)
++#define MTK_WIFI_RESUME_UNSAFE		(0x200d)
++
 -void mtk_eth_queue_reset(struct mtk_eth *eth);
 +void mtk_eth_queue_reset(struct mtk_eth *eth, u32 event, bool reset_mac);
  bool mtk_eth_reset_stop(struct mtk_eth *eth);
@@ -436,10 +465,11 @@ restore. Only MT7988 uses the selective MAC and ingress port policy.
 +	bool wait_wifi, use_wed;
  	u32 reset_event;
  	unsigned long flags;
-@@ -6386,5 +6469,13 @@
+@@ -6386,5 +6469,14 @@
  	set_bit(MTK_RESETTING, &eth->state);
 -	reset_event = READ_ONCE(eth->reset.event);
 +	eth->reset.queued = false;
++	eth->reset.wifi_resume_failed = false;
 +	/* Private WiFi owns WDMA through the notifier handshake. Only the
 +	 * stand-alone WED path uses the paired WLAN reset callbacks.
 +	 */
@@ -451,14 +481,14 @@ restore. Only MT7988 uses the selective MAC and ingress port policy.
  	spin_unlock_irqrestore(&eth->reset.lock, flags);
  
  	mtk_hw_dump_all(eth);
-@@ -6430,4 +6521,5 @@
+@@ -6430,4 +6522,5 @@
  				reset_event = MTK_FE_START_RESET;
 -				WRITE_ONCE(eth->reset.event, reset_event);
 +				eth->reset.event = reset_event;
 +				eth->reset.reset_mac = true;
  				mtk_eth_reset_prepare(eth, MTK_WIFI_WAIT_RESET);
  				call_netdevice_notifiers(MTK_FE_START_RESET,
-@@ -6460,6 +6552,7 @@
+@@ -6460,6 +6553,7 @@
  		goto reset_aborted;
  	}
 -	//mtk_wed_fe_reset();
@@ -467,7 +497,7 @@ restore. Only MT7988 uses the selective MAC and ingress port policy.
  	/* Run again reset preliminary configuration in order to avoid any
  	 * possible race during FE reset since it can run releasing RTNL lock.
  	 */
-@@ -6482,7 +6575,10 @@
+@@ -6482,7 +6576,10 @@
  	if (eth->dev->pins)
  		pinctrl_select_state(eth->dev->pins->p,
  				     eth->dev->pins->default_state);
@@ -479,7 +509,7 @@ restore. Only MT7988 uses the selective MAC and ingress port policy.
  
  #if !defined(CONFIG_NET_MEDIATEK_HNAT) && !defined(CONFIG_NET_MEDIATEK_HNAT_MODULE)
  	for (i = 0; i < ARRAY_SIZE(eth->ppe); i++)
-@@ -6500,6 +6596,7 @@
+@@ -6500,6 +6597,7 @@
  			netif_alert(eth, ifup, eth->netdev[i],
  				    "Driver up/down cycle failed\n");
  			dev_close(eth->netdev[i]);
@@ -487,8 +517,10 @@ restore. Only MT7988 uses the selective MAC and ingress port policy.
  		}
  
  		if (mtk_is_netsys_v3_or_greater(eth) &&
-@@ -6560,7 +6657,8 @@
+@@ -6560,7 +6658,10 @@
  	eth->reset.npu_waiting = false;
++	if (eth->reset.wifi_resume_failed)
++		dev_err(eth->dev, "WiFi DMA stopped; completing wired recovery only\n");
 +	mtk_restore_qdma_cfg(eth);
  	clear_bit(MTK_RESETTING, &eth->state);
  
@@ -498,7 +530,7 @@ restore. Only MT7988 uses the selective MAC and ingress port policy.
 +		mtk_wed_fe_reset_complete();
  
  	rtnl_unlock();
-@@ -7388,4 +7486,6 @@
+@@ -7388,4 +7489,6 @@
  	spin_lock_init(&eth->page_lock);
  	spin_lock_init(&eth->reset.lock);
 +	eth->reset.event = MTK_FE_START_RESET;
@@ -507,9 +539,10 @@ restore. Only MT7988 uses the selective MAC and ingress port policy.
  	spin_lock_init(&eth->rx_irq_lock);
 --- a/drivers/net/ethernet/mediatek/mtk_eth_soc.h
 +++ b/drivers/net/ethernet/mediatek/mtk_eth_soc.h
-@@ -1700,5 +1700,7 @@
+@@ -1704,5 +1704,8 @@
  		bool npu_waiting;
  		bool npu_failed;
++		bool wifi_resume_failed;
 +		bool queued;
 +		bool reset_mac;
  		atomic_t force;
