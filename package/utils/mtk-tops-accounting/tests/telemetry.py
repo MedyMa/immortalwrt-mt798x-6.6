@@ -86,3 +86,84 @@ with tempfile.TemporaryDirectory() as tmp:
     data = read("--traffic")
     assert data["coverage"] == "unknown" and "groups" not in data
     print("Traffic and bucket fixtures passed")
+
+    tops = nodes / "tops_status"
+    assert read("--tops")["coverage"] == "missing"
+    raw = """enabled=1
+shm_pa=0x54000000
+mapped=1
+shm_hits=9007199254740993
+hw_fallbacks=3
+shm_skips=5
+ct_sync_ms=1000
+ct_sync_rounds=11
+dirty_drained=12
+ct_refreshed=7
+idle_reap_en=1
+idle_ct_sec=5
+idle_reaped=4
+idle_ct_shortened=2
+idle_skipped_active=1
+ct_acct_en=1
+ct_acct_updates=203
+magic=0x544b414d
+version=1
+ppe_mask=0x7
+foe_cnt=32768
+mode_flags=0x1b
+acct_off=0x1000
+evt_prod=32
+dirty_bm_off=0x185000
+dirty_bm_words=1024
+ka_coalesced=41
+v4_magic=0x54563430
+v4_idle_thresh=20
+v4_idle_marked=4
+v4_idle_revived=1
+v4_agg_updates=8
+v4_agg_overflow=0
+v4_cps_limit=0
+v4_cps_passed=5
+v4_cps_dropped=0
+"""
+    raw += "".join(f"core{i}: hb={i} mib_ok=1 mib_err=0 ka_rx=7 ka_hit=4 other=0 last_foe=1 last_crsn=0x4\n"
+                   for i in range(5))
+    tops.write_text(raw)
+    result = read("--tops")
+    assert result["coverage"] == "observed" and result["freshness"] == "unknown"
+    assert result["data"]["cores"][4]["hb"] == "4" and "shm_pa" not in result["data"]
+    assert result["data"]["shm_hits"] == "9007199254740993"
+    for old, new, kind in [
+        ("enabled=1", "enabled=0", "disabled"), ("mapped=1", "mapped=0", "unmapped"),
+        ("version=1", "version=2", "unsupported"), ("core4:", "core3:", "invalid"),
+        ("0x54563430", "0x0", "unsupported"), ("hb=0", "hb=4294967296", "invalid"),
+        ("shm_hits", "other", "invalid"), ("acct_off=0x1000", "acct_off=0x0", "unsupported")
+    ]:
+        tops.write_text(raw.replace(old, new))
+        result = read("--tops")
+        assert result["coverage"] == kind and "data" not in result, result
+    for malformed in (raw[:-1], raw + "junk\n", raw + "x"*8192, raw.replace("hb=0", "hb=\0")):
+        tops.write_text(malformed)
+        assert "data" not in read("--tops")
+
+    snap.write_text(body)
+    assert read("--cps")["coverage"] == "disabled"
+    base = body.replace("enabled=0 ip_cps_limit=0", "enabled=1 ip_cps_limit=3").replace(
+        "ip_cps_candidates=0 ip_cps_deferred=0", "ip_cps_candidates=8 ip_cps_deferred=2")
+    first = "ip_cps_source family=4 source=192.0.2.1 window_s=4 candidates=5 deferred=2\n"
+    second = "ip_cps_source family=6 source=2001:db8::1 window_s=3 candidates=3 deferred=0\n"
+    footer = "ip_cps_rows=2 ip_cps_truncated=0 ip_cps_omitted=0\n"
+    snap.write_text(base + first + second + footer)
+    data = read("--cps")
+    assert data["coverage"] == "observed" and data["data"]["sources"][1]["family"] == "6"
+    assert "192.0.2.1" not in json.dumps(read("--traffic").get("groups", {}).get("cps"))
+    for bad in (first + first + footer, first + second, first + footer,
+                first.replace("family=4", "family=6") + second + footer,
+                first.replace("deferred=2", "deferred=4") + second + footer,
+                first + second + footer + "extra\n"):
+        snap.write_text(base + bad)
+        assert "data" not in read("--cps")
+    sample = "".join(first.replace("192.0.2.1", f"192.0.2.{i}") for i in range(64))
+    snap.write_text(base + sample + "ip_cps_rows=64 ip_cps_truncated=1 ip_cps_omitted=15\n")
+    assert read("--cps")["coverage"] == "partial"
+    print("TOPS and CPS fixtures passed")

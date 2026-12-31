@@ -9,3 +9,10 @@
 - 缺失、过期、异常和不一致应按未知处理。不要使用退出状态代替 coverage。不得把原始地址或诊断结果接入无权限控制的 RPC。
 
 两个查询只读取主机侧 HNAT 接口，不加载微码，不改变连接生命周期或 CPS 策略。
+
+## 0.2-r9 驱动对照和每源候选
+
+- `mtk-tops-status --tops` 仅按需读取 HNAT 已导出的 tops_status。适配参考 0.5.0.2 的三 PPE、每 PPE 32768 槽及五核文本格式。检查映射、魔数、版本、账本及位图布局后才返回 data。未提供匹配接口的私有 REBB 系统会显示 missing。disabled、unmapped、unsupported、invalid 或 truncated 均无可用样本。不会自动改用主机计数。
+- data 包括共享命中、硬件回退、同步、空闲、聚合和 CPS 原始计数及五核心跳。observed 仅说明读到了完整记录，freshness 仍为 unknown。单次读数不能证明接管成功。v4_cps_dropped 的处置语义未确认。诊断不导出内存地址，不访问物理内存。
+- `mtk-tops-status --cps` 单独读取受 CAP_NET_ADMIN 保护的 tops_snapshot，会开启或续期主机侧 30 秒观察。仅此新选项提供源 IP 明细。未编入 CPS 时为 unavailable，未启用时为 disabled。启用时返回原始 IPv4/IPv6 来源、固定秒窗口、候选及延后量。当前窗口尚未结束，上一窗口的槽可能已被复用。同一来源的两个窗口分行展示。每次最多 64 行，omitted 表示榜单裁剪数量。存在裁剪、累计冲突或溢出时返回 partial。全局累计与分桶读取时点不同，不应直接对账。
+- 延后仅影响硬件学习候选。两项命令均不设置阈值、不启用硬件接管、不改动 CT 生命周期。请勿将源地址明细接入未授权页面。JSON 中原始计数使用字符串，解析时保留整数精度。查询退出成功后仍需检查 coverage。

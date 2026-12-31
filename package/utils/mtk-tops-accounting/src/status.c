@@ -993,14 +993,17 @@ static bool metrics(char *line, Json *out, const char *const *keys, size_t count
 	return true;
 }
 
+static const char *const cps_keys[] = {
+	"ip_cps_enabled", "ip_cps_limit", "ip_cps_policy_blocked", "ip_cps_candidates",
+	"ip_cps_deferred", "ip_cps_collisions", "ip_cps_overflow"
+};
+
 static bool diagnostics(char *line, char *cursor, Json *out)
 {
 	static const char *const poll[] = {"poll_ppe", "poll_reads", "poll_coalesced", "coalesce_enabled"};
 	static const char *const batch[] = {"batch_ppe", "reads", "carriers", "merged_carriers",
 		"dirty", "lost", "idle", "marked", "revived"};
 	static const char *const peak[] = {"peak_ppe", "slot", "generation", "bytes", "packets"};
-	static const char *const cps[] = {"ip_cps_enabled", "ip_cps_limit", "ip_cps_policy_blocked",
-		"ip_cps_candidates", "ip_cps_deferred", "ip_cps_collisions", "ip_cps_overflow"};
 	if (!line || strcmp(line, "backend=host lease_s=30 rows_per_ppe=1024 quiet_rounds=20 idle_policy=observe_only"))
 		return false;
 	Json *engines = json_object_new_array();
@@ -1026,7 +1029,7 @@ static bool diagnostics(char *line, char *cursor, Json *out)
 	if (line) {
 		Json *policy = object();
 		put(out, "cps", policy);
-		if (!metrics(line, policy, cps, LEN(cps), -1, LEN(cps)))
+		if (!metrics(line, policy, cps_keys, LEN(cps_keys), -1, LEN(cps_keys)))
 			return false;
 	}
 	return true;
@@ -1202,8 +1205,159 @@ static const char *snapshot_total(Json *out, char *record, unsigned limit)
 	return measured ? "observed" : "unknown";
 }
 
+/* Reference HNAT exports counters in debugfs. Never map shared memory or
+ * consume a hardware counter here. A single sample cannot prove liveness. */
+static bool hex32(const char *s, uint64_t *value)
+{
+	if (strncmp(s, "0x", 2) || !s[2] || strlen(s + 2) > 8 ||
+	    strspn(s + 2, "0123456789abcdefABCDEF") != strlen(s + 2))
+		return false;
+	*value = strtoul(s + 2, NULL, 16);
+	return true;
+}
+
+static const char *tops_fields(Json *data)
+{
+	static const char *const keys[] = {
+		"enabled", "shm_pa", "mapped", "shm_hits", "hw_fallbacks", "shm_skips",
+		"ct_sync_ms", "ct_sync_rounds", "dirty_drained", "ct_refreshed",
+		"idle_reap_en", "idle_ct_sec", "idle_reaped", "idle_ct_shortened",
+		"idle_skipped_active", "ct_acct_en", "ct_acct_updates",
+		"magic", "version", "ppe_mask", "foe_cnt", "mode_flags", "acct_off",
+		"evt_prod", "dirty_bm_off", "dirty_bm_words", "ka_coalesced", "v4_magic",
+		"v4_idle_thresh", "v4_idle_marked", "v4_idle_revived", "v4_agg_updates",
+		"v4_agg_overflow", "v4_cps_limit", "v4_cps_passed", "v4_cps_dropped"
+	};
+	static const char *const core[] = {
+		"hb", "mib_ok", "mib_err", "ka_rx", "ka_hit", "other", "last_foe", "last_crsn"
+	};
+	const char *error = read_node(HNAT "tops_status", 8192, false);
+	if (error)
+		return error;
+	if (trailing != 1)
+		return "truncated";
+	char *cursor = buf;
+	strcat(buf, "\n");
+	for (unsigned i = 0; i < LEN(keys); i++) {
+		char *line = next_line(&cursor), *v;
+		uint64_t n;
+		if (!line || !snapshot_fields(line, keys + i, &v, 1))
+			return "invalid";
+		const char *key = keys[i];
+		static const struct { const char *key; uint32_t expected; } layout[] = {
+			{"magic", 0x544b414d}, {"version", 1}, {"ppe_mask", 7}, {"foe_cnt", 32768},
+			{"acct_off", 4096}, {"dirty_bm_off", 0x185000}, {"dirty_bm_words", 1024},
+			{"v4_magic", 0x54563430}
+		};
+		bool hex = !strcmp(key, "shm_pa") || !strcmp(key, "magic") ||
+			!strcmp(key, "ppe_mask") || !strcmp(key, "mode_flags") ||
+			!strcmp(key, "acct_off") || !strcmp(key, "dirty_bm_off") ||
+			!strcmp(key, "v4_magic");
+		bool wide = !strcmp(key, "shm_hits") || !strcmp(key, "hw_fallbacks") ||
+			!strcmp(key, "shm_skips") || !strcmp(key, "ct_sync_rounds") ||
+			!strcmp(key, "dirty_drained") || !strcmp(key, "ct_refreshed") ||
+			!strcmp(key, "idle_reaped") || !strcmp(key, "idle_ct_shortened") ||
+			!strcmp(key, "idle_skipped_active") || !strcmp(key, "ct_acct_updates");
+		if (hex ? !hex32(v, &n) : !decimal(v, wide ? UINT64_MAX : UINT32_MAX, &n))
+			return "invalid";
+		if ((!strcmp(key, "enabled") || !strcmp(key, "mapped") ||
+		     !strcmp(key, "idle_reap_en") || !strcmp(key, "ct_acct_en")) && n > 1)
+			return "invalid";
+		if (!strcmp(key, "enabled") && !n)
+			return "disabled";
+		if (!strcmp(key, "mapped") && !n)
+			return "unmapped";
+		for (unsigned j = 0; j < LEN(layout); j++)
+			if (!strcmp(key, layout[j].key) && n != layout[j].expected)
+				return "unsupported";
+		if (strcmp(key, "shm_pa"))
+			text(data, key, v);
+	}
+	Json *cores = json_object_new_array();
+	put(data, "cores", cores);
+	for (int i = 0; i < 5; i++) {
+		char *line = next_line(&cursor), *v[LEN(core)];
+		char prefix[] = "core0: ";
+		prefix[4] += i;
+		if (!line || strncmp(line, prefix, 7) ||
+		    !snapshot_fields(line + 7, core, v, LEN(core)))
+			return "invalid";
+		Json *row = object();
+		json_object_array_add(cores, row);
+		number(row, "core", i);
+		for (unsigned j = 0; j < LEN(core); j++) {
+			uint64_t n;
+			if (j == 7 ? !hex32(v[j], &n) : !decimal(v[j], UINT32_MAX, &n))
+				return "invalid";
+			text(row, core[j], v[j]);
+		}
+	}
+	return *cursor ? "unsupported" : "observed";
+}
+
+/* Privileged, explicit query only. The kernel reports learning candidates
+ * in the current and preceding windows, not packets or exact CT creations. */
+static const char *cps_fields(Json *data, char *record)
+{
+	static const char *const fields[] = {"family", "source", "window_s", "candidates", "deferred"};
+	static const char *const footer[] = {"ip_cps_rows", "ip_cps_truncated", "ip_cps_omitted"};
+	char *v[LEN(cps_keys)], *line = next_line(&record);
+	uint64_t s[LEN(cps_keys)], n, truncated, omitted;
+	if (!line || strcmp(line, "version=1 source=host_ppe_deltas scope=init_net_zone0_routed_tcp_udp "
+	                    "key_tuple=original comparison_only=1 clock=boottime"))
+		return "unsupported";
+	while ((line = next_line(&record)) && strncmp(line, "ip_cps_", 7))
+		;
+	if (!line)
+		return "unavailable";
+	if (!snapshot_fields(line, cps_keys, v, LEN(cps_keys)))
+		return "invalid";
+	for (unsigned i = 0; i < LEN(cps_keys); i++) {
+		if (!decimal(v[i], UINT64_MAX, &s[i]))
+			return "invalid";
+		text(data, cps_keys[i], v[i]);
+	}
+	if (s[0] > 1 || s[1] > UINT32_MAX || s[2] > 1 || s[4] > s[3])
+		return "invalid";
+	if (!s[0])
+		return *record ? "invalid" : "disabled";
+	Json *rows = json_object_new_array();
+	put(data, "sources", rows);
+	unsigned count = 0;
+	struct { unsigned char addr[16]; uint64_t window; int af; } seen[64];
+	while ((line = next_line(&record)) && !strncmp(line, "ip_cps_source ", 14)) {
+		uint64_t candidates, deferred;
+		if (count >= LEN(seen) || !snapshot_fields(line + 14, fields, v, LEN(fields)))
+			return "invalid";
+		int af = !strcmp(v[0], "4") ? AF_INET : !strcmp(v[0], "6") ? AF_INET6 : 0;
+		if (!af || inet_pton(af, v[1], seen[count].addr) != 1 ||
+		    !decimal(v[2], UINT64_MAX, &seen[count].window) ||
+		    !decimal(v[3], UINT64_MAX, &candidates) || !candidates ||
+		    !decimal(v[4], UINT64_MAX, &deferred) ||
+		    deferred != (s[1] && candidates > s[1] ? candidates - s[1] : 0))
+			return "invalid";
+		seen[count].af = af;
+		for (unsigned j = 0; j < count; j++)
+			if (af == seen[j].af && seen[j].window == seen[count].window &&
+			    !memcmp(seen[count].addr, seen[j].addr, af == AF_INET ? 4 : 16))
+				return "invalid";
+		Json *row = object();
+		json_object_array_add(rows, row);
+		for (unsigned j = 0; j < LEN(fields); j++)
+			text(row, fields[j], v[j]);
+		count++;
+	}
+	if (!line || *record || !snapshot_fields(line, footer, v, LEN(footer)) ||
+	    !decimal(v[0], 64, &n) || n != count ||
+	    !decimal(v[1], 1, &truncated) || !decimal(v[2], 1024 - n, &omitted) ||
+	    truncated != !!omitted || (omitted && n != 64))
+		return "invalid";
+	number(data, "omitted", omitted);
+	return omitted || s[5] || s[6] ? "partial" : "observed";
+}
+
 /* One open per query so header, directions and keys share a generation. */
-static const char *traffic(Json *out, unsigned limit)
+static const char *read_snapshot(Json *out, unsigned limit, bool cps)
 {
 	const size_t cap = 256 * 1024;
 	char *record = malloc(cap + 1);
@@ -1243,10 +1397,26 @@ static const char *traffic(Json *out, unsigned limit)
 	}
 	if (!error) {
 		record[used] = 0;
-		error = snapshot_total(out, record, limit);
+		error = cps ? cps_fields(out, record) : snapshot_total(out, record, limit);
 	}
 	free(record);
 	return error;
+}
+
+static Json *probe_status(bool cps)
+{
+	Json *out = object(), *data = object();
+	const char *coverage = cps ? read_snapshot(data, 0, true) : tops_fields(data);
+	number(out, "schema", 1);
+	text(out, "source", cps ? "host_learning_candidates" : "hnat_tops_status");
+	text(out, "coverage", coverage);
+	text(out, "freshness", "unknown");
+	flag(out, "comparison_only", true);
+	if (!strcmp(coverage, "observed") || !strcmp(coverage, "partial"))
+		put(out, "data", data);
+	else
+		json_object_put(data);
+	return out;
 }
 
 static Json *bucket_status(void)
@@ -1272,7 +1442,7 @@ static Json *snapshot_status(unsigned limit)
 	text(out, "clock", "boottime");
 	text(out, "rate_basis", "read_clear_deltas");
 	flag(out, "comparison_only", true);
-	const char *coverage = limit ? traffic(out, limit) : snapshot_total(out, NULL, 0);
+	const char *coverage = limit ? read_snapshot(out, limit, false) : snapshot_total(out, NULL, 0);
 	text(out, "coverage", coverage);
 	return out;
 }
@@ -1310,7 +1480,11 @@ int main(int argc, char **argv)
 	if (!strcmp(base, "mtk-npu-usage"))
 		return print_usage();
 	Json *out;
-	if (argc == 2 && !strcmp(argv[1], "--buckets"))
+	if (argc >= 2 && (!strcmp(argv[1], "--tops") || !strcmp(argv[1], "--cps"))) {
+		if (argc != 2)
+			return 2;
+		out = probe_status(!strcmp(argv[1], "--cps"));
+	} else if (argc == 2 && !strcmp(argv[1], "--buckets"))
 		out = bucket_status();
 	else if (argc >= 2 && !strcmp(argv[1], "--traffic")) {
 		uint64_t limit = 10;
