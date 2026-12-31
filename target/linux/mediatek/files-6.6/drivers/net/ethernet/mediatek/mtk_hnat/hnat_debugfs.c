@@ -1849,6 +1849,8 @@ static int hnat_stats_read(struct seq_file *m, void *private)
 	for (i = 0; i < CFG_PPE_NUM; i++) {
 		struct foe_entry *table = locked ? READ_ONCE(h->foe_table_cpu[i]) : NULL;
 		unsigned int slot, size, bind, ipv4, ipv6, other;
+		unsigned int buckets[5] = {}, bucket_bind = 0, bin;
+		unsigned int states[4] = {};
 		union {
 			struct hnat_bind_info_blk bind;
 			u32 raw;
@@ -1864,8 +1866,10 @@ static int hnat_stats_read(struct seq_file *m, void *private)
 		for (slot = 0; slot < size; slot++) {
 			/* Read one coherent IB1 word; do not read MIB counters. */
 			ib1.raw = READ_ONCE(*(u32 *)&table[slot]);
+			states[ib1.bind.state]++;
 			if (ib1.bind.state == BIND) {
 				bind++;
+				bucket_bind++;
 				switch (ib1.bind.pkt_type) {
 				case IPV4_HNAPT:
 				case IPV4_HNAT:
@@ -1882,6 +1886,11 @@ static int hnat_stats_read(struct seq_file *m, void *private)
 					break;
 				}
 			}
+			/* A V3 hash selects four adjacent slots. */
+			if ((slot & 3) == 3) {
+				buckets[bucket_bind]++;
+				bucket_bind = 0;
+			}
 			if (!(slot & 255))
 				cond_resched();
 		}
@@ -1891,6 +1900,15 @@ static int hnat_stats_read(struct seq_file *m, void *private)
 		seq_printf(m, "IPV4_PPE%d=%u\n", i, ipv4);
 		seq_printf(m, "IPV6_PPE%d=%u\n", i, ipv6);
 		seq_printf(m, "OTHER_PPE%d=%u\n", i, other);
+		seq_printf(m, "INVALID_PPE%d=%u\n", i, states[INVALID]);
+		seq_printf(m, "UNBOUND_PPE%d=%u\n", i, states[UNBIND]);
+		seq_printf(m, "FIN_PPE%d=%u\n", i, states[FIN]);
+		if (size && !(size & 3) && h->data &&
+		    h->data->version == MTK_HNAT_V3) {
+			for (bin = 0; bin < ARRAY_SIZE(buckets); bin++)
+				seq_printf(m, "BUCKET_B%u_PPE%d=%u\n",
+					   bin, i, buckets[bin]);
+		}
 	}
 	if (locked)
 		device_unlock(h->dev);

@@ -391,6 +391,7 @@ err_disable_bus_clk:
 
 static void mcu_power_off(void)
 {
+	mtk_npu_tnl_sync_set_running(false);
 	if (!mcu.powered)
 		return;
 
@@ -616,9 +617,11 @@ out:
 
 static int mtk_npu_mcu_state_init_leave(struct mcu_state *state)
 {
-	int ret;
+	int start_ret, ret;
 
-	mtk_npu_net_dev_enable();
+	start_ret = mtk_npu_net_dev_enable();
+	if (start_ret)
+		NPU_ERR("network START failed, tunnel sync suspended: %d\n", start_ret);
 
 	if (mtk_npu_netsys_is_dsa_mode())
 		mtk_npu_net_dev_dsa_mode_enable();
@@ -630,8 +633,12 @@ static int mtk_npu_mcu_state_init_leave(struct mcu_state *state)
 		return ret;
 	}
 
-	if (mcu.next_state->state == MCU_STATE_TYPE_FREERUN)
+	if (mcu.next_state->state == MCU_STATE_TYPE_FREERUN) {
 		mtk_npu_thermal_apply_state();
+		/* PAUSE uses the same mailbox slots and drains START first. */
+		if (!start_ret && mtk_npu_mcu_alive())
+			mtk_npu_tnl_sync_set_running(true);
+	}
 
 	return ret;
 }
@@ -944,6 +951,9 @@ static int mtk_npu_mcu_state_transition(u32 mcu_act)
 	if (IS_ERR(mcu.next_state))
 		return PTR_ERR(mcu.next_state);
 
+	if (mcu_act == MCU_ACT_NETSTOP || mcu_act == MCU_ACT_INIT)
+		mtk_npu_tnl_sync_set_running(false);
+
 	if (mcu.cur_state->state == MCU_STATE_TYPE_FREERUN)
 		mtk_npu_mirror_offline();
 
@@ -1153,6 +1163,7 @@ static int mcu_ctrl_task(void *data)
 		ret = mtk_npu_mcu_state_transition(BIT(act));
 		if (ret) {
 			mcu.state_trans_fail = true;
+			mtk_npu_tnl_sync_set_running(false);
 
 			mcu_state_trans_err();
 		}

@@ -5,6 +5,7 @@
  * Author: Ren-Ting Wang <ren-ting.wang@mediatek.com>
  */
 
+#include <linux/atomic.h>
 #include <linux/completion.h>
 #include <linux/device.h>
 #include <linux/err.h>
@@ -66,6 +67,14 @@ static struct npu_tnl npu_tnl;
  * for MCU state transitions. NETSTOP may drain one bounded transaction.
  */
 static DEFINE_MUTEX(tnl_sync_mutex);
+
+enum tnl_sync_state {
+	TNL_SYNC_STOPPED,
+	TNL_SYNC_WAIT_START,
+	TNL_SYNC_RUNNING,
+};
+
+static atomic_t tnl_sync_state = ATOMIC_INIT(TNL_SYNC_STOPPED);
 
 static LIST_HEAD(tnl_sync_q1);
 static LIST_HEAD(tnl_sync_q2);
@@ -233,7 +242,7 @@ static inline void tnl_info_submit_no_tnl_lock(struct npu_tnl_info *tnl_info)
 
 	list_add_tail(&tnl_info->sync_node, npu_tnl.tnl_sync_submit);
 
-	npu_tnl.has_tnl_to_sync = true;
+	WRITE_ONCE(npu_tnl.has_tnl_to_sync, true);
 
 	spin_unlock_irqrestore(&npu_tnl.tnl_sync_lock, flag);
 
@@ -435,7 +444,7 @@ void mtk_npu_tnl_info_submit_no_tnl_lock(struct npu_tnl_info *tnl_info)
 {
 	lockdep_assert_held(&tnl_info->lock);
 
-	if (tnl_info_sta_is_queued(tnl_info))
+	if (tnl_info_sta_is_uninit(tnl_info) || tnl_info_sta_is_queued(tnl_info))
 		return;
 
 	tnl_info_submit_no_tnl_lock(tnl_info);
@@ -614,6 +623,12 @@ mtk_npu_tnl_info_alloc_no_lock(struct npu_tnl_type *tnl_type)
 	return tnl_info;
 }
 
+static bool tnl_sync_runnable(void)
+{
+	return atomic_read_acquire(&tnl_sync_state) == TNL_SYNC_RUNNING &&
+	       mtk_npu_tnl_offload_ready() && mtk_npu_mcu_alive();
+}
+
 struct npu_tnl_info *mtk_npu_tnl_info_alloc(struct npu_tnl_type *tnl_type)
 {
 	struct npu_tnl_info *tnl_info;
@@ -621,7 +636,10 @@ struct npu_tnl_info *mtk_npu_tnl_info_alloc(struct npu_tnl_type *tnl_type)
 
 	spin_lock_irqsave(&npu_tnl.tbl_lock, flag);
 
-	tnl_info = mtk_npu_tnl_info_alloc_no_lock(tnl_type);
+	if (tnl_sync_runnable())
+		tnl_info = mtk_npu_tnl_info_alloc_no_lock(tnl_type);
+	else
+		tnl_info = ERR_PTR(-EAGAIN);
 
 	spin_unlock_irqrestore(&npu_tnl.tbl_lock, flag);
 
@@ -636,36 +654,56 @@ static bool mtk_npu_tnl_uses_dev(const struct npu_tnl_info *info,
 	       info->vlan_dev[0] == dev || info->vlan_dev[1] == dev;
 }
 
-static void mtk_npu_tnl_info_put_devices(struct npu_tnl_info *tnl_info)
+/* Each field owns a separate reference, even when two roles use one device. */
+static void tnl_info_put_dev(struct net_device **ref, struct net_device *only)
+{
+	struct net_device *dev = *ref;
+
+	if (!dev || (only && dev != only))
+		return;
+	*ref = NULL;
+	dev_put(dev);
+}
+
+static void mtk_npu_tnl_info_put_devices(struct npu_tnl_info *tnl_info,
+					 struct net_device *only)
 {
 	unsigned int i;
 
-	if (tnl_info->dev)
-		dev_put(tnl_info->dev);
-	if (tnl_info->underlay)
-		dev_put(tnl_info->underlay);
-	if (tnl_info->egress)
-		dev_put(tnl_info->egress);
-	tnl_info->dev = NULL;
-	tnl_info->underlay = NULL;
-	tnl_info->egress = NULL;
+	lockdep_assert_held(&npu_tnl.tbl_lock);
+	lockdep_assert_held(&tnl_info->lock);
+	tnl_info_put_dev(&tnl_info->dev, only);
+	tnl_info_put_dev(&tnl_info->underlay, only);
+	tnl_info_put_dev(&tnl_info->egress, only);
+	for (i = 0; i < ARRAY_SIZE(tnl_info->vlan_dev); i++)
+		tnl_info_put_dev(&tnl_info->vlan_dev[i], only);
+
+	if (only)
+		return;
 	tnl_info->egress_flags = 0;
-	for (i = 0; i < ARRAY_SIZE(tnl_info->vlan_dev); i++) {
-		if (tnl_info->vlan_dev[i])
-			dev_put(tnl_info->vlan_dev[i]);
-		tnl_info->vlan_dev[i] = NULL;
-	}
 	tnl_info->vlans.count = 0;
 	tnl_info->pppoe_sid = 0;
 }
 
 static void mtk_npu_tnl_info_free_no_lock(struct npu_tnl_info *tnl_info)
 {
+	unsigned long flags;
+
 	if (unlikely(!tnl_info))
 		return;
 
 	lockdep_assert_held(&npu_tnl.tbl_lock);
 	lockdep_assert_held(&tnl_info->lock);
+
+	/* A second invalidation can requeue this slot while DELETE is in
+	 * flight. Unlink it before a new owner reuses the same sync_node.
+	 */
+	if (tnl_info_sta_is_queued(tnl_info)) {
+		spin_lock_irqsave(&npu_tnl.tnl_sync_lock, flags);
+		list_del_init(&tnl_info->sync_node);
+		WRITE_ONCE(npu_tnl.has_tnl_to_sync, !list_empty(npu_tnl.tnl_sync_submit));
+		spin_unlock_irqrestore(&npu_tnl.tnl_sync_lock, flags);
+	}
 
 	hash_del(&tnl_info->hlist);
 
@@ -673,8 +711,9 @@ static void mtk_npu_tnl_info_free_no_lock(struct npu_tnl_info *tnl_info)
 	if (tnl_info->tnl_type->tnl_session_put)
 		tnl_info->tnl_type->tnl_session_put(tnl_info);
 
+	memset(&tnl_info->cache, 0, sizeof(tnl_info->cache));
 	clear_bit(tnl_info->tnl_idx, npu_tnl.tnl_used);
-	mtk_npu_tnl_info_put_devices(tnl_info);
+	mtk_npu_tnl_info_put_devices(tnl_info, NULL);
 	tnl_info->ops = NULL;
 	wake_up_all(&tnl_retire_wait);
 }
@@ -821,7 +860,8 @@ static bool tnl_retired(const unsigned long *slots, const u64 *generations)
 	return done;
 }
 
-static void tnl_info_invalidate(struct net_device *dev, const u8 *ha)
+static void tnl_info_invalidate(struct net_device *dev, const u8 *ha,
+				bool unregistering)
 {
 	u32 i;
 
@@ -833,14 +873,23 @@ static void tnl_info_invalidate(struct net_device *dev, const u8 *ha)
 		struct npu_tnl_info *info;
 
 		spin_lock_bh(&npu_tnl.tbl_lock);
+		i = find_next_bit(npu_tnl.tnl_used, CONFIG_NPU_TNL_NUM, i);
+		if (i >= CONFIG_NPU_TNL_NUM) {
+			spin_unlock_bh(&npu_tnl.tbl_lock);
+			break;
+		}
 		info = &npu_tnl.tnl_infos[i];
 		spin_lock(&info->lock);
-		if (test_bit(i, npu_tnl.tnl_used) &&
-		    (!dev || mtk_npu_tnl_uses_dev(info, dev)) &&
+		if ((!dev || mtk_npu_tnl_uses_dev(info, dev)) &&
 		    (!ha || !ether_addr_equal(info->cache.params.mac.eth.h_dest, ha))) {
 			if (!++info->generation)
 				info->generation++;
 			mtk_npu_tnl_info_delete_no_lock(info);
+			/* NETDEV_UNREGISTER cannot wait for firmware recovery.
+			 * Keep the slot, session and other devices until DELETE.
+			 */
+			if (unregistering)
+				mtk_npu_tnl_info_put_devices(info, dev);
 			if (info->ops)
 				flush_index = info->ops->flush_index;
 		}
@@ -857,12 +906,18 @@ static void tnl_info_invalidate(struct net_device *dev, const u8 *ha)
 
 void mtk_npu_tnl_info_invalidate_ppp(struct net_device *dev)
 {
-	tnl_info_invalidate(dev, NULL);
+	tnl_info_invalidate(dev, NULL, false);
 }
 
 void mtk_npu_tnl_info_invalidate_netdev(struct net_device *dev)
 {
-	tnl_info_invalidate(dev, NULL);
+	tnl_info_invalidate(dev, NULL, false);
+}
+
+void mtk_npu_tnl_info_unregister_netdev(struct net_device *dev)
+{
+	if (dev)
+		tnl_info_invalidate(dev, NULL, true);
 }
 
 void mtk_npu_tnl_info_invalidate_neigh(struct net_device *dev, const u8 *ha)
@@ -871,7 +926,7 @@ void mtk_npu_tnl_info_invalidate_neigh(struct net_device *dev, const u8 *ha)
 	 * On a shared underlay, a different neighbour conservatively retires
 	 * matching templates; setup resolves the actual route again.
 	 */
-	tnl_info_invalidate(dev, ha);
+	tnl_info_invalidate(dev, ha, false);
 }
 
 int mtk_npu_tnl_info_quiesce_ppp(struct net_device *dev)
@@ -919,7 +974,7 @@ int mtk_npu_tnl_offload(struct npu_tnl_input *tnl_input,
 
 	if (unlikely(!tnl_params || !setup_func))
 		return -EPERM;
-	if (!mtk_npu_tnl_offload_ready())
+	if (!tnl_sync_runnable())
 		return -EAGAIN;
 	if (tnl_type->tnl_session_prepare) {
 		ret = tnl_type->tnl_session_prepare(tnl_input, &tnl_params->params);
@@ -932,7 +987,7 @@ int mtk_npu_tnl_offload(struct npu_tnl_input *tnl_input,
 	 * Keep BH disabled across the whole table -> info -> HNAT lock chain.
 	 */
 	spin_lock_bh(&npu_tnl.tbl_lock);
-	if (!mtk_npu_tnl_offload_ready()) {
+	if (!tnl_sync_runnable()) {
 		ret = -EAGAIN;
 		goto err_out;
 	}
@@ -981,6 +1036,15 @@ err_out:
 }
 EXPORT_SYMBOL(mtk_npu_tnl_offload);
 
+static int tnl_sync_resume(int error)
+{
+	int ret = mtk_npu_net_dev_resume();
+
+	if (ret)
+		dev_err_ratelimited(npu.dev, "resume after tunnel sync failed: %d\n", ret);
+	return error ? error : ret;
+}
+
 static int __mtk_npu_tnl_sync_param_delete(struct npu_tnl_info *tnl_info)
 {
 	struct net_cmd cmd = {
@@ -1004,8 +1068,9 @@ static int __mtk_npu_tnl_sync_param_delete(struct npu_tnl_info *tnl_info)
 		goto out;
 	}
 
-	/* there shouldn't be any other reference to tnl_info right now */
-	memset(&tnl_info->cache, 0, sizeof(struct npu_tnl_params));
+	/* Keep the lookup key until retirement. Notifiers can still access
+	 * the cache while firmware invalidation or RESUME is pending.
+	 */
 	memset(&tnl_info->tnl_params, 0, sizeof(struct npu_tnl_params));
 
 	tnl_params_fw_write(tnl_info);
@@ -1017,9 +1082,7 @@ static int __mtk_npu_tnl_sync_param_delete(struct npu_tnl_info *tnl_info)
 			   ret);
 
 out:
-	mtk_npu_net_dev_resume();
-
-	return ret;
+	return tnl_sync_resume(ret);
 }
 
 static int mtk_npu_tnl_sync_param_delete(bool skip_pce,
@@ -1087,7 +1150,7 @@ static void tnl_sync_attempt_begin(struct npu_tnl_info *info)
 
 	spin_lock_irqsave(&info->lock, flags);
 	info->sync_attempts++;
-	info->last_sync_error = 0;
+	/* Preserve the last completed result until this attempt finishes. */
 	info->sync_stage = NPU_TNL_SYNC_IDLE;
 	spin_unlock_irqrestore(&info->lock, flags);
 }
@@ -1146,9 +1209,7 @@ static int __mtk_npu_tnl_sync_param_update(struct npu_tnl_info *tnl_info,
 			   ret);
 
 out:
-	mtk_npu_net_dev_resume();
-
-	return ret;
+	return tnl_sync_resume(ret);
 }
 
 static int mtk_npu_tnl_sync_param_update(struct npu_tnl_info *tnl_info,
@@ -1157,7 +1218,11 @@ static int mtk_npu_tnl_sync_param_update(struct npu_tnl_info *tnl_info,
 	int ret;
 
 	tnl_sync_attempt_begin(tnl_info);
-	if (setup_pce) {
+	/* A failed update drops the classifier, but retains its DIP filter
+	 * reference. Rebuild the classifier without acquiring another DIP.
+	 */
+	if (setup_pce || (tnl_info->pce_ready && !tnl_info->tcls &&
+			  (tnl_info->tnl_params.flag & TNL_DECAP_ENABLE))) {
 		tnl_sync_stage_set(tnl_info, NPU_TNL_SYNC_CLASSIFIER);
 		ret = mtk_npu_tnl_info_cls_setup(tnl_info);
 		if (ret) {
@@ -1218,16 +1283,30 @@ static void mtk_npu_tnl_sync_get_pending_queue(void)
 	npu_tnl.tnl_sync_submit = npu_tnl.tnl_sync_pending;
 	npu_tnl.tnl_sync_pending = tmp;
 
-	npu_tnl.has_tnl_to_sync = false;
+	WRITE_ONCE(npu_tnl.has_tnl_to_sync, false);
 
 	spin_unlock_irqrestore(&npu_tnl.tnl_sync_lock, flag);
 }
 
-static void mtk_npu_tnl_sync_queue_proc(void)
+/* INIT can publish the table and queue restores before network START.
+ * STOPPED also covers probe and teardown, so a late MCU callback cannot
+ * reopen the worker or wake an uninitialized wait queue.
+ */
+void mtk_npu_tnl_sync_set_running(bool running)
+{
+	int from = running ? TNL_SYNC_WAIT_START : TNL_SYNC_RUNNING;
+	int to = running ? TNL_SYNC_RUNNING : TNL_SYNC_WAIT_START;
+
+	if (atomic_cmpxchg(&tnl_sync_state, from, to) == from)
+		wake_up_interruptible(&npu_tnl.tnl_sync_wait);
+}
+
+static bool mtk_npu_tnl_sync_queue_proc(void)
 {
 	struct npu_tnl_info *tnl_info;
 	struct npu_tnl_info *tmp;
 	unsigned long flag = 0;
+	bool retry = false;
 	bool is_decap = false;
 	u32 tnl_status = 0;
 	int ret;
@@ -1236,9 +1315,8 @@ static void mtk_npu_tnl_sync_queue_proc(void)
 				 tmp,
 				 npu_tnl.tnl_sync_pending,
 				 sync_node) {
-		if (!mtk_npu_tnl_offload_ready() || !mtk_npu_mcu_alive() ||
-		    kthread_should_stop())
-			return;
+		if (!tnl_sync_runnable() || kthread_should_stop())
+			break;
 		spin_lock_irqsave(&tnl_info->lock, flag);
 
 		/* tnl update is on the fly, queue tnl to next round */
@@ -1246,6 +1324,7 @@ static void mtk_npu_tnl_sync_queue_proc(void)
 			list_del_init(&tnl_info->sync_node);
 
 			tnl_info_submit_no_tnl_lock(tnl_info);
+			retry = true;
 
 			goto next;
 		}
@@ -1295,8 +1374,12 @@ static void mtk_npu_tnl_sync_queue_proc(void)
 			tnl_info->status &= ~(TNL_STA_UPDATING | TNL_STA_UPDATED);
 			mtk_npu_tnl_info_submit_no_tnl_lock(tnl_info);
 			spin_unlock_irqrestore(&tnl_info->lock, flag);
-			/* Bounded retry rate; kthread_stop wakes this interruptible wait. */
-			schedule_timeout_interruptible(HZ);
+			retry = true;
+			/* Do not poll a stuck shared mailbox once per slot.
+			 * Drain the remainder first when the worker wakes.
+			 */
+			if (ret == -ETIMEDOUT || ret == -EHOSTDOWN)
+				break;
 		}
 
 		continue;
@@ -1304,29 +1387,39 @@ static void mtk_npu_tnl_sync_queue_proc(void)
 next:
 		spin_unlock_irqrestore(&tnl_info->lock, flag);
 	}
+	return retry;
 }
 
 static int tnl_sync_task(void *data)
 {
 	while (1) {
+		bool retry = false;
+
 		wait_event_interruptible(npu_tnl.tnl_sync_wait,
 				((READ_ONCE(npu_tnl.has_tnl_to_sync) ||
 				  !list_empty(npu_tnl.tnl_sync_pending)) &&
-				 mtk_npu_mcu_alive() &&
-				 mtk_npu_tnl_offload_ready())
+				 tnl_sync_runnable())
 				|| kthread_should_stop());
 
 		if (kthread_should_stop())
 			break;
 
 		mutex_lock(&tnl_sync_mutex);
-		if (mtk_npu_tnl_offload_ready() && mtk_npu_mcu_alive()) {
+		if (tnl_sync_runnable()) {
 			/* Drain a partly processed batch before swapping the queues. */
 			if (list_empty(npu_tnl.tnl_sync_pending))
 				mtk_npu_tnl_sync_get_pending_queue();
-			mtk_npu_tnl_sync_queue_proc();
+			retry = mtk_npu_tnl_sync_queue_proc();
 		}
 		mutex_unlock(&tnl_sync_mutex);
+
+		/* Back off once per failed batch, outside the lock used by
+		 * NETSTOP and PPP teardown. Requeued entries are already
+		 * visible, so a nonempty queue must not end this wait.
+		 */
+		if (retry)
+			wait_event_interruptible_timeout(npu_tnl.tnl_sync_wait,
+				kthread_should_stop() || !tnl_sync_runnable(), HZ);
 	}
 
 	return 0;
@@ -1348,7 +1441,7 @@ void mtk_npu_tnl_info_match_netdev_and_down(struct net_device *ndev,
 
 		if (mtk_npu_tnl_uses_dev(tnl_info, ndev)) {
 			ndev_down_handler(tnl_info);
-			mtk_npu_tnl_info_put_devices(tnl_info);
+			mtk_npu_tnl_info_put_devices(tnl_info, NULL);
 		}
 		spin_unlock(&tnl_info->lock);
 	}
@@ -1448,6 +1541,7 @@ int mtk_npu_tnl_offload_init(struct platform_device *pdev)
 		return ret;
 	}
 
+	atomic_set_release(&tnl_sync_state, TNL_SYNC_WAIT_START);
 	return 0;
 }
 
@@ -1511,6 +1605,7 @@ static void mtk_npu_tnl_offload_pce_clean_up(void)
 
 void mtk_npu_tnl_offload_stop_worker(void)
 {
+	atomic_set(&tnl_sync_state, TNL_SYNC_STOPPED);
 	WRITE_ONCE(npu_tnl.tbl_ready, false);
 	if (npu_tnl.tnl_sync_thread) {
 		kthread_stop(npu_tnl.tnl_sync_thread);
@@ -1534,7 +1629,7 @@ void mtk_npu_tnl_offload_deinit(struct platform_device *pdev)
 			if (npu_tnl.tnl_infos[i].session_cookie &&
 			    npu_tnl.tnl_infos[i].tnl_type->tnl_session_put)
 				npu_tnl.tnl_infos[i].tnl_type->tnl_session_put(&npu_tnl.tnl_infos[i]);
-			mtk_npu_tnl_info_put_devices(&npu_tnl.tnl_infos[i]);
+			mtk_npu_tnl_info_put_devices(&npu_tnl.tnl_infos[i], NULL);
 			npu_tnl.tnl_infos[i].ops = NULL;
 			clear_bit(i, npu_tnl.tnl_used);
 			spin_unlock(&npu_tnl.tnl_infos[i].lock);

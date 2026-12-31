@@ -12,7 +12,7 @@ Subject: [PATCH] mediatek: permit lab hairpin pairs through existing WHNAT check
  			netif_is_bridge_port(in) && !is_vlan_dev(in) && !is_vlan_dev(port) &&
  			netdev_master_upper_dev_get_rcu(in) == br &&
  			ingress == pin->ingress && is_valid_ether_addr(pin->smac) &&
-@@ -3925,7 +3926,8 @@
+@@ -3930,7 +3931,8 @@
  			if (nf_bridge_info_get(skb))
  				pin.ingress = nf_bridge_get_physinif(skb);
  #endif
@@ -22,7 +22,7 @@ Subject: [PATCH] mediatek: permit lab hairpin pairs through existing WHNAT check
  				return hnat_diag_skip(skb, HNAT_DIAG_VLAN_POLICY);
  			ether_addr_copy(pin.smac, eth->h_source);
  		}
-@@ -5512,7 +5514,8 @@
+@@ -5517,7 +5519,8 @@
  #endif
  	if (!in)
  		in = dev_get_by_index_rcu(&init_net, skb->skb_iif);
@@ -32,7 +32,7 @@ Subject: [PATCH] mediatek: permit lab hairpin pairs through existing WHNAT check
  	    netdev_master_upper_dev_get_rcu(in) != br ||
  	    !hnat_bridge_egress(in, eth_hdr(skb)->h_source, &frame->vlans)) {
  		atomic64_inc(&h->v6_br_ingress_miss[ppe]);
-@@ -5609,7 +5612,8 @@
+@@ -5614,7 +5617,8 @@
  	br = netdev_master_upper_dev_get_rcu(skb->dev);
  	in = dev_get_by_index_rcu(&init_net, skb->skb_iif);
  	if (!br || !netif_is_bridge_master(br) || br_vlan_enabled(br) ||
@@ -42,7 +42,7 @@ Subject: [PATCH] mediatek: permit lab hairpin pairs through existing WHNAT check
  	    netdev_master_upper_dev_get_rcu(in) != br ||
  	    (!IS_WHNAT(in) && !IS_WHNAT(out)) ||
  	    !hnat_bridge_egress(in, eth_hdr(skb)->h_source, &vlans) ||
-@@ -5800,7 +5804,8 @@
+@@ -5805,7 +5809,8 @@
  			if ((is_vlan_dev(port) && netif_is_bridge_master(vlan_dev_real_dev(port))) ||
  			    (in && is_vlan_dev(in) && netif_is_bridge_master(vlan_dev_real_dev(in))) ||
  			    ((IS_WHNAT(port) || (in && IS_WHNAT(in))) &&

@@ -3,6 +3,9 @@
 #include <linux/module.h>
 #include <linux/seq_file.h>
 #include <linux/ktime.h>
+#include <linux/build_bug.h>
+#include <linux/hash.h>
+#include <linux/jiffies.h>
 #include <linux/ip.h>
 #include <linux/ipv6.h>
 #include <linux/udp.h>
@@ -33,6 +36,57 @@ struct hnat_diag_row {
 static DEFINE_SPINLOCK(diag_lock);
 static struct hnat_diag_row diag_rows[HNAT_DIAG_ENTRIES];
 static bool diag_has_rows;
+static unsigned long diag_active_until;
+#define HNAT_DIAG_HINT_BITS 8
+static u8 diag_hint[1U << HNAT_DIAG_HINT_BITS];
+static_assert(HNAT_DIAG_ENTRIES < 256);
+
+static bool diag_rows_live(void)
+{
+	return READ_ONCE(diag_has_rows) &&
+		time_before(jiffies, READ_ONCE(diag_active_until));
+}
+
+static unsigned int diag_hint_index(const struct hnat_diag_key *key)
+{
+	u32 value = key->ct_id ^ key->netns ^ ((u32)key->direction << 31);
+
+	if (!key->tracked)
+		value ^= (__force u32)key->tuple.src.u3.ip ^
+			 (__force u32)key->tuple.dst.u3.ip;
+	return hash_32(value, HNAT_DIAG_HINT_BITS);
+}
+
+/* Count colliding rows under diag_lock. Replacing a row needs no second
+ * sweep, and a retained key never loses its hint. Readers still require
+ * a full key match under the lock before updating a diagnostic row.
+ */
+static void diag_hint_replace(const struct hnat_diag_row *old,
+			      const struct hnat_diag_key *key)
+{
+	unsigned int idx = diag_hint_index(key);
+
+	if (old->used) {
+		unsigned int prev = diag_hint_index(&old->key);
+
+		if (prev == idx)
+			return;
+		WRITE_ONCE(diag_hint[prev], diag_hint[prev] - 1);
+	}
+	WRITE_ONCE(diag_hint[idx], diag_hint[idx] + 1);
+}
+
+static bool diag_hint_matches(const struct hnat_diag_key *key)
+{
+	return READ_ONCE(diag_hint[diag_hint_index(key)]) != 0;
+}
+
+static void diag_touch(struct hnat_diag_row *row)
+{
+	row->seen_ms = ktime_to_ms(ktime_get());
+	WRITE_ONCE(diag_active_until,
+		   jiffies + msecs_to_jiffies(HNAT_DIAG_MAX_AGE_MS));
+}
 static const char *const reasons[] = {
 	"eligible", "parameters", "sync_pending", "npu_not_ready", "security_policy",
 	"invalid_metadata", "unsupported_protocol", "parameter_error", "no_tunnel",
@@ -110,6 +164,7 @@ static struct hnat_diag_row *diag_row(const struct hnat_diag_key *key, bool crea
 	}
 	if (!create)
 		return NULL;
+	diag_hint_replace(oldest, key);
 	memset(oldest, 0, sizeof(*oldest));
 	oldest->key = *key;
 	oldest->tunnel = oldest->classifier = -1;
@@ -186,15 +241,15 @@ void hnat_diag_note_at(struct sk_buff *skb, enum hnat_diag_reason reason, int er
 		}
 	}
 	candidate = path || tunnel >= 0 || tunnel_candidate(skb);
-	if (!candidate && !READ_ONCE(diag_has_rows))
+	if (!candidate && !diag_rows_live())
 		return;
-	if (!diag_key(skb, &key))
+	if (!diag_key(skb, &key) || (!candidate && !diag_hint_matches(&key)))
 		return;
 	spin_lock_irqsave(&diag_lock, flags);
 	r = diag_row(&key, candidate);
 	if (r) {
 		r->events++;
-		r->seen_ms = ktime_to_ms(ktime_get());
+		diag_touch(r);
 		r->reason = reason;
 		r->error = error;
 		/* Metadata is a candidate location only; it never validates an owner. */
@@ -233,13 +288,17 @@ void hnat_diag_bind(struct nf_conn *ct, u8 info, u32 ppe, u32 slot,
 
 	if (!ct || nf_ct_is_template(ct))
 		return;
-	diag_ct_key(&key, ct, info);
 	candidate = hnat_diag_npu_entry(entry);
+	if (!candidate && !diag_rows_live())
+		return;
+	diag_ct_key(&key, ct, info);
+	if (!candidate && !diag_hint_matches(&key))
+		return;
 	spin_lock_irqsave(&diag_lock, flags);
 	r = diag_row(&key, candidate);
 	if (r) {
 		r->events++;
-		r->seen_ms = ktime_to_ms(ktime_get());
+		diag_touch(r);
 		r->ppe = ppe;
 		r->slot = slot;
 		r->foe_generation = generation;
@@ -296,7 +355,7 @@ void hnat_diag_link_ct(struct nf_conn *ct, u8 info, u32 tunnel,
 	row->tunnel = tunnel;
 	row->tunnel_generation = generation;
 	row->paths |= path & 3;
-	row->seen_ms = ktime_to_ms(ktime_get());
+	diag_touch(row);
 	spin_unlock_irqrestore(&diag_lock, flags);
 }
 
@@ -314,7 +373,7 @@ void hnat_diag_note_ct_at(struct nf_conn *ct, u8 info,
 	spin_lock_irqsave(&diag_lock, flags);
 	row = diag_row(&key, true);
 	row->events++;
-	row->seen_ms = ktime_to_ms(ktime_get());
+	diag_touch(row);
 	row->reason = reason;
 	row->error = error;
 	row->paths |= path & 3;
@@ -402,6 +461,9 @@ void hnat_diag_create(struct dentry *root)
 
 	spin_lock_irqsave(&diag_lock, flags);
 	memset(diag_rows, 0, sizeof(diag_rows));
+	for (unsigned int i = 0; i < ARRAY_SIZE(diag_hint); i++)
+		WRITE_ONCE(diag_hint[i], 0);
+	WRITE_ONCE(diag_active_until, 0);
 	WRITE_ONCE(diag_has_rows, false);
 	spin_unlock_irqrestore(&diag_lock, flags);
 	diag_file = debugfs_create_file("flow_diagnostics", 0400, root, NULL, &hnat_diag_fops);

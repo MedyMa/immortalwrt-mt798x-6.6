@@ -4,6 +4,8 @@ Prepare the timer and table users before publishing controls. Cache only
 borrowed netdev pointers under RTNL, including on multi-PPE warm restart.
 Never interpret unrelated Wi-Fi or virtual device private data as a MAC.
 Keep the normal Ethernet path until a return device is available.
+Register the privileged TOPS snapshot only after debugfs setup succeeds.
+Guard each snapshot against device removal without blocking teardown.
 
 --- a/drivers/net/ethernet/mediatek/mtk_hnat/hnat.c
 +++ b/drivers/net/ethernet/mediatek/mtk_hnat/hnat.c
@@ -178,6 +180,15 @@ Keep the normal Ethernet path until a return device is available.
  	return err;
  }
  
+--- a/drivers/net/ethernet/mediatek/mtk_hnat/hnat_account.h
++++ b/drivers/net/ethernet/mediatek/mtk_hnat/hnat_account.h
+@@ -83,5 +83,6 @@
+ bool hnat_ps_sample(struct mtk_hnat *h, u32 ppe, u32 slot, const struct sk_buff *skb);
+ extern const struct file_operations hnat_delta_fops;
+ extern const struct file_operations hnat_local_delta_fops;
+ int hnat_account_show(struct seq_file *m, void *unused);
++int hnat_tops_snapshot_show(struct seq_file *s, void *unused);
+ #endif
 --- a/drivers/net/ethernet/mediatek/mtk_hnat/hnat_api.c
 +++ b/drivers/net/ethernet/mediatek/mtk_hnat/hnat_api.c
 @@ -1219,7 +1219,6 @@
@@ -208,7 +219,7 @@ Keep the normal Ethernet path until a return device is available.
  	return 0;
  }
  
-@@ -2187,15 +2189,19 @@
+@@ -2205,15 +2207,19 @@
  {
  	int i;
  	struct extdev_entry *ext_entry;
@@ -236,7 +247,7 @@ Keep the normal Ethernet path until a return device is available.
  	return 0;
  }
  
-@@ -2228,33 +2234,26 @@
+@@ -2246,33 +2252,26 @@
  
  	tmp = buf;
  	p = strsep(&tmp, "\n\r ");
@@ -284,7 +295,50 @@ Keep the normal Ethernet path until a return device is available.
  	return 0;
  }
  
-@@ -3320,7 +3319,7 @@
+@@ -3312,5 +3311,41 @@
+ }
+ DEFINE_SHOW_ATTRIBUTE(hnat_roaming);
+-
++
++static int hnat_tops_snapshot_read(struct seq_file *s, void *unused)
++{
++	struct mtk_hnat *h = s->private;
++	int ret = -ENODEV;
++
++	/* debugfs removal waits for active operations under the device mutex.
++	 * Never wait for that mutex, or keep it across userspace reads.
++	 */
++	if (!h || !h->dev)
++		return -ENODEV;
++	if (!device_trylock(h->dev))
++		return -EBUSY;
++	if (dev_get_drvdata(h->dev) == h)
++		ret = hnat_tops_snapshot_show(s, unused);
++	device_unlock(h->dev);
++	return ret;
++}
++
++static int hnat_tops_snapshot_open(struct inode *inode, struct file *file)
++{
++	if (!capable(CAP_NET_ADMIN))
++		return -EPERM;
++
++	/* Keep short reads on a single record. Reopen for a fresh snapshot. */
++	nonseekable_open(inode, file);
++	return single_open_size(file, hnat_tops_snapshot_read, inode->i_private,
++				16 * 1024);
++}
++
++static const struct file_operations hnat_tops_snapshot_fops = {
++	.owner = THIS_MODULE,
++	.open = hnat_tops_snapshot_open,
++	.read = seq_read,
++	.release = single_release,
++};
++
+ int hnat_init_debugfs(struct mtk_hnat *h)
+ {
+@@ -3320,7 +3355,7 @@
  	char name[16], name_symlink[48];
  
  	root = debugfs_create_dir("hnat", NULL);
@@ -293,7 +347,9 @@ Keep the normal Ethernet path until a return device is available.
  		dev_notice(h->dev, "%s:err at %d\n", __func__, __LINE__);
  		ret = -ENOMEM;
  		goto err0;
-@@ -3423,7 +3422,7 @@
+@@ -3423,7 +3458,9 @@
++	debugfs_create_file("tops_snapshot", 0400, root, h,
++			    &hnat_tops_snapshot_fops);
  	return 0;
  
  err1:

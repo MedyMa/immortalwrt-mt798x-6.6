@@ -145,12 +145,7 @@ EXPORT_SYMBOL(mtk_npu_net_send_cmd_all_no_wait);
 
 int mtk_npu_net_send_cmd_offload_no_wait(struct net_cmd *cmd)
 {
-	struct mailbox_msg msg = {
-		.msg1 = cmd->type,
-		.msg2 = cmd->sub_type,
-		.msg3 = cmd->arg[0],
-		.msg4 = cmd->arg[1],
-	};
+	struct mailbox_msg msg;
 	int ret;
 	u32 i;
 
@@ -160,6 +155,10 @@ int mtk_npu_net_send_cmd_offload_no_wait(struct net_cmd *cmd)
 	if (!mtk_npu_mcu_bring_up_done())
 		return -EBUSY;
 
+	msg.msg1 = cmd->type;
+	msg.msg2 = cmd->sub_type;
+	msg.msg3 = cmd->arg[0];
+	msg.msg4 = cmd->arg[1];
 	for (i = CORE_OFFLOAD_0; i < CORE_OFFLOAD_NUM; i++) {
 		ret = mbox_send_msg_no_wait(&net_core.offload_mdev[i], &msg);
 		if (ret)
@@ -207,24 +206,69 @@ int mtk_npu_net_dev_disable(void)
 	return ret ? ret : disable_ret;
 }
 
+/* Tunnel worker only. Submit to management and then CX0..CX3 before
+ * waiting for command bits to clear. A failed PAUSE send leaves its
+ * mailbox untouched, so only the successful prefix needs RESUME.
+ */
+static int mtk_npu_net_tunnel_cmd(enum npu_net_core_cmd cmd, u32 count,
+				  u32 *submitted)
+{
+	struct mailbox_dev *sent[CORE_NPU_NUM];
+	struct mailbox_msg msg = {
+		.msg1 = NPU_NET_CMD_TYPE_CORE,
+		.msg2 = cmd,
+	};
+	u32 i, n = 0;
+	int ret = 0, err;
+
+	if (count > CORE_NPU_NUM)
+		return -EINVAL;
+	if (!mtk_npu_mcu_bring_up_done())
+		return -EBUSY;
+
+	for (i = 0; i < count; i++) {
+		struct mailbox_dev *dev = i ? &net_core.offload_mdev[i - 1] :
+					     &net_core.mgmt_mdev;
+
+		err = mbox_send_msg_no_wait(dev, &msg);
+		if (!err) {
+			sent[n++] = dev;
+			continue;
+		}
+		if (!ret)
+			ret = err;
+		if (cmd == NPU_NET_CORE_CMD_PAUSE)
+			break;
+		/* Try every other RESUME even if one mailbox is busy. */
+	}
+	if (submitted)
+		*submitted = n;
+	if (!n || (ret && cmd == NPU_NET_CORE_CMD_PAUSE))
+		return ret;
+
+	err = mtk_npu_mbox_wait_sent(sent, n);
+	return ret ? ret : err;
+}
+
 int mtk_npu_net_dev_pause(void)
 {
-	struct net_cmd cmd = {
-		.type = NPU_NET_CMD_TYPE_CORE,
-		.sub_type = NPU_NET_CORE_CMD_PAUSE,
-	};
+	u32 submitted = 0;
+	int ret;
 
-	return __mtk_npu_net_send_cmd_all_no_wait(&cmd);
+	ret = mtk_npu_net_tunnel_cmd(NPU_NET_CORE_CMD_PAUSE, CORE_NPU_NUM, &submitted);
+	if (ret && submitted) {
+		/* A timeout after the full broadcast includes all cores. */
+		int err = mtk_npu_net_tunnel_cmd(NPU_NET_CORE_CMD_RESUME, submitted, NULL);
+
+		if (err)
+			dev_err_ratelimited(npu.dev, "pause recovery failed: %d\n", err);
+	}
+	return ret;
 }
 
 int mtk_npu_net_dev_resume(void)
 {
-	struct net_cmd cmd = {
-		.type = NPU_NET_CMD_TYPE_CORE,
-		.sub_type = NPU_NET_CORE_CMD_RESUME,
-	};
-
-	return __mtk_npu_net_send_cmd_all_no_wait(&cmd);
+	return mtk_npu_net_tunnel_cmd(NPU_NET_CORE_CMD_RESUME, CORE_NPU_NUM, NULL);
 }
 
 int mtk_npu_net_dev_reset(void)

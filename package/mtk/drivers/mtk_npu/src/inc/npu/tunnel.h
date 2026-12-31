@@ -307,6 +307,7 @@ void mtk_npu_tnl_info_retire_session(struct npu_tnl_type *type, u64 cookie);
 int mtk_npu_tnl_info_quiesce_ppp(struct net_device *dev);
 void mtk_npu_tnl_info_invalidate_ppp(struct net_device *dev);
 void mtk_npu_tnl_info_invalidate_netdev(struct net_device *dev);
+void mtk_npu_tnl_info_unregister_netdev(struct net_device *dev);
 void mtk_npu_tnl_info_invalidate_neigh(struct net_device *dev, const u8 *ha);
 void mtk_npu_tnl_info_backup_all(void);
 void mtk_npu_tnl_info_restore_all(void);

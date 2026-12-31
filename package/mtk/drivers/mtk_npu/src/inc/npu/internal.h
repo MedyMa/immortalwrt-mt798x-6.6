@@ -22,6 +22,7 @@ struct npu {
 
 extern struct npu npu;
 
+void mtk_npu_tnl_sync_set_running(bool running);
 
 #define NPU_DBG(fmt, ...)		dev_dbg(npu.dev, fmt, ##__VA_ARGS__)
 #define NPU_INFO(fmt, ...)		dev_info(npu.dev, fmt, ##__VA_ARGS__)

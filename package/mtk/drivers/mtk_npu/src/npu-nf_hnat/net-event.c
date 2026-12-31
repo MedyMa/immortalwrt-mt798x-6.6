@@ -89,8 +89,10 @@ static int mtk_npu_nf_hnat_netdev_callback(struct notifier_block *nb,
 	int ret = 0;
 
 	switch (event) {
-	case NETDEV_DOWN:
 	case NETDEV_UNREGISTER:
+		mtk_npu_tnl_info_unregister_netdev(dev);
+		break;
+	case NETDEV_DOWN:
 	case NETDEV_CHANGE:
 	case NETDEV_CHANGEADDR:
 	case NETDEV_CHANGEMTU:

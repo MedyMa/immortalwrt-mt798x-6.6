@@ -156,6 +156,7 @@ struct mailbox_fw_addr {
 
 int mbox_send_msg_no_wait_irq(struct mailbox_dev *mdev, struct mailbox_msg *msg);
 int mbox_send_msg_no_wait(struct mailbox_dev *mdev, struct mailbox_msg *msg);
+int mtk_npu_mbox_wait_sent(struct mailbox_dev * const *sent, u32 count);
 int mbox_send_msg(struct mailbox_dev *mdev, struct mailbox_msg *msg, void *priv,
 		  mbox_ret_func_t ret_handler);
 int register_mbox_dev(enum mbox_act act, struct mailbox_dev *mdev);

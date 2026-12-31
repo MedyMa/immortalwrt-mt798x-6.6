@@ -384,7 +384,7 @@
  	if (!IS_WHNAT(state->in) && IS_EXT(state->in)) {
 --- a/drivers/net/ethernet/mediatek/mtk_hnat/hnat_diag.c
 +++ b/drivers/net/ethernet/mediatek/mtk_hnat/hnat_diag.c
-@@ -613,7 +613,7 @@
+@@ -686,7 +686,7 @@
  	return n >= 8 && n <= len;
  }
  
@@ -393,7 +393,7 @@
  		       u32 *dp, u32 *tport)
  {
  	const struct hnat_ipv6_5t_route *v6 = &e->ipv6_5t_route;
-@@ -686,7 +686,7 @@
+@@ -759,7 +759,7 @@
  	live = &hnat_priv->foe_table_cpu[skb_hnat_ppe(skb)][skb_hnat_entry(skb)];
  	memcpy(&e, live, sizeof(e));
  	dma_rmb();

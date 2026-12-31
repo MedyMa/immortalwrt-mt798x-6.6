@@ -9,6 +9,8 @@
 #include <linux/err.h>
 #include <linux/module.h>
 #include <linux/if_arp.h>
+#include <linux/mutex.h>
+#include <linux/percpu.h>
 #include <linux/ppp_channel.h>
 
 #include <net/flow_offload.h>
@@ -51,40 +53,53 @@ static struct npu_tnl_info_ops hnat_tnl_info_ops = {
 	.cls_setup = mtk_npu_nf_hnat_tnl_info_cls_setup,
 	.cls_destroy = mtk_npu_nf_hnat_tnl_info_cls_destroy,
 };
-static struct npu_nf_hnat_statistic hnat_ts;
+
+/* Packet updates stay local. Debugfs can read or reset any CPU's counters. */
+static DEFINE_PER_CPU(struct npu_nf_hnat_statistic, hnat_ts);
+static bool hnat_ts_enabled;
+/* Serialize debugfs reads with clears, never with packet processing. */
+static DEFINE_MUTEX(hnat_ts_lock);
+
+static inline void hnat_event_inc(atomic64_t __percpu *event)
+{
+	atomic64_t *counter = get_cpu_ptr(event);
+
+	atomic64_inc(counter);
+	put_cpu_ptr(event);
+}
 
 static inline void inc_tnl_hnat_decap_offloadable_statistic_success(void)
 {
-	atomic64_inc(&hnat_ts.decap_offloadable.success);
+	hnat_event_inc(&hnat_ts.decap_offloadable.success);
 }
 
 static inline void inc_tnl_hnat_decap_offloadable_statistic_fail(void)
 {
-	atomic64_inc(&hnat_ts.decap_offloadable.fail);
+	hnat_event_inc(&hnat_ts.decap_offloadable.fail);
 }
 
 static inline void inc_tnl_hnat_decap_offload_statistic_fail(void)
 {
-	atomic64_inc(&hnat_ts.decap_offload.fail);
+	hnat_event_inc(&hnat_ts.decap_offload.fail);
 }
 
 static inline void inc_tnl_hnat_encap_offload_statistic_fail(void)
 {
-	atomic64_inc(&hnat_ts.encap_offload.fail);
+	hnat_event_inc(&hnat_ts.encap_offload.fail);
 }
 
-static void mtk_npu_hnat_setup_result(struct npu_nf_hnat_statistic_counter *counter,
+static void mtk_npu_hnat_setup_result(struct npu_nf_hnat_statistic_counter __percpu *counter,
 				    int ret)
 {
 	/* Learning queues a firmware update before any PPE publication. Those
 	 * packets intentionally fall back until the ACK; this is not a FW error.
 	 */
 	if (ret == -EAGAIN)
-		atomic64_inc(&counter->pending_sync);
+		hnat_event_inc(&counter->pending_sync);
 	else if (ret)
-		atomic64_inc(&counter->fail);
+		hnat_event_inc(&counter->fail);
 	else
-		atomic64_inc(&counter->success);
+		hnat_event_inc(&counter->success);
 }
 
 
@@ -288,6 +303,14 @@ static inline void mtk_npu_nf_hnat_tnl_info_preserve(struct npu_tnl_type *tnl_ty
 		tnl_type->tnl_param_restore(&old->params, &new->params);
 }
 
+static bool mtk_npu_egress_running(const struct hnat_tunnel_token *token)
+{
+	return token && token->underlay && token->egress &&
+	       netif_running(token->underlay) && netif_running(token->egress) &&
+	       (!token->vlan_dev[0] || netif_running(token->vlan_dev[0])) &&
+	       (!token->vlan_dev[1] || netif_running(token->vlan_dev[1]));
+}
+
 static bool mtk_npu_egress_matches(const struct npu_tnl_info *info,
 				 const struct hnat_tunnel_token *token)
 {
@@ -348,6 +371,10 @@ static int mtk_npu_nf_hnat_tnl_info_setup(struct npu_tnl_input *tnl_input,
 		     dev_net(dev) != &init_net))
 		return -EPERM;
 
+	/* Recheck under tbl_lock before taking any device reference. */
+	if (!netif_running(dev))
+		return -ENODEV;
+
 	spin_lock(&tnl_info->lock);
 	npu_diag_link(skb, tnl_info);
 	if (dev->type == ARPHRD_PPP && !ppp_netdev_tunnel_offload_allowed(dev)) {
@@ -360,8 +387,7 @@ static int mtk_npu_nf_hnat_tnl_info_setup(struct npu_tnl_input *tnl_input,
 		return -EBUSY;
 	}
 	if (skb_hnat_is_encap(skb)) {
-		if (!token || !token->underlay || !token->egress ||
-		    !netif_running(token->underlay) || !netif_running(token->egress)) {
+		if (!mtk_npu_egress_running(token)) {
 			spin_unlock(&tnl_info->lock);
 			return -ENODEV;
 		}
@@ -435,12 +461,11 @@ static bool mtk_npu_tnl_decap_offloadable(struct sk_buff *skb)
 {
 	struct flow_offload_hw_path hw_path = { 0 };
 	struct npu_tnl_type *tnl_type;
-	struct iphdr copy, *iph;
 	u32 offload_tnl_type_num;
 	u32 cnt;
 	u32 i;
 
-	/* Ignore ordinary traffic before protocol checks and shared counters. */
+	/* Keep ordinary traffic out of tunnel policy checks and counters. */
 	if (eth_type_vlan(skb->protocol) || !mtk_npu_tunnel_candidate(skb))
 		return false;
 
@@ -461,10 +486,10 @@ static bool mtk_npu_tnl_decap_offloadable(struct sk_buff *skb)
 		return (hnat_diag_note(skb, HNAT_DIAG_UNSUPPORTED_PROTOCOL, 0, 0, -1, 0, -1), false);
 	}
 
-	iph = skb_header_pointer(skb, skb_network_offset(skb), sizeof(copy), &copy);
-	/* Only a complete, unfragmented IPv4 outer header is supported. */
-	if (!iph || iph->version != 4 || iph->ihl != 5 || ip_is_fragment(iph) ||
-	    !pskb_may_pull(skb, skb_network_offset(skb) + iph->ihl * 4))
+	/* The candidate check validated an unfragmented IPv4 header with IHL 5.
+	 * Protocol handlers still need that header in the linear area.
+	 */
+	if (!pskb_may_pull(skb, skb_network_offset(skb) + sizeof(struct iphdr)))
 		return (hnat_diag_note(skb, HNAT_DIAG_UNSUPPORTED_PROTOCOL, 0, 0, -1, 0, -1), false);
 
 	hw_path.dev = skb->dev;
@@ -793,7 +818,7 @@ static bool mtk_npu_bind_lock(struct net_device *dev, struct hnat_tunnel_token *
 {
 	struct npu_tnl_info *info;
 
-	if (!mtk_npu_is_ready() || !mtk_npu_mcu_alive())
+	if (!dev || !token || !mtk_npu_is_ready() || !mtk_npu_mcu_alive())
 		return false;
 	info = mtk_npu_tnl_info_get_by_idx(token->index);
 	if (IS_ERR(info))
@@ -803,9 +828,7 @@ static bool mtk_npu_bind_lock(struct net_device *dev, struct hnat_tunnel_token *
 	    info->dev != dev || !netif_running(dev) ||
 	    (dev->type == ARPHRD_PPP && !ppp_netdev_tunnel_offload_allowed(dev)) ||
 	    !mtk_npu_egress_matches(info, token) ||
-	    !netif_running(token->underlay) || !netif_running(token->egress) ||
-	    (token->vlan_dev[0] && !netif_running(token->vlan_dev[0])) ||
-	    (token->vlan_dev[1] && !netif_running(token->vlan_dev[1])) ||
+	    !mtk_npu_egress_running(token) ||
 	    info->generation != token->generation ||
 	    info->allocation_cookie != token->allocation ||
 	    info->synced_generation != info->generation ||
@@ -964,44 +987,64 @@ void mtk_npu_nf_hnat_tnl_offload_deinit(void)
 	mtk_npu_tnl_offload_ops_unregister(&nf_hnat_tnl_ops);
 }
 
+/* Include offline CPUs so hotplug cannot hide or resurrect events. */
+static s64 hnat_event_sum(atomic64_t __percpu *event)
+{
+	s64 total = 0;
+	int cpu;
+
+	for_each_possible_cpu(cpu)
+		total += atomic64_read(per_cpu_ptr(event, cpu));
+	return total;
+}
+
 void mtk_npu_nf_hnat_statistic_show(struct seq_file *s)
 {
+	mutex_lock(&hnat_ts_lock);
 	seq_puts(s, "unit=host_eligibility_and_setup_events; not_hardware_bytes_or_forwarding_proof\n");
 	seq_puts(s, "decap_scope=ipv4_gre_or_supported_udp_candidate; ordinary_non_tunnel_packets_excluded\n");
 	seq_printf(s, "decap offloadable|success: %lld|fail: %lld|\n",
-		   atomic64_read(&hnat_ts.decap_offloadable.success),
-		   atomic64_read(&hnat_ts.decap_offloadable.fail));
+		   hnat_event_sum(&hnat_ts.decap_offloadable.success),
+		   hnat_event_sum(&hnat_ts.decap_offloadable.fail));
 	seq_printf(s, "decap offload    |success: %lld|fail: %lld|pending_sync: %lld|\n",
-		   atomic64_read(&hnat_ts.decap_offload.success),
-		   atomic64_read(&hnat_ts.decap_offload.fail),
-		   atomic64_read(&hnat_ts.decap_offload.pending_sync));
+		   hnat_event_sum(&hnat_ts.decap_offload.success),
+		   hnat_event_sum(&hnat_ts.decap_offload.fail),
+		   hnat_event_sum(&hnat_ts.decap_offload.pending_sync));
 	seq_printf(s, "encap offload    |success: %lld|fail: %lld|pending_sync: %lld|\n",
-		   atomic64_read(&hnat_ts.encap_offload.success),
-		   atomic64_read(&hnat_ts.encap_offload.fail),
-		   atomic64_read(&hnat_ts.encap_offload.pending_sync));
+		   hnat_event_sum(&hnat_ts.encap_offload.success),
+		   hnat_event_sum(&hnat_ts.encap_offload.fail),
+		   hnat_event_sum(&hnat_ts.encap_offload.pending_sync));
+	mutex_unlock(&hnat_ts_lock);
+}
+
+static void hnat_counter_clear(struct npu_nf_hnat_statistic_counter *counter)
+{
+	atomic64_set(&counter->success, 0);
+	atomic64_set(&counter->fail, 0);
+	atomic64_set(&counter->pending_sync, 0);
 }
 
 void mtk_npu_nf_hnat_statistic_clear(void)
 {
-	struct npu_nf_hnat_statistic_counter *counters[] = {
-		&hnat_ts.decap_offloadable, &hnat_ts.decap_offload,
-		&hnat_ts.encap_offload,
-	};
-	unsigned int i;
+	int cpu;
 
-	for (i = 0; i < ARRAY_SIZE(counters); i++) {
-		atomic64_set(&counters[i]->success, 0);
-		atomic64_set(&counters[i]->fail, 0);
-		atomic64_set(&counters[i]->pending_sync, 0);
+	mutex_lock(&hnat_ts_lock);
+	for_each_possible_cpu(cpu) {
+		struct npu_nf_hnat_statistic *stats = per_cpu_ptr(&hnat_ts, cpu);
+
+		hnat_counter_clear(&stats->decap_offloadable);
+		hnat_counter_clear(&stats->decap_offload);
+		hnat_counter_clear(&stats->encap_offload);
 	}
+	mutex_unlock(&hnat_ts_lock);
 }
 
 void mtk_npu_nf_hnat_statistic_enable(bool en)
 {
-	hnat_ts.en = en;
+	WRITE_ONCE(hnat_ts_enabled, en);
 }
 
 bool mtk_npu_nf_hnat_statistic_is_enabled(void)
 {
-	return mtk_npu_tnl_statistic_is_enabled() && hnat_ts.en;
+	return mtk_npu_tnl_statistic_is_enabled() && READ_ONCE(hnat_ts_enabled);
 }

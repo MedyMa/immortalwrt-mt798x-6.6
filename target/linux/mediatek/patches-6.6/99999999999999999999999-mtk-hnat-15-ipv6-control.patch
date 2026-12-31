@@ -388,7 +388,7 @@ Subject: [PATCH] mediatek: apply IPv6 policy to PPE flow enables, binding and re
  	[12] = set_macvlan_support,
  };
  
-@@ -2066,61 +2076,32 @@
+@@ -2084,61 +2094,32 @@
  ssize_t hnat_setting_write(struct file *file, const char __user *buffer,
  			   size_t count, loff_t *data)
  {
@@ -475,7 +475,7 @@ Subject: [PATCH] mediatek: apply IPv6 policy to PPE flow enables, binding and re
  }
  
  static const struct file_operations hnat_setting_fops = {
-@@ -2323,6 +2304,7 @@
+@@ -2341,6 +2322,7 @@
  		return -EFAULT;
  	}
  
@@ -483,7 +483,7 @@ Subject: [PATCH] mediatek: apply IPv6 policy to PPE flow enables, binding and re
  	for (i = 0; i < CFG_PPE_NUM; i++) {
  		ppe_cfg = readl(hnat_priv->ppe_base[i] + PPE_FLOW_CFG);
  
-@@ -2333,6 +2315,7 @@
+@@ -2351,6 +2333,7 @@
  
  		writel(ppe_cfg, hnat_priv->ppe_base[i] + PPE_FLOW_CFG);
  	}

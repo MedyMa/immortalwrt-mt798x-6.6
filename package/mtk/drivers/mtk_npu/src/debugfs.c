@@ -110,7 +110,7 @@ static int npu_tnl_add_new_tnl(const char *buf)
 
 	tnl_info = mtk_npu_tnl_info_alloc(tnl_type);
 	if (IS_ERR(tnl_info))
-		return -ENOMEM;
+		return PTR_ERR(tnl_info);
 
 	tnl_info->ops = &debugfs_tnl_info_ops;
 

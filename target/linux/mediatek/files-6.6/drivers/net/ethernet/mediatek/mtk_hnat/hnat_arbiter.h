@@ -2,6 +2,7 @@
 #ifndef MTK_HNAT_ARBITER_H
 #define MTK_HNAT_ARBITER_H
 
+#include <linux/capability.h>
 #include <linux/random.h>
 #include <linux/if_vlan.h>
 #include <net/netfilter/nf_hnat_arbiter.h>
@@ -169,6 +170,122 @@ static void hnat_pressure_sample(struct mtk_hnat *h, u32 id)
 	WRITE_ONCE(p->updated, now);
 	WRITE_ONCE(p->samples, min(samples + 1, 3U));
 }
+
+#ifdef CONFIG_MEDIATEK_NETSYS_V3
+#include "hnat_cps.h"
+
+bool hnat_ip_cps_enabled;
+unsigned int hnat_ip_cps_limit;
+module_param_named(ip_cps_enabled, hnat_ip_cps_enabled, bool, 0444);
+module_param_named(ip_cps_limit, hnat_ip_cps_limit, uint, 0444);
+MODULE_PARM_DESC(ip_cps_enabled, "Track first hardware learning candidates per original source IP (default off)");
+MODULE_PARM_DESC(ip_cps_limit, "Candidates per source per second when enabled, 0 observes only");
+
+struct hnat_cps_bucket hnat_cps_table[HNAT_CPS_BUCKETS] = {
+	[0 ... HNAT_CPS_BUCKETS - 1] = {
+		.lock = __SPIN_LOCK_UNLOCKED(hnat_cps_table[0].lock),
+	},
+};
+
+static u64 hnat_cps_sum(u64 total, u64 n)
+{
+	return total + min(n, U64_MAX - total);
+}
+
+/* One summary across all PPEs, only in the privileged snapshot. */
+static void hnat_cps_summary(struct seq_file *m)
+{
+	const struct mtk_hnat *h = m->private;
+	struct hnat_cps_totals total = {};
+	unsigned int i;
+
+	if (hnat_ip_cps_enabled) {
+		for (i = 0; i < HNAT_CPS_BUCKETS; i++) {
+			struct hnat_cps_bucket *b = &hnat_cps_table[i];
+			struct hnat_cps_totals t;
+
+			spin_lock_bh(&b->lock);
+			t = b->totals;
+			spin_unlock_bh(&b->lock);
+			total.candidates = hnat_cps_sum(total.candidates, t.candidates);
+			total.deferred = hnat_cps_sum(total.deferred, t.deferred);
+			total.collisions = hnat_cps_sum(total.collisions, t.collisions);
+			total.overflow = hnat_cps_sum(total.overflow, t.overflow);
+		}
+	}
+	seq_printf(m, "ip_cps_enabled=%u ip_cps_limit=%u ip_cps_policy_blocked=%u ip_cps_candidates=%llu ip_cps_deferred=%llu ip_cps_collisions=%llu ip_cps_overflow=%llu\n",
+		   hnat_ip_cps_enabled, hnat_ip_cps_limit,
+		   !!READ_ONCE(h->passwall_policy), total.candidates,
+		   total.deferred, total.collisions, total.overflow);
+}
+
+/* The privileged snapshot keeps the busiest source windows. Previous
+ * windows are visible only until their slots are reused. Copy one bucket
+ * at a time and rank the samples outside the packet path's locks.
+ */
+static int hnat_cps_show(struct seq_file *m)
+{
+	struct hnat_cps_row rows[HNAT_CPS_WAYS], *top;
+	u32 epoch = atomic_read(&nf_hnat_arb.epoch);
+	unsigned int i, j, count = 0, used = 0;
+	u64 window;
+
+	if (!hnat_ip_cps_enabled || seq_has_overflowed(m))
+		return 0;
+	if (!capable(CAP_NET_ADMIN))
+		return -EPERM;
+	top = kcalloc(HNAT_CPS_ROWS, sizeof(*top), GFP_KERNEL);
+	if (!top)
+		return -ENOMEM;
+	window = div_u64(get_jiffies_64() - INITIAL_JIFFIES, HZ);
+	for (i = 0; i < HNAT_CPS_BUCKETS; i++) {
+		struct hnat_cps_bucket *b = &hnat_cps_table[i];
+
+		spin_lock_bh(&b->lock);
+		memcpy(rows, b->row, sizeof(rows));
+		spin_unlock_bh(&b->lock);
+		for (j = 0; j < HNAT_CPS_WAYS; j++) {
+			const struct hnat_cps_row *r = &rows[j];
+			unsigned int pos;
+
+			if (!r->candidates || r->epoch != epoch ||
+			    r->window > window || window - r->window > 1)
+				continue;
+			count++;
+			for (pos = 0; pos < used; pos++)
+				if (r->candidates > top[pos].candidates ||
+				    (r->candidates == top[pos].candidates &&
+				     r->window > top[pos].window))
+					break;
+			if (pos == HNAT_CPS_ROWS)
+				continue;
+			if (used < HNAT_CPS_ROWS)
+				used++;
+			if (pos + 1 < used)
+				memmove(top + pos + 1, top + pos,
+					(used - pos - 1) * sizeof(*top));
+			top[pos] = *r;
+		}
+	}
+	for (i = 0; i < used; i++) {
+		const struct hnat_cps_row *r = &top[i];
+		u64 deferred = 0;
+
+		if (hnat_ip_cps_limit && r->candidates > hnat_ip_cps_limit)
+			deferred = r->candidates - hnat_ip_cps_limit;
+		if (r->family == AF_INET)
+			seq_printf(m, "ip_cps_source family=4 source=%pI4", &r->source.ip);
+		else
+			seq_printf(m, "ip_cps_source family=6 source=%pI6c", &r->source.in6);
+		seq_printf(m, " window_s=%llu candidates=%llu deferred=%llu\n",
+			   r->window, r->candidates, deferred);
+	}
+	kfree(top);
+	seq_printf(m, "ip_cps_rows=%u ip_cps_truncated=%u ip_cps_omitted=%u\n",
+		   used, count > used, count - used);
+	return 0;
+}
+#endif
 
 static void hnat_arb_show(struct seq_file *m, u32 id)
 {

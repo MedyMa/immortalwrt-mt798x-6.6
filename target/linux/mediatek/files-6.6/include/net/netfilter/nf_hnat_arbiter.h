@@ -108,6 +108,12 @@ static inline void nf_hnat_failure(struct nf_conn *ct, u32 id, u8 dir, int out,
 
 	if (!t || id >= NF_HNAT_ENGINES || !READ_ONCE(t->arb.counted))
 		return;
+	/* A repeat miss cannot extend a live backoff or displace an owner.
+	 * Only the locked checks below can grant or change a lease offer.
+	 */
+	if (READ_ONCE(t->arb.owner) != HNAT_LEARN ||
+	    time_before(jiffies, READ_ONCE(t->arb.until)))
+		return;
 	write_seqlock_bh(&t->lock);
 	if (t->arb.owner == HNAT_LEARN && t->arb.ppe == id &&
 	    t->arb.dir == dir && t->arb.out == out &&

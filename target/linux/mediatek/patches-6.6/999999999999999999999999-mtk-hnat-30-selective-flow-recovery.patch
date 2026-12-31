@@ -5,16 +5,53 @@ The reserved mtk_hnat_sw flowtable requires a current policy permit.
 
 --- a/drivers/net/ethernet/mediatek/mtk_hnat/hnat_account.c
 +++ b/drivers/net/ethernet/mediatek/mtk_hnat/hnat_account.c
-@@ -135,6 +135,8 @@
+@@ -111,6 +111,8 @@
+ 	u64 stale_owner;
+ 	u64 baseline_rejected, unowned_after_ct, unowned_after_bridge;
+ 	u64 fin_reads, fin_bytes, ipv6_prefills, ipv6_binds, ipv6_confirms, ipv6_ct_bytes;
++	u64 poll_coalesced;
++	struct hnat_tops_lane *tops;
+ 	u64 ipv6_bridge_bytes, ipv6_bridge_packets;
+ 	u64 bridge_first4, bridge_first6;
+ 	u64 bridge_end_fin, bridge_end_inactive, bridge_end_bound, bridge_end_unseen;
+@@ -135,6 +137,18 @@
++	struct hnat_tops *tops;
  	bool stopping;
  };
  
 +#include "hnat_arbiter.h"
 +
++/* Only background polls can share a recent sample. Set to N at load
++ * time to compare against the original polling policy.
++ */
++static bool account_poll_coalesce = true;
++module_param(account_poll_coalesce, bool, 0444);
++MODULE_PARM_DESC(account_poll_coalesce, "Skip redundant background reads of freshly sampled routed CTs");
++#define HNAT_POLL_RECENT_MS 25U
++#include "hnat_tops.h"
++
  bool hnat_account_enabled(struct mtk_hnat *h)
  {
  	return h && h->account;
-@@ -1152,6 +1154,38 @@
+@@ -331,6 +345,8 @@
+ #endif
+ 	if (unlikely(p->ps_pending && s == &p->slots[p->ps_slot]))
+ 		ps_finish_locked(p);
++	if (unlikely(p->tops))
++		hnat_tops_forget(p, s);
+ 	bridge_forget(p, s);
+ 	s->bridge_prepared = false;
+ 	s->prepared_ipv6 = false;
+@@ -557,6 +573,8 @@
+ 			p->no_acct++;
+ 	}
+ 	delta_note(s, delta);
++	if (unlikely(p->tops))
++		hnat_tops_note(p, s, delta);
+ 	p->mib_read.bytes += delta->bytes;
+ 	p->mib_read.packets += delta->packets;
+ 	if (s->bridge) {
+@@ -1169,6 +1187,38 @@
  #endif
  }
  
@@ -53,7 +90,7 @@ The reserved mtk_hnat_sw flowtable requires a current policy permit.
  /* Own the accounting epoch. A WHNAT prefill records its owner while leaving
   * the hardware descriptor UNBIND; confirm drains and revalidates immediately
   * before publishing. Return true means accounting handled the operation (so
-@@ -1349,6 +1383,10 @@
+@@ -1366,6 +1416,10 @@
  			if (o)
  				call_rcu(&o->rcu, owner_free);
  			p->mismatch++;
@@ -64,7 +101,7 @@ The reserved mtk_hnat_sw flowtable requires a current policy permit.
  			p->untracked++;
  			spin_unlock_bh(&p->lock);
  			return true;
-@@ -1367,6 +1405,10 @@
+@@ -1384,6 +1438,10 @@
  			if (rx_cookie || tx_cookie)
  				p->pppoe_rejected++;
  			p->baseline_rejected++;
@@ -75,7 +112,7 @@ The reserved mtk_hnat_sw flowtable requires a current policy permit.
  			spin_unlock_bh(&p->lock);
  			return true;
  		}
-@@ -1375,6 +1417,10 @@
+@@ -1392,6 +1450,10 @@
  			if (o)
  				call_rcu(&o->rcu, owner_free);
  			p->mismatch++;
@@ -86,7 +123,7 @@ The reserved mtk_hnat_sw flowtable requires a current policy permit.
  			p->untracked++;
  			spin_unlock_bh(&p->lock);
  			return true; /* handled: live slot changed before commit */
-@@ -1389,6 +1435,14 @@
+@@ -1406,6 +1468,14 @@
  			spin_unlock_bh(&p->lock);
  			return true;
  		}
@@ -101,7 +138,7 @@ The reserved mtk_hnat_sw flowtable requires a current policy permit.
  		s->owner = o;
  		if (o)
  			o->generation = s->generation;
-@@ -1396,6 +1450,13 @@
+@@ -1413,6 +1483,13 @@
  			p->untracked++;
  	}
  	if (!prefill) {
@@ -115,7 +152,7 @@ The reserved mtk_hnat_sw flowtable requires a current policy permit.
  		/* Recheck immediately before the descriptor writes. PPE is not
  		 * serialized by entry_lock or the accounting lock.
  		 */
-@@ -1424,6 +1485,10 @@
+@@ -1441,6 +1518,10 @@
  		dma_wmb();
  		if (entry->bfib1.state == BIND)
  			roam_mark_locked(p, slot);
@@ -126,7 +163,20 @@ The reserved mtk_hnat_sw flowtable requires a current policy permit.
  	}
  	if (s->owner) {
  		s->owner->identity = prefill ? *entry : *foe;
-@@ -1964,6 +2029,11 @@
+@@ -1561,7 +1642,11 @@
+ 	if (!nf_hnat_packet_accounting_publish(skb, d.bytes, d.packets))
+ 		goto out;
+ 	hnat_ledger_take(&s->pending);
++	if (unlikely(p->tops))
++		hnat_tops_note(p, s, NULL);
+-	flush_ct_locked(p, s);
++	/* drain_locked normally credited CT already. Retry only an unpaid delta. */
++	if (s->pending_ct.bytes || s->pending_ct.packets)
++		flush_ct_locked(p, s);
+ 	s->owner->seen = jiffies;
+ 	published = true;
+ out:
+@@ -1981,6 +2066,11 @@
  	p = &h->account->ppe[ppe];
  	spin_lock_bh(&p->lock);
  	p->paused = true;
@@ -138,7 +188,7 @@ The reserved mtk_hnat_sw flowtable requires a current policy permit.
  	spin_unlock_bh(&p->lock);
  	for (i = 0; i < min(h->foe_etry_num, h->account->slot_count); i++) {
  		spin_lock_bh(&p->lock);
-@@ -2027,6 +2097,11 @@
+@@ -2044,6 +2134,11 @@
  	for (ppe = 0; ppe < min_t(u32, h->ppe_num,
  		min_t(u32, h->account->ppe_num, min_t(u32, MAX_PPE_NUM, CFG_PPE_NUM))); ppe++) {
  		struct hnat_account_ppe *p = &ctx->ppe[ppe];
@@ -150,7 +200,62 @@ The reserved mtk_hnat_sw flowtable requires a current policy permit.
  		for (n = 0; n < min_t(u32, 64, min(h->foe_etry_num, ctx->slot_count)); n++) {
  			struct hnat_owner *o;
  			u32 slot;
-@@ -2286,6 +2361,9 @@
+@@ -2072,5 +2167,7 @@
+ 		}
+ 	}
++	if (unlikely(READ_ONCE(ctx->tops)))
++		hnat_tops_batch(ctx);
+ 	if (!READ_ONCE(ctx->stopping))
+ 		schedule_delayed_work(&ctx->gc, HZ);
+ }
+@@ -2146,11 +2243,13 @@
+ 			start_cursor[ppe] = min(p->poll_cursor, slot_count);
+ 			started_ppe[ppe] = true;
+ 		}
+-		slot = find_next_bit(p->poll_active, slot_count,
+-				     min(p->poll_cursor, slot_count));
+-		if (slot == slot_count && !wrapped[ppe]) {
+-			wrapped[ppe] = true;
+-			slot = find_first_bit(p->poll_active, slot_count);
++		/* Never search the already visited suffix again after wrap. */
++		slot = find_next_bit(p->poll_active,
++				     wrapped[ppe] ? start_cursor[ppe] : slot_count,
++				     min(p->poll_cursor, slot_count));
++		if (!wrapped[ppe] && slot == slot_count && start_cursor[ppe]) {
++			wrapped[ppe] = true;
++			slot = find_first_bit(p->poll_active, start_cursor[ppe]);
+ 		}
+ 		/* At most one circular pass per PPE in this invocation, even when
+ 		 * the first owner is retired concurrently. Sparse tables therefore
+@@ -2177,10 +2276,25 @@
+ 					p->poll_reads++;
+ 			}
+ 		} else if (!p->paused && s->owner && !s->owner->prefill) {
+-			if (nf_ct_is_dying(s->owner->ct)) {
++			bool dying = nf_ct_is_dying(s->owner->ct);
++			bool bound = !dying && owner_matches(h, ppe, slot);
++
++			if (dying) {
+ 				clear_cache = retire_dying_locked(h, ppe, slot);
+-			} else if (!owner_matches(h, ppe, slot) && !owner_fin(h, ppe, slot)) {
++			} else if (!bound && !owner_fin(h, ppe, slot)) {
+ 				retire_stale_locked(p, s);
++			} else if (account_poll_coalesce && bound && s->owner->routed &&
++				   !s->owner->bridge6 && !READ_ONCE(observing) &&
++				   !p->clearing && !p->quarantined &&
++				   !s->pending_ct.bytes && !s->pending_ct.packets &&
++				   s->owner->diag_sampled_ms &&
++				   s->owner->diag_sampled_ms + HNAT_POLL_RECENT_MS >
++				   div_u64(started, NSEC_PER_MSEC)) {
++				/* A keepalive or another verified read just drained this
++				 * owner. Coalesce only the optional background sample,
++				 * never a carrier, FIN, retirement or bridge read.
++				 */
++				p->poll_coalesced++;
+ 			} else {
+ 				err = drain_locked(h, ppe, slot, &d);
+ 				if (!err) {
+@@ -2303,6 +2417,9 @@
  	hnat_account_admin_lock();
  	if (READ_ONCE(h->passwall_policy) != U32_MAX) {
  		WRITE_ONCE(h->passwall_policy, U32_MAX);
@@ -160,7 +265,7 @@ The reserved mtk_hnat_sw flowtable requires a current policy permit.
  		synchronize_net();
  		for (ppe = 0; ppe < h->account->ppe_num; ppe++)
  			count += passwall_retire(h, ppe);
-@@ -2373,6 +2451,14 @@
+@@ -2390,6 +2507,14 @@
  		goto fail;
  	}
  	nf_hnat_packet_accounting_enable();
@@ -175,7 +280,7 @@ The reserved mtk_hnat_sw flowtable requires a current policy permit.
  #endif
  	schedule_delayed_work(&ctx->gc, HZ);
  	if (account_poll_interval_ms)
-@@ -2402,6 +2488,11 @@
+@@ -2419,6 +2544,12 @@
  	hnat_pppoe_unregister(&pppoe_ops);
  #endif
  	WRITE_ONCE(ctx->stopping, true);
@@ -186,8 +291,9 @@ The reserved mtk_hnat_sw flowtable requires a current policy permit.
 +#endif
  	cancel_delayed_work_sync(&ctx->poll);
  	cancel_delayed_work_sync(&ctx->gc);
++	hnat_tops_stop(ctx);
  	unregister_pernet_subsys(&account_net_ops);
-@@ -2471,6 +2562,9 @@
+@@ -2488,6 +2619,9 @@
  		snap = *p;
  		active = bitmap_weight(p->poll_active, h->account->slot_count);
  		spin_unlock_bh(&p->lock);
@@ -314,7 +420,19 @@ The reserved mtk_hnat_sw flowtable requires a current policy permit.
  	    flow->pin.ingress == pin->ingress && flow->pin.bridge == pin->bridge &&
  	    flow->pin.port == pin->port && flow->pin.protocol == pin->protocol &&
  	    ether_addr_equal(flow->pin.smac, pin->smac) &&
-@@ -3837,6 +3903,13 @@
+@@ -2641,6 +2707,11 @@
+ 		if (!hnat_priv->foe_flow[ppe])
+ 			continue;
+ 		for (bucket = 0; bucket < DIV_ROUND_UP(hnat_priv->foe_etry_num, 4); bucket++) {
++			/* This hint is only for periodic expiry. A racing insertion
++			 * is fresh. Device teardown must visit every bucket.
++			 */
++			if (!dev && hlist_empty(&hnat_priv->foe_flow[ppe][bucket]))
++				continue;
+ 			spin_lock_bh(&hnat_priv->flow_entry_lock);
+ 			hlist_for_each_entry_safe(flow, next,
+ 					&hnat_priv->foe_flow[ppe][bucket], list) {
+@@ -3837,6 +3908,13 @@
  			whnat_event(skb, prefill_egress);
  			return hnat_diag_skip(skb, HNAT_DIAG_VLAN_POLICY);
  		}
@@ -328,7 +446,7 @@ The reserved mtk_hnat_sw flowtable requires a current policy permit.
  		if (!hnat_flow_entry_unbind_match(&entry, foe) ||
  		    !hnat_flow_ipv4_ct_match(skb, &entry, ct, ctinfo)) {
  			whnat_event(skb, prefill_tuple);
-@@ -3855,6 +3928,13 @@
+@@ -3855,6 +3933,13 @@
  			if (pin.ingress <= 0 || pin.ingress == pin.port)
  				return hnat_diag_skip(skb, HNAT_DIAG_VLAN_POLICY);
  			ether_addr_copy(pin.smac, eth->h_source);
@@ -342,7 +460,7 @@ The reserved mtk_hnat_sw flowtable requires a current policy permit.
  		}
  		if (pin.port && !frame->routed && !ct && ctinfo != IP_CT_UNTRACKED && !empty_key &&
  		    !hw_path->pppoe_cookie &&
-@@ -4313,7 +4393,9 @@
+@@ -4313,7 +4398,9 @@
  		spin_unlock_bh(&hnat_priv->entry_lock);
  		goto rx_unlock;
  	}
@@ -353,7 +471,7 @@ The reserved mtk_hnat_sw flowtable requires a current policy permit.
  	    !hnat_flow_entry_unbind_match(&entry, hw_entry)) {
  		whnat_event(skb, tx_reused);
  		hnat_flow_entry_delete(flow);
-@@ -4525,6 +4607,10 @@
+@@ -4525,6 +4612,10 @@
  
  	for (i = 1; i < MAX_IF_NUM; i++) {
  		if (hnat_priv->wifi_hook_if[i] == dev) {
@@ -364,7 +482,7 @@ The reserved mtk_hnat_sw flowtable requires a current policy permit.
  			WRITE_ONCE(hnat_priv->wifi_hook_if[i], NULL);
  			dev_put(dev);
  
-@@ -5542,6 +5628,8 @@
+@@ -5542,6 +5633,8 @@
  }
  #endif
  
@@ -373,7 +491,7 @@ The reserved mtk_hnat_sw flowtable requires a current policy permit.
  static unsigned int mtk_hnat_nf_post_routing(
  	struct sk_buff *skb, const struct net_device *out,
  	unsigned int (*fn)(struct sk_buff *, const struct net_device *,
-@@ -5710,6 +5798,7 @@
+@@ -5710,6 +5803,7 @@
  			 * Decline learning, never the software forwarding verdict.
  			 */
  			if ((is_vlan_dev(port) && netif_is_bridge_master(vlan_dev_real_dev(port))) ||
@@ -381,7 +499,7 @@ The reserved mtk_hnat_sw flowtable requires a current policy permit.
  			    ((IS_WHNAT(port) || (in && IS_WHNAT(in))) &&
  			     (!in || in == port || is_vlan_dev(in) || is_vlan_dev(port) ||
  			      frame.vlans.count || !netif_is_bridge_port(in) ||
-@@ -5764,6 +5853,14 @@
+@@ -5764,6 +5858,14 @@
  #endif
  	}
  	hw_path.vlans = frame.vlans;
@@ -396,7 +514,7 @@ The reserved mtk_hnat_sw flowtable requires a current policy permit.
  	if (out->netdev_ops->ndo_flow_offload_check) {
  		if (fn && !(hw_path.flags & BIT(DEV_PATH_ETHERNET)) &&
  		    (netif_is_bridge_master(out) || is_vlan_dev(out))) {
-@@ -5792,6 +5889,14 @@
+@@ -5792,6 +5894,14 @@
  			if (tunnel_outer) {
  				hnat_tunnel_event(TNL_OUTER_PATH_REJECT);
  			}
@@ -411,7 +529,7 @@ The reserved mtk_hnat_sw flowtable requires a current policy permit.
  			hnat_diag_note(skb, HNAT_DIAG_NO_ROUTE, path_err, tunnel_outer ? 1 : 0, -1, 0, -1);
  #endif
  			return 0;
-@@ -5865,8 +5970,13 @@
+@@ -5865,8 +5975,13 @@
  	case HIT_UNBIND_RATE_REACH:
  		if (frame.routed && frame.protocol == htons(ETH_P_IPV6))
  			atomic64_inc(&hnat_priv->v6_reached[skb_hnat_ppe(skb)]);

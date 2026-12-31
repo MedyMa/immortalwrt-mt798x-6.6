@@ -438,7 +438,7 @@ cleanup and expose per-direction session and offload state in debugfs.
  				 struct foe_entry *entry, u64 *generation);
 --- a/drivers/net/ethernet/mediatek/mtk_hnat/hnat_diag.c
 +++ b/drivers/net/ethernet/mediatek/mtk_hnat/hnat_diag.c
-@@ -368,6 +368,15 @@
+@@ -441,6 +441,15 @@
  		if (row.npu_observed)
  			seq_printf(s, ",\"npu_reason\":\"%s\",\"npu_error\":%d",
  				   reasons[row.npu_reason], row.npu_error);

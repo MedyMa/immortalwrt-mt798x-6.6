@@ -153,7 +153,9 @@ static int flow_setup(struct npu_tnl_input *input, struct npu_tnl_type *type,
 	int ret = -EAGAIN;
 
 	underlay = dev_get_by_index_rcu(&init_net, path->tunnel.underlay_ifindex);
-	if (!flow_underlay(underlay) || !ppp_netdev_tunnel_offload_allowed(dev))
+	/* Recheck under tbl_lock after a possible unregister notification. */
+	if (!netif_running(dev) || !flow_underlay(underlay) ||
+	    !ppp_netdev_tunnel_offload_allowed(dev))
 		return -EOPNOTSUPP;
 	spin_lock(&info->lock);
 	if ((info->status & (TNL_STA_DELETING | TNL_STA_DELETING_SKIP_PCE)) ||

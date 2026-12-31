@@ -10,6 +10,7 @@
 #include <linux/err.h>
 #include <linux/ktime.h>
 #include <linux/device.h>
+#include <linux/delay.h>
 #include <linux/spinlock.h>
 #include <linux/interrupt.h>
 #include <linux/of_address.h>
@@ -410,6 +411,59 @@ record:
 	return ret;
 }
 EXPORT_SYMBOL(mbox_send_msg_no_wait);
+
+/* Sleepable transport fence for an already submitted broadcast. A later
+ * sender must observe an empty slot before reusing it. A busy bit from
+ * a newer command can only delay completion of this check.
+ * All cores share one deadline. Never acknowledge or erase a command.
+ */
+int mtk_npu_mbox_wait_sent(struct mailbox_dev * const *sent, u32 count)
+{
+	ktime_t deadline = ktime_add_us(ktime_get(), MBOX_SEND_TIMEOUT);
+	u32 i;
+
+	if (!sent || count > CORE_NPU_NUM)
+		return -EINVAL;
+
+	might_sleep();
+	for (i = 0; i < count; i++) {
+		struct mailbox_dev *mdev = sent[i];
+		struct mailbox_reg reg;
+		struct mailbox_core *core;
+		unsigned long flags;
+		int ret;
+
+		ret = mbox_get_send_reg(mdev, &reg);
+		if (ret)
+			return ret;
+		core = &mbox.core[MBOX_SEND][mdev->core];
+		for (;;) {
+			/* Share the power-off rundown lock for one read only.
+			 * Do not spin behind a synchronous mailbox transaction.
+			 */
+			if (spin_trylock_irqsave(&core->lock, flags)) {
+				if (!READ_ONCE(mbox.irq_enabled))
+					ret = -EHOSTDOWN;
+				else if (mbox_read(reg.cmd_set_reg) & BIT(mdev->cmd_id))
+					ret = -EAGAIN;
+				else
+					ret = 0;
+				spin_unlock_irqrestore(&core->lock, flags);
+				if (!ret)
+					break;
+				if (ret != -EAGAIN)
+					return ret;
+			}
+			/* Sample once after a delayed wakeup before declaring
+			 * timeout. Never sleep again past the shared deadline.
+			 */
+			if (ktime_compare(ktime_get(), deadline) >= 0)
+				return -ETIMEDOUT;
+			usleep_range(10, 30);
+		}
+	}
+	return 0;
+}
 
 int mbox_send_msg(struct mailbox_dev *mdev, struct mailbox_msg *msg, void *priv,
 		  mbox_ret_func_t ret_handler)
