@@ -14,6 +14,21 @@ Report bridge and TX decisions separately from FOE occupancy and MIB
 accounting. Require a valid descriptor before reading TX metadata.
 Keep policy, tuple, generation and final owner checks authoritative.
 
+Several threshold packets may reach bridge postrouting before the
+driver confirms the first one. Replacing the same descriptor retires
+the pending accounting epoch, reads the MIB again and invalidates the
+sequence that WARP is about to publish.
+
+Let identical native bridge candidates compete for one pending
+confirmation for up to 20 ms. Never refresh the deadline or inherit
+a WCID. Retain the TX tuple, FDB, sequence, policy and ownership gates.
+Skip redundant lookups for queued packets when the slot has already
+left UNBIND. Report the observed slot states separately from byte credit.
+
+Pin both MAC addresses for native bridge candidates. The source can
+move to a different port without changing the ingress bridge master.
+Recheck both forwarding entries at TX outside the HNAT locks.
+
 --- a/include/linux/netdevice.h
 +++ b/include/linux/netdevice.h
 @@ -5340,2 +5340,8 @@
@@ -89,13 +104,14 @@ Keep policy, tuple, generation and final owner checks authoritative.
  		}
 --- a/drivers/net/ethernet/mediatek/mtk_hnat/hnat.h
 +++ b/drivers/net/ethernet/mediatek/mtk_hnat/hnat.h
-@@ -865,8 +865,18 @@
+@@ -865,8 +865,19 @@
 +/* Logical bridge output only. The Wi-Fi driver selects the MLO link,
 + * WCID and WDMA at TX. Never retain an unreferenced device pointer.
 + */
 +struct hnat_whnat_pin {
-+	int bridge, port;
++	int bridge, port, ingress;
 +	__be16 protocol;
++	u8 smac[ETH_ALEN];
 +	u8 dmac[ETH_ALEN];
 +};
 +
@@ -110,15 +126,14 @@ Keep policy, tuple, generation and final owner checks authoritative.
  	unsigned long last_update;
 --- a/drivers/net/ethernet/mediatek/mtk_hnat/hnat_account.c
 +++ b/drivers/net/ethernet/mediatek/mtk_hnat/hnat_account.c
-@@ -114,3 +114,4 @@
--	u64 ipv6_bridge_bytes, ipv6_bridge_packets;
-+	u64 ipv6_bridge_bytes, ipv6_bridge_packets;
+@@ -114,3 +114,5 @@
+ 	u64 ipv6_bridge_bytes, ipv6_bridge_packets;
 +	u64 bridge_first4, bridge_first6;
++	u64 bridge_end_fin, bridge_end_inactive, bridge_end_bound, bridge_end_unseen;
  	struct hnat_accounting bridge;
  	u64 bridge_stale, bridge_nomem;
-@@ -557,3 +558,13 @@
--	if (s->bridge) {
-+	if (s->bridge) {
+@@ -557,3 +559,13 @@
+ 	if (s->bridge) {
 +		/* Count an observed binding once, only after validated MIB credit.
 +		 * Never drain another counter or manufacture conntrack traffic.
 +		 */
@@ -131,13 +146,64 @@ Keep policy, tuple, generation and final owner checks authoritative.
 +		}
  		p->bridge.bytes += delta->bytes;
  		p->bridge.packets += delta->packets;
-@@ -2469,2 +2480,4 @@
+@@ -1104,6 +1116,43 @@
+ }
+ #endif
+ 
++/* An identical native bridge prefill can still be queued for WARP.
++ * Validate its existing epoch without retiring it or sampling its MIB.
++ * The successful TX must still run the full confirm path.
++ */
++bool hnat_account_bridge_pending(struct mtk_hnat *h, u32 ppe, u32 slot,
++				 u64 generation, struct sk_buff *skb,
++				 const struct foe_entry *entry, bool bridge6)
++{
++#if defined(CONFIG_MEDIATEK_NETSYS_V3)
++	enum ip_conntrack_info info = 0;
++	struct hnat_account_ppe *p;
++	struct hnat_slot *s;
++	bool valid;
++
++	if (!account_valid(h, ppe, slot) || h->data->version != MTK_HNAT_V3 ||
++	    nf_ct_get(skb, &info) || info == IP_CT_UNTRACKED ||
++	    hnat_pppoe_ingress(skb) || !hnat_bridge_tuple_verified(skb, entry))
++		return false;
++	p = &h->account->ppe[ppe];
++	s = &p->slots[slot];
++	lockdep_assert_held(&h->entry_lock);
++	lockdep_assert_held(&h->flow_entry_lock);
++	spin_lock_bh(&p->lock);
++	valid = !p->paused && !p->clearing && !p->quarantined &&
++		!READ_ONCE(h->account->stopping) &&
++		READ_ONCE(h->passwall_policy) != U32_MAX &&
++		s->generation == generation && s->prepared && s->bridge_prepared &&
++		!s->owner && !s->bridge && s->prepared_bridge6 == bridge6 &&
++		(!bridge6 || bridge6_can_publish(h, ppe, skb, entry, NULL, info, false, NULL)) &&
++		hnat_flow_entry_unbind_match(entry, &h->foe_table_cpu[ppe][slot]);
++	spin_unlock_bh(&p->lock);
++	return valid;
++#else
++	return false;
++#endif
++}
++
+ /* Own the accounting epoch. A WHNAT prefill records its owner while leaving
+  * the hardware descriptor UNBIND; confirm drains and revalidates immediately
+  * before publishing. Return true means accounting handled the operation (so
+@@ -2469,5 +2518,11 @@
 -		seq_printf(m, "ppe=%u ipv6_bridge_mib_bytes=%llu ipv6_bridge_mib_packets=%llu\n",
 -			   ppe, snap.ipv6_bridge_bytes, snap.ipv6_bridge_packets);
 +		seq_printf(m, "ppe=%u ipv6_bridge_mib_bytes=%llu ipv6_bridge_mib_packets=%llu\n"
 +			      "ppe=%u bridge_first_mib4=%llu bridge_first_mib6=%llu\n",
 +			   ppe, snap.ipv6_bridge_bytes, snap.ipv6_bridge_packets,
 +			   ppe, snap.bridge_first4, snap.bridge_first6);
++		seq_printf(m, "ppe=%u bridge_end_fin=%llu bridge_end_inactive=%llu "
++			      "bridge_end_bound=%llu bridge_end_unseen=%llu\n",
++			   ppe, snap.bridge_end_fin, snap.bridge_end_inactive,
++			   snap.bridge_end_bound, snap.bridge_end_unseen);
+ 		seq_printf(m, "ppe=%u baseline_rejected=%llu unowned_after_ct_bytes=%llu unowned_after_bridge_bytes=%llu\n",
+ 			   ppe, snap.baseline_rejected, snap.unowned_after_ct,
+ 			   snap.unowned_after_bridge);
 --- a/drivers/net/ethernet/mediatek/mtk_hnat/hnat_nf_hook.c
 +++ b/drivers/net/ethernet/mediatek/mtk_hnat/hnat_nf_hook.c
 @@ -925,7 +925,14 @@
@@ -164,7 +230,7 @@ Keep policy, tuple, generation and final owner checks authoritative.
 +	    skb_tail_pointer(skb) - skb_mac_header(skb) < ETH_HLEN ||
  	    !is_magic_tag_valid(skb) || is_broadcast_ether_addr(eth_hdr(skb)->h_dest) ||
  	    !hnat_parse_frame(skb, &frame))
-@@ -1734,2 +1744,65 @@
+@@ -1734,2 +1744,81 @@
 +#include "hnat_whnat_diag.h"
 +
 +static bool hnat_bridge_egress(const struct net_device *out, const u8 *dest,
@@ -224,6 +290,22 @@ Keep policy, tuple, generation and final owner checks authoritative.
 +		netif_is_bridge_master(br) &&
 +		!br_vlan_enabled(br) && netif_running(port) && netif_is_bridge_port(port) &&
 +		IS_WHNAT(port) && hnat_bridge_egress(port, pin->dmac, &vlans);
++	if (valid && pin->ingress) {
++		struct net_device *in = dev_get_by_index_rcu(&init_net, pin->ingress);
++		int ingress = skb->skb_iif;
++
++#if IS_ENABLED(CONFIG_BRIDGE_NETFILTER)
++		if (nf_bridge_info_get(skb))
++			ingress = nf_bridge_get_physinif(skb);
++#endif
++
++		valid = in && in != port && netif_running(br) && netif_running(in) &&
++			netif_is_bridge_port(in) && !is_vlan_dev(in) && !is_vlan_dev(port) &&
++			netdev_master_upper_dev_get_rcu(in) == br &&
++			ingress == pin->ingress && is_valid_ether_addr(pin->smac) &&
++			ether_addr_equal(pin->smac, eth_hdr(skb)->h_source) &&
++			hnat_bridge_egress(in, pin->smac, &vlans);
++	}
 +	rcu_read_unlock();
 +	return valid;
 +}
@@ -232,12 +314,12 @@ Keep policy, tuple, generation and final owner checks authoritative.
 -	u64 rx4, rx6, learn4, learn6, rate4, rate6;
 +struct hnat_bridge_events {
 +	u64 rx4, rx6, learn4, learn6, rate4, rate6;
-@@ -1777,3 +1850,4 @@
+@@ -1777,3 +1866,4 @@
  		   total.cloned, total.copied, total.failed, total.miss4,
  		   total.rx4, total.rx6);
 +	whnat_stage_show(m);
  }
-@@ -1784,3 +1858,13 @@
+@@ -1784,3 +1874,13 @@
  	if (!skb)
  		goto drop;
 +	if (state->hook == NF_BR_PRE_ROUTING && skb->pkt_type == PACKET_OTHERHOST) {
@@ -251,7 +333,7 @@ Keep policy, tuple, generation and final owner checks authoritative.
 +			whnat_event(skb, pre_other);
 +	}
  	/* An RX threshold alone is not evidence of bridge forwarding:
-@@ -1844,6 +1928,14 @@
+@@ -1844,6 +1944,14 @@
  	if (!HAS_HQOS_MAGIC_TAG(skb) && !is_ppe_support_type(skb)) {
 +		if (state->hook == NF_BR_PRE_ROUTING && skb->pkt_type == PACKET_OTHERHOST)
 +			whnat_event(skb, pre_filtered);
@@ -266,23 +348,130 @@ Keep policy, tuple, generation and final owner checks authoritative.
 +		else if (skb_hnat_reason(skb) == HIT_UNBIND_RATE_REACH)
 +			whnat_event(skb, pre_ready);
 +	}
-@@ -2282,3 +2374,4 @@
+@@ -2282,3 +2390,111 @@
++/* ppe_fill_info_blk() samples the hardware clock on every candidate.
++ * WARP assigns a fresh timestamp on publish. Normalize only this field
++ * in a private copy, never the live slot or the saved retry deadline.
++ */
++static bool hnat_whnat_same_prefill(const struct foe_entry *saved,
++				    const struct foe_entry *entry)
++{
++	struct foe_entry candidate;
++
++	memcpy(&candidate, entry, sizeof(candidate));
++	candidate.bfib1.time_stamp = saved->bfib1.time_stamp;
++	return !memcmp(saved, &candidate, sizeof(candidate));
++}
++
++/* Only native Ethernet -> Wi-Fi on one bridge can share a queued
++ * prefill. This is a second opportunity to confirm the same descriptor,
++ * not a new binding. Never extend the original retry window.
++ */
++static bool hnat_whnat_pending(struct sk_buff *skb, struct hnat_whnat_pin *pin,
++			       const struct ethhdr *eth,
++			       const struct foe_entry *entry, bool bridge6)
++{
++	struct net_device *in, *br;
++	struct hnat_flow_entry *flow;
++	u32 ppe = skb_hnat_ppe(skb), slot = skb_hnat_entry(skb);
++	u8 sport = skb_hnat_sport(skb);
++	bool pending = false;
++
++	if (!skb_hnat_is_hashed(skb) ||
++	    (sport != NR_GMAC1_PORT && sport != NR_GMAC2_PORT && sport != NR_GMAC3_PORT) ||
++	    !skb->skb_iif || skb->skb_iif == pin->port ||
++	    (pin->ingress && pin->ingress != skb->skb_iif) ||
++	    skb->mark || skb->sk || skb->encapsulation || skb_sec_path(skb) ||
++	    (skb_dst(skb) && dst_xfrm(skb_dst(skb))) || entry->bfib1.vlan_layer ||
++	    skb_vlan_tag_present(skb) || is_hnat_info_filled(skb) ||
++	    skb_hnat_reason(skb) != HIT_UNBIND_RATE_REACH ||
++	    (bridge6 ? !IS_IPV6_5T_ROUTE(entry) : !IS_IPV4_HNAPT(entry)))
++		return false;
++
++	in = dev_get_by_index_rcu(&init_net, skb->skb_iif);
++	if (!in || !netif_is_bridge_port(in) || !netif_running(in) || IS_WHNAT(in))
++		return false;
++	br = netdev_master_upper_dev_get_rcu(in);
++	if (!br || br->ifindex != pin->bridge || !netif_running(br))
++		return false;
++	pin->ingress = in->ifindex;
++	ether_addr_copy(pin->smac, eth->h_source);
++	/* The empty hint can only take the regular prefill path. */
++	if (!hnat_priv->foe_flow[ppe] || hlist_empty(&hnat_priv->foe_flow[ppe][slot / 4]))
++		return false;
++
++	spin_lock_bh(&hnat_priv->flow_entry_lock);
++	flow = hnat_flow_entry_search(entry, ppe, slot, false);
++	if (flow && !flow->tunnel_dev && !flow->tunnel_ct &&
++	    time_before(jiffies, flow->last_update + msecs_to_jiffies(20)) &&
++	    flow->pin.ingress == pin->ingress && flow->pin.bridge == pin->bridge &&
++	    flow->pin.port == pin->port && flow->pin.protocol == pin->protocol &&
++	    ether_addr_equal(flow->pin.smac, pin->smac) &&
++	    ether_addr_equal(flow->pin.dmac, pin->dmac) &&
++	    hnat_whnat_same_prefill(&flow->data, entry))
++		pending = hnat_account_bridge_pending(hnat_priv, ppe, slot,
++						      flow->generation, skb, entry, bridge6);
++	spin_unlock_bh(&hnat_priv->flow_entry_lock);
++	return pending;
++}
++
++/* Queued skbs can reach WARP after a sibling consumed the shadow.
++ * A non-UNBIND observation is only a reason to skip learning on this skb.
++ * Never infer the owner from BIND or assign its bytes to the new packet.
++ */
++static bool hnat_whnat_tx_done(struct sk_buff *skb, const struct foe_entry *live)
++{
++	u32 state = (READ_ONCE(live->ipv4_hnapt.info_blk1) >> 28) & 3;
++
++	if (state == UNBIND)
++		return false;
++	whnat_event(skb, tx_shadow_missing);
++	if (state == BIND)
++		whnat_event(skb, tx_slot_bound);
++	else
++		whnat_event(skb, tx_slot_inactive);
++	return true;
++}
++
++/* A live-key lookup failed under flow_entry_lock. Distinguish an empty
++ * slot from a conflicting key without taking another generation snapshot.
++ */
++static void hnat_whnat_tx_miss(struct sk_buff *skb, const struct foe_entry *live)
++{
++	u32 ppe = skb_hnat_ppe(skb), slot = skb_hnat_entry(skb);
++	struct hnat_flow_entry *flow;
++
++	lockdep_assert_held(&hnat_priv->flow_entry_lock);
++	if (hnat_whnat_tx_done(skb, live))
++		return;
++	whnat_event(skb, tx_shadow_missing);
++	if (hnat_priv->foe_flow[ppe]) {
++		hlist_for_each_entry(flow, &hnat_priv->foe_flow[ppe][slot / 4], list) {
++			if (flow->ppe_index == ppe && flow->hash == slot) {
++				whnat_event(skb, tx_shadow_conflict);
++				return;
++			}
++		}
++	}
++	whnat_event(skb, tx_shadow_empty);
++}
++
  static bool hnat_flow_entry_store(const struct foe_entry *entry, u32 ppe,
  				  u32 slot, u64 generation, struct net_device *tunnel_dev,
 +				  const struct hnat_whnat_pin *pin,
  				  struct nf_conn *ct, enum ip_conntrack_info ctinfo)
-@@ -2310,3 +2403,4 @@
+@@ -2310,3 +2526,4 @@
  	memcpy(&new_flow->data, entry, sizeof(*entry));
 +	new_flow->pin = *pin;
  	new_flow->ppe_index = ppe;
  	new_flow->hash = slot;
-@@ -2346,4 +2440,5 @@
+@@ -2346,4 +2563,5 @@
  	if (found) {
  		memcpy(&found->data, entry, sizeof(*entry));
 +		found->pin = *pin;
  		found->generation = generation;
  		found->last_update = jiffies;
-@@ -2960,6 +3055,9 @@
+@@ -2960,6 +3178,9 @@
  				if (empty_key) {
  					const struct nf_conntrack_tuple *key;
  
@@ -293,7 +482,7 @@ Keep policy, tuple, generation and final owner checks authoritative.
  						return hnat_diag_skip(skb, HNAT_DIAG_ACCOUNT_OWNER);
 +					}
  					key = nf_ct_tuple(ct, CTINFO2DIR(ctinfo));
-@@ -3488,4 +3586,6 @@
+@@ -3488,4 +3709,6 @@
  	if ((empty_key || FROM_WED(skb)) && skb->protocol == htons(ETH_P_IP) &&
  	    !skb->encapsulation &&
 -	    !hnat_flow_ipv4_ct_match(skb, &entry, ct, ctinfo))
@@ -301,7 +490,7 @@ Keep policy, tuple, generation and final owner checks authoritative.
 +		whnat_event(skb, key_reject);
  		return hnat_diag_skip(skb, HNAT_DIAG_ACCOUNT_OWNER);
 +	}
-@@ -3512,4 +3612,16 @@
+@@ -3512,7 +3735,40 @@
  	if (whnat || tunnel_prefill) {
 +		struct hnat_whnat_pin pin = {};
 +
@@ -319,7 +508,31 @@ Keep policy, tuple, generation and final owner checks authoritative.
 +			whnat_event(skb, prefill_tuple);
  			return hnat_diag_skip(skb, HNAT_DIAG_ACCOUNT_OWNER);
 +		}
-@@ -3519,4 +3631,6 @@
++		/* A tracked IPv4 or IPv6 bridge still has a physical input port.
++		 * Save its identity separately from the no-CT sharing decision.
++		 * Check both FDB entries outside the locks at WARP completion.
++		 */
++		if (pin.port && (frame->bridge6 || (!frame->routed && IS_IPV4_GRP(&entry)))) {
++			pin.ingress = skb->skb_iif;
++#if IS_ENABLED(CONFIG_BRIDGE_NETFILTER)
++			if (nf_bridge_info_get(skb))
++				pin.ingress = nf_bridge_get_physinif(skb);
++#endif
++			if (pin.ingress <= 0 || pin.ingress == pin.port)
++				return hnat_diag_skip(skb, HNAT_DIAG_VLAN_POLICY);
++			ether_addr_copy(pin.smac, eth->h_source);
++		}
++		if (pin.port && !frame->routed && !ct && ctinfo != IP_CT_UNTRACKED && !empty_key &&
++		    !hw_path->pppoe_cookie &&
++		    hnat_whnat_pending(skb, &pin, eth, &entry, frame->bridge6)) {
++			skb_hnat_filled(skb) = HNAT_INFO_FILLED;
++			whnat_event(skb, prefill_shared);
++			return 0;
++		}
+ 		account_handled = hnat_account_commit_vif(hnat_priv, skb_hnat_ppe(skb),
+ 						      skb_hnat_entry(skb), skb,
+ 						      &entry, true, &accepted, vif, hw_path->pppoe_cookie,
+@@ -3519,4 +3775,6 @@
  		if ((account_handled && !accepted) ||
 -		    (!account_handled && hnat_priv->data->per_flow_accounting))
 +		    (!account_handled && hnat_priv->data->per_flow_accounting)) {
@@ -327,18 +540,18 @@ Keep policy, tuple, generation and final owner checks authoritative.
  			return hnat_diag_skip(skb, account_handled ? HNAT_DIAG_ACCOUNT_OWNER : HNAT_DIAG_ACCOUNT_UNAVAILABLE);
 +		}
  		if (account_handled &&
-@@ -3525,3 +3639,4 @@
+@@ -3525,3 +3783,4 @@
  						     &account_generation)) {
 +			whnat_event(skb, prefill_epoch);
  			/* Pause/bulk retirement owns this epoch; no token was obtained. */
  			return hnat_diag_skip(skb, HNAT_DIAG_ACCOUNT_OWNER);
-@@ -3529,4 +3644,5 @@
+@@ -3529,4 +3788,5 @@
  		if (!hnat_flow_entry_store(&entry, skb_hnat_ppe(skb),
  					   skb_hnat_entry(skb), account_generation,
  					   tunnel_prefill ? (struct net_device *)dev : NULL,
 +					   &pin,
  					   ct, ctinfo)) {
-@@ -3533,5 +3649,14 @@
+@@ -3533,5 +3793,14 @@
  							   skb_hnat_entry(skb), account_generation);
 +			whnat_event(skb, prefill_store);
  			return hnat_diag_skip(skb, HNAT_DIAG_REJECTED);
@@ -353,12 +566,12 @@ Keep policy, tuple, generation and final owner checks authoritative.
 +				whnat_event(skb, prefill_gso);
 +		}
  		return 0;
-@@ -3599,3 +3724,4 @@
+@@ -3599,3 +3868,4 @@
  	u64 account_generation = 0, shadow_sequence;
 +	struct hnat_whnat_pin pin;
  	bool account_handled, accepted = false, notify_bind = false;
  	struct ethhdr *eth;
-@@ -3605,9 +3731,26 @@
+@@ -3605,9 +3875,26 @@
 -	if (skb_sec_path(skb))
 -                return NF_ACCEPT;
 +	if (skb_sec_path(skb)) {
@@ -390,7 +603,7 @@ Keep policy, tuple, generation and final owner checks authoritative.
 +		whnat_event(skb, tx_guard);
  		return NF_ACCEPT;
 +	}
-@@ -3619,10 +3762,23 @@
+@@ -3619,10 +3906,23 @@
  	if ((gmac_no != NR_WDMA0_PORT) && (gmac_no != NR_WDMA1_PORT) &&
 -	    (gmac_no != NR_WDMA2_PORT) && (gmac_no != NR_WHNAT_WDMA_PORT))
 +	    (gmac_no != NR_WDMA2_PORT) && (gmac_no != NR_WHNAT_WDMA_PORT)) {
@@ -420,7 +633,10 @@ Keep policy, tuple, generation and final owner checks authoritative.
 +		return NF_ACCEPT;
 +	}
  
-@@ -3630,8 +3786,10 @@
+@@ -3629,9 +3929,13 @@
+ 	hw_entry = &hnat_priv->foe_table_cpu[skb_hnat_ppe(skb)][skb_hnat_entry(skb)];
++	if (hnat_whnat_tx_done(skb, hw_entry))
++		return NF_ACCEPT;
  	if (hnat_priv->data->per_flow_accounting &&
  	    !hnat_account_generation_snapshot(hnat_priv, skb_hnat_ppe(skb),
  					      skb_hnat_entry(skb),
@@ -432,11 +648,11 @@ Keep policy, tuple, generation and final owner checks authoritative.
  
  	/* Follow the official flow-key chain. Only the skb marked by the
  	 * matching software prefill may consume the saved full entry.
-@@ -3644,4 +3802,14 @@
+@@ -3644,4 +3948,14 @@
  	    flow->generation != account_generation ||
  	    !hnat_flow_entry_unbind_match(&flow->data, hw_entry)) {
 +		if (!flow)
-+			whnat_event(skb, tx_shadow_missing);
++			hnat_whnat_tx_miss(skb, hw_entry);
 +		else if (flow->tunnel_dev)
 +			whnat_event(skb, tx_shadow_tunnel);
 +		else if (time_after_eq(jiffies, flow->last_update + 3 * HZ))
@@ -447,7 +663,7 @@ Keep policy, tuple, generation and final owner checks authoritative.
 +			whnat_event(skb, tx_key);
  		if (flow && time_after_eq(jiffies, flow->last_update + 3 * HZ))
  			hnat_flow_entry_delete(flow);
-@@ -3651,4 +3819,9 @@
+@@ -3651,4 +3965,9 @@
  	memcpy(&entry, &flow->data, sizeof(entry));
 +	pin = flow->pin;
  	shadow_sequence = flow->sequence;
@@ -457,7 +673,7 @@ Keep policy, tuple, generation and final owner checks authoritative.
 +		return NF_ACCEPT;
 +	}
  
-@@ -3655,6 +3828,8 @@
+@@ -3655,6 +3974,8 @@
  	ct = nf_ct_get(skb, &ctinfo);
  	if (ct ? !hnat_flow_ipv4_ct_match(skb, &entry, ct, ctinfo) :
 -		 !hnat_flow_ipv4_tuple_match(skb, &entry))
@@ -467,7 +683,7 @@ Keep policy, tuple, generation and final owner checks authoritative.
 +	}
  
  	eth = eth_hdr(skb);
-@@ -3663,4 +3838,6 @@
+@@ -3663,4 +3984,6 @@
  	if (!hnat_priv->data->mcast) {
 -		if (is_multicast_ether_addr(eth->h_dest))
 +		if (is_multicast_ether_addr(eth->h_dest)) {
@@ -475,12 +691,12 @@ Keep policy, tuple, generation and final owner checks authoritative.
  			return NF_ACCEPT;
 +		}
  
-@@ -3701,3 +3878,4 @@
+@@ -3701,3 +4024,4 @@
  	    !hnat_fill_vlans(&entry, &frame.vlans)) {
 +		whnat_event(skb, tx_frame);
  		if (IS_IPV6_5T_ROUTE(&entry))
  			atomic64_inc(&hnat_priv->v6_wdma_reject[skb_hnat_ppe(skb)]);
-@@ -3706,6 +3884,8 @@
+@@ -3706,6 +4030,8 @@
  	if (!!frame.pppoe_sid != !!entry.bfib1.psn ||
  	    (frame.pppoe_sid && frame.pppoe_sid != (IS_IPV4_GRP(&entry) ?
 -	     entry.ipv4_hnapt.pppoe_id : entry.ipv6_5t_route.pppoe_id)))
@@ -490,7 +706,7 @@ Keep policy, tuple, generation and final owner checks authoritative.
 +	}
  
  	/* MT7622 wifi hw_nat not support QoS */
-@@ -3910,12 +4090,17 @@
+@@ -3910,12 +4236,17 @@
  			 entry.ipv6_5t_route.tops_entry) != rx->entry ||
 -		    !hnat_tunnel_rx_bind_lock(rx, &rx_token))
 +		    !hnat_tunnel_rx_bind_lock(rx, &rx_token)) {
@@ -510,7 +726,7 @@ Keep policy, tuple, generation and final owner checks authoritative.
 +	}
  #endif
  	spin_lock_bh(&hnat_priv->entry_lock);
-@@ -3926,9 +4111,11 @@
+@@ -3926,9 +4257,11 @@
  					  account_generation, shadow_sequence,
  					  &flow)) {
 +		whnat_event(skb, tx_stale);
@@ -522,18 +738,18 @@ Keep policy, tuple, generation and final owner checks authoritative.
 +		whnat_event(skb, tx_reused);
  		hnat_flow_entry_delete(flow);
  		spin_unlock_bh(&hnat_priv->flow_entry_lock);
-@@ -3945,3 +4132,4 @@
+@@ -3945,3 +4278,4 @@
  	if (account_handled && !accepted) {
 +		whnat_event(skb, tx_owner);
  		if (IS_IPV6_5T_ROUTE(&entry))
  			atomic64_inc(&hnat_priv->v6_wdma_reject[skb_hnat_ppe(skb)]);
-@@ -3956,4 +4144,5 @@
+@@ -3956,4 +4290,5 @@
  		if (hnat_priv->data->per_flow_accounting ||
  		    !hnat_flow_entry_unbind_match(&entry, hw_entry)) {
 +			whnat_event(skb, tx_unavailable);
  			hnat_flow_entry_delete(flow);
  			spin_unlock_bh(&hnat_priv->flow_entry_lock);
-@@ -4023,3 +4212,14 @@
+@@ -4023,3 +4358,14 @@
  	spin_unlock_bh(&hnat_priv->entry_lock);
 +	whnat_event(skb, tx_publish);
 +	if (gmac_no == NR_WDMA0_PORT)
@@ -548,7 +764,7 @@ Keep policy, tuple, generation and final owner checks authoritative.
 +		whnat_event(skb, tx_account_accepted);
  	notify_bind = true;
  rx_unlock:
-@@ -4954,5 +5154,7 @@
+@@ -4954,5 +5300,7 @@
  	bool v6 = skb->protocol == htons(ETH_P_IPV6);
  
 +	if (out && netif_is_bridge_port(out) && !skb_hnat_is_hashed(skb))
@@ -556,12 +772,12 @@ Keep policy, tuple, generation and final owner checks authoritative.
  	if ((!v6 && skb->protocol != htons(ETH_P_IP)) || !skb->skb_iif ||
  	    !out || !netif_is_bridge_port(out) || !skb_hnat_is_hashed(skb) ||
  	    !skb_mac_header_was_set(skb) ||
-@@ -4963,3 +5165,4 @@
+@@ -4963,3 +5311,4 @@
  	if (skb_hnat_reason(skb) == HIT_UNBIND) {
 +		whnat_event(skb, post_learn);
  		if (v6)
  			this_cpu_inc(hnat_br_events.learn6);
-@@ -4970,4 +5173,9 @@
+@@ -4970,4 +5319,9 @@
 -	if (skb_hnat_reason(skb) != HIT_UNBIND_RATE_REACH)
 +	if (skb_hnat_reason(skb) != HIT_UNBIND_RATE_REACH) {
 +		whnat_event(skb, post_other);
@@ -572,7 +788,7 @@ Keep policy, tuple, generation and final owner checks authoritative.
 +		whnat_event(skb, post_gso);
  	if (v6)
  		this_cpu_inc(hnat_br_events.rate6);
-@@ -5032,5 +5240,6 @@
+@@ -5032,5 +5386,6 @@
  						.virt_dev = (struct net_device*)out,
  						.priority = skb->priority,
 -						.skb_hash = skb_hnat_entry(skb) };
@@ -580,7 +796,7 @@ Keep policy, tuple, generation and final owner checks authoritative.
 +							skb_hnat_entry(skb) : 0 };
  	const struct net_device *arp_dev = out;
  	const struct net_device *route_out = out;
-@@ -5042,10 +5251,13 @@
+@@ -5042,10 +5397,13 @@
  	if (!fn && hnat_bridge_unicast_prepare(skb, out))
  		return hnat_diag_skip(skb, HNAT_DIAG_REJECTED);
  	if (skb_header_cloned(skb) &&
@@ -595,7 +811,7 @@ Keep policy, tuple, generation and final owner checks authoritative.
  	    skb_hnat_tops(skb) && skb_hnat_is_decap(skb)) {
  		skb_hnat_alg(skb) = 1;
  		return hnat_diag_skip(skb, HNAT_DIAG_REJECTED);
-@@ -5179,7 +5391,39 @@
+@@ -5179,7 +5537,39 @@
  			else if (!frame.routed && frame.protocol == htons(ETH_P_IP))
  				this_cpu_inc(hnat_br_events.miss4);
 +			if (!frame.routed)
@@ -635,7 +851,7 @@ Keep policy, tuple, generation and final owner checks authoritative.
 +		}
  #if defined(CONFIG_MEDIATEK_NETSYS_V3)
  		/* Keep VLAN, PPPoE, TOPS and translated traffic on their existing
-@@ -5707,8 +5951,14 @@
+@@ -5707,8 +6097,14 @@
  	if (!strncmp(state->out->name, "ra", 2) && !is_from_extge(skb) &&
  	    !(is_magic_tag_valid(skb) &&
  	      (FROM_GE_PPD(skb) || FROM_GE_LAN_GRP(skb) || FROM_GE_WAN(skb) ||
@@ -650,3 +866,36 @@ Keep policy, tuple, generation and final owner checks authoritative.
  			return NF_ACCEPT;
  		if (!do_hnat_cpu_to_ge(skb))
  			return NF_STOLEN;
+--- a/drivers/net/ethernet/mediatek/mtk_hnat/hnat_account.h
++++ b/drivers/net/ethernet/mediatek/mtk_hnat/hnat_account.h
+@@ -61,4 +61,7 @@
+ 			     enum hnat_bind_path path, bool bridge_candidate);
+ bool hnat_bridge_tuple_verified(struct sk_buff *skb, const struct foe_entry *e);
++bool hnat_account_bridge_pending(struct mtk_hnat *h, u32 ppe, u32 slot,
++				 u64 generation, struct sk_buff *skb,
++				 const struct foe_entry *entry, bool bridge6);
+ bool hnat_account_tunnel_commit(struct mtk_hnat *h, u32 ppe, u32 slot,
+ 			       struct nf_conn *ct, u8 ctinfo,
+--- a/drivers/net/ethernet/mediatek/mtk_hnat/hnat_bridge.h
++++ b/drivers/net/ethernet/mediatek/mtk_hnat/hnat_bridge.h
+@@ -46,6 +46,20 @@
+ 	struct hnat_slot *s = &p->slots[slot];
+ 
+ 	if (s->bridge && !bridge_matches(h, ppe, slot)) {
++		/* A lifetime observation only. The PPE can change the
++		 * descriptor independently of this lock. Never credit it.
++		 */
++		u32 info = READ_ONCE(h->foe_table_cpu[ppe][slot].ipv4_hnapt.info_blk1);
++		u32 state = (info >> 28) & 3;
++
++		if (!s->bridge->observed)
++			p->bridge_end_unseen++;
++		if (state == FIN)
++			p->bridge_end_fin++;
++		else if (state == BIND)
++			p->bridge_end_bound++;
++		else
++			p->bridge_end_inactive++;
+ 		p->bridge_stale++;
+ 		s->gap = GAP_BRIDGE;
+ 		bridge_forget(p, s);

@@ -34,7 +34,7 @@ index a9138d2..3f6873a 100644
  	// HG MXPD-483II-F 2.5G supports 2500Base-X, but incorrectly reports
  	// 2600MBd in their EERPOM
  	SFP_QUIRK_M("HG GENUINE", "MXPD-483II", sfp_quirk_2500basex),
-@@ -611,6 +638,7 @@
+@@ -611,6 +618,7 @@
  	SFP_QUIRK_F("OEM", "RTSFP-10", sfp_fixup_rollball_cc),
  	SFP_QUIRK_F("OEM", "RTSFP-10G", sfp_fixup_rollball_cc),
  	SFP_QUIRK_F("OEM", "TNBYV02-C0X-C3", sfp_fixup_rollball_cc),
@@ -42,7 +42,7 @@ index a9138d2..3f6873a 100644
  	SFP_QUIRK_F("Turris", "RTSFP-10", sfp_fixup_rollball),
  	SFP_QUIRK_F("Turris", "RTSFP-10G", sfp_fixup_rollball),
  	SFP_QUIRK_F("JESS-LINK", "P60000BBC001-1", sfp_fixup_rollball),
-@@ -2406,6 +2434,8 @@
+@@ -2406,6 +2414,8 @@
  		else
  			dev_info(sfp->dev,
  				 "Detected broken RTL8672/RTL9601C emulated EEPROM\n");
@@ -51,7 +51,7 @@ index a9138d2..3f6873a 100644
  	}
  
  	/* Cotsworks do not seem to update the checksums when they
-@@ -3408,3 +3438,4 @@
+@@ -3408,3 +3418,4 @@
  MODULE_ALIAS("platform:sfp");
  MODULE_AUTHOR("Russell King");
  MODULE_LICENSE("GPL v2");

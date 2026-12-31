@@ -104,7 +104,7 @@
  	reserved-memory {
  		ranges;
  		#address-cells = <2>;
-@@ -208,31 +297,36 @@
+@@ -208,31 +298,36 @@
  			no-map;
  		};
  
@@ -155,7 +155,7 @@
  	};
  
  	gsw: gsw@15020000 {
-@@ -828,6 +922,22 @@
+@@ -828,6 +923,22 @@
  			status = "disabled";
  		};
  
@@ -178,7 +178,7 @@
  		spi0: spi@11007000 {
  			compatible = "mediatek,ipm-spi-quad", "mediatek,spi-ipm";
  			reg = <0 0x11007000 0 0x100>;
-@@ -1264,56 +1374,22 @@
+@@ -1264,56 +1375,22 @@
  		};
  
  		ethsys: syscon@15000000 {
@@ -248,7 +248,7 @@
  		switch: switch@15020000 {
  			compatible = "mediatek,mt7988-switch";
  			reg = <0 0x15020000 0 0x8000>;
-@@ -1549,7 +1625,7 @@
+@@ -1549,7 +1626,7 @@
  						 <&apmixedsys CLK_APMIXED_SGMPLL>;
  			mediatek,ethsys = <&ethsys>;
  			mediatek,infracfg = <&topmisc>;
@@ -257,7 +257,7 @@
  			#address-cells = <1>;
  			#size-cells = <0>;
  
-@@ -1623,72 +1699,7 @@
+@@ -1623,72 +1700,7 @@
  		       ext-devices-prefix = "usb","wwan","rmnet","eth3","eth4","phy";
                 };
  

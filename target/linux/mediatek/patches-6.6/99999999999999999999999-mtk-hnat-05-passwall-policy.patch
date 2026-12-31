@@ -356,3 +356,28 @@
  	if (xlat_toggle && !mtk_464xlat_post_process(skb, out))
  		return hnat_diag_skip(skb, HNAT_DIAG_REJECTED);
  
+--- a/drivers/net/ethernet/mediatek/mtk_ppe_offload.c
++++ b/drivers/net/ethernet/mediatek/mtk_ppe_offload.c
+@@ -329,6 +329,8 @@
+ 	if (f->flow && f->flow->ct) {
+ 		ct = f->flow->ct;
+-		ct_mark = ct->mark;
++#ifdef CONFIG_NF_CONNTRACK_MARK
++		ct_mark = READ_ONCE(ct->mark);
++#endif
+ 	}
+ 
+ 	if ((eth->qos_toggle == 2 || eth->qos_toggle == 3) && mtk_ppe_check_pppq_path(mac, idev, dsa_port)) {
+@@ -394,6 +396,12 @@
+ 	if (rhashtable_lookup(&eth->flow_table, &f->cookie, mtk_flow_ht_params))
+ 		return -EEXIST;
+ 
++#ifdef CONFIG_NF_CONNTRACK_MARK
++	/* Same exception tag as the private HNAT path. */
++	if (f->flow && f->flow->ct && READ_ONCE(f->flow->ct->mark) == 0x99)
++		return -EOPNOTSUPP;
++#endif
++
+ 	if (flow_rule_match_key(rule, FLOW_DISSECTOR_KEY_META)) {
+ 		struct flow_match_meta match;
+ 

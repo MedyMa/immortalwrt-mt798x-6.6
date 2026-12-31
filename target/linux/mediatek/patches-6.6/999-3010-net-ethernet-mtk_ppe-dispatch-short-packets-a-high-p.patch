@@ -78,7 +78,7 @@ Signed-off-by: Bo-Cun Chen <bc-bocun.chen@mediatek.com>
 +#include <linux/math64.h>
  #include <linux/rhashtable.h>
  #include <linux/ip.h>
-@@ -188,6 +188,89 @@ mtk_flow_get_dsa_port(struct net_device
+@@ -188,6 +189,89 @@ mtk_flow_get_dsa_port(struct net_device
  }
  
  static int
@@ -168,7 +168,7 @@ Signed-off-by: Bo-Cun Chen <bc-bocun.chen@mediatek.com>
  mtk_flow_set_output_device(struct mtk_eth *eth, struct mtk_foe_entry *foe,
  			   struct net_device *idev, struct net_device *odev,
  			   struct flow_cls_offload *f, const u8 *dest_mac,
-@@ -249,13 +332,20 @@ mtk_flow_set_output_device(struct mtk_et
+@@ -249,13 +333,20 @@ mtk_flow_set_output_device(struct mtk_et
  		ct_mark = ct->mark;
  	}
  

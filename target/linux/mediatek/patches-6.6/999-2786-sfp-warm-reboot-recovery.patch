@@ -241,7 +241,7 @@ diff --git a/drivers/net/phy/sfp.c b/drivers/net/phy/sfp.c
  	int err, i;
  
  	sfp = sfp_alloc(&pdev->dev);
-@@ -3286,6 +3431,15 @@ static int sfp_probe(struct platform_device *pdev)
+@@ -3286,6 +3433,15 @@ static int sfp_probe(struct platform_device *pdev)
  		sfp->state |= SFP_F_RS0;
  	sfp_set_state(sfp, sfp->state);
  	sfp_module_tx_disable(sfp);

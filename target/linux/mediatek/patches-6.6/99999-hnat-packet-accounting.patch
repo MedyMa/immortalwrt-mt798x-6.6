@@ -350,7 +350,7 @@ Default n; requires matching early-mark/late-publish HNAT producer.
  void __nf_ct_refresh_acct(struct nf_conn *ct,
  			  enum ip_conntrack_info ctinfo,
  			  u32 extra_jiffies,
-@@ -2092,7 +2121,10 @@
+@@ -2092,7 +2117,10 @@
  		     enum ip_conntrack_info ctinfo,
  		     const struct sk_buff *skb)
  {

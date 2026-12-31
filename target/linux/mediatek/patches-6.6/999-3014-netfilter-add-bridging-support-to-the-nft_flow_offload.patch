@@ -146,7 +146,7 @@ Signed-off-by: Bo-Cun Chen <bc-bocun.chen@mediatek.com>
  				break;
  			case DEV_PATH_BR_VLAN_KEEP:
  				break;
-@@ -160,7 +222,6 @@
+@@ -160,7 +221,6 @@
  			info->xmit_type = FLOW_OFFLOAD_XMIT_DIRECT;
  			break;
  		default:
@@ -154,7 +154,7 @@ Signed-off-by: Bo-Cun Chen <bc-bocun.chen@mediatek.com>
  			break;
  		}
  	}
-@@ -191,22 +252,44 @@
+@@ -191,22 +251,44 @@
  	return found;
  }
  
@@ -205,7 +205,7 @@ Signed-off-by: Bo-Cun Chen <bc-bocun.chen@mediatek.com>
  
  	route->tuple[!dir].in.ifindex = info.indev->ifindex;
  	for (i = 0; i < info.num_encaps; i++) {
-@@ -223,13 +306,15 @@
+@@ -223,13 +305,15 @@
  		route->tuple[dir].out.hw_ifindex = info.hw_outdev->ifindex;
  		route->tuple[dir].xmit_type = info.xmit_type;
  	}
@@ -228,7 +228,7 @@ Signed-off-by: Bo-Cun Chen <bc-bocun.chen@mediatek.com>
  {
  	struct dst_entry *this_dst = skb_dst(pkt->skb);
  	struct dst_entry *other_dst = NULL;
-@@ -271,11 +356,87 @@
+@@ -271,11 +355,87 @@
  
  	if (route->tuple[dir].xmit_type	== FLOW_OFFLOAD_XMIT_NEIGH &&
  	    route->tuple[!dir].xmit_type == FLOW_OFFLOAD_XMIT_NEIGH) {
@@ -318,7 +318,7 @@ Signed-off-by: Bo-Cun Chen <bc-bocun.chen@mediatek.com>
  }
  
  static bool nft_flow_offload_skip(struct sk_buff *skb, int family)
-@@ -327,10 +488,12 @@
+@@ -327,10 +487,12 @@
  
  	switch (ct->tuplehash[IP_CT_DIR_ORIGINAL].tuple.dst.protonum) {
  	case IPPROTO_TCP:
@@ -333,7 +333,7 @@ Signed-off-by: Bo-Cun Chen <bc-bocun.chen@mediatek.com>
  			goto out;
  		break;
  	case IPPROTO_UDP:
-@@ -363,8 +526,13 @@
+@@ -363,8 +525,13 @@
  		goto out;
  
  	dir = CTINFO2DIR(ctinfo);

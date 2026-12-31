@@ -1,11 +1,15 @@
 From: MedyMa <75345465+MedyMa@users.noreply.github.com>
 Subject: [PATCH] net: mediatek: complete FE recovery and preserve mux ownership
 
+Backport the per-MAC SGMII mask (evan.zhang, 49a80ead2a0a) and
+MDIO final timeout sample (neal.yen, 63135ab9627e) to NETSYS.
+
 Match the WiFi stop and N9-normal recovery phases, wait for an explicitly
 registered NPU client, and leave DMA untouched after missing quiesce ACKs.
 Bound all waits and make them cancelable before device teardown. A failed
 stop-to-reset fallback must resume WiFi with RESET_DONE, not START_TRAFFIC.
 
+Use per-port SYSCFG0 updates for both USXGMII and SGMII routing.
 Track each MAC's successful open so a failed mux/reset reopen cannot close
 another port's DMA reference. Retry failed mux opens and exclude switches
 during FE recovery. Keep diagnostic readers alive until their nodes drain,
@@ -209,7 +213,73 @@ Signed-off-by: MedyMa <75345465+MedyMa@users.noreply.github.com>
  extern struct completion wait_ack_done;
 --- a/drivers/net/ethernet/mediatek/mtk_eth_soc.c
 +++ b/drivers/net/ethernet/mediatek/mtk_eth_soc.c
-@@ -1091,7 +1091,7 @@
+@@ -373,18 +373,19 @@
+ 
+ static int mtk_mdio_busy_wait(struct mtk_eth *eth)
+ {
+-	unsigned long t_start = jiffies;
++	u32 val;
++	int ret;
+ 
+-	while (1) {
+-		if (!(mtk_r32(eth, MTK_PHY_IAC) & PHY_IAC_ACCESS))
+-			return 0;
+-		if (time_after(jiffies, t_start + PHY_IAC_TIMEOUT))
+-			break;
+-		cond_resched();
+-	}
++	ret = read_poll_timeout(mtk_r32, val,
++				!(val & PHY_IAC_ACCESS),
++				10,
++				jiffies_to_usecs(PHY_IAC_TIMEOUT),
++				false,
++				eth, MTK_PHY_IAC);
++	if (ret)
++		dev_err(eth->dev, "mdio: MDIO timeout\n");
+ 
+-	dev_err(eth->dev, "mdio: MDIO timeout\n");
+-	return -ETIMEDOUT;
++	return ret;
+ }
+ 
+ int _mtk_mdio_write_c22(struct mtk_eth *eth, u32 phy_addr, u32 phy_reg,
+@@ -950,6 +951,25 @@
+ 	}
+ }
+ 
++static u32 mtk_syscfg0_sgmii_mask(struct mtk_mac *mac)
++{
++	struct mtk_eth *eth = mac->hw;
++
++	if (mtk_is_netsys_v1(eth))
++		return SYSCFG0_SGMII_MASK;
++
++	switch (mac->id) {
++	case MTK_GMAC1_ID:
++		return SYSCFG0_SGMII_GMAC1_V2;
++	case MTK_GMAC2_ID:
++		return SYSCFG0_SGMII_GMAC2_V2;
++	case MTK_GMAC3_ID:
++		return SYSCFG0_SGMII_GMAC3_V2;
++	default:
++		return 0;
++	}
++}
++
+ static void mtk_mac_config(struct phylink_config *config, unsigned int mode,
+ 			   const struct phylink_link_state *state)
+ {
+@@ -1050,8 +1070,7 @@
+ 		regmap_read(eth->ethsys, ETHSYS_SYSCFG0, &val);
+ 
+ 		regmap_update_bits(eth->ethsys, ETHSYS_SYSCFG0,
+-				   SYSCFG0_SGMII_MASK,
+-				   ~(u32)SYSCFG0_SGMII_MASK);
++				   mtk_syscfg0_sgmii_mask(mac), 0);
+ 
+ 		/* Save the syscfg0 value for mac_finish */
+ 		mac->syscfg0 = val;
+@@ -1091,7 +1110,7 @@
  			     mac->interface == PHY_INTERFACE_MODE_NA) &&
  			    !mtk_check_gmac23_idle(mac) &&
  			    !test_bit(MTK_RESETTING, &eth->state))
@@ -218,7 +288,22 @@ Signed-off-by: MedyMa <75345465+MedyMa@users.noreply.github.com>
  		}
  	}
  
-@@ -4418,7 +4418,7 @@
+@@ -1124,9 +1143,12 @@
+ 
+ 	/* Enable SGMII */
+ 	if (interface == PHY_INTERFACE_MODE_SGMII ||
+-	    phy_interface_mode_is_8023z(interface))
++	    phy_interface_mode_is_8023z(interface)) {
++		u32 sgmii_mask = mtk_syscfg0_sgmii_mask(mac);
++
+ 		regmap_update_bits(eth->ethsys, ETHSYS_SYSCFG0,
+-				   SYSCFG0_SGMII_MASK, mac->syscfg0);
++				   sgmii_mask, mac->syscfg0);
++	}
+ 
+ 	/* Setup gmac */
+ 	mcr_cur = mtk_r32(mac->hw, MTK_MAC_MCR(mac->id));
+@@ -4418,7 +4440,7 @@
  	netif_err(eth, tx_err, dev, "transmit timed out\n");
  
  	if (atomic_read(&eth->reset.force))
@@ -227,7 +312,7 @@ Signed-off-by: MedyMa <75345465+MedyMa@users.noreply.github.com>
  }
  
  static irqreturn_t mtk_handle_irq_rx(int irq, void *priv)
-@@ -4632,6 +4632,11 @@
+@@ -4632,6 +4654,11 @@
  	struct mtk_eth *eth = mac->hw;
  	struct mtk_mac *target_mac;
  	int i, err, ppe_num, mtu;
@@ -239,7 +324,7 @@ Signed-off-by: MedyMa <75345465+MedyMa@users.noreply.github.com>
  
  	ppe_num = eth->soc->ppe_num;
  
-@@ -4708,6 +4713,7 @@
+@@ -4708,6 +4735,7 @@
  		refcount_inc(&eth->dma_refcnt);
  	}
  
@@ -247,7 +332,7 @@ Signed-off-by: MedyMa <75345465+MedyMa@users.noreply.github.com>
  	phylink_start(mac->phylink);
  	netif_tx_start_all_queues(dev);
  
-@@ -4779,6 +4785,10 @@
+@@ -4779,6 +4807,10 @@
  	struct mtk_eth *eth = mac->hw;
  	int i;
  
@@ -258,7 +343,7 @@ Signed-off-by: MedyMa <75345465+MedyMa@users.noreply.github.com>
  	phylink_stop(mac->phylink);
  
  	netif_tx_disable(dev);
-@@ -5435,7 +5445,7 @@
+@@ -5435,7 +5467,7 @@
  
  	/* DMA stuck checks */
  	if (mtk_hw_check_dma_hang(eth) && atomic_read(&eth->reset.force))
@@ -267,7 +352,7 @@ Signed-off-by: MedyMa <75345465+MedyMa@users.noreply.github.com>
  
  out:
  	if (!test_bit(MTK_STOPPING, &eth->state))
-@@ -5757,24 +5767,17 @@
+@@ -5757,24 +5789,17 @@
  static void mt7988_esw_iomap(struct mtk_eth *eth)
  {
  	struct device_node *np;
@@ -301,7 +386,7 @@ Signed-off-by: MedyMa <75345465+MedyMa@users.noreply.github.com>
  	of_node_put(np);
  }
  
-@@ -5890,29 +5893,66 @@
+@@ -5890,29 +5915,66 @@
  	}
  }
  
@@ -370,7 +455,7 @@ Signed-off-by: MedyMa <75345465+MedyMa@users.noreply.github.com>
  			call_netdevice_notifiers(MTK_FE_STOP_TRAFFIC,
  						 eth->netdev[i]);
  		else
-@@ -5920,23 +5960,38 @@
+@@ -5920,23 +5982,38 @@
  						 eth->netdev[i]);
  
  		rtnl_unlock();
@@ -414,7 +499,7 @@ Signed-off-by: MedyMa <75345465+MedyMa@users.noreply.github.com>
  	}
  	//mtk_wed_fe_reset();
  	/* Run again reset preliminary configuration in order to avoid any
-@@ -5991,11 +6046,12 @@
+@@ -5991,11 +6068,12 @@
  		if (!eth->netdev[i])
  			continue;
  
@@ -428,7 +513,7 @@ Signed-off-by: MedyMa <75345465+MedyMa@users.noreply.github.com>
  			pr_info("send MTK_FE_RESET_DONE event !\n");
  			call_netdevice_notifiers(MTK_FE_RESET_DONE,
  						 eth->netdev[i]);
-@@ -6003,19 +6059,37 @@
+@@ -6003,19 +6081,37 @@
  			if (mtk_is_netsys_v3_or_greater(eth) && mtk_wifi_num > 0) {
  				pr_info("waiting done ack from wifi\n");
  				rtnl_unlock();
@@ -467,7 +552,7 @@ Signed-off-by: MedyMa <75345465+MedyMa@users.noreply.github.com>
  	rtnl_unlock();
  }
  
-@@ -6522,7 +6596,8 @@
+@@ -6522,7 +6618,8 @@
  	struct mtk_eth *eth = mac->hw;
  	struct net_device *dev = eth->netdev[mac->id];
  	unsigned int new_channel;
@@ -477,7 +562,7 @@ Signed-off-by: MedyMa <75345465+MedyMa@users.noreply.github.com>
  
  	if (test_bit(MTK_STOPPING, &eth->state))
  		return;
-@@ -6535,11 +6610,12 @@
+@@ -6535,11 +6632,12 @@
  		goto reschedule;
  	new_channel = sfp_present ? mux->sfp_present_channel : !mux->sfp_present_channel;
  
@@ -492,7 +577,7 @@ Signed-off-by: MedyMa <75345465+MedyMa@users.noreply.github.com>
  		rtnl_unlock();
  		goto reschedule;
  	}
-@@ -6553,15 +6629,18 @@
+@@ -6553,15 +6651,18 @@
  
  	gpiod_set_value_cansleep(mux->chan_sel_gpio, new_channel);
  
@@ -516,7 +601,7 @@ Signed-off-by: MedyMa <75345465+MedyMa@users.noreply.github.com>
  }
  
  static int mtk_add_mux_channel(struct mtk_mux *mux, struct device_node *np)
-@@ -7065,6 +7144,22 @@
+@@ -7065,6 +7166,22 @@
  	}
  }
  
@@ -539,7 +624,7 @@ Signed-off-by: MedyMa <75345465+MedyMa@users.noreply.github.com>
  static int mtk_probe(struct platform_device *pdev)
  {
  	struct resource *res = NULL, *res_sram;
-@@ -7120,6 +7215,7 @@
+@@ -7120,6 +7237,7 @@
  	}
  
  	spin_lock_init(&eth->page_lock);
@@ -547,7 +632,7 @@ Signed-off-by: MedyMa <75345465+MedyMa@users.noreply.github.com>
  	spin_lock_init(&eth->tx_irq_lock);
  	spin_lock_init(&eth->rx_irq_lock);
  	spin_lock_init(&eth->dim_lock);
-@@ -7477,27 +7573,26 @@
+@@ -7477,27 +7595,26 @@
  	return 0;
  
  err_unreg_netdev:
@@ -581,7 +666,7 @@ Signed-off-by: MedyMa <75345465+MedyMa@users.noreply.github.com>
  	mtk_free_dev(eth);
  	if (eth->esw_base)
  		iounmap(eth->esw_base);
-@@ -7506,20 +7608,14 @@
+@@ -7506,20 +7630,14 @@
  static int mtk_remove(struct platform_device *pdev)
  {
  	struct mtk_eth *eth = platform_get_drvdata(pdev);
@@ -605,7 +690,7 @@ Signed-off-by: MedyMa <75345465+MedyMa@users.noreply.github.com>
  
  	/* unregister_netdev() closes each running port under RTNL, while its
  	 * NAPI, phylink and PCS dependencies are still alive.
-@@ -7534,7 +7628,9 @@
+@@ -7534,7 +7650,9 @@
  	mtk_wed_exit();
  	mtk_cleanup(eth);
  	free_netdev(eth->dummy_dev);
@@ -639,3 +724,80 @@ Signed-off-by: MedyMa <75345465+MedyMa@users.noreply.github.com>
  };
  
  /* struct mtk_mux_data -	the structure that holds the private data about the
+--- a/drivers/net/ethernet/mediatek/mtk_eth_path.c
++++ b/drivers/net/ethernet/mediatek/mtk_eth_path.c
+@@ -201,32 +201,28 @@
+ static int set_mux_gmac123_to_usxgmii(struct mtk_eth *eth, u64 path)
+ {
+-	unsigned int val = 0;
++	unsigned int mask = 0;
+ 	bool updated = true;
+ 	int mac_id = 0;
+ 
+-	/* Disable SYSCFG1 SGMII */
+-	regmap_read(eth->ethsys, ETHSYS_SYSCFG0, &val);
+-
+ 	switch (path) {
+ 	case MTK_ETH_PATH_GMAC1_USXGMII:
+-		val &= ~(u32)SYSCFG0_SGMII_GMAC1_V2;
++		mask = SYSCFG0_SGMII_GMAC1_V2;
+ 		mac_id = MTK_GMAC1_ID;
+ 		break;
+ 	case MTK_ETH_PATH_GMAC2_USXGMII:
+-		val &= ~(u32)SYSCFG0_SGMII_GMAC2_V2;
++		mask = SYSCFG0_SGMII_GMAC2_V2;
+ 		mac_id = MTK_GMAC2_ID;
+ 		break;
+ 	case MTK_ETH_PATH_GMAC3_USXGMII:
+-		val &= ~(u32)SYSCFG0_SGMII_GMAC3_V2;
++		mask = SYSCFG0_SGMII_GMAC3_V2;
+ 		mac_id = MTK_GMAC3_ID;
+ 		break;
+ 	default:
+ 		updated = false;
+ 	};
+ 
+ 	if (updated) {
+-		regmap_update_bits(eth->ethsys, ETHSYS_SYSCFG0,
+-				   SYSCFG0_SGMII_MASK, val);
++		regmap_clear_bits(eth->ethsys, ETHSYS_SYSCFG0, mask);
+ 
+ 		if (mac_id == MTK_GMAC2_ID)
+ 			regmap_set_bits(eth->infra, TOP_MISC_NETSYS_PCS_MUX,
+@@ -242,30 +238,26 @@
+ static int set_mux_gmac123_to_gephy_sgmii(struct mtk_eth *eth, u64 path)
+ {
+-	unsigned int val = 0;
++	unsigned int mask = 0;
+ 	bool updated = true;
+ 
+-	regmap_read(eth->ethsys, ETHSYS_SYSCFG0, &val);
+-
+ 	switch (path) {
+ 	case MTK_ETH_PATH_GMAC1_SGMII:
+-		val |= SYSCFG0_SGMII_GMAC1_V2;
++		mask = SYSCFG0_SGMII_GMAC1_V2;
+ 		break;
+ 	case MTK_ETH_PATH_GMAC2_GEPHY:
+-		val &= ~(u32)SYSCFG0_SGMII_GMAC2_V2;
+-		break;
+ 	case MTK_ETH_PATH_GMAC2_SGMII:
+-		val |= SYSCFG0_SGMII_GMAC2_V2;
++		mask = SYSCFG0_SGMII_GMAC2_V2;
+ 		break;
+ 	case MTK_ETH_PATH_GMAC3_SGMII:
+-		val |= SYSCFG0_SGMII_GMAC3_V2;
++		mask = SYSCFG0_SGMII_GMAC3_V2;
+ 		break;
+ 	default:
+ 		updated = false;
+ 	}
+ 
+ 	if (updated)
+-		regmap_update_bits(eth->ethsys, ETHSYS_SYSCFG0,
+-				   SYSCFG0_SGMII_MASK, val);
++		regmap_update_bits(eth->ethsys, ETHSYS_SYSCFG0, mask,
++				   path == MTK_ETH_PATH_GMAC2_GEPHY ? 0 : mask);
+ 
+ 	dev_dbg(eth->dev, "path %s in %s updated = %d\n",
+ 		mtk_eth_path_name(path), __func__, updated);

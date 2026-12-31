@@ -61,7 +61,7 @@ Signed-off-by: Bo-Cun Chen <bc-bocun.chen@mediatek.com>
  };
  
  #if IS_REACHABLE(CONFIG_HWMON)
-@@ -178,6 +193,8 @@ int aqr_hwmon_probe(struct phy_device *p
+@@ -178,6 +195,8 @@ int aqr_hwmon_probe(struct phy_device *p
  static inline int aqr_hwmon_probe(struct phy_device *phydev) { return 0; }
  #endif
  
