@@ -1,4 +1,4 @@
-Subject: [PATCH] net: sfp: bound startup recovery and drain work before releasing resources
+Subject: [PATCH] net: sfp: bound EEPROM recovery and drain diagnostic workers
 
 Disarm the converter watchdog on admin down and after a stable link,
 retain startup recovery across short link pulses, and restrict reprobe
@@ -6,6 +6,9 @@ to an active present module waiting for signal. Stop every producer
 before draining poll/reprobe/timeout work on probe failure, remove and
 shutdown. Request optional cage power before probing, including an empty
 cage, so later hotplug does not depend on warm-boot recovery.
+
+Retry blank or corrupt EEPROM reads within the native probe budget.
+Reject short diagnostic reads and release hwmon after stopping its producers.
 
 --- a/drivers/net/phy/sfp.c
 +++ b/drivers/net/phy/sfp.c
@@ -30,7 +33,103 @@ cage, so later hotplug does not depend on warm-boot recovery.
  		mod_delayed_work(system_wq, &sfp->poll, poll_jiffies);
  	mutex_unlock(&sfp->st_mutex);
  }
-@@ -2003,7 +2005,7 @@
+@@ -1722,6 +1724,9 @@
+ 	struct sfp *sfp = container_of(work, struct sfp, hwmon_probe.work);
+ 	int err;
+ 
++	if (READ_ONCE(sfp->stopping))
++		return;
++
+ 	/* hwmon interface needs to access 16bit registers in atomic way to
+ 	 * guarantee coherency of the diagnostic monitoring data. If it is not
+ 	 * possible to guarantee coherency because EEPROM is broken in such way
+@@ -1737,8 +1742,11 @@
+ 	}
+ 
+ 	err = sfp_read(sfp, true, 0, &sfp->diag, sizeof(sfp->diag));
+-	if (err < 0) {
+-		if (sfp->hwmon_tries--) {
++	if (err != sizeof(sfp->diag)) {
++		if (err >= 0)
++			err = -EIO;
++		if (sfp->hwmon_tries && !READ_ONCE(sfp->stopping)) {
++			sfp->hwmon_tries--;
+ 			mod_delayed_work(system_wq, &sfp->hwmon_probe,
+ 					 T_PROBE_RETRY_SLOW);
+ 		} else {
+@@ -1751,6 +1759,7 @@
+ 	sfp->hwmon_name = hwmon_sanitize_name(dev_name(sfp->dev));
+ 	if (IS_ERR(sfp->hwmon_name)) {
+ 		dev_err(sfp->dev, "out of memory for hwmon name\n");
++		sfp->hwmon_name = NULL;
+ 		return;
+ 	}
+ 
+@@ -1758,29 +1767,34 @@
+ 							 sfp->hwmon_name, sfp,
+ 							 &sfp_hwmon_chip_info,
+ 							 NULL);
+-	if (IS_ERR(sfp->hwmon_dev))
++	if (IS_ERR(sfp->hwmon_dev)) {
+ 		dev_err(sfp->dev, "failed to register hwmon device: %ld\n",
+ 			PTR_ERR(sfp->hwmon_dev));
+-}
+-
+-static int sfp_hwmon_insert(struct sfp *sfp)
+-{
+-	if (sfp->have_a2 && sfp->id.ext.diagmon & SFP_DIAGMON_DDM) {
+-		mod_delayed_work(system_wq, &sfp->hwmon_probe, 1);
+-		sfp->hwmon_tries = R_PROBE_RETRY_SLOW;
+-	}
+-
+-	return 0;
+-}
+-
+-static void sfp_hwmon_remove(struct sfp *sfp)
+-{
+-	cancel_delayed_work_sync(&sfp->hwmon_probe);
+-	if (!IS_ERR_OR_NULL(sfp->hwmon_dev)) {
+-		hwmon_device_unregister(sfp->hwmon_dev);
+ 		sfp->hwmon_dev = NULL;
+ 		kfree(sfp->hwmon_name);
+-	}
++		sfp->hwmon_name = NULL;
++	}
++}
++
++static int sfp_hwmon_insert(struct sfp *sfp)
++{
++	if (!READ_ONCE(sfp->stopping) && sfp->have_a2 &&
++	    sfp->id.ext.diagmon & SFP_DIAGMON_DDM) {
++		sfp->hwmon_tries = R_PROBE_RETRY_SLOW;
++		mod_delayed_work(system_wq, &sfp->hwmon_probe, 1);
++	}
++
++	return 0;
++}
++
++static void sfp_hwmon_remove(struct sfp *sfp)
++{
++	cancel_delayed_work_sync(&sfp->hwmon_probe);
++	if (!IS_ERR_OR_NULL(sfp->hwmon_dev))
++		hwmon_device_unregister(sfp->hwmon_dev);
++	sfp->hwmon_dev = NULL;
++	kfree(sfp->hwmon_name);
++	sfp->hwmon_name = NULL;
+ }
+ 
+ static int sfp_hwmon_init(struct sfp *sfp)
+@@ -1792,7 +1806,8 @@
+ 
+ static void sfp_hwmon_exit(struct sfp *sfp)
+ {
+-	cancel_delayed_work_sync(&sfp->hwmon_probe);
++	/* Probe can fail after the EEPROM worker registered hwmon. */
++	sfp_hwmon_remove(sfp);
+ }
+ #else
+ static int sfp_hwmon_insert(struct sfp *sfp)
+@@ -2003,7 +2018,7 @@
  /* SFP state machine */
  static void sfp_sm_set_timer(struct sfp *sfp, unsigned int timeout)
  {
@@ -39,7 +138,90 @@ cage, so later hotplug does not depend on warm-boot recovery.
  		mod_delayed_work(system_power_efficient_wq, &sfp->timeout,
  				 timeout);
  	else
-@@ -2828,7 +2830,8 @@
+@@ -2408,6 +2423,16 @@
+ 	return true;
+ }
+ 
++/* An ACK and a matching checksum do not prove that EEPROM is ready:
++ * an all-zero base has a valid zero checksum but no module capabilities.
++ * Neither blank nor erased data may be published as a module identity.
++ */
++static bool sfp_id_is_unready(const struct sfp_eeprom_base *id)
++{
++	return !memchr_inv(id, 0, sizeof(*id)) ||
++	       !memchr_inv(id, 0xff, sizeof(*id));
++}
++
+ static bool sfp_id_has_valid_vendor_name(const char *name, size_t len)
+ {
+ 	bool seen = false;
+@@ -2476,7 +2501,7 @@
+ static int sfp_sm_mod_probe(struct sfp *sfp, bool report)
+ {
+ 	/* SFP module inserted - read I2C data */
+-	struct sfp_eeprom_id id;
++	struct sfp_eeprom_id id = {};
+ 	bool cotsworks_sfbg;
+ 	unsigned int mask;
+ 	bool cotsworks, jesslink, sklink;;
+@@ -2521,6 +2546,9 @@
+ 				ERR_PTR(ret));
+ 			return -EAGAIN;
+ 		}
++
++		if (sfp_id_is_unready(&id.base))
++			goto unready;
+ 
+ 		/* If the byte-at-a-time re-read yields a valid vendor
+ 		 * name, the module is a standard SFP whose multi-byte read
+@@ -2538,6 +2566,9 @@
+ 			 "Switching to reading EEPROM to one byte at a time\n");
+ 	}
+ 
++	if (sfp_id_is_unready(&id.base))
++		goto unready;
++
+ 	/* Cotsworks do not seem to update the checksums when they
+ 	 * do the final programming with the final module part number,
+ 	 * serial number and date code.
+@@ -2575,12 +2606,17 @@
+ 				 "EEPROM base structure checksum failure (0x%02x != 0x%02x)\n",
+ 				 check, id.base.cc_base);
+ 		} else {
+-			dev_err(sfp->dev,
+-				"EEPROM base structure checksum failure: 0x%02x != 0x%02x\n",
+-				check, id.base.cc_base);
+-			print_hex_dump(KERN_ERR, "sfp EE: ", DUMP_PREFIX_OFFSET,
+-				       16, 1, &id, sizeof(id), true);
+-			return -EINVAL;
++			/* Reads during module initialization can be transiently
++			 * corrupt. Use the existing bounded probe retry budget.
++			 */
++			if (report) {
++				dev_err(sfp->dev,
++					"EEPROM base structure checksum failure: 0x%02x != 0x%02x\n",
++					check, id.base.cc_base);
++				print_hex_dump(KERN_ERR, "sfp EE: ", DUMP_PREFIX_OFFSET,
++					       16, 1, &id.base, sizeof(id.base), true);
++			}
++			return -EAGAIN;
+ 		}
+ 	}
+ 
+@@ -2690,6 +2726,12 @@
+ 	mutex_unlock(&sfp->st_mutex);
+ 
+ 	return 0;
++
++unready:
++	if (report)
++		dev_err(sfp->dev,
++			"EEPROM base is blank or erased; module identity unavailable\n");
++	return -EAGAIN;
+ }
+ 
+ static void sfp_sm_mod_remove(struct sfp *sfp)
+@@ -2801,7 +2843,8 @@
  		/* Force a poll to re-read the hardware signal state after
  		 * sfp_sm_mod_probe() changed state_hw_mask.
  		 */
@@ -49,7 +231,7 @@ cage, so later hotplug does not depend on warm-boot recovery.
  
  		err = sfp_hwmon_insert(sfp);
  		if (err)
-@@ -2893,6 +2896,11 @@
+@@ -2866,6 +2909,11 @@
  	int ret;
  
  	/* Some events are global */
@@ -61,7 +243,7 @@ cage, so later hotplug does not depend on warm-boot recovery.
  	if (sfp->sm_state != SFP_S_DOWN &&
  	    (sfp->sm_mod_state != SFP_MOD_PRESENT ||
  	     sfp->sm_dev_state != SFP_DEV_UP)) {
-@@ -3017,7 +3025,8 @@
+@@ -2990,7 +3038,8 @@
  		 *
  		 * (padavanonly 999-2764 precedes us here: ret==ENODEV||EINVAL)
  		 */
@@ -71,7 +253,7 @@ cage, so later hotplug does not depend on warm-boot recovery.
  			mod_delayed_work(system_wq, &sfp->reprobe, T_LINK_FAIL);
  		sfp_sm_link_check_los(sfp);
  
-@@ -3045,12 +3054,18 @@
+@@ -3018,12 +3067,18 @@
  			 * happy with the selected interface, stop the watchdog.
  			 */
  			cancel_delayed_work(&sfp->reprobe);
@@ -90,7 +272,7 @@ cage, so later hotplug does not depend on warm-boot recovery.
  		}
  		break;
  
-@@ -3229,7 +3244,8 @@
+@@ -3202,7 +3257,8 @@
  	struct sfp *sfp = container_of(work, struct sfp, timeout.work);
  
  	rtnl_lock();
@@ -100,7 +282,7 @@ cage, so later hotplug does not depend on warm-boot recovery.
  	rtnl_unlock();
  }
  
-@@ -3238,6 +3254,10 @@
+@@ -3211,6 +3267,10 @@
  	unsigned int state, i, changed;
  
  	rtnl_lock();
@@ -111,7 +293,7 @@ cage, so later hotplug does not depend on warm-boot recovery.
  	mutex_lock(&sfp->st_mutex);
  	state = sfp_get_state(sfp);
  	changed = state ^ sfp->state;
-@@ -3285,8 +3305,9 @@
+@@ -3258,8 +3318,9 @@
  
  	// st_mutex doesn't need to be held here for state_soft_mask,
  	// it's unimportant if we race while reading this.
@@ -123,7 +305,7 @@ cage, so later hotplug does not depend on warm-boot recovery.
  		mod_delayed_work(system_wq, &sfp->poll, poll_jiffies);
  }
  
-@@ -3297,9 +3318,13 @@
+@@ -3270,9 +3331,13 @@
  	rtnl_lock();
  	mutex_lock(&sfp->sm_mutex);
  
@@ -139,7 +321,7 @@ cage, so later hotplug does not depend on warm-boot recovery.
  		goto unlock;
  
  	--sfp->sm_reprobe_tries;
-@@ -3342,15 +3367,32 @@
+@@ -3315,15 +3380,32 @@
  	return sfp;
  }
  
@@ -174,7 +356,7 @@ cage, so later hotplug does not depend on warm-boot recovery.
  	if (sfp->i2c_mii) {
  		mdiobus_unregister(sfp->i2c_mii);
  		mdiobus_free(sfp->i2c_mii);
-@@ -3457,7 +3499,7 @@
+@@ -3430,7 +3512,7 @@
  
  static int sfp_warm_boot_recover(struct sfp *sfp)
  {
@@ -183,7 +365,7 @@ cage, so later hotplug does not depend on warm-boot recovery.
  	int recover_ret, retry, ret;
  
  	if (!(sfp->state & SFP_F_PRESENT))
-@@ -3466,16 +3508,6 @@
+@@ -3439,16 +3521,6 @@
  	ret = sfp_warm_boot_wait_for_eeprom(sfp);
  	if (!ret)
  		return 0;
@@ -200,7 +382,7 @@ cage, so later hotplug does not depend on warm-boot recovery.
  
  	dev_warn(sfp->dev,
  		 "warm boot: EEPROM unavailable after passive readiness; attempting recovery\n");
-@@ -3567,6 +3599,18 @@
+@@ -3540,6 +3612,18 @@
  			if (IS_ERR(sfp->gpio[i]))
  				return PTR_ERR(sfp->gpio[i]);
  		}
@@ -219,7 +401,7 @@ cage, so later hotplug does not depend on warm-boot recovery.
  
  	sfp->state_hw_mask = SFP_F_PRESENT;
  	sfp->state_hw_drive = SFP_F_TX_DISABLE;
-@@ -3671,6 +3715,7 @@
+@@ -3644,6 +3728,7 @@
  	struct sfp *sfp = platform_get_drvdata(pdev);
  
  	sfp_debugfs_exit(sfp);
@@ -227,7 +409,7 @@ cage, so later hotplug does not depend on warm-boot recovery.
  	sfp_unregister_socket(sfp->sfp_bus);
  
  	rtnl_lock();
-@@ -3692,9 +3737,7 @@
+@@ -3665,9 +3750,8 @@
  		devm_free_irq(sfp->dev, sfp->gpio_irq[i], sfp);
  	}
  
@@ -235,6 +417,7 @@ cage, so later hotplug does not depend on warm-boot recovery.
 -	cancel_delayed_work_sync(&sfp->reprobe);
 -	cancel_delayed_work_sync(&sfp->timeout);
 +	sfp_stop_works(sfp);
++	sfp_hwmon_exit(sfp);
  }
  
  static struct platform_driver sfp_driver = {

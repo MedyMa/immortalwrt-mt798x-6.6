@@ -242,12 +242,16 @@ References: ImmortalWrt 13376a7112809b19d3413a1689a4244c45165003,
  }
  
  static int sfp_warm_boot_wait_for_eeprom(struct sfp *sfp)
-@@ -3490,12 +3528,12 @@
+@@ -3490,12 +3528,16 @@
  
  	while (adap) {
  		ret = i2c_recover_bus(adap);
 -		if (ret != -EBUSY)
-+		if (ret != -EBUSY && ret != -EOPNOTSUPP)
++		/* R4 cages share the parent adapter. Never recover the other
++		 * channel on behalf of a single unresponsive module.
++		 */
++		if ((ret != -EBUSY && ret != -EOPNOTSUPP) ||
++		    of_machine_is_compatible("bananapi,bpi-r4"))
  			break;
  		adap = i2c_parent_is_i2c_adapter(adap);
  	}
@@ -257,7 +261,7 @@ References: ImmortalWrt 13376a7112809b19d3413a1689a4244c45165003,
  		dev_dbg(sfp->dev, "warm boot: no I2C bus recovery support\n");
  		return -EOPNOTSUPP;
  	}
-@@ -3537,15 +3575,11 @@
+@@ -3537,15 +3579,11 @@
  	}
  
  	for (retry = 0; retry < SFP_WARM_BOOT_RETRIES; retry++) {
@@ -278,7 +282,7 @@ References: ImmortalWrt 13376a7112809b19d3413a1689a4244c45165003,
  
  		if (sfp->i2c) {
  			i2c_lock_bus(sfp->i2c, I2C_LOCK_SEGMENT);
-@@ -3560,8 +3594,6 @@
+@@ -3560,8 +3598,6 @@
  				"warm boot: I2C recovery failed: %d\n",
  				recover_ret);
  

@@ -1,0 +1,695 @@
+Subject: [PATCH] net: sfp: bound OEM AQR113C recovery to R4 SFP startup
+
+Only arm on initially populated BPI-R4 LAN/WAN cages. Reuse the existing
+state machine timer in WAIT_LOS and LINK_UP, where this RollBall PHY
+has no other deadline. Never retry on an active carrier. Check for a stalled
+host link once at 30 seconds on sustained copper link, PHY_ERROR or
+repeated loss of both PMA ID words with a valid, matching A0 identity.
+Only extend a final empty discovery scan for a verified AQR113C.
+Do not hold the PHY lock over RollBall command polling.
+Do not treat a silent PHY_NOLINK, an admin stop or lock contention as
+proof of failure. Allow up to four seconds for delayed samples, with
+no recovery on inconclusive evidence. Each cage has its own budget.
+Count only completed carrier losses. Require two matching PMA samples
+and fresh EEPROM checks before treating a silent PHY as stuck. Retire
+after 10 seconds of stable carrier, one retry or 60 seconds of startup
+observation. If a previously identified module stops acknowledging both
+A0 and RollBall, withdraw it once and require normal identification again.
+An initially silent R4 cage can wake later. Keep TX disabled and check
+A0 at low frequency after standard retries, without cycling shared power.
+
+--- a/drivers/net/phy/sfp.c
++++ b/drivers/net/phy/sfp.c
+@@ -282,6 +282,32 @@
+ 	unsigned char sm_mod_tries;
+ 	unsigned char sm_dev_state;
+ 	unsigned short sm_state;
++	unsigned long copper_deadline;
++	unsigned long copper_check;
++	unsigned long copper_evidence_since;
++	unsigned long copper_loss[2];
++	unsigned long copper_resume;
++	unsigned long copper_since;
++	unsigned long copper_sample;
++	unsigned long copper_probe_at;
++	unsigned int copper_ups;
++	unsigned int copper_drops;
++	u8 copper_losses;
++	u8 copper_samples;
++	int copper_signature;
++	int copper_a0_error;
++	enum phy_state copper_evidence;
++	enum phy_state copper_probe_state;
++	bool copper_scan_match;
++	bool copper_watch;
++	bool copper_wait_a0;
++	bool copper_discovery_retry;
++	bool copper_scan_error;
++	bool copper_checked;
++	bool copper_up;
++	bool copper_started;
++	bool copper_boot;
++	bool copper_paused;
+ 	unsigned char sm_fault_retries;
+ 	unsigned char sm_phy_retries;
+ 	unsigned char sm_reprobe_tries;
+@@ -2028,6 +2054,9 @@
+ 	u32 id;
+ 
+ 	phy = get_phy_device(sfp->i2c_mii, addr, is_c45);
++	/* Distinguish a scan failure from registration or attach errors. */
++	if (sfp->copper_boot)
++		sfp->copper_scan_error = IS_ERR(phy);
+ 	if (phy == ERR_PTR(-ENODEV))
+ 		return PTR_ERR(phy);
+ 	if (IS_ERR(phy)) {
+@@ -2855,6 +2884,13 @@
+ 				sfp_sm_set_timer(sfp, T_PROBE_RETRY_SLOW);
+ 				break;
+ 			}
++			/* The initial module can outlive the native retry window.
++			 * Stay in PROBE, with TX disabled, until A0 wakes up.
++			 */
++			if (sfp->copper_watch && (sfp->state & SFP_F_PRESENT)) {
++				sfp_sm_set_timer(sfp, 60 * HZ);
++				break;
++			}
+ 		}
+ 		if (err < 0) {
+ 			sfp_sm_mod_next(sfp, SFP_MOD_ERROR, 0);
+@@ -2930,4 +2966,208 @@
++static bool sfp_copper_oem(struct sfp *sfp)
++{
++	const struct sfp_eeprom_base *id = &sfp->id.base;
++
++	return sfp_strlen(id->vendor_name, sizeof(id->vendor_name)) == 3 &&
++	       !memcmp(id->vendor_name, "OEM", 3) &&
++	       sfp_strlen(id->vendor_pn, sizeof(id->vendor_pn)) == 9 &&
++	       !memcmp(id->vendor_pn, "SFP-10G-T", 9);
++}
++
++static bool sfp_copper_model(struct sfp *sfp)
++{
++	return sfp->copper_boot && sfp->copper_started &&
++	       sfp->mdio_protocol == MDIO_I2C_ROLLBALL && sfp_copper_oem(sfp);
++}
++
++static bool sfp_copper_io_error(int ret)
++{
++	return ret == -EIO || ret == -EREMOTEIO || ret == -ETIMEDOUT ||
++	       ret == -ENXIO;
++}
++
++/* Before PHY identification only retry discovery. Never toggle TX
++ * based on EEPROM identity alone. Keep the native converter fallback.
++ */
++static bool sfp_copper_retry_probe(struct sfp *sfp, int ret)
++{
++	bool matched = sfp->copper_scan_match && sfp->sm_state == SFP_S_INIT_PHY &&
++		       sfp->sm_phy_retries == 1 && (ret == -ENODEV || ret == -EINVAL);
++
++	sfp->copper_scan_match = false;
++	if ((!matched && !sfp_copper_io_error(ret)) || sfp->copper_discovery_retry ||
++	    !sfp_copper_model(sfp) || time_after_eq(jiffies, sfp->copper_check))
++		return false;
++	sfp->copper_wait_a0 = sfp_copper_io_error(ret);
++	sfp->copper_discovery_retry = true;
++	return true;
++}
++
++static bool sfp_copper_present(struct sfp *sfp)
++{
++	unsigned int state = READ_ONCE(sfp->state);
++
++	return (state & (SFP_F_PRESENT | SFP_F_TX_DISABLE | SFP_F_TX_FAULT)) ==
++	       SFP_F_PRESENT;
++}
++
++static bool sfp_copper_ready(struct sfp *sfp)
++{
++	struct phy_device *phy = sfp->mod_phy;
++
++	if (!sfp->copper_boot || !sfp->copper_started ||
++	    (sfp->sm_state != SFP_S_WAIT_LOS && sfp->sm_state != SFP_S_LINK_UP) ||
++	    sfp->sm_mod_state != SFP_MOD_PRESENT ||
++	    sfp->sm_dev_state != SFP_DEV_UP ||
++	    !sfp_copper_present(sfp) ||
++	    READ_ONCE(sfp->stopping) || sfp->sm_reprobe_enabled ||
++	    !phy || !phy->is_c45 ||
++	    phy->c45_ids.device_ids[MDIO_MMD_PMAPMD] != 0x31c31c12 ||
++	    !sfp_copper_model(sfp))
++		return false;
++	return true;
++}
++
++static struct net_device *sfp_copper_port(struct sfp *sfp)
++{
++	struct net_device *ndev;
++
++	if (!sfp_copper_ready(sfp))
++		return NULL;
++	ndev = sfp->mod_phy->attached_dev;
++	if (!ndev || !netif_running(ndev) ||
++	    strcmp(ndev->name, of_node_name_eq(sfp->dev->of_node, "sfp2") ?
++			       "eth1" : "eth2") ||
++	    !netif_device_present(ndev))
++		return NULL;
++	return ndev;
++}
++
++/* Count three losses in a sliding window, not three adjacent gaps. */
++static bool sfp_copper_loss(struct sfp *sfp, unsigned long when,
++			    unsigned long now)
++{
++	bool burst = sfp->copper_losses == 2 &&
++		     now - sfp->copper_loss[0] <= 10 * HZ;
++
++	sfp->copper_loss[0] = sfp->copper_loss[1];
++	sfp->copper_loss[1] = when;
++	if (sfp->copper_losses < 2)
++		sfp->copper_losses++;
++	return burst;
++}
++
++/* The RTNL state machine only reads cached PHY state. */
++static enum phy_state sfp_copper_phy_state(struct sfp *sfp)
++{
++	struct phy_device *phy = sfp->mod_phy;
++	enum phy_state state = PHY_DOWN;
++
++	if (!mutex_trylock(&phy->lock))
++		return PHY_DOWN;
++	if (phy->state == PHY_NOLINK && !phy->link)
++		state = PHY_NOLINK;
++	else if (phy->state == PHY_RUNNING && phy->link)
++		state = PHY_RUNNING;
++	else if (phy->state == PHY_ERROR && !phy->link)
++		state = PHY_ERROR;
++	mutex_unlock(&phy->lock);
++	return state;
++}
++
++static bool sfp_copper_retry(struct sfp *sfp, unsigned int event)
++{
++	struct net_device *ndev = sfp_copper_port(sfp);
++	unsigned long now = jiffies;
++	unsigned int ups, drops, count;
++	bool up, burst = false, stalled = false;
++
++	if (!ndev)
++		return false;
++
++	if (time_after_eq(now, sfp->copper_deadline))
++		goto done;
++
++	ups = atomic_read(&ndev->carrier_up_count);
++	up = netif_carrier_ok(ndev);
++	if ((up && !ups) || atomic_read(&ndev->carrier_up_count) != ups)
++		goto done;
++
++	/* Count only completed carrier cycles, never registration or LOS noise. */
++	if (!ups) {
++		bool loss = sfp->sm_state == SFP_S_LINK_UP &&
++			    sfp_los_event_active(sfp, event);
++
++		/* An unplugged cable normally leaves the PHY in NOLINK.
++		 * A failed PHY state machine is independent of cable status.
++		 * Require the same evidence across at least two timer samples.
++		 */
++		if (loss) {
++			sfp->copper_evidence = PHY_DOWN;
++			sfp->copper_probe_state = PHY_DOWN;
++			sfp->copper_samples = 0;
++		}
++		if (!sfp->copper_checked && event == SFP_E_TIMEOUT &&
++		    time_after_eq(now, sfp->copper_check - 4 * HZ)) {
++			enum phy_state state = sfp_copper_phy_state(sfp);
++
++			if (state != sfp->copper_probe_state)
++				sfp->copper_samples = 0;
++			if (state != sfp->copper_evidence) {
++				sfp->copper_evidence_since = now;
++				sfp->copper_evidence = state;
++			}
++			if (time_after_eq(now, sfp->copper_check)) {
++				bool expired = time_after_eq(now, sfp->copper_check + 4 * HZ);
++				bool valid = state == sfp->copper_probe_state &&
++						     sfp->copper_samples == 2 &&
++						     now - sfp->copper_probe_at <= HZ &&
++						     now - sfp->copper_evidence_since >= HZ;
++
++				/* Lock contention is neither a fault nor an all-clear. */
++				sfp->copper_checked = expired || valid;
++				stalled = !expired && valid &&
++					  (state == PHY_ERROR || state == PHY_RUNNING ||
++					   (state == PHY_NOLINK &&
++					    sfp->copper_signature != 0x31c31c12));
++			}
++		}
++	} else {
++		sfp->copper_checked = true;
++		if (!sfp->copper_ups)
++			sfp->copper_losses = 0;
++		if (up && (!sfp->copper_up || ups != sfp->copper_ups))
++			sfp->copper_since = now;
++		if (up && now - sfp->copper_since >= 10 * HZ)
++			goto done;
++
++		drops = ups - up;
++		if (drops < sfp->copper_drops)
++			goto done;
++		count = min_t(unsigned int, 3, drops - sfp->copper_drops);
++		/* Bound the window conservatively by the previous sample. */
++		for (; count; count--)
++			burst |= sfp_copper_loss(sfp, sfp->copper_sample, now);
++		sfp->copper_drops = drops;
++		sfp->copper_ups = ups;
++		sfp->copper_up = up;
++	}
++	sfp->copper_sample = now;
++
++	if ((!burst && !stalled) || up)
++		return false;
++
++	sfp->copper_boot = false;
++	return !netif_carrier_ok(ndev) &&
++	       atomic_read(&ndev->carrier_up_count) == ups;
++done:
++	sfp->copper_boot = false;
++	return false;
++}
++
+ static void sfp_sm_main(struct sfp *sfp, unsigned int event)
+ {
++	bool inactive = sfp->sm_mod_state != SFP_MOD_PRESENT ||
++			sfp->sm_dev_state != SFP_DEV_UP;
++	bool retry = sfp_copper_retry(sfp, event);
+ 	unsigned long timeout;
+ 	int ret;
+@@ -2942,6 +3182,25 @@
+-	if (sfp->sm_state != SFP_S_DOWN &&
+-	    (sfp->sm_mod_state != SFP_MOD_PRESENT ||
+-	     sfp->sm_dev_state != SFP_DEV_UP)) {
++	if (inactive)
++		sfp->copper_paused = false;
++
++	/* Never use the cached module ID if A0 came back different or
++	 * invalid. Re-enter normal identification with TX disabled.
++	 */
++	if (!inactive && event == SFP_E_TIMEOUT && !sfp->mod_phy &&
++	    sfp->copper_discovery_retry && sfp_copper_model(sfp) &&
++	    (sfp->sm_state == SFP_S_INIT || sfp->sm_state == SFP_S_INIT_PHY) &&
++	    sfp_copper_present(sfp)) {
++		if (sfp->copper_wait_a0) {
++			/* Preflight could not acquire sm_mutex this time. */
++			sfp_sm_set_timer(sfp, HZ);
++			return;
++		}
++		if (sfp->copper_a0_error) {
++			sfp->copper_boot = false;
++			retry = true;
++		}
++	}
++
++	if (retry || (inactive && sfp->sm_state != SFP_S_DOWN)) {
+ 		if (sfp->sm_state == SFP_S_LINK_UP &&
+ 		    sfp->sm_dev_state == SFP_DEV_UP)
+ 			sfp_sm_link_down(sfp);
+@@ -2953,6 +3212,25 @@
+ 		sfp_module_tx_disable(sfp);
+ 		sfp_soft_stop_poll(sfp);
+-		sfp_sm_next(sfp, SFP_S_DOWN, 0);
++		if (retry && !sfp->copper_ups && sfp->copper_a0_error) {
++			/* The old PHY is detached and TX is off. Do not start
++			 * a replacement using stale module capabilities.
++			 */
++			dev_warn(sfp->dev, "AQR113C identity unavailable, re-probing once\n");
++			sfp_sm_next(sfp, SFP_S_DOWN, 0);
++			sfp_sm_module(sfp, SFP_E_REMOVE);
++			sfp_sm_module(sfp, SFP_E_INSERT);
++			return;
++		}
++		if (retry) {
++			dev_warn(sfp->dev, "AQR113C startup %s, retrying once\n",
++				 event == SFP_E_TIMEOUT && !sfp->copper_ups ?
++				 (sfp->copper_evidence == PHY_ERROR ?
++				  "PHY error" : sfp->copper_evidence == PHY_NOLINK ?
++				  "PMA ID unavailable" : "PHY up but no carrier") : "flapping");
++			sfp->copper_paused = true;
++			sfp->copper_resume = jiffies + HZ;
++		}
++		sfp_sm_next(sfp, SFP_S_DOWN, retry ? HZ : 0);
+ 		return;
+ 	}
+ 
+@@ -2961,4 +3239,19 @@
+ 	case SFP_S_DOWN:
++		if (sfp->copper_paused) {
++			if (event != SFP_E_TIMEOUT)
++				break;
++			timeout = jiffies;
++			if (time_before(timeout, sfp->copper_resume)) {
++				sfp_sm_set_timer(sfp, sfp->copper_resume - timeout);
++				break;
++			}
++			sfp->copper_paused = false;
++		} else if (!inactive && sfp->copper_boot && !sfp->copper_started) {
++			sfp->copper_started = true;
++			sfp->copper_sample = jiffies;
++			sfp->copper_check = sfp->copper_sample + 30 * HZ;
++			sfp->copper_deadline = sfp->copper_sample + 60 * HZ;
++		}
+ 		if (sfp->sm_mod_state != SFP_MOD_PRESENT ||
+ 		    sfp->sm_dev_state != SFP_DEV_UP)
+ 			break;
+@@ -3011,6 +3304,10 @@
+ 			/* Create mdiobus and start trying for PHY */
+ 			ret = sfp_sm_add_mdio_bus(sfp);
+ 			if (ret < 0) {
++				if (sfp_copper_retry_probe(sfp, ret)) {
++					sfp_sm_next(sfp, SFP_S_INIT, HZ);
++					break;
++				}
+ 				if (ret == -EAGAIN && sfp->sm_phy_retries &&
+ 				    --sfp->sm_phy_retries) {
+ 					sfp_sm_next(sfp, SFP_S_INIT, sfp->phy_t_retry);
+@@ -3032,6 +3329,10 @@
+ 		 * clear.  Probe for the PHY and check the LOS state.
+ 		 */
+ 		ret = sfp_sm_probe_for_phy(sfp);
++		if (sfp->copper_scan_error && sfp_copper_retry_probe(sfp, ret)) {
++			sfp_sm_next(sfp, SFP_S_INIT_PHY, HZ);
++			break;
++		}
+ 		if (ret == -ENODEV || ret == -EINVAL) {
+ 			if (--sfp->sm_phy_retries) {
+ 				sfp_sm_next(sfp, SFP_S_INIT_PHY,
+@@ -3170,4 +3471,4 @@
+-static void __sfp_sm_event(struct sfp *sfp, unsigned int event)
++static void sfp_sm_dispatch(struct sfp *sfp, unsigned int event)
+ {
+ 	dev_info(sfp->dev, "SM: enter %s:%s:%s event %s\n",
+ 		mod_state_to_str(sfp->sm_mod_state),
+@@ -3188,4 +3489,35 @@
++/* Both GPIO events and timer events arrive here under sm_mutex. */
++static void __sfp_sm_event(struct sfp *sfp, unsigned int event)
++{
++	unsigned long now, delay, next;
++
++	if (event == SFP_E_REMOVE || event == SFP_E_DEV_DETACH ||
++	    (event == SFP_E_DEV_DOWN && sfp->copper_started)) {
++		sfp->copper_watch = false;
++		sfp->copper_boot = false;
++	}
++	if (!sfp->copper_boot) {
++		sfp_sm_dispatch(sfp, event);
++		return;
++	}
++
++	/* The two steady states have no native timer for this PHY.
++	 * Only use cached evidence while holding RTNL.
++	 */
++	if (event == SFP_E_TIMEOUT && sfp_copper_port(sfp))
++		sfp_sm_main(sfp, event);
++	else
++		sfp_sm_dispatch(sfp, event);
++
++	if (sfp_copper_port(sfp)) {
++		now = jiffies;
++		next = sfp->copper_checked ? sfp->copper_deadline : sfp->copper_check;
++		delay = time_before(now, next) ? next - now : HZ;
++		sfp_sm_set_timer(sfp, min_t(unsigned long, delay, HZ));
++	}
++}
++
+ static void sfp_sm_event(struct sfp *sfp, unsigned int event)
+ {
+ 	mutex_lock(&sfp->sm_mutex);
+ 	__sfp_sm_event(sfp, event);
+@@ -3257,7 +3589,210 @@
++/* Read the physical A0 base, not the cached, quirk-adjusted copy.
++ * RollBall can override extended_cc, so compare stable identity fields
++ * and check the checksum over the original bytes on the bus.
++ */
++static int sfp_copper_identity(struct sfp *sfp)
++{
++	const struct sfp_eeprom_base *id = &sfp->id.base;
++	struct sfp_eeprom_base fresh;
++	int ret;
++
++	ret = sfp_read(sfp, false, 0, &fresh, sizeof(fresh));
++	if (ret < 0)
++		return ret;
++	if (ret != sizeof(fresh))
++		return -EMSGSIZE;
++	if (sfp_check(&fresh, sizeof(fresh) - 1) != fresh.cc_base)
++		return -EBADMSG;
++
++	return fresh.phys_id == id->phys_id && fresh.phys_ext_id == id->phys_ext_id &&
++	       fresh.connector == id->connector &&
++	       !memcmp(fresh.vendor_name, id->vendor_name, sizeof(fresh.vendor_name)) &&
++	       !memcmp(fresh.vendor_oui, id->vendor_oui, sizeof(fresh.vendor_oui)) &&
++	       !memcmp(fresh.vendor_pn, id->vendor_pn, sizeof(fresh.vendor_pn)) &&
++	       !memcmp(fresh.vendor_rev, id->vendor_rev, sizeof(fresh.vendor_rev)) ?
++	       0 : -ESTALE;
++}
++
++static bool sfp_copper_no_id(int val)
++{
++	return !val || val == 0xffff || sfp_copper_io_error(val);
++}
++
++/* A complete ID or two identical missing words form a sample. Mixed
++ * errors and partial IDs do not establish that the PHY is silent.
++ */
++static bool sfp_copper_crosscheck(struct sfp *sfp, int *signature, int *a0)
++{
++	struct mii_bus *bus = sfp->i2c_mii;
++	int hi, lo;
++
++	if (!bus || !mutex_trylock(&bus->mdio_lock))
++		return false;
++	hi = __mdiobus_c45_read(bus, SFP_PHY_ADDR_ROLLBALL,
++				MDIO_MMD_PMAPMD, MDIO_DEVID1);
++	lo = __mdiobus_c45_read(bus, SFP_PHY_ADDR_ROLLBALL,
++				MDIO_MMD_PMAPMD, MDIO_DEVID2);
++	mutex_unlock(&bus->mdio_lock);
++
++	*a0 = sfp_copper_identity(sfp);
++	if (*a0) {
++		/* Never infer a dead module from NOLINK, a bad checksum,
++		 * an empty ID or an I2C lock conflict. Only a previously
++		 * identified PHY can qualify for a full re-probe.
++		 */
++		if (!sfp_copper_ready(sfp) || !sfp_copper_io_error(*a0) ||
++		    hi != lo || !sfp_copper_io_error(hi) ||
++		    !sfp->gpio[GPIO_MODDEF0] ||
++		    gpiod_get_value_cansleep(sfp->gpio[GPIO_MODDEF0]) != 1)
++			return false;
++	}
++	if (hi == 0x31c3 && lo == 0x1c12)
++		*signature = 0x31c31c12;
++	else if (hi == lo && sfp_copper_no_id(hi))
++		*signature = hi;
++	else
++		return false;
++	return true;
++}
++
++/* The timeout worker runs before RTNL. sm_mutex pins the module and
++ * its MDIO bus. Never hold the PHY state lock over I2C transfers.
++ * Return true only if the same timeout was rearmed for an absent A0.
++ */
++static bool sfp_copper_defer_timeout(struct sfp *sfp)
++{
++	struct phy_device *phy;
++	enum phy_state state;
++	unsigned long now;
++	bool deferred = false;
++	int id, a0;
++
++	if (!mutex_trylock(&sfp->sm_mutex))
++		return false;
++	if (READ_ONCE(sfp->stopping))
++		goto out;
++	if (sfp->copper_watch && sfp->sm_mod_state == SFP_MOD_PROBE &&
++	    !sfp->sm_mod_tries && !sfp->sm_mod_tries_init &&
++	    (READ_ONCE(sfp->state) & SFP_F_PRESENT)) {
++		struct sfp_eeprom_base base;
++
++		/* Avoid I2C timeouts under RTNL for an unresponsive cage.
++		 * Some SK-LINK modules have a zero identifier. Reject only
++		 * a short read or a blank base here, then let probe validate it.
++		 */
++		if (sfp_read(sfp, false, 0, &base, sizeof(base)) != sizeof(base) ||
++		    sfp_id_is_unready(&base)) {
++			sfp_sm_set_timer(sfp, 60 * HZ);
++			deferred = true;
++		}
++		goto out;
++	}
++	now = jiffies;
++	/* A0 can disappear between module identification and PHY attach.
++	 * Do not spend the single discovery retry against a silent bus.
++	 */
++	if (sfp->copper_wait_a0 && !sfp->mod_phy &&
++	    (sfp->sm_state == SFP_S_INIT || sfp->sm_state == SFP_S_INIT_PHY) &&
++	    sfp->sm_dev_state == SFP_DEV_UP && sfp->sm_mod_state == SFP_MOD_PRESENT &&
++	    sfp_copper_model(sfp) && sfp_copper_present(sfp)) {
++		a0 = sfp_copper_identity(sfp);
++		/* Short reads, arbitration loss and bus contention do not
++		 * establish a replacement. Await a complete EEPROM read.
++		 */
++		if (a0 && a0 != -ESTALE && a0 != -EBADMSG) {
++			sfp_sm_set_timer(sfp, time_before(now, sfp->copper_deadline) ?
++					 5 * HZ : 60 * HZ);
++			deferred = true;
++		} else {
++			sfp->copper_a0_error = a0;
++			sfp->copper_wait_a0 = false;
++		}
++		goto out;
++	}
++	if (READ_ONCE(sfp->stopping) || sfp->sm_reprobe_enabled || !sfp_copper_model(sfp) ||
++	    sfp->copper_checked || sfp->copper_ups ||
++	    time_after_eq(now, sfp->copper_check + 4 * HZ) ||
++	    sfp->sm_mod_state != SFP_MOD_PRESENT || sfp->sm_dev_state != SFP_DEV_UP ||
++	    !sfp_copper_present(sfp))
++		goto out;
++
++	/* Keep the last native scan available if A0 stopped responding.
++	 * Only a matching PMA ID can grant an extra scan with a valid A0.
++	 */
++	if (sfp->sm_state == SFP_S_INIT_PHY && !sfp->mod_phy &&
++	    sfp->sm_phy_retries == 1 && sfp->copper_scan_error &&
++	    !sfp->copper_discovery_retry) {
++		a0 = 0; /* No sample on MDIO lock contention. */
++		sfp->copper_scan_match = sfp_copper_crosscheck(sfp, &id, &a0) &&
++					 id == 0x31c31c12;
++		if (sfp_copper_io_error(a0)) {
++			sfp->copper_discovery_retry = true;
++			sfp->copper_wait_a0 = true;
++			sfp_sm_set_timer(sfp, 5 * HZ);
++			deferred = true;
++		} else if (a0 == -ESTALE || a0 == -EBADMSG) {
++			/* Re-identify before attaching a possibly different PHY. */
++			sfp->copper_discovery_retry = true;
++			sfp->copper_a0_error = a0;
++		}
++		goto out;
++	}
++
++	if (!sfp_copper_ready(sfp) || time_before(now, sfp->copper_check - 4 * HZ))
++		goto out;
++	phy = sfp->mod_phy;
++	if (phy->mdio.bus != sfp->i2c_mii ||
++	    phy->mdio.addr != SFP_PHY_ADDR_ROLLBALL || !mutex_trylock(&phy->lock))
++		goto out;
++	state = phy->state;
++	if (!phy->attached_dev || !netif_running(phy->attached_dev) ||
++	    !netif_device_present(phy->attached_dev) ||
++	    netif_carrier_ok(phy->attached_dev) ||
++	    atomic_read(&phy->attached_dev->carrier_up_count) ||
++	    (state != PHY_RUNNING && state != PHY_NOLINK && state != PHY_ERROR) ||
++	    (state == PHY_RUNNING) != !!phy->link)
++		state = PHY_DOWN;
++	mutex_unlock(&phy->lock);
++	if (state == PHY_DOWN) {
++		sfp->copper_samples = 0;
++		goto out;
++	}
++
++	if (state != sfp->copper_probe_state) {
++		sfp->copper_probe_state = state;
++		sfp->copper_samples = 0;
++	}
++	/* Require consistent, independent observations near the deadline.
++	 * A valid AQR113C in NOLINK is normal with an unplugged cable.
++	 */
++	if (sfp->copper_samples &&
++	    (time_before(now, sfp->copper_check - HZ) ||
++	     time_before(now, sfp->copper_probe_at + HZ)))
++		goto out;
++
++	if (!sfp_copper_crosscheck(sfp, &id, &a0)) {
++		sfp->copper_samples = 0;
++		goto out;
++	}
++	if (!sfp->copper_samples || sfp->copper_signature != id ||
++	    sfp->copper_a0_error != a0)
++		sfp->copper_samples = 1;
++	else
++		sfp->copper_samples = 2;
++	sfp->copper_signature = id;
++	sfp->copper_a0_error = a0;
++	sfp->copper_probe_at = jiffies;
++out:
++	mutex_unlock(&sfp->sm_mutex);
++	return deferred;
++}
++
+ static void sfp_timeout(struct work_struct *work)
+ {
+ 	struct sfp *sfp = container_of(work, struct sfp, timeout.work);
+ 
++	if (sfp_copper_defer_timeout(sfp))
++		return;
+ 	rtnl_lock();
+ 	if (!sfp->stopping)
+ 		sfp_sm_event(sfp, SFP_E_TIMEOUT);
+@@ -3330,6 +3865,20 @@
+ static void sfp_reprobe(struct work_struct *work)
+ {
+ 	struct sfp *sfp = container_of(work, struct sfp, reprobe.work);
++	struct sfp_eeprom_base fresh = {};
++	bool valid = false;
++
++	/* A converter may share the OEM string but have no MDIO PHY.
++	 * Read A0 before RTNL and recheck the live cage under both locks.
++	 */
++	mutex_lock(&sfp->sm_mutex);
++	if (!READ_ONCE(sfp->stopping) && sfp->sm_reprobe_enabled && sfp->sm_reprobe_tries &&
++	    sfp->sm_state == SFP_S_WAIT_LOS && sfp->sm_dev_state == SFP_DEV_UP &&
++	    sfp->sm_mod_state == SFP_MOD_PRESENT && sfp_copper_present(sfp) &&
++	    sfp_copper_oem(sfp) && of_machine_is_compatible("bananapi,bpi-r4") &&
++	    sfp_read(sfp, false, 0, &fresh, sizeof(fresh)) == sizeof(fresh))
++		valid = sfp_check(&fresh, sizeof(fresh) - 1) == fresh.cc_base;
++	mutex_unlock(&sfp->sm_mutex);
+ 
+ 	rtnl_lock();
+ 	mutex_lock(&sfp->sm_mutex);
+@@ -3343,6 +3892,24 @@
+ 		goto unlock;
+ 
+ 	--sfp->sm_reprobe_tries;
++	if (sfp_copper_oem(sfp) && of_machine_is_compatible("bananapi,bpi-r4")) {
++		const struct sfp_eeprom_base *base = &sfp->id.base;
++
++		/* Bytes 3..12 hold transceiver codes, encoding and nominal
++		 * bit rate. Do not compare the quirk-adjusted extended CC.
++		 */
++		if (!valid || fresh.phys_id != base->phys_id ||
++		    fresh.phys_ext_id != base->phys_ext_id ||
++		    memcmp(fresh.vendor_oui, base->vendor_oui, sizeof(fresh.vendor_oui)) ||
++		    memcmp(fresh.vendor_rev, base->vendor_rev, sizeof(fresh.vendor_rev)) ||
++		    memcmp(fresh.vendor_name, base->vendor_name, sizeof(fresh.vendor_name)) ||
++		    memcmp(fresh.vendor_pn, base->vendor_pn, sizeof(fresh.vendor_pn)) ||
++		    !memcmp((u8 *)&fresh + 3, (const u8 *)base + 3, 10)) {
++			if (sfp->sm_reprobe_tries)
++				mod_delayed_work(system_wq, &sfp->reprobe, T_LINK_FAIL);
++			goto unlock;
++		}
++	}
+ 	dev_info(sfp->dev,
+ 		 "link not established, re-reading module (%u tries left)\n",
+ 		 sfp->sm_reprobe_tries);
+@@ -3584,5 +4151,9 @@
+ 	if (sfp->state & SFP_F_PRESENT) {
+ 		rtnl_lock();
++		sfp->copper_boot = of_machine_is_compatible("bananapi,bpi-r4") &&
++				   (of_node_name_eq(sfp->dev->of_node, "sfp2") ||
++				    of_node_name_eq(sfp->dev->of_node, "sfp1"));
++		sfp->copper_watch = sfp->copper_boot;
+ 		sfp_sm_event(sfp, SFP_E_INSERT);
+ 		rtnl_unlock();
+ 	}
