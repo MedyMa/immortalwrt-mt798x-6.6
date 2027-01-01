@@ -171,6 +171,27 @@ int mtk_npu_net_send_cmd_offload_no_wait(struct net_cmd *cmd)
 }
 EXPORT_SYMBOL(mtk_npu_net_send_cmd_offload_no_wait);
 
+/* Startup runs in the MCU thread. Wait for all five NET slots to
+ * drain under one deadline, without changing asynchronous callers.
+ * A cleared command bit indicates consumption, not a firmware status.
+ */
+static int mtk_npu_net_startup_cmd(struct net_cmd *cmd)
+{
+	struct mailbox_dev *sent[CORE_NPU_NUM];
+	int ret;
+	u32 i;
+
+	ret = __mtk_npu_net_send_cmd_all_no_wait(cmd);
+	if (ret)
+		return ret;
+
+	sent[0] = &net_core.mgmt_mdev;
+	for (i = 0; i < CORE_OFFLOAD_NUM; i++)
+		sent[i + 1] = &net_core.offload_mdev[i];
+
+	return mtk_npu_mbox_wait_sent(sent, ARRAY_SIZE(sent));
+}
+
 int mtk_npu_net_dev_enable(void)
 {
 	struct net_cmd cmd = {
@@ -188,7 +209,7 @@ int mtk_npu_net_dev_enable(void)
 	if (ret)
 		return ret;
 
-	return __mtk_npu_net_send_cmd_all_no_wait(&cmd);
+	return mtk_npu_net_startup_cmd(&cmd);
 }
 
 /* INIT may time out before firmware can receive a STOP command. */
@@ -306,7 +327,7 @@ int mtk_npu_net_dev_dsa_mode_enable(void)
 		.arg[0] = 1,
 	};
 
-	return __mtk_npu_net_send_cmd_all_no_wait(&cmd);
+	return mtk_npu_net_startup_cmd(&cmd);
 }
 
 int mtk_npu_net_dev_register(struct npu_net_dev *ndev)

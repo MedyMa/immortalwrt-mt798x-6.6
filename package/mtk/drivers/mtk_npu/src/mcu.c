@@ -101,6 +101,7 @@ struct mcu_ctrl {
 	wait_queue_head_t mcu_ctrl_wait_act;
 	wait_queue_head_t mcu_state_wait_done;
 	bool mcu_bring_up_done;
+	bool cold_boot;
 	bool startup_rolled_back;
 	bool netstop_failed;
 	bool mirror_attempted;
@@ -490,7 +491,7 @@ static inline int mcu_state_wait_complete(void (*state_complete_cb)(void))
 		return ret;
 
 	if (mcu.state_trans_fail)
-		return -EINVAL;
+		return READ_ONCE(mcu.transition_timed_out) ? -ETIMEDOUT : -EINVAL;
 
 	if (state_complete_cb && mtk_npu_fw_mirror_capable()) {
 		ret = mtk_npu_mirror_selftest();
@@ -632,7 +633,9 @@ static int mcu_stop_network(void)
 	if (mcu.startup_rolled_back)
 		return 0;
 
-	mtk_pce_disable();
+	/* Probe inherits a live PCE supplier shared with other consumers. */
+	if (!mcu.cold_boot)
+		mtk_pce_disable();
 	return mtk_npu_net_dev_disable();
 }
 
@@ -655,6 +658,7 @@ static int mtk_npu_mcu_state_init_leave(struct mcu_state *state)
 			goto stop;
 	}
 
+	/* A rebind may follow an earlier shutdown that disabled PCE. */
 	ret = mtk_pce_enable();
 	if (ret)
 		goto stop;
@@ -1007,6 +1011,9 @@ static int mtk_npu_mcu_state_transition(u32 mcu_act)
 		goto state_trans_end;
 
 	mcu_state_trans_end();
+	if (reloaded && mcu_act == MCU_ACT_FREERUN &&
+	    READ_ONCE(mcu.transition_timed_out))
+		return -ETIMEDOUT;
 
 skip_state_leave:
 	mcu.cur_state = mcu.next_state;
@@ -1025,7 +1032,7 @@ state_trans_end:
 		if (READ_ONCE(mcu.stopping))
 			return -ESHUTDOWN;
 		if (READ_ONCE(mcu.state_trans_fail))
-			return -EIO;
+			return READ_ONCE(mcu.transition_timed_out) ? -ETIMEDOUT : -EIO;
 	}
 
 	if (mcu_act == MCU_ACT_INIT) {
@@ -1047,7 +1054,7 @@ static void mtk_npu_mcu_state_trans_timeout(struct timer_list *timer)
 	NPU_ERR("ctrl_done=0x%x ctrl_msg.msg1: 0x%x\n",
 		 mcu.ctrl_done, mcu.ctrl_msg.msg1);
 
-	mcu.transition_timed_out = true;
+	WRITE_ONCE(mcu.transition_timed_out, true);
 	mcu.state_trans_fail = true;
 
 	wake_up_interruptible(&mcu.mcu_state_wait_done);
@@ -1216,6 +1223,7 @@ static int mcu_ctrl_task(void *data)
 			WARN_ON(1);
 		}
 
+		WRITE_ONCE(mcu.transition_timed_out, false);
 		ret = mtk_npu_mcu_state_transition(BIT(act));
 		if (ret) {
 			mcu.transition_error = ret;
@@ -1574,9 +1582,14 @@ static void mtk_npu_mcu_reset_state(void);
  */
 static int mcu_boot_error(int wait_ret)
 {
+	/* A slow firmware lookup may outlive the timer. Preserve its errno.
+	 * Joining a timed-out worker can itself produce -ESHUTDOWN.
+	 */
+	if (mcu.transition_error && mcu.transition_error != -ESHUTDOWN)
+		return mcu.transition_error;
 	if (mcu.transition_timed_out)
 		return -ETIMEDOUT;
-	if (wait_ret == -ETIME && mcu.transition_error == -ESHUTDOWN)
+	if (wait_ret == -ETIME)
 		return wait_ret;
 	return mcu.transition_error ?: wait_ret;
 }
@@ -1603,6 +1616,7 @@ int mtk_npu_mcu_bring_up(struct platform_device *pdev)
 	}
 
 retry_boot:
+	mcu.cold_boot = true;
 	WRITE_ONCE(mcu.stopping, false);
 	mcu.mcu_ctrl_thread = kthread_run(mcu_ctrl_task, NULL, "mcu mcu ctrl task");
 	if (IS_ERR(mcu.mcu_ctrl_thread)) {
@@ -1612,8 +1626,10 @@ retry_boot:
 	}
 
 	ret = mtk_npu_mcu_cold_boot();
-	if (!ret)
+	if (!ret) {
+		mcu.cold_boot = false;
 		return 0;
+	}
 
 	mtk_npu_mcu_stop_recovery();
 	kthread_stop(mcu.mcu_ctrl_thread);
