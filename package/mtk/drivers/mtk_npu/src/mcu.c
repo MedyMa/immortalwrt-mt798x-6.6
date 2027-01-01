@@ -101,6 +101,8 @@ struct mcu_ctrl {
 	wait_queue_head_t mcu_ctrl_wait_act;
 	wait_queue_head_t mcu_state_wait_done;
 	bool mcu_bring_up_done;
+	bool startup_rolled_back;
+	bool netstop_failed;
 	bool mirror_attempted;
 	bool state_trans_fail;
 	u32 pending_act;
@@ -574,14 +576,14 @@ static void mtk_npu_mcu_state_init_enter_complete_cb(void)
 	mcu.in_reset = false;
 	mcu.in_recover = false;
 	mcu.netsys_fe_ser = false;
-
-	mcu_ctrl_issue_pending_act(MCU_ACT_FREERUN);
 }
 
 static int mtk_npu_mcu_state_init_enter(struct mcu_state *state)
 {
 	int ret = 0;
 
+	mcu.startup_rolled_back = false;
+	mcu.netstop_failed = false;
 	ret = mcu_power_on();
 	if (ret)
 		return ret;
@@ -620,12 +622,26 @@ out:
 	return ret;
 }
 
+/* Only the controller or its owner after kthread_stop() can unwind INIT.
+ * A failed STOP still needs a retry, even if host DMA was disabled.
+ */
+static int mcu_stop_network(void)
+{
+	if (mcu.startup_rolled_back)
+		return 0;
+
+	mtk_pce_disable();
+	return mtk_npu_net_dev_disable();
+}
+
 static int mtk_npu_mcu_state_init_leave(struct mcu_state *state)
 {
 	int ret, stop_ret;
 
-	if (mcu.next_state->state == MCU_STATE_TYPE_NETSTOP)
-		return 0;
+	if (READ_ONCE(mcu.stopping))
+		return -ESHUTDOWN;
+	if (READ_ONCE(mcu.state_trans_fail))
+		return -EIO;
 
 	ret = mtk_npu_net_dev_enable();
 	if (ret)
@@ -642,15 +658,12 @@ static int mtk_npu_mcu_state_init_leave(struct mcu_state *state)
 		goto stop;
 
 	mtk_npu_thermal_apply_state();
-	if (mtk_npu_mcu_alive())
-		mtk_npu_tnl_sync_set_running(true);
-
 	return 0;
 
 stop:
 	NPU_ERR("network startup failed: %d\n", ret);
-	mtk_pce_disable();
-	stop_ret = mtk_npu_net_dev_disable();
+	stop_ret = mcu_stop_network();
+	mcu.startup_rolled_back = !stop_ret;
 	if (stop_ret)
 		NPU_ERR("network rollback failed: %d\n", stop_ret);
 	return ret;
@@ -754,9 +767,8 @@ static int mtk_npu_mcu_state_netstop_enter(struct mcu_state *state)
 {
 	int ret;
 
-	mtk_pce_disable();
-
-	ret = mtk_npu_net_dev_disable();
+	ret = mcu_stop_network();
+	mcu.netstop_failed = ret != 0;
 	if (ret)
 		return ret;
 
@@ -960,6 +972,16 @@ static int mtk_npu_mcu_state_transition(u32 mcu_act)
 	int ret = 0;
 	bool reloaded = mcu.cur_state->state == MCU_STATE_TYPE_INIT;
 
+	/* A failed NETSTOP already ran the backup/drain notifiers. Retry
+	 * only the stop operation, without replaying those side effects.
+	 */
+	if (mcu_act == MCU_ACT_NETSTOP && mcu.in_recover && mcu.netstop_failed &&
+	    mcu.cur_state->state == MCU_STATE_TYPE_NETSTOP) {
+		mcu_state_trans_start();
+		ret = mtk_npu_mcu_state_netstop_enter(mcu.cur_state);
+		goto state_trans_end;
+	}
+
 	mcu.next_state = mcu.cur_state->state_trans(mcu_act, mcu.cur_state);
 	if (IS_ERR(mcu.next_state))
 		return PTR_ERR(mcu.next_state);
@@ -970,8 +992,10 @@ static int mtk_npu_mcu_state_transition(u32 mcu_act)
 	if (mcu.cur_state->state == MCU_STATE_TYPE_FREERUN)
 		mtk_npu_mirror_offline();
 
-	/* skip mcu_state leave if current MCU_ACT has failure */
-	if (unlikely(mcu_act == MCU_ACT_ABNORMAL))
+	/* INIT leave notifiers restore tunnels and require live mailboxes.
+	 * Never run them on the way out of a failed boot.
+	 */
+	if (mcu_act == MCU_ACT_ABNORMAL || (reloaded && mcu_act == MCU_ACT_NETSTOP))
 		goto skip_state_leave;
 
 	mcu_state_trans_start();
@@ -988,19 +1012,31 @@ skip_state_leave:
 	mcu_state_trans_start();
 
 	ret = mtk_npu_mcu_state_enter();
-	if (!ret && mcu.cur_state->state == MCU_STATE_TYPE_FREERUN)
-		mtk_npu_mirror_online(reloaded, clk_get_rate(mcu.offload_clk));
-	if (ret)
-		goto state_trans_end;
 
 state_trans_end:
 	mcu_state_trans_end();
+	if (ret)
+		return ret;
 
-	if (!ret && reloaded && mcu_act == MCU_ACT_FREERUN &&
-	    !READ_ONCE(mcu.state_trans_fail) && !READ_ONCE(mcu.stopping))
-		mcu_publish_completion();
+	/* Do not queue START until every INIT post-enter notifier succeeded. */
+	if (mcu_act == MCU_ACT_INIT || (reloaded && mcu_act == MCU_ACT_FREERUN)) {
+		if (READ_ONCE(mcu.stopping))
+			return -ESHUTDOWN;
+		if (READ_ONCE(mcu.state_trans_fail))
+			return -EIO;
+	}
 
-	return ret;
+	if (mcu_act == MCU_ACT_INIT) {
+		mcu_ctrl_issue_pending_act(MCU_ACT_FREERUN);
+	} else if (mcu.cur_state->state == MCU_STATE_TYPE_FREERUN) {
+		mtk_npu_mirror_online(reloaded, clk_get_rate(mcu.offload_clk));
+		if (reloaded) {
+			mtk_npu_tnl_sync_set_running(true);
+			mcu_publish_completion();
+		}
+	}
+
+	return 0;
 }
 
 static void mtk_npu_mcu_state_trans_timeout(struct timer_list *timer)
@@ -1568,8 +1604,7 @@ retry_boot:
 		mcu.cur_state == &mcu_states[MCU_STATE_TYPE_INIT] &&
 		(ret == -EINVAL || ret == -ETIME);
 	if (mcu.powered && mcu.mcu_bring_up_done) {
-		mtk_pce_disable();
-		if (mtk_npu_net_dev_disable())
+		if (mcu_stop_network())
 			NPU_WARN("network stop failed after late INIT\n");
 	}
 	mcu_power_off();
@@ -1602,8 +1637,7 @@ void mtk_npu_mcu_tear_down(struct platform_device *pdev)
 	del_timer_sync(&mcu.mcu_ctrl_timer);
 
 	if (mcu.powered) {
-		mtk_pce_disable();
-		ret = mtk_npu_net_dev_disable();
+		ret = mcu_stop_network();
 		if (ret)
 			NPU_WARN("network stop failed: %d\n", ret);
 		mcu_power_off();
@@ -1729,6 +1763,8 @@ static void mtk_npu_mcu_reset_state(void)
 	/* No controller thread or recovery work is live at this point. */
 	mcu.stopping = true;
 	mcu.mcu_bring_up_done = false;
+	mcu.startup_rolled_back = false;
+	mcu.netstop_failed = false;
 	mcu.state_trans_fail = false;
 	mcu.in_reset = false;
 	mcu.in_recover = false;
