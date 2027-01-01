@@ -191,6 +191,15 @@ int mtk_npu_net_dev_enable(void)
 	return __mtk_npu_net_send_cmd_all_no_wait(&cmd);
 }
 
+/* INIT may time out before firmware can receive a STOP command. */
+int mtk_npu_net_dev_stop_dma(void)
+{
+	if (!net_core.ndev || !net_core.ndev->disable)
+		return -ENODEV;
+
+	return net_core.ndev->disable();
+}
+
 int mtk_npu_net_dev_disable(void)
 {
 	struct net_cmd cmd = {

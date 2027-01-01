@@ -17,6 +17,7 @@ enum logger_state {
 };
 
 #if defined(CONFIG_MTK_NPU_LOGGER)
+void mtk_npu_logger_quiesce(void);
 void mtk_npu_logger_enable(void);
 void mtk_npu_logger_disable(void);
 bool mtk_npu_logger_is_running(void);
@@ -24,6 +25,8 @@ void mtk_npu_logger_running_sync(void);
 int mtk_npu_logger_init(struct platform_device *pdev);
 void mtk_npu_logger_deinit(struct platform_device *pdev);
 #else /* !defined(CONFIG_MTK_NPU_LOGGER) */
+static inline void mtk_npu_logger_quiesce(void) {}
+
 static inline void mtk_npu_logger_enable(void)
 {
 }

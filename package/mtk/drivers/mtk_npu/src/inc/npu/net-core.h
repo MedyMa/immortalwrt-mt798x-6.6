@@ -65,6 +65,7 @@ struct net_cmd {
 };
 
 int mtk_npu_net_dev_enable(void);
+int mtk_npu_net_dev_stop_dma(void);
 int mtk_npu_net_dev_disable(void);
 int mtk_npu_net_dev_pause(void);
 int mtk_npu_net_dev_resume(void);

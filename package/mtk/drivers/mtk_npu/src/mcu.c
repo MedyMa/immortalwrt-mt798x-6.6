@@ -105,6 +105,8 @@ struct mcu_ctrl {
 	bool netstop_failed;
 	bool mirror_attempted;
 	bool state_trans_fail;
+	bool transition_timed_out;
+	int transition_error;
 	u32 pending_act;
 
 	spinlock_t ctrl_done_lock;
@@ -1045,6 +1047,7 @@ static void mtk_npu_mcu_state_trans_timeout(struct timer_list *timer)
 	NPU_ERR("ctrl_done=0x%x ctrl_msg.msg1: 0x%x\n",
 		 mcu.ctrl_done, mcu.ctrl_msg.msg1);
 
+	mcu.transition_timed_out = true;
 	mcu.state_trans_fail = true;
 
 	wake_up_interruptible(&mcu.mcu_state_wait_done);
@@ -1215,6 +1218,7 @@ static int mcu_ctrl_task(void *data)
 
 		ret = mtk_npu_mcu_state_transition(BIT(act));
 		if (ret) {
+			mcu.transition_error = ret;
 			mcu.state_trans_fail = true;
 			mtk_npu_tnl_sync_set_running(false);
 
@@ -1565,11 +1569,30 @@ static int mtk_npu_mcu_cold_boot(void)
 
 static void mtk_npu_mcu_reset_state(void);
 
+/* Read only after joining the controller and draining the state timer.
+ * The generic command waiter reports -EINVAL for every transition failure.
+ */
+static int mcu_boot_error(int wait_ret)
+{
+	if (mcu.transition_timed_out)
+		return -ETIMEDOUT;
+	if (wait_ret == -ETIME && mcu.transition_error == -ESHUTDOWN)
+		return wait_ret;
+	return mcu.transition_error ?: wait_ret;
+}
+
+static bool mcu_boot_retryable(int err)
+{
+	return err == -ETIMEDOUT || err == -ETIME ||
+	       err == -EBUSY || err == -EAGAIN;
+}
+
 int mtk_npu_mcu_bring_up(struct platform_device *pdev)
 {
-	bool retried = false;
-	bool retry;
-	int ret;
+	static const unsigned int backoff_ms[] = { 200, 1000 };
+	unsigned int attempt = 0;
+	bool fallback;
+	int ret, stop_ret;
 
 	pm_runtime_enable(&pdev->dev);
 
@@ -1592,27 +1615,39 @@ retry_boot:
 	if (!ret)
 		return 0;
 
-	NPU_ERR("cold boot failed: %d\n", ret);
 	mtk_npu_mcu_stop_recovery();
 	kthread_stop(mcu.mcu_ctrl_thread);
 	del_timer_sync(&mcu.mcu_ctrl_timer);
+	mtk_npu_logger_quiesce();
 
-	/* Only a selected extension that failed before INIT completion may
-	 * retry. The firmware selector consumed the opt-in on the first try.
+	/* The selector consumes the mirror opt-in once. Its stock fallback
+	 * shares the cold boot budget, including extension ABI failures.
 	 */
-	retry = !retried && mcu.mirror_attempted && !mcu.mcu_bring_up_done &&
-		mcu.cur_state == &mcu_states[MCU_STATE_TYPE_INIT] &&
-		(ret == -EINVAL || ret == -ETIME);
-	if (mcu.powered && mcu.mcu_bring_up_done) {
-		if (mcu_stop_network())
-			NPU_WARN("network stop failed after late INIT\n");
+	fallback = mcu.mirror_attempted && !mcu.mcu_bring_up_done &&
+		   mcu.cur_state == &mcu_states[MCU_STATE_TYPE_INIT] &&
+		   (ret == -EINVAL || ret == -ETIME);
+	ret = mcu_boot_error(ret);
+	stop_ret = 0;
+	if (mcu.powered) {
+		if (mcu.mcu_bring_up_done)
+			stop_ret = mcu_stop_network();
+		else
+			stop_ret = mtk_npu_net_dev_stop_dma();
 	}
 	mcu_power_off();
 	mtk_npu_fw_clean_up();
-	if (retry) {
-		retried = true;
-		NPU_WARN("CX0 mirror boot failed, retrying stock firmware once\n");
+	NPU_ERR("cold boot attempt %u failed: %d\n", attempt + 1, ret);
+	if (stop_ret) {
+		NPU_ERR("network stop unconfirmed: %d, refusing retry\n", stop_ret);
+		goto err_unregister_mbox;
+	}
+
+	if (attempt < ARRAY_SIZE(backoff_ms) &&
+	    (fallback || mcu_boot_retryable(ret))) {
+		NPU_WARN("retrying %sfirmware in %u ms\n",
+			 fallback ? "stock " : "", backoff_ms[attempt]);
 		mtk_npu_mcu_reset_state();
+		msleep(backoff_ms[attempt++]);
 		goto retry_boot;
 	}
 
@@ -1765,6 +1800,8 @@ static void mtk_npu_mcu_reset_state(void)
 	mcu.mcu_bring_up_done = false;
 	mcu.startup_rolled_back = false;
 	mcu.netstop_failed = false;
+	mcu.transition_timed_out = false;
+	mcu.transition_error = 0;
 	mcu.state_trans_fail = false;
 	mcu.in_reset = false;
 	mcu.in_recover = false;

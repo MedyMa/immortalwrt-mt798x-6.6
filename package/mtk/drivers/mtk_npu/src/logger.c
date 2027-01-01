@@ -789,11 +789,16 @@ static inline void mtk_npu_logger_pool_mem_free(void)
 	devm_kfree(npu.dev, logger.offload.info.lp_info);
 }
 
-static int logger_before_reset(struct mcu_state_notifier *notifier)
+void mtk_npu_logger_quiesce(void)
 {
 	mutex_lock(&logger_control_lock);
 	mtk_npu_logger_pause_work();
 	mutex_unlock(&logger_control_lock);
+}
+
+static int logger_before_reset(struct mcu_state_notifier *notifier)
+{
+	mtk_npu_logger_quiesce();
 	return 0;
 }
 
