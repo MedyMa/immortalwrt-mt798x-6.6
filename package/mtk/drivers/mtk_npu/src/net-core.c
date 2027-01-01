@@ -99,7 +99,9 @@ static int __mtk_npu_net_send_cmd_all_no_wait(struct net_cmd *cmd)
 		.msg3 = cmd->arg[0],
 		.msg4 = cmd->arg[1],
 	};
-	bool stopping = false;
+	/* START can fail after only some cores have received it. */
+	bool stopping = cmd->type == NPU_NET_CMD_TYPE_CORE &&
+			cmd->sub_type == NPU_NET_CORE_CMD_STOP;
 	int ret, err;
 	u32 i;
 
@@ -287,7 +289,7 @@ void mtk_npu_net_dev_save_last_state(void)
 	net_core.ndev->save_last_state();
 }
 
-void mtk_npu_net_dev_dsa_mode_enable(void)
+int mtk_npu_net_dev_dsa_mode_enable(void)
 {
 	struct net_cmd cmd = {
 		.type = NPU_NET_CMD_TYPE_CORE,
@@ -295,7 +297,7 @@ void mtk_npu_net_dev_dsa_mode_enable(void)
 		.arg[0] = 1,
 	};
 
-	__mtk_npu_net_send_cmd_all_no_wait(&cmd);
+	return __mtk_npu_net_send_cmd_all_no_wait(&cmd);
 }
 
 int mtk_npu_net_dev_register(struct npu_net_dev *ndev)

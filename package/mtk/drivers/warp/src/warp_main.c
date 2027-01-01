@@ -1319,13 +1319,18 @@ warp_prepare_rings(void *priv_data, bool recovering)
 #endif
 #ifdef WED_RX_D_SUPPORT
 #ifdef WED_RX_HW_RRO_2_0
-	/* setup cfg to wo*/
-	/* During SER, the old WO configuration may have been lost. Do not
-	 * enable DMA without an ACK for the new MIOD and feedback rings.
-	 * Leave ownership with the local stop path, not interface HALT.
-	 */
-	if (warp_set_rrocfg(wed, warp->idx, &warp->wifi.hw) && recovering)
-		return -EINPROGRESS;
+#ifdef CONFIG_WARP_V3
+	/* Both attach and SER need an ACK before enabling ring DMA. */
+	ret = warp_set_rrocfg(wed, warp->idx, &warp->wifi.hw);
+	if (ret) {
+		warp_dbg(WARP_DBG_ERR, "WO RRO configuration failed: %d\n", ret);
+		if (ret > 0)
+			ret = -EIO;
+		goto end;
+	}
+#else
+	warp_set_rrocfg(wed, warp->idx, &warp->wifi.hw);
+#endif
 #endif
 #endif
 

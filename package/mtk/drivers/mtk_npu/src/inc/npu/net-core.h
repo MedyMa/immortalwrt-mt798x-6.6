@@ -70,7 +70,7 @@ int mtk_npu_net_dev_pause(void);
 int mtk_npu_net_dev_resume(void);
 int mtk_npu_net_dev_reset(void);
 void mtk_npu_net_dev_save_last_state(void);
-void mtk_npu_net_dev_dsa_mode_enable(void);
+int mtk_npu_net_dev_dsa_mode_enable(void);
 int mtk_npu_net_dev_register(struct npu_net_dev *ndev);
 void mtk_npu_net_dev_unregister(struct npu_net_dev *ndev);
 

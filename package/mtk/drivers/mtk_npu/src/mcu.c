@@ -461,9 +461,19 @@ static inline void mcu_state_trans_err(void)
 	wake_up_interruptible(&mcu.mcu_ctrl_wait_done);
 }
 
-static inline int mcu_state_wait_complete(void (*state_complete_cb)(void))
+static void mcu_publish_completion(void)
 {
 	unsigned long flag;
+
+	spin_lock_irqsave(&mcu.ctrl_done_lock, flag);
+	mcu.ctrl_msg.msg1 = mcu.ctrl_done_cmd;
+	mcu.ctrl_done |= BIT(MCU_CTRL_DONE_BIT);
+	spin_unlock_irqrestore(&mcu.ctrl_done_lock, flag);
+	wake_up_interruptible(&mcu.mcu_ctrl_wait_done);
+}
+
+static inline int mcu_state_wait_complete(void (*state_complete_cb)(void))
+{
 	int ret = 0;
 
 	ret = wait_event_interruptible(mcu.mcu_state_wait_done,
@@ -489,16 +499,11 @@ static inline int mcu_state_wait_complete(void (*state_complete_cb)(void))
 			return -ESHUTDOWN;
 	}
 
-	mcu.ctrl_msg.msg1 = mcu.ctrl_done_cmd;
-
-	spin_lock_irqsave(&mcu.ctrl_done_lock, flag);
-	mcu.ctrl_done |= BIT(MCU_CTRL_DONE_BIT);
-	spin_unlock_irqrestore(&mcu.ctrl_done_lock, flag);
-
+	/* INIT only makes the mailboxes usable. Finish after network startup. */
 	if (state_complete_cb)
 		state_complete_cb();
-
-	wake_up_interruptible(&mcu.mcu_ctrl_wait_done);
+	else
+		mcu_publish_completion();
 
 	return ret;
 }
@@ -617,29 +622,37 @@ out:
 
 static int mtk_npu_mcu_state_init_leave(struct mcu_state *state)
 {
-	int start_ret, ret;
+	int ret, stop_ret;
 
-	start_ret = mtk_npu_net_dev_enable();
-	if (start_ret)
-		NPU_ERR("network START failed, tunnel sync suspended: %d\n", start_ret);
+	if (mcu.next_state->state == MCU_STATE_TYPE_NETSTOP)
+		return 0;
 
-	if (mtk_npu_netsys_is_dsa_mode())
-		mtk_npu_net_dev_dsa_mode_enable();
+	ret = mtk_npu_net_dev_enable();
+	if (ret)
+		goto stop;
 
-	/* enable cls, dipfilter */
+	if (mtk_npu_netsys_is_dsa_mode()) {
+		ret = mtk_npu_net_dev_dsa_mode_enable();
+		if (ret)
+			goto stop;
+	}
+
 	ret = mtk_pce_enable();
-	if (ret) {
-		NPU_ERR("netsys enable failed: %d\n", ret);
-		return ret;
-	}
+	if (ret)
+		goto stop;
 
-	if (mcu.next_state->state == MCU_STATE_TYPE_FREERUN) {
-		mtk_npu_thermal_apply_state();
-		/* PAUSE uses the same mailbox slots and drains START first. */
-		if (!start_ret && mtk_npu_mcu_alive())
-			mtk_npu_tnl_sync_set_running(true);
-	}
+	mtk_npu_thermal_apply_state();
+	if (mtk_npu_mcu_alive())
+		mtk_npu_tnl_sync_set_running(true);
 
+	return 0;
+
+stop:
+	NPU_ERR("network startup failed: %d\n", ret);
+	mtk_pce_disable();
+	stop_ret = mtk_npu_net_dev_disable();
+	if (stop_ret)
+		NPU_ERR("network rollback failed: %d\n", stop_ret);
 	return ret;
 }
 
@@ -982,6 +995,10 @@ skip_state_leave:
 
 state_trans_end:
 	mcu_state_trans_end();
+
+	if (!ret && reloaded && mcu_act == MCU_ACT_FREERUN &&
+	    !READ_ONCE(mcu.state_trans_fail) && !READ_ONCE(mcu.stopping))
+		mcu_publish_completion();
 
 	return ret;
 }
@@ -1346,6 +1363,8 @@ unlock:
 static void mtk_npu_mcu_recover_work(struct work_struct *work)
 {
 	unsigned int attempt;
+	unsigned long flags;
+	u32 act;
 	int ret;
 
 	mutex_lock(&mcu.mcu_ctrl_lock);
@@ -1353,22 +1372,29 @@ static void mtk_npu_mcu_recover_work(struct work_struct *work)
 	if (READ_ONCE(mcu.stopping))
 		goto unlock;
 
-	if (!mcu.mcu_bring_up_done && !mcu.in_reset && !mcu.state_trans_fail)
-		mcu_ctrl_issue_pending_act(MCU_ACT_INIT);
-	else if (mcu.in_reset || mcu.state_trans_fail)
-		mcu_ctrl_issue_pending_act(MCU_ACT_NETSTOP);
-
-	mcu.state_trans_fail = false;
-	mcu.in_recover = true;
+	if (mcu.in_reset || mcu.state_trans_fail)
+		act = MCU_ACT_NETSTOP;
+	else if (!mcu.mcu_bring_up_done)
+		act = MCU_ACT_INIT;
+	else
+		goto unlock;
 
 	for (attempt = 0; attempt < MCU_RECOVERY_RETRIES; attempt++) {
+		if (READ_ONCE(mcu.stopping))
+			goto unlock;
+		/* Do not consume a previous INIT_DONE or race a fast failure. */
+		spin_lock_irqsave(&mcu.ctrl_done_lock, flags);
+		mcu.ctrl_done &= ~BIT(MCU_CTRL_DONE_BIT);
+		spin_unlock_irqrestore(&mcu.ctrl_done_lock, flags);
+		mcu.in_recover = true;
+		mcu.state_trans_fail = false;
+		mcu_ctrl_issue_pending_act(act);
 		ret = mtk_npu_mcu_wait_done(MCU_CMD_TYPE_INIT_DONE);
 		if (!ret)
 			break;
 		if (mcu.shuting_down || READ_ONCE(mcu.stopping))
 			goto unlock;
 
-		mcu.mcu_bring_up_done = false;
 		NPU_ERR("bring up failed: %d\n", ret);
 		if (attempt + 1 == MCU_RECOVERY_RETRIES) {
 			mcu.in_recover = false;
@@ -1376,11 +1402,9 @@ static void mtk_npu_mcu_recover_work(struct work_struct *work)
 			NPU_ERR("MCU recovery budget exhausted\n");
 			break;
 		}
-		mcu.state_trans_fail = false;
-
+		/* Keep the mailbox available for STOP after partial startup. */
+		act = MCU_ACT_NETSTOP;
 		msleep(1000);
-
-		mcu_ctrl_issue_pending_act(MCU_ACT_NETSTOP);
 	}
 
 unlock:
