@@ -97,15 +97,17 @@ static int get_region_info(struct fwdl_region *region, const char *compat, u8 dt
 /* Monitor and proc readers can overlap a firmware reset. */
 static DEFINE_SPINLOCK(wo_boot_lock);
 
-void warp_fwdl_boot_io(struct warp_fwdl_ctrl *ctrl, unsigned long off,
+bool warp_fwdl_boot_io(struct warp_fwdl_ctrl *ctrl, unsigned long off,
 		       u32 *value, bool write)
 {
 	struct fwdl_region *boot = &ctrl->boot_setting;
 	unsigned long flags;
+	bool valid = false;
 
 	spin_lock_irqsave(&wo_boot_lock, flags);
 	if (boot->base_addr && boot->size >= sizeof(u32) &&
 	    off <= boot->size - sizeof(u32) && !(off & 3)) {
+		valid = true;
 		if (write)
 			writel(*value, boot->base_addr + off);
 		else
@@ -114,6 +116,7 @@ void warp_fwdl_boot_io(struct warp_fwdl_ctrl *ctrl, unsigned long off,
 		*value = 0;
 	}
 	spin_unlock_irqrestore(&wo_boot_lock, flags);
+	return valid;
 }
 
 static int warp_fwdl_ctrl_init_mcu_mode(struct warp_fwdl_ctrl *ctrl, u8 wed_idx)

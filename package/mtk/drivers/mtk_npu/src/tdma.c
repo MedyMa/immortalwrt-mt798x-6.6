@@ -120,7 +120,10 @@ static int tdma_wait_idle(u32 reg, u32 busy)
 {
 	u32 val;
 
-	if (mtk_npu_mcu_netsys_fe_rst())
+	/* The original FE stop may skip busy polling. A failed reload
+	 * still carries the FE flag, but must verify idle before retry.
+	 */
+	if (mtk_npu_mcu_netsys_fe_rst() && mtk_npu_mcu_bring_up_done())
 		return 0;
 
 	return read_poll_timeout(tdma_read, val, !(val & busy), 10,

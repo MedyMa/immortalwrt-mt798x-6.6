@@ -207,7 +207,10 @@ static int warp_woctrl_reset_wocpu(struct warp_entry *warp)
 		if (!ret && status < 0)
 			ret = status;
 		release = reset_control_deassert(rst_warp);
+#ifndef CONFIG_WARP_V3
+		/* MT7988 keeps the heartbeat mapping until local reset is verified. */
 		warp_fwdl_clear(warp);
+#endif
 		if (!ret)
 			ret = release;
 	}

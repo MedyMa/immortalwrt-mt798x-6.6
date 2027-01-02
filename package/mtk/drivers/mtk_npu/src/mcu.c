@@ -100,7 +100,8 @@ struct mcu_ctrl {
 	spinlock_t pending_act_lock;
 	wait_queue_head_t mcu_ctrl_wait_act;
 	wait_queue_head_t mcu_state_wait_done;
-	bool mcu_bring_up_done;
+	bool mcu_bring_up_done; /* internal mailbox access */
+	bool service_ready; /* published only after FREERUN notifiers */
 	bool cold_boot;
 	bool startup_rolled_back;
 	bool netstop_failed;
@@ -504,10 +505,10 @@ static inline int mcu_state_wait_complete(void (*state_complete_cb)(void))
 			return -ESHUTDOWN;
 	}
 
-	/* INIT only makes the mailboxes usable. Finish after network startup. */
+	/* Publish INIT and warm reset completion after FREERUN notifiers. */
 	if (state_complete_cb)
 		state_complete_cb();
-	else
+	else if (mcu.ctrl_done_cmd != MCU_CMD_TYPE_RELEASE_RESET_DONE)
 		mcu_publish_completion();
 
 	return ret;
@@ -537,12 +538,13 @@ static struct mcu_state *mtk_npu_mcu_state_shutdown_trans(u32 mcu_act,
 
 static int mtk_npu_mcu_state_shutdown_enter(struct mcu_state *state)
 {
-	mtk_npu_net_dev_save_last_state();
+	if (mcu.powered)
+		mtk_npu_net_dev_save_last_state();
 	mcu_power_off();
 
 	mtk_npu_fw_clean_up();
 
-	mcu.mcu_bring_up_done = false;
+	WRITE_ONCE(mcu.mcu_bring_up_done, false);
 
 	if (mcu.shuting_down) {
 		mcu.shuting_down = false;
@@ -575,9 +577,8 @@ static struct mcu_state *mtk_npu_mcu_state_init_trans(u32 mcu_act,
 
 static void mtk_npu_mcu_state_init_enter_complete_cb(void)
 {
-	mcu.mcu_bring_up_done = true;
-	mcu.in_reset = false;
-	mcu.in_recover = false;
+	/* Restore callbacks need mailboxes before the network is ready. */
+	WRITE_ONCE(mcu.mcu_bring_up_done, true);
 	mcu.netsys_fe_ser = false;
 }
 
@@ -630,8 +631,14 @@ out:
  */
 static int mcu_stop_network(void)
 {
-	if (mcu.startup_rolled_back)
+	if (mcu.startup_rolled_back || !mcu.powered)
 		return 0;
+
+	/* No START was possible before INIT_DONE. STOP would always return
+	 * -EBUSY here. Fence host DMA before allowing a firmware reload.
+	 */
+	if (!mcu.mcu_bring_up_done)
+		return mtk_npu_net_dev_stop_dma();
 
 	/* Probe inherits a live PCE supplier shared with other consumers. */
 	if (!mcu.cold_boot)
@@ -663,7 +670,6 @@ static int mtk_npu_mcu_state_init_leave(struct mcu_state *state)
 	if (ret)
 		goto stop;
 
-	mtk_npu_thermal_apply_state();
 	return 0;
 
 stop:
@@ -977,6 +983,8 @@ static int mtk_npu_mcu_state_transition(u32 mcu_act)
 {
 	int ret = 0;
 	bool reloaded = mcu.cur_state->state == MCU_STATE_TYPE_INIT;
+	bool resumed = mcu.cur_state->state == MCU_STATE_TYPE_RESET;
+	bool starting = (reloaded || resumed) && mcu_act == MCU_ACT_FREERUN;
 
 	/* A failed NETSTOP already ran the backup/drain notifiers. Retry
 	 * only the stop operation, without replaying those side effects.
@@ -992,8 +1000,10 @@ static int mtk_npu_mcu_state_transition(u32 mcu_act)
 	if (IS_ERR(mcu.next_state))
 		return PTR_ERR(mcu.next_state);
 
-	if (mcu_act == MCU_ACT_NETSTOP || mcu_act == MCU_ACT_INIT)
+	if (mcu_act == MCU_ACT_NETSTOP || mcu_act == MCU_ACT_INIT) {
+		WRITE_ONCE(mcu.service_ready, false);
 		mtk_npu_tnl_sync_set_running(false);
+	}
 
 	if (mcu.cur_state->state == MCU_STATE_TYPE_FREERUN)
 		mtk_npu_mirror_offline();
@@ -1011,8 +1021,7 @@ static int mtk_npu_mcu_state_transition(u32 mcu_act)
 		goto state_trans_end;
 
 	mcu_state_trans_end();
-	if (reloaded && mcu_act == MCU_ACT_FREERUN &&
-	    READ_ONCE(mcu.transition_timed_out))
+	if (starting && READ_ONCE(mcu.transition_timed_out))
 		return -ETIMEDOUT;
 
 skip_state_leave:
@@ -1028,7 +1037,7 @@ state_trans_end:
 		return ret;
 
 	/* Do not queue START until every INIT post-enter notifier succeeded. */
-	if (mcu_act == MCU_ACT_INIT || (reloaded && mcu_act == MCU_ACT_FREERUN)) {
+	if (mcu_act == MCU_ACT_INIT || starting) {
 		if (READ_ONCE(mcu.stopping))
 			return -ESHUTDOWN;
 		if (READ_ONCE(mcu.state_trans_fail))
@@ -1039,7 +1048,11 @@ state_trans_end:
 		mcu_ctrl_issue_pending_act(MCU_ACT_FREERUN);
 	} else if (mcu.cur_state->state == MCU_STATE_TYPE_FREERUN) {
 		mtk_npu_mirror_online(reloaded, clk_get_rate(mcu.offload_clk));
-		if (reloaded) {
+		if (starting) {
+			mcu.in_recover = false;
+			WRITE_ONCE(mcu.in_reset, false);
+			smp_store_release(&mcu.service_ready, true);
+			mtk_npu_thermal_apply_state();
 			mtk_npu_tnl_sync_set_running(true);
 			mcu_publish_completion();
 		}
@@ -1226,6 +1239,7 @@ static int mcu_ctrl_task(void *data)
 		WRITE_ONCE(mcu.transition_timed_out, false);
 		ret = mtk_npu_mcu_state_transition(BIT(act));
 		if (ret) {
+			WRITE_ONCE(mcu.service_ready, false);
 			mcu.transition_error = ret;
 			mcu.state_trans_fail = true;
 			mtk_npu_tnl_sync_set_running(false);
@@ -1238,14 +1252,14 @@ static int mcu_ctrl_task(void *data)
 
 bool mtk_npu_mcu_alive(void)
 {
-	return !READ_ONCE(mcu.stopping) && READ_ONCE(mcu.mcu_bring_up_done) &&
+	return smp_load_acquire(&mcu.service_ready) && !READ_ONCE(mcu.stopping) &&
 	       !READ_ONCE(mcu.in_reset) && !READ_ONCE(mcu.state_trans_fail);
 }
 EXPORT_SYMBOL(mtk_npu_mcu_alive);
 
 bool mtk_npu_mcu_bring_up_done(void)
 {
-	return mcu.mcu_bring_up_done;
+	return READ_ONCE(mcu.mcu_bring_up_done);
 }
 
 bool mtk_npu_mcu_netsys_fe_rst(void)
@@ -1281,7 +1295,7 @@ int mtk_npu_mcu_stall(struct mcu_ctrl_cmd *mcmd,
 {
 	int ret = 0;
 
-	if (unlikely(!mcu.mcu_bring_up_done || mcu.state_trans_fail))
+	if (unlikely(!mtk_npu_mcu_alive()))
 		return -EBUSY;
 
 	if (unlikely(!mcmd || mcmd->e >= __MCU_EVENT_TYPE_MAX))
@@ -1291,6 +1305,11 @@ int mtk_npu_mcu_stall(struct mcu_ctrl_cmd *mcmd,
 
 	if (READ_ONCE(mcu.stopping)) {
 		ret = -ESHUTDOWN;
+		goto unlock;
+	}
+
+	if (!mtk_npu_mcu_alive()) {
+		ret = -EBUSY;
 		goto unlock;
 	}
 
@@ -1341,7 +1360,7 @@ int mtk_npu_mcu_reset(struct mcu_ctrl_cmd *mcmd,
 {
 	int ret = 0;
 
-	if (unlikely(!mcu.mcu_bring_up_done || mcu.state_trans_fail))
+	if (unlikely(!mtk_npu_mcu_alive()))
 		return -EBUSY;
 
 	if (unlikely(!mcmd || mcmd->e >= __MCU_EVENT_TYPE_MAX))
@@ -1354,7 +1373,12 @@ int mtk_npu_mcu_reset(struct mcu_ctrl_cmd *mcmd,
 		goto unlock;
 	}
 
-	mcu.in_reset = true;
+	if (!mtk_npu_mcu_alive()) {
+		ret = -EBUSY;
+		goto unlock;
+	}
+
+	WRITE_ONCE(mcu.in_reset, true);
 	if (mcmd->e == MCU_EVENT_TYPE_FE_RESET)
 		mcu.netsys_fe_ser = true;
 
@@ -1643,13 +1667,7 @@ retry_boot:
 		   mcu.cur_state == &mcu_states[MCU_STATE_TYPE_INIT] &&
 		   (ret == -EINVAL || ret == -ETIME);
 	ret = mcu_boot_error(ret);
-	stop_ret = 0;
-	if (mcu.powered) {
-		if (mcu.mcu_bring_up_done)
-			stop_ret = mcu_stop_network();
-		else
-			stop_ret = mtk_npu_net_dev_stop_dma();
-	}
+	stop_ret = mcu_stop_network();
 	mcu_power_off();
 	mtk_npu_fw_clean_up();
 	NPU_ERR("cold boot attempt %u failed: %d\n", attempt + 1, ret);
@@ -1694,7 +1712,7 @@ void mtk_npu_mcu_tear_down(struct platform_device *pdev)
 		mcu_power_off();
 		mtk_npu_fw_clean_up();
 	}
-	mcu.mcu_bring_up_done = false;
+	WRITE_ONCE(mcu.mcu_bring_up_done, false);
 	mcu.shuting_down = false;
 
 	mtk_npu_mcu_unregister_mbox();
@@ -1813,7 +1831,8 @@ static void mtk_npu_mcu_reset_state(void)
 {
 	/* No controller thread or recovery work is live at this point. */
 	mcu.stopping = true;
-	mcu.mcu_bring_up_done = false;
+	WRITE_ONCE(mcu.service_ready, false);
+	WRITE_ONCE(mcu.mcu_bring_up_done, false);
 	mcu.startup_rolled_back = false;
 	mcu.netstop_failed = false;
 	mcu.transition_timed_out = false;

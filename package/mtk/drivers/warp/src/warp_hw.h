@@ -236,7 +236,11 @@ u8 warp_get_min_rx_rro_data_ring_num(void);
 u8 warp_get_min_rx_rro_page_ring_num(void);
 int warp_wed_rro_init(struct wed_entry *wed);
 void warp_whole_chip_wo_reset(void);
+#ifdef CONFIG_WARP_V3
+int warp_wo_reset(u8 wed_idx);
+#else
 void warp_wo_reset(u8 wed_idx);
+#endif
 void warp_wo_pc_lr_cr_dump(u8 wed_idx);
 void warp_wo_set_apsrc_idle(u8 wed_idx);
 #endif /* WED_RX_D_SUPPORT */

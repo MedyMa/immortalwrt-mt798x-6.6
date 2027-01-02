@@ -75,7 +75,7 @@ warp_bus_msi_set(struct warp_entry *warp, struct warp_bus *bus, u8 enable)
 /*
 *
 */
-void
+int
 warp_wo_reset(u8 wed_idx)
 {
 	unsigned long addr = 0;
@@ -99,17 +99,20 @@ warp_wo_reset(u8 wed_idx)
 
 	if (!addr) {
 		warp_dbg(WARP_DBG_ERR, "WO reset mapping failed\n");
-		return;
+		return -ENODEV;
 	}
 	value = readl((void *)addr);
 	value |= WOCPU_WO_MCUSYS_RESET_MASK;
 	writel(value, (void *)addr);
 	value &= ~WOCPU_WO_MCUSYS_RESET_MASK;
 	writel(value, (void *)addr);
+	value = readl((void *)addr);
 	iounmap((void *)addr);
+	if (value & WOCPU_WO_MCUSYS_RESET_MASK)
+		return -EIO;
 
 	warp_dbg(WARP_DBG_OFF, "%s: <---\n", __func__);
-
+	return 0;
 }
 
 /*

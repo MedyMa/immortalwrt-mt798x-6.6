@@ -15,6 +15,7 @@
 */
 #include <warp.h>
 #include <warp_hw.h>
+#include "wox_mcu_cfg_ls.h"
 #include <warp_utility.h>
 #include <mcu/warp_fwdl.h>
 #include <linux/proc_fs.h>
@@ -2181,7 +2182,7 @@ static int reset_wed_rx_page_bm(struct wed_entry *wed, u32 reset_type)
 	return 0;
 }
 
-/* SER only. A timeout from a self-clearing reset must not let HWIFI
+/* On SER or full stop, a reset timeout must not let HWIFI
  * recycle memory while this WED/WDMA can still access the old rings.
  */
 static bool warp_ser_dma_idle(struct wed_entry *wed, struct wdma_entry *wdma)
@@ -2198,7 +2199,7 @@ static bool warp_ser_dma_idle(struct wed_entry *wed, struct wdma_entry *wdma)
 
 	/* WHNAT_RESET only logs timeouts. A module held in reset may look
 	 * idle, so verify deassertion before resuming WO or freeing rings.
-	 * Check only the modules used by this SER path.
+	 * Check only the modules present on the active path.
 	 */
 #ifdef WED_TX_SUPPORT
 	reset_mask |= BIT(WED_MOD_RST_FLD_WED_TX_DMA) |
@@ -2383,61 +2384,68 @@ reset_rx_d_traffic(struct wed_entry *wed, u32 reset_type, int ret)
 /*
 *
 */
-static void
+static int
 reset_interface(struct wed_entry *wed, struct wdma_entry *wdma)
 {
-	u32 value = 0;
-	u32 wo_heartbeat = 0;
-	u32 check_wo_heart_cnt = 0;
 	struct warp_entry *warp = wed->warp;
+	u32 value = BIT(WED_MOD_RST_FLD_WED);
+	int ret = 0;
 
 #ifdef WED_HW_TX_SUPPORT
-	/* Disable wdma pse port */
 	wdma_pse_port_config_state(warp->idx, false);
-
-	/* Reset WDMA RX */
-	reset_wdma_rx(wdma);
+	if (reset_wdma_rx(wdma))
+		ret = -EBUSY;
 #endif
-	/* Reset WED */
-	value = 1 << WED_MOD_RST_FLD_WED;
 	WHNAT_RESET(wed, WED_MOD_RST, value);
+	warp_io_read32(wed, WED_MOD_RST, &value);
+	if (value & BIT(WED_MOD_RST_FLD_WED))
+		ret = -EBUSY;
 
 #ifdef WED_RX_HW_RRO_2_0
-	if (warp->woif.wo_ctrl.cur_state == WO_STATE_WF_RESET) {
-		/* wo reset by cr instead of get node from dts since get reset node protection */
-		warp_woctrl_enter_state((struct warp_entry *)wed->warp, WO_STATE_DISABLE);
-		warp_woctrl_enter_state((struct warp_entry *)wed->warp, WO_STATE_HALT);
-
-		/* check heart_beat, if heart_beat is not 0 polling to 0.*/
-		while (check_wo_heart_cnt < 5) {
-			mdelay(10);
-			warp_fwdl_get_wo_heartbeat(&warp->woif.fwdl_ctrl, &wo_heartbeat, warp->idx);
-
-			if (wo_heartbeat == 0)
-				break;
-
-			check_wo_heart_cnt++;
-		}
-
-		if (check_wo_heart_cnt < 5) {
-			warp_wo_reset(warp->idx);
-			/* clear fwdl parameter for wo fwdl next time */
-			warp_fwdl_clear(warp);
-		} else {
-			warp_dbg(WARP_DBG_ERR,
-				 "%s(): wo_heartbeat != 0, wo reset fail.\n", __func__);
-		}
+	if (warp->woif.wo_ctrl.cur_state != WO_STATE_HALT) {
+		warp->woif.wo_ctrl.cur_state = WO_STATE_WF_RESET;
+		warp_woctrl_enter_state(warp, WO_STATE_DISABLE);
+		warp_woctrl_enter_state(warp, WO_STATE_HALT);
+	}
+	/* The optional DT controller may be unavailable. Require the
+	 * per-WO reset and a real heartbeat read before dropping mappings.
+	 */
+	if (warp_wo_reset(warp->idx))
+		ret = -EIO;
+	if (warp->woif.fwdl_ctrl.wo_host_exist) {
+		if (warp->woif.wo_ctrl.cur_state != WO_STATE_HALT)
+			ret = -EBUSY;
 	} else {
-		/* Disable WOCPU */
-		warp_woctrl_enter_state((struct warp_entry *)wed->warp, WO_STATE_DISABLE);
-		/* WO enters Gating further for power saving  */
-		warp_woctrl_enter_state((struct warp_entry *)wed->warp, WO_STATE_GATING);
+		int i;
+
+		for (i = 0; i < 5; i++) {
+			mdelay(10);
+			if (!warp_fwdl_boot_io(&warp->woif.fwdl_ctrl,
+					       WOX_MCU_CFG_LS_WOX_COM_REG0_OFFSET,
+					       &value, false)) {
+				ret = -EIO;
+				break;
+			}
+			if (!value)
+				break;
+		}
+		if (i == 5)
+			ret = -ETIMEDOUT;
 	}
 #endif
 #ifdef WED_HW_RX_SUPPORT
-	/* Reset WDMA TX */
-	reset_wdma_tx(wdma);
+	if (reset_wdma_tx(wdma))
+		ret = -EBUSY;
 #endif
+#ifdef WED_RX_D_SUPPORT
+	if (!warp_ser_dma_idle(wed, wdma))
+		ret = -EBUSY;
+#endif
+#ifdef WED_RX_HW_RRO_2_0
+	if (!ret)
+		ret = warp_fwdl_clear(warp);
+#endif
+	return ret;
 }
 
 #if 0
@@ -4647,11 +4655,7 @@ warp_reset_hw(struct wed_entry *wed, u32 reset_type)
 		break;
 
 	case WARP_RESET_INTERFACE:
-		{
-			warp->woif.wo_ctrl.cur_state = WO_STATE_WF_RESET;
-			reset_interface(wed, wdma);
-		}
-		break;
+		return reset_interface(wed, wdma);
 	default:
 		return -EINVAL;
 	}

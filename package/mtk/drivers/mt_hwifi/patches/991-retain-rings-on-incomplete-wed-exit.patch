@@ -1,0 +1,114 @@
+--- a/wlan_hwifi/bus.h
++++ b/wlan_hwifi/bus.h
+@@ -297,4 +297,5 @@
+ 	BUS_TRANS_FLAG_WARP_RETAINED,
+ 	BUS_TRANS_FLAG_RRO_PREPARED,
++	BUS_TRANS_FLAG_WARP_EXIT_PENDING,
+ 	BUS_TRANS_MAX,
+ };
+--- a/wlan_hwifi/bus/mtk_wed.c
++++ b/wlan_hwifi/bus/mtk_wed.c
+@@ -1197,4 +1197,25 @@
+ }
+ 
++/* A full interface teardown must not turn into a SER ring reset on retry. */
++static void wed_defer_exit(void *hw)
++{
++	set_bit(BUS_TRANS_FLAG_WARP_EXIT_PENDING, &to_bus_trans(hw)->flag);
++	set_bit(BUS_TRANS_FLAG_STOP_PENDING, &to_bus_trans(hw)->flag);
++}
++
++static int wed_exit_rings(void *hw)
++{
++#ifdef WARP_HAS_CHECKED_RING_EXIT
++	if (warp_ring_exit_checked(hw)) {
++		wed_defer_exit(hw);
++		return -EBUSY;
++	}
++	clear_bit(BUS_TRANS_FLAG_WARP_EXIT_PENDING, &to_bus_trans(hw)->flag);
++#else
++	warp_ring_exit(hw);
++#endif
++	return 0;
++}
++
+ static int
+ wed_start(void *hw)
+@@ -1216,6 +1237,9 @@
+ 			ret = warp_ring_init(hw);
+ 
+-		if (ret)
++		if (ret) {
++			if (ret == -EINPROGRESS && !test_bit(HWIFI_STATE_RESET, &to_hw_dev(trans)->state))
++				wed_defer_exit(hw);
+ 			return ret;
++		}
+ #ifdef WARP_HAS_CHECKED_DMA_START
+ 		ret = warp_dma_start_checked(hw);
+@@ -1229,5 +1253,6 @@
+ 			}
+ 			warp_dma_handler(hw, WARP_DMA_DISABLE);
+-			warp_ring_exit(hw);
++			if (wed_exit_rings(hw))
++				return -EINPROGRESS;
+ 			return ret;
+ 		}
+@@ -1251,5 +1276,6 @@
+ #endif
+ 			warp_dma_handler(hw, WARP_DMA_DISABLE);
+-			warp_ring_exit(hw);
++			if (wed_exit_rings(hw))
++				return -EINPROGRESS;
+ 		}
+ 		return ret;
+@@ -1266,13 +1292,15 @@
+ 
+ 	if (trans->enable) {
+-		if (!test_bit(HWIFI_STATE_RESET, &dev->state)) {
++		if (test_and_clear_bit(BUS_TRANS_FLAG_WARP_STOPPED, &to_bus_trans(hw)->flag)) {
++			warp_stopped = true;
++		} else if (!test_bit(HWIFI_STATE_RESET, &dev->state) ||
++			   test_bit(BUS_TRANS_FLAG_WARP_EXIT_PENDING, &to_bus_trans(hw)->flag)) {
+ 			warp_dma_handler(hw, WARP_DMA_DISABLE);
+-			warp_ring_exit(hw);
++			warp_stopped = !wed_exit_rings(hw);
+ 		} else {
+ #if (WARP_VERSION(3, 0) <= WARP_VERSION_CODE)
+ 			/* WARP may have already released its buffers while PCI
+ 			 * alone timed out. Retry only the unfinished engine. */
+-			if (test_and_clear_bit(BUS_TRANS_FLAG_WARP_STOPPED, &to_bus_trans(hw)->flag) ||
+-			    !warp_reset_handler(hw, WIFI_ERR_RECOV_STOP_PDMA0)) {
++			if (!warp_reset_handler(hw, WIFI_ERR_RECOV_STOP_PDMA0)) {
+ 				warp_stopped = true;
+ 			} else {
+--- a/wlan_hwifi/mac_ops.c
++++ b/wlan_hwifi/mac_ops.c
+@@ -295,4 +295,6 @@
+ 	mtk_bus_stop_device(dev->bus_trans);
+ err_bus_start:
++	if (mtk_ge_stop_pending(dev))
++		return -EBUSY;
+ err_bus_init:
+ err_bus_preinit:
+@@ -309,8 +311,11 @@
+ 	if (!test_and_clear_bit(HWIFI_STATE_RUNNING, &dev->state)) {
+ 		mutex_unlock(&dev->mutex);
+-		return mtk_ge_stop_pending(dev) ? -EBUSY : 0;
++		if (!mtk_ge_stop_pending(dev))
++			return 0;
++		goto drain;
+ 	}
+ 	mutex_unlock(&dev->mutex);
+ 	mtk_mcu_stop_device(dev);
++drain:
+ 	if (mtk_ge_drain_dma(dev))
+ 		return -EBUSY;
+--- a/wlan_hwifi/bus/mtk_pci_dma.c
++++ b/wlan_hwifi/bus/mtk_pci_dma.c
+@@ -2344,5 +2344,5 @@
+ 	/* The chip poll returns a positive value on timeout. Keep both
+ 	 * functions and their shared tokens live until DMA has stopped. */
+-	if (pci_chip_dma_disable(trans) && dev && test_bit(HWIFI_STATE_RESET, &dev->state)) {
++	if (pci_chip_dma_disable(trans) && dev) {
+ 		set_bit(BUS_TRANS_FLAG_STOP_PENDING, &to_bus_trans(hw)->flag);
+ 		set_bit(HWIFI_STATE_RESET_FAILED, &dev->state);
